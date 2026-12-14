@@ -48,7 +48,7 @@ fn home() -> Result<PathBuf> {
 
 fn aliases(config: &str) -> Vec<String> {
     let mut aliases = Vec::new();
-    for line in config.lines() {
+    for line in config.trim_start_matches('\u{feff}').lines() {
         let Ok(tokens) = shell_words::split(line.trim()) else {
             continue;
         };
@@ -432,6 +432,11 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_utf8_bom_ssh_config() {
+        assert_eq!(aliases("\u{feff}Host demo-box\n  HostName 127.0.0.1\n"), ["demo-box"]);
+    }
 
     #[test]
     fn preserves_an_explicit_public_identity_path() {
