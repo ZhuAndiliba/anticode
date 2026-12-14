@@ -22,4 +22,4 @@ if ! printf '%s  %s\n' "$checksum" "$bin" | sha256sum --check --status; then
     rm -rf -- "$work"
     trap - EXIT HUP INT TERM
 fi
-exec python3 -c "$1" "$bin" --standalone --https_server_port=0 "--csrf_token=$2" --app_data_dir=antigravity-desktop --disable_telemetry
+exec python3 -c "$1" "$bin" --standalone --https_server_port=0 "--csrf_token=$2" --app_data_dir=antigravity-desktop --disable_telemetry --cloud_code_endpoint=https://cloudcode-pa.googleapis.com
