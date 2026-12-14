@@ -23,6 +23,8 @@ The initial target is Linux x86-64. Install the `.deb` with `sudo apt install ./
 
 On first connection the app installs the pinned Antigravity 2.40.0 language server in `~/.antigravity-desktop/` on the SSH host and verifies the binary's SHA-256 before executing it. The Rust client talks to a loopback HTTPS listener over `russh` direct TCP forwarding, trusts the certificate fetched through the verified SSH session, and keeps the CSRF token out of the WebView. Login uses the language server's stdin, and it stores the account token on that host. The app does not use `agy`, ACP, or official remote control.
 
+On a new host, the standalone language server can bind its HTTPS port before it starts serving it. The app keeps stdin open for the OAuth callback and waits for that sign-in step before probing HTTPS.
+
 ## Build from source
 
 Install Node.js 22.12+ and stable Rust. On Debian/Ubuntu:

@@ -18,7 +18,6 @@ type CommandResult<T> = std::result::Result<T, String>;
 struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
-    callback_sent: Mutex<bool>,
     chats: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
 }
 
@@ -124,7 +123,6 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                     Connection::Open(Arc::new(HostSession {
                         remote,
                         authorized: Mutex::new(false),
-                        callback_sent: Mutex::new(false),
                         chats: Mutex::new(HashMap::new()),
                     })),
                 );
@@ -170,21 +168,23 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
         if *authorized {
             return Ok(HostStatus::Online);
         }
-        let submitted = *session.callback_sent.lock().await;
-        if !submitted && session.remote.oauth_url().is_some() {
+        if session.remote.waiting_for_callback() {
             return Ok(HostStatus::SignIn);
         }
-        if session.remote.unary("GetStatus", json!({})).await.is_ok() {
+        if session.remote.unary("GetStatus", json!({})).await.is_ok()
+            && let Ok(status) = session.remote.unary("GetUserStatus", json!({})).await
+            && chat::catalog_ready(&status)
+        {
             *authorized = true;
             return Ok(HostStatus::Online);
         }
         if session.remote.closed() {
             bail!("The remote language server stopped. Reconnect to start it again.");
         }
-        if submitted {
-            Ok(HostStatus::Authorizing)
-        } else if session.remote.oauth_url().is_some() {
+        if session.remote.waiting_for_callback() {
             Ok(HostStatus::SignIn)
+        } else if session.remote.callback_sent() {
+            Ok(HostStatus::Authorizing)
         } else {
             Ok(HostStatus::Starting)
         }
@@ -216,9 +216,7 @@ async fn submit_login(
 ) -> CommandResult<()> {
     async {
         let session = session(&state, &host).await?;
-        session.remote.submit_callback(&callback).await?;
-        *session.callback_sent.lock().await = true;
-        Ok(())
+        session.remote.submit_callback(&callback).await
     }
     .await
     .map_err(error)
