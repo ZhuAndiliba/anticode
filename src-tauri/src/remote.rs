@@ -277,6 +277,23 @@ impl Remote {
         self.ssh.is_closed() || self.state.lock().unwrap().closed
     }
 
+    pub(crate) async fn rename_entry(&self, command: String) -> Result<u32> {
+        timeout(Duration::from_secs(30), async {
+            let mut channel = self.ssh.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            while let Some(event) = channel.wait().await {
+                match event {
+                    ChannelMsg::ExitStatus { exit_status } => return Ok(exit_status),
+                    ChannelMsg::Failure | ChannelMsg::Close => break,
+                    _ => (),
+                }
+            }
+            bail!("renameFailed")
+        })
+        .await
+        .context("renameFailed")?
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.forward.abort();
         let _ = self.stdin.eof().await;

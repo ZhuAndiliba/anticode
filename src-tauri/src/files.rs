@@ -237,9 +237,103 @@ pub async fn delete(remote: &Remote, project: &str, path: &str, directory: bool)
     Ok(())
 }
 
+fn rename_command(source: &str, target: &str, directory: bool) -> String {
+    shell_words::join([
+        "sh",
+        "-c",
+        r#"
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+if [ -L "$1" ] || ! [ "$3" "$1" ]; then exit 3; fi
+if exists "$2"; then exit 4; fi
+mv -nT -- "$1" "$2"
+status=$?
+if exists "$1" && exists "$2"; then exit 4; fi
+if [ "$status" -eq 0 ] && ! exists "$1" && exists "$2"; then exit 0; fi
+exit 1
+"#,
+        "rename",
+        source,
+        target,
+        if directory { "-d" } else { "-f" },
+    ])
+}
+
+pub async fn rename(
+    remote: &Remote,
+    project: &str,
+    path: &str,
+    name: &str,
+    directory: bool,
+) -> Result<()> {
+    ensure!(!path.is_empty() && valid_name(name), "invalidPath");
+    let uri = ProjectPath::new(project, path)?
+        .resolve(remote, if directory { DIR } else { FILE })
+        .await?;
+    let source = uri.to_file_path().ok().context("invalidPath")?;
+    let target = source.with_file_name(name);
+    if target == source {
+        return Ok(());
+    }
+    match remote
+        .rename_entry(rename_command(
+            source.to_str().context("invalidPath")?,
+            target.to_str().context("invalidPath")?,
+            directory,
+        ))
+        .await?
+    {
+        0 => Ok(()),
+        3 => bail!("missingEntry"),
+        4 => bail!("entryExists"),
+        _ => bail!("renameFailed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_is_literal_and_does_not_replace_or_move_into_a_target() {
+        use std::{fs, process::Command};
+
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let mv = |from, to, is_dir| {
+            Command::new("sh")
+                .current_dir(&directory)
+                .args(["-c", &rename_command(from, to, is_dir)])
+                .status()
+                .unwrap()
+                .code()
+        };
+        let source = "./-don't expand $HOME";
+        let target = "./new 'name' #";
+        fs::write(directory.join(source), "original").unwrap();
+        fs::write(directory.join(target), "existing").unwrap();
+        assert_eq!(mv(source, target, false), Some(4));
+        assert_eq!(
+            fs::read_to_string(directory.join(target)).unwrap(),
+            "existing"
+        );
+        assert_eq!(mv(source, "./moved 'file'", false), Some(0));
+        assert_eq!(
+            fs::read_to_string(directory.join("moved 'file'")).unwrap(),
+            "original"
+        );
+        fs::create_dir(directory.join("from")).unwrap();
+        fs::create_dir(directory.join("into")).unwrap();
+        assert_eq!(mv("./from", "./into", true), Some(4));
+        assert!(!directory.join("into/from").exists());
+        assert_eq!(mv("./from", "./renamed folder", true), Some(0));
+        assert!(directory.join("renamed folder").is_dir());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", directory.join("dangling")).unwrap();
+            assert_eq!(mv("./moved 'file'", "./dangling", false), Some(4));
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn paths_are_relative_to_project() {

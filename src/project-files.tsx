@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, File, FileCode, FilePlus, FileText, Folder, FolderOpen, FolderPlus, RefreshCw, Save, Trash2, X } from "lucide-solid";
+import { ChevronDown, ChevronRight, File, FileCode, FilePlus, FileText, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Save, Trash2, X } from "lucide-solid";
 import type { editor } from "monaco-editor";
-import { For, Show, createEffect, createSignal, onCleanup, untrack } from "solid-js";
+import { For, Show, batch, createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { editorText as t } from "./locales/zh-CN";
 import "./project-files.css";
@@ -15,12 +15,14 @@ type Tab = {
   listener: { dispose(): void };
   view?: editor.ICodeEditorViewState | null;
 };
-type Action = { directory: boolean; path: string; name?: string };
+type Action = { directory: boolean; path: string } & ({ kind: "create" } | { kind: "delete" | "rename"; name: string });
 type Props = { host: string; project: string; visible: boolean; connected: boolean };
 
 const editorModule = () => import("./monaco");
 const join = (parent: string, name: string) => parent ? parent + "/" + name : name;
 const filename = (path: string) => path.split("/").at(-1) ?? path;
+const inEntry = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
+const actionTitle = (action: Action) => action.kind === "rename" ? t.rename : action.kind === "delete" ? t.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
 
 function FileIcon(props: { name: string }) {
@@ -147,6 +149,13 @@ export default function ProjectFiles(props: Props) {
   const editorTextPreference = 0;
   const value = (tab: Tab) => tab.model.getValue(editorTextPreference, true);
 
+  function makeTab(monaco: Awaited<ReturnType<typeof startEditor>>, path: string, content: string, saved = content): Tab {
+    const uri = monaco.Uri.from({ scheme: "ssh", authority: encodeURIComponent(props.host), path: join(props.project, path) });
+    const model = monaco.editor.createModel(content, undefined, uri);
+    const tab: Tab = { path, model, saved, listener: model.onDidChangeContent(() => updateDirty(tab)) };
+    return tab;
+  }
+
   async function open(path: string) {
     selectedOpen = path;
     const existing = tabs().find((tab) => tab.path === path);
@@ -160,9 +169,7 @@ export default function ProjectFiles(props: Props) {
       if (!alive || connection !== generation) return;
       const monaco = await startEditor();
       if (!alive || connection !== generation) return;
-      const uri = monaco.Uri.from({ scheme: "ssh", authority: encodeURIComponent(props.host), path: join(props.project, path) });
-      const model = monaco.editor.createModel(content, undefined, uri);
-      const tab: Tab = { path, model, saved: content, listener: model.onDidChangeContent(() => updateDirty(tab)) };
+      const tab = makeTab(monaco, path, content);
       setTabs((old) => [...old, tab]);
       if (selectedOpen === path) activate(tab);
     } catch (err) {
@@ -202,34 +209,69 @@ export default function ProjectFiles(props: Props) {
   }
 
   function showAction(next: Action) {
-    setName("");
+    setName(next.kind === "rename" ? next.name : "");
     setActionError("");
     setAction(next);
+  }
+
+  function clearDirectories(target: string) {
+    for (const key of Object.keys(dirs).filter((key) => inEntry(key.slice(1), target))) {
+      requests.delete(key.slice(1));
+      setDirs(key, undefined);
+    }
+  }
+
+  async function renameEntry(next: Action, source: string, target: string, entryName: string) {
+    if (source === target) return;
+    if (tabs().some((tab) => inEntry(tab.path, target))) throw "entryOpen";
+    const movePath = (path: string) => target + path.slice(source.length);
+    const oldTabs = tabs().filter((tab) => inEntry(tab.path, source));
+    const monaco = oldTabs.length ? (await editorModule()).monaco : undefined;
+    await call("rename_project_entry", { path: source, name: entryName, directory: next.directory });
+    if (!alive) return;
+    if (monaco) {
+      const replacements = new Map(oldTabs.map((tab) => {
+        const renamed = makeTab(monaco, movePath(tab.path), value(tab), tab.saved);
+        renamed.view = current === tab ? instance?.saveViewState() : tab.view;
+        return [tab, renamed] as const;
+      }));
+      batch(() => {
+        const selected = active();
+        setTabs((old) => old.map((tab) => replacements.get(tab) ?? tab));
+        if (selected && replacements.has(selected)) setActive(replacements.get(selected));
+        for (const tab of replacements.values()) updateDirty(tab);
+      });
+      oldTabs.forEach(disposeTab);
+    }
+    clearDirectories(source);
+    clearDirectories(target);
+    const moved = [...expanded()].filter((path) => inEntry(path, source));
+    setExpanded((old) => new Set([...old].map((path) => inEntry(path, source) ? movePath(path) : path)));
+    for (const path of moved) void list(movePath(path));
   }
 
   async function submitAction(event: SubmitEvent) {
     event.preventDefault();
     const next = action();
     if (!next || mutating()) return;
-    const deleting = next.name !== undefined;
-    const entryName = deleting ? next.name! : name();
-    const target = join(next.path, entryName);
-    const affected = (path: string) => path === target || path.startsWith(target + "/");
-    if (deleting && [...busy()].some(affected)) return;
+    const entryName = name();
+    const target = join(next.path, next.kind === "create" ? entryName : next.name);
+    const affected = (path: string) => inEntry(path, target);
+    if (next.kind !== "create" && [...busy()].some((path) =>
+      affected(path) || next.kind === "rename" && inEntry(path, join(next.path, entryName)))) return;
     setMutating(true);
     setActionError("");
     try {
-      if (deleting) {
+      if (next.kind === "rename") {
+        await renameEntry(next, target, join(next.path, entryName), entryName);
+      } else if (next.kind === "delete") {
         await call("delete_project_entry", { path: target, directory: next.directory });
         const removed = tabs().filter((tab) => affected(tab.path));
         const remaining = tabs().filter((tab) => !affected(tab.path));
         setTabs(remaining);
         if (active() && affected(active()!.path)) setActive(remaining.at(-1));
         removed.forEach(disposeTab);
-        for (const key of Object.keys(dirs).filter((key) => affected(key.slice(1)))) {
-          requests.delete(key.slice(1));
-          setDirs(key, undefined);
-        }
+        clearDirectories(target);
         setExpanded((old) => new Set([...old].filter((path) => !affected(path))));
       } else {
         await call("create_project_entry", { path: next.path, name: entryName, directory: next.directory });
@@ -270,10 +312,11 @@ export default function ProjectFiles(props: Props) {
             </button>
             <div class="remote-row-actions">
               <Show when={entry.directory}>
-                <button class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ path, directory: false })}><FilePlus size={13} /></button>
-                <button class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ path, directory: true })}><FolderPlus size={13} /></button>
+                <button class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ kind: "create", path, directory: false })}><FilePlus size={13} /></button>
+                <button class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ kind: "create", path, directory: true })}><FolderPlus size={13} /></button>
               </Show>
-              <button class="remote-icon" title={t.delete} aria-label={t.delete + " " + entry.name} onClick={() => showAction({ path: props.path, directory: entry.directory, name: entry.name })}><Trash2 size={13} /></button>
+              <button class="remote-icon" title={t.rename} aria-label={t.rename + " " + entry.name} onClick={() => showAction({ kind: "rename", path: props.path, directory: entry.directory, name: entry.name })}><Pencil size={13} /></button>
+              <button class="remote-icon" title={t.delete} aria-label={t.delete + " " + entry.name} onClick={() => showAction({ kind: "delete", path: props.path, directory: entry.directory, name: entry.name })}><Trash2 size={13} /></button>
             </div>
           </div>
           <Show when={entry.directory && isOpen()}><Rows path={path} depth={props.depth + 1} /></Show>
@@ -293,8 +336,8 @@ export default function ProjectFiles(props: Props) {
     <aside class="remote-explorer" aria-label={t.explorer}>
       <header class="remote-toolbar">
         <strong>{t.explorer}</strong>
-        <button class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ path: "", directory: false })}><FilePlus size={15} /></button>
-        <button class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ path: "", directory: true })}><FolderPlus size={15} /></button>
+        <button class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ kind: "create", path: "", directory: false })}><FilePlus size={15} /></button>
+        <button class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ kind: "create", path: "", directory: true })}><FolderPlus size={15} /></button>
         <button class="remote-icon" title={t.refresh} aria-label={t.refresh} onClick={refresh}><RefreshCw size={15} /></button>
       </header>
       <div class="remote-filter"><input type="search" aria-label={t.filter} placeholder={t.filter} value={filter()} onInput={(e) => setFilter(e.currentTarget.value)} /></div>
@@ -325,19 +368,20 @@ export default function ProjectFiles(props: Props) {
     </section>
     <Show when={props.visible && props.connected && action()}>{(next) =>
       <div class="overlay remote-overlay">
-        <form class="dialog" role="dialog" aria-modal="true" aria-label={next().name !== undefined ? t.delete : next().directory ? t.newFolder : t.newFile}
+        <form class="dialog" role="dialog" aria-modal="true" aria-label={actionTitle(next())}
           onSubmit={submitAction} onKeyDown={(e) => { if (e.key === "Escape" && !mutating()) setAction(undefined); }}>
-          <Show when={next().name !== undefined} fallback={<>
-            <h2>{next().directory ? t.newFolder : t.newFile}</h2>
-            <label>{t.entryName}<input value={name()} autofocus onInput={(e) => setName(e.currentTarget.value)} /></label>
-          </>}>
-            <h2>{t.delete}</h2><p>{t.confirmDelete(next().name!, next().directory)}</p>
-            <Show when={tabs().some((tab) => dirty().has(tab) && (tab.path === join(next().path, next().name!) || tab.path.startsWith(join(next().path, next().name!) + "/")))}><p>{t.unsaved}</p></Show>
-          </Show>
+          <h2>{actionTitle(next())}</h2>
+          {(() => {
+            const entry = next();
+            return entry.kind === "delete" ? <>
+              <p>{t.confirmDelete(entry.name, entry.directory)}</p>
+              <Show when={tabs().some((tab) => dirty().has(tab) && inEntry(tab.path, join(entry.path, entry.name)))}><p>{t.unsaved}</p></Show>
+            </> : <label>{t.entryName}<input value={name()} autofocus onInput={(e) => setName(e.currentTarget.value)} /></label>;
+          })()}
           <Show when={actionError()}><p role="alert">{actionError()}</p></Show>
           <div class="dialog-buttons">
             <button type="button" class="secondary" disabled={mutating()} onClick={() => setAction(undefined)}>{t.cancel}</button>
-            <button class="primary" disabled={mutating() || next().name === undefined && !name().trim()}>{next().name !== undefined ? t.delete : t.create}</button>
+            <button class="primary" disabled={mutating() || next().kind !== "delete" && !name().trim()}>{next().kind === "create" ? t.create : actionTitle(next())}</button>
           </div>
         </form>
       </div>

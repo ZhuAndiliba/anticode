@@ -46,6 +46,7 @@ export const editorText = {
   refresh: "刷新文件树",
   newFile: "新建文件",
   newFolder: "新建文件夹",
+  rename: "重命名",
   delete: "删除",
   close: "关闭",
   save: "保存（Ctrl+S）",
@@ -81,6 +82,8 @@ export const editorText = {
     notText: "无法编辑二进制文件或非 UTF-8 文本。",
     fileChanged: "远程文件已更改，未覆盖。请先复制本地修改，再关闭并重新打开文件。",
     entryExists: "此名称已存在。",
+    entryOpen: "目标路径有已打开的文件。请先关闭对应标签页。",
+    renameFailed: "无法通过 SSH 重命名文件或文件夹。",
     unknownProject: "此项目不属于当前 SSH 主机。",
   } as Record<string, string>,
 };

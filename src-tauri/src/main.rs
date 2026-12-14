@@ -528,6 +528,24 @@ async fn create_project_entry(
 }
 
 #[tauri::command]
+async fn rename_project_entry(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    name: String,
+    directory: bool,
+) -> CommandResult<()> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    files::rename(&session.remote, &project, &path, &name, directory)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn delete_project_entry(
     state: State<'_, AppState>,
     host: String,
@@ -582,6 +600,7 @@ fn main() {
             read_project_file,
             save_project_file,
             create_project_entry,
+            rename_project_entry,
             delete_project_entry,
         ])
         .run(tauri::generate_context!())
