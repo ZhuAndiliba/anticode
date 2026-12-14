@@ -1,7 +1,7 @@
 {
   "name": "antigravity-desktop",
   "version": "0.2.0",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "scripts": {
