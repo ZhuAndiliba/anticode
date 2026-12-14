@@ -30,6 +30,7 @@ import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { DiffReview, type FileDiffItem } from "./components/DiffReview";
+import { TerminalPanel } from "./components/TerminalPanel";
 import { t as reviewText, ui, locale } from "./i18n";
 import ProjectFiles from "./project-files";
 import { SwarmBoard } from "./SwarmBoard";
@@ -120,6 +121,7 @@ function App() {
   const [query, setQuery] = createSignal("");
   const [tab, setTab] = createSignal<"Files" | "Changes" | "Terminal" | "Swarm" | "Usage">("Changes");
   const [inspector, setInspector] = createSignal(window.innerWidth >= 1050);
+  const [terminalCount, setTerminalCount] = createSignal(0);
   let dialogTrigger: HTMLElement | undefined;
   let openProjectButton: HTMLButtonElement | undefined;
   let messageList: HTMLDivElement | undefined;
@@ -205,7 +207,22 @@ function App() {
       setImportError(String(error));
     }
   }
-  onMount(refresh);
+  onMount(() => {
+    void refresh();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
+        event.preventDefault();
+        if (inspector() && tab() === "Terminal") {
+          setInspector(false);
+        } else {
+          setTab("Terminal");
+          setInspector(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+  });
   onCleanup(() => timers.forEach(clearTimeout));
 
   function open(alias: string, path = "", cascadeId = "") {
@@ -1016,8 +1033,8 @@ function App() {
         </div>
       </main>
       <aside class="inspector" hidden={!inspector()} aria-label={ui("panel")}>
-        <nav class="panel-tabs" aria-label={ui("workspaceViews")}><For each={[{ name: "Files" as const, icon: Folder }, { name: "Changes" as const, icon: GitCompareArrows }, { name: "Terminal" as const, icon: Terminal }, { name: "Swarm" as const, icon: LayoutGrid }, { name: "Usage" as const, icon: Sparkles }]}>{(item) => <button classList={{ selected: tab() === item.name }} aria-current={tab() === item.name ? "page" : undefined} onClick={() => selectPanel(item.name)}><item.icon size={13} />{ui(item.name)}<Show when={item.name === "Changes" && chat()?.diffs?.length}><span class="count">{chat()?.diffs?.length}</span></Show></button>}</For><button class="icon panel-close" aria-label={ui("hideDetails")} onClick={() => setInspector(false)}><X size={14} /></button></nav>
-        <div class="panel-context"><Folder size={13} /><span title={selectedPath()}>{selectedPath() ? basename(selectedPath()) : ui("workspace")}</span><Show when={tab() === "Terminal" || tab() === "Usage"}><span class="preview-badge">{ui("preview")}</span></Show></div>
+        <nav class="panel-tabs" aria-label={ui("workspaceViews")}><For each={[{ name: "Files" as const, icon: Folder }, { name: "Changes" as const, icon: GitCompareArrows }, { name: "Terminal" as const, icon: Terminal }, { name: "Swarm" as const, icon: LayoutGrid }, { name: "Usage" as const, icon: Sparkles }]}>{(item) => <button classList={{ selected: tab() === item.name }} aria-current={tab() === item.name ? "page" : undefined} onClick={() => selectPanel(item.name)}><item.icon size={13} />{ui(item.name)}<Show when={item.name === "Changes" && chat()?.diffs?.length}><span class="count">{chat()?.diffs?.length}</span></Show><Show when={item.name === "Terminal" && terminalCount() > 0}><span class="count">{terminalCount()}</span></Show></button>}</For><button class="icon panel-close" aria-label={ui("hideDetails")} onClick={() => setInspector(false)}><X size={14} /></button></nav>
+        <div class="panel-context"><Folder size={13} /><span title={selectedPath()}>{selectedPath() ? basename(selectedPath()) : ui("workspace")}</span><Show when={tab() === "Usage"}><span class="preview-badge">{ui("preview")}</span></Show></div>
           <For each={workbenches()}>
             {(item) => (
               <ProjectFiles
@@ -1058,8 +1075,14 @@ function App() {
                   );
                 }}
               </Show>
-        <Show when={tab() === "Terminal" || tab() === "Usage" || tab() === "Files" && !isConfiguredProject() || (tab() === "Swarm" || tab() === "Changes") && (!isConfiguredProject() || session().phase !== "online")}>
-          <div class="feature-placeholder"><div class="emblem">{tab() === "Files" ? <Folder size={25} /> : tab() === "Swarm" ? <LayoutGrid size={25} /> : tab() === "Changes" ? <GitCompareArrows size={25} /> : tab() === "Terminal" ? <Terminal size={25} /> : <Sparkles size={25} />}</div><h1>{ui(tab() === "Files" ? "filesTitle" : tab() === "Swarm" ? "swarmTitle" : tab() === "Changes" ? "changesTitle" : tab() === "Terminal" ? "terminalTitle" : "usageTitle")}</h1><p>{tab() === "Terminal" ? ui("terminalDescription") : tab() === "Usage" ? ui("usageDescription") : ui("selectProject")}</p><Show when={tab() === "Terminal" || tab() === "Usage"}><span class="not-connected"><i />{ui("notConnected")}</span></Show></div>
+              <TerminalPanel
+                visible={inspector() && tab() === "Terminal"}
+                host={selectedHost()}
+                cwd={selectedPath()}
+                onCountChange={setTerminalCount}
+              />
+        <Show when={tab() === "Usage" || tab() === "Files" && !isConfiguredProject() || (tab() === "Swarm" || tab() === "Changes") && (!isConfiguredProject() || session().phase !== "online")}>
+          <div class="feature-placeholder"><div class="emblem">{tab() === "Files" ? <Folder size={25} /> : tab() === "Swarm" ? <LayoutGrid size={25} /> : tab() === "Changes" ? <GitCompareArrows size={25} /> : <Sparkles size={25} />}</div><h1>{ui(tab() === "Files" ? "filesTitle" : tab() === "Swarm" ? "swarmTitle" : tab() === "Changes" ? "changesTitle" : "usageTitle")}</h1><p>{tab() === "Usage" ? ui("usageDescription") : ui("selectProject")}</p><Show when={tab() === "Usage"}><span class="not-connected"><i />{ui("notConnected")}</span></Show></div>
         </Show>
       </aside>
       </div>

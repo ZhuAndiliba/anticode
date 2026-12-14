@@ -262,7 +262,7 @@ export const app = {
   terminalTitle: "你的远程终端",
   swarmDescription: "连接主机并选择项目，使用 Antigravity 原生协作看板管理成员、分配任务和查看对话。",
   changesDescription: "这里将呈现文件差异与代码审阅。本版本尚未接入变更追踪功能。",
-  terminalDescription: "这里将提供交互式 SSH 终端。本版本暂不支持终端会话。",
+  terminalDescription: "通过 SSH 直接在远程主机启动交互式终端会话。",
   backToConversation: "返回对话",
   remoteWorkspaces: "你的远程工作空间",
   addHostToStart: "添加一个具名 SSH 主机，开始工作",
@@ -330,3 +330,25 @@ export const app = {
   completeSignIn: "完成登录",
   tokensStayRemote: "登录令牌仅保留在此 SSH 主机上",
 } as const;
+
+export const terminal = {
+  title: "终端",
+  newTab: "新建终端",
+  closeTab: "关闭终端",
+  clear: "清空输出",
+  reconnect: "重新连接",
+  connecting: "正在连接…",
+  connected: "运行中",
+  exited: "已退出",
+  error: "连接失败",
+  exitedWithCode: (code: number) => `进程已退出（退出码 ${code}）`,
+  exitedWithReason: (reason: string) => `进程已退出（${reason}）`,
+  disconnected: "终端连接已关闭",
+  noHostTitle: "未选择 SSH 主机",
+  noHostDesc: "请先在左侧选择一台 SSH 主机，再打开远程终端。",
+  emptyTitle: "SSH 远程终端",
+  emptyDesc: (host: string, cwd?: string) =>
+    cwd ? `将在 ${host} 的 ${cwd} 启动交互式 Shell` : `将在 ${host} 启动交互式 Shell`,
+  openFirst: "新建 SSH 终端",
+  tabLabel: (index: number) => `终端 ${index}`,
+};
