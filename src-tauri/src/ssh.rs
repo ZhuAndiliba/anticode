@@ -292,22 +292,22 @@ impl VerifyHost {
         {
             bail!("Revoked SSH host key for {}.", self.name);
         }
-        let mut verified = false;
+        let mut pinned_algorithm = false;
         for entry in self.keys.iter().filter(|entry| !entry.revoked) {
             if entry.key.algorithm() == key.algorithm() {
-                if entry.key.key_data() != key.key_data() {
-                    bail!("SSH host key did not match known_hosts for {}.", self.name);
+                if entry.key.key_data() == key.key_data() {
+                    return Ok(true);
                 }
-                verified = true;
+                pinned_algorithm = true;
             }
         }
-        if !verified {
-            bail!(
-                "Untrusted SSH host key for {}. Verify the fingerprint with your administrator, then connect with OpenSSH first.",
-                self.name
-            );
+        if pinned_algorithm {
+            bail!("SSH host key did not match known_hosts for {}.", self.name);
         }
-        Ok(true)
+        bail!(
+            "Untrusted SSH host key for {}. Verify the fingerprint with your administrator, then connect with OpenSSH first.",
+            self.name
+        );
     }
 }
 
@@ -504,6 +504,43 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn accepts_any_matching_host_key_pin() {
+        let wildcard = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let exact = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB";
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).await.unwrap();
+        let path = directory.join("known_hosts");
+        fs::write(
+            &path,
+            format!("*.example ssh-ed25519 {wildcard}\ndev.example ssh-ed25519 {exact}\n"),
+        )
+        .await
+        .unwrap();
+        let keys = host_keys("dev.example", 22, &[path]).await.unwrap();
+        fs::remove_dir_all(directory).await.unwrap();
+        assert_eq!(keys.len(), 2);
+        let verifier = VerifyHost {
+            name: "dev.example".into(),
+            keys,
+        };
+        for encoded in [exact, wildcard] {
+            let key = keys::parse_public_key_base64(encoded).unwrap();
+            assert!(verifier.verify_key(&key).unwrap());
+        }
+        let unknown = keys::parse_public_key_base64(
+            "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC",
+        )
+        .unwrap();
+        assert!(
+            verifier
+                .verify_key(&unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("did not match known_hosts")
+        );
     }
 
     #[tokio::test]
