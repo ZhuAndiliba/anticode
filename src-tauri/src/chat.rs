@@ -669,21 +669,6 @@ pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<
     Ok(diffs)
 }
 
-pub async fn acknowledge_diff(
-    remote: &Remote,
-    cascade: &str,
-    uris: Vec<String>,
-    accept: bool,
-) -> Result<()> {
-    remote
-        .unary(
-            "AcknowledgeCascadeCodeEdit",
-            json!({"cascadeId": cascade, "absoluteUri": uris, "accept": accept}),
-        )
-        .await?;
-    Ok(())
-}
-
 pub async fn discard_diff(remote: &Remote, project: &str, uris: Vec<String>) -> Result<()> {
     remote
         .unary(

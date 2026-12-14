@@ -698,23 +698,6 @@ async fn get_diffs(
 }
 
 #[tauri::command]
-async fn acknowledge_diff(
-    state: State<'_, AppState>,
-    host: String,
-    project: String,
-    uris: Vec<String>,
-    accept: bool,
-) -> CommandResult<()> {
-    let (session, cascade) = require_cascade(&state, &host, &project)
-        .await
-        .map_err(error)?;
-    let _mutation = session.file_mutations.lock().await;
-    chat::acknowledge_diff(&session.remote, &cascade, uris, accept)
-        .await
-        .map_err(error)
-}
-
-#[tauri::command]
 async fn discard_diff(
     state: State<'_, AppState>,
     host: String,
@@ -839,7 +822,6 @@ fn main() {
             cancel_chat,
             respond_approval,
             get_diffs,
-            acknowledge_diff,
             discard_diff,
             terminal_open,
             terminal_write,

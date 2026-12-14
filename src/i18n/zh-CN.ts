@@ -57,8 +57,6 @@ export const zhCN = {
     unified: "统一差异",
     empty: "没有可审查的文件更改。",
     noLines: "没有文本行更改。",
-    accept: "接受",
-    reject: "拒绝",
     discard: "放弃更改",
     refresh: "刷新",
     refreshing: "正在刷新…",
@@ -66,6 +64,6 @@ export const zhCN = {
     applied: "操作已提交。",
     refreshError: "无法刷新文件更改",
     actionError: "无法处理文件更改",
-    confirmDiscard: (count: number) => `确定放弃这 ${count} 个文件的更改吗？`,
+    confirmDiscard: (count: number) => `确定恢复这 ${count} 个文件的工作区基线吗？这些文件中未保存到基线的其他更改也可能被丢弃。`,
   },
 };

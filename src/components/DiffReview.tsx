@@ -13,7 +13,6 @@ export type FileDiffItem = {
 };
 
 type DiffLine = { kind: "context" | "added" | "removed"; text: string };
-type Action = "accept" | "reject" | "discard";
 
 function splitLines(content: string): string[] {
   return content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
@@ -121,15 +120,13 @@ export function DiffReview(props: {
     finally { setBusy(undefined); }
   }
 
-  async function apply(action: Action, uris: string[]) {
-    if (busy() || !uris.length || (action === "discard" && !window.confirm(t.diff.confirmDiscard(uris.length)))) return;
+  async function discard(uris: string[]) {
+    if (busy() || !uris.length || !window.confirm(t.diff.confirmDiscard(uris.length))) return;
     setBusy("action");
     setError("");
     setApplied(false);
-    const scope = { host: props.host, project: props.project, uris };
     try {
-      if (action === "discard") await invoke("discard_diff", scope);
-      else await invoke("acknowledge_diff", { ...scope, accept: action === "accept" });
+      await invoke("discard_diff", { host: props.host, project: props.project, uris });
       setApplied(true);
       await refreshItems();
     } catch (err) {
@@ -142,9 +139,7 @@ export function DiffReview(props: {
   function Actions(group: { label: string; uris: string[] }) {
     return <div class="diff-actions" role="group" aria-label={group.label}>
       <strong>{group.label}</strong>
-      <button type="button" class="secondary" disabled={!!busy() || !group.uris.length} onClick={() => void apply("accept", group.uris)}>{t.diff.accept}</button>
-      <button type="button" class="secondary" disabled={!!busy() || !group.uris.length} onClick={() => void apply("reject", group.uris)}>{t.diff.reject}</button>
-      <button type="button" class="secondary diff-discard" disabled={!!busy() || !group.uris.length} onClick={() => void apply("discard", group.uris)}>{t.diff.discard}</button>
+      <button type="button" class="secondary diff-discard" disabled={!!busy() || !group.uris.length} onClick={() => void discard(group.uris)}>{t.diff.discard}</button>
     </div>;
   }
 
