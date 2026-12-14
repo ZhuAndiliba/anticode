@@ -1,3 +1,5 @@
+import { version } from "../../package.json";
+
 export const swarm = {
   title: "协作看板",
   subtitle: "原生 Swarm",
@@ -92,7 +94,7 @@ export const messages = {
   brand: {
     name: "Antigravity",
     subtitle: "桌面端",
-    version: "v0.1",
+    version: `v${version}`,
   },
   phase: {
     offline: "未连接",
