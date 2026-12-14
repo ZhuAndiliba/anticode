@@ -35,11 +35,17 @@ import { TerminalPanel } from "./components/TerminalPanel";
 import { t as reviewText, ui, locale } from "./i18n";
 import ProjectFiles from "./project-files";
 import { SwarmBoard } from "./SwarmBoard";
-import { editorText, formatRelativeTime, messages as t } from "./locales/zh-CN";
+import { editorText, formatRelativeTime, messages as t, serverUpdate } from "./locales/zh-CN";
 import "./style.css";
 
 type Host = { alias: string; hostname: string; user: string; port: number };
 type Phase = "offline" | "connecting" | "starting" | "signIn" | "authorizing" | "online";
+type HostReadiness = {
+  phase: Phase;
+  filesReady: boolean;
+  languageServerVersion: string;
+  languageServerUpdate: string | null;
+};
 type Model = { id: string; label: string };
 type Message = { role: "you" | "assistant" | "error"; text: string; cancelled?: boolean };
 type Chat = {
@@ -104,7 +110,7 @@ function App() {
   const [selectedCascade, selectCascade] = createSignal("");
   const [collapsed, setCollapsed] = createStore<Record<string, boolean>>({});
   const [sessions, setSessions] = createStore<
-    Record<string, { phase: Phase; filesReady?: boolean; models?: Model[]; model?: string; error?: string }>
+    Record<string, Partial<HostReadiness> & { phase: Phase; models?: Model[]; model?: string; error?: string; upgrading?: boolean }>
   >({});
   const [history, setHistory] = createStore<
     Record<string, { items: ConversationSummary[]; loading?: boolean; error?: string }>
@@ -264,7 +270,7 @@ function App() {
   function finishDisconnect(host: string) {
     clearPoll(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
-    setSessions(hostKey(host), { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
+    setSessions(hostKey(host), { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined, languageServerVersion: undefined, languageServerUpdate: null, upgrading: false });
     setHistory(hostKey(host), { items: [], loading: false, error: undefined });
     if (selectedHost() === host) {
       selectCascade("");
@@ -356,9 +362,10 @@ function App() {
   async function poll(host: string, epoch: number, attempt = 0) {
     if (epochs.get(host) !== epoch) return;
     try {
-      const { phase, filesReady } = await invoke<{ phase: Phase; filesReady: boolean }>("host_status", { host });
+      const status = await invoke<HostReadiness>("host_status", { host });
+      const { phase } = status;
       if (epochs.get(host) !== epoch) return;
-      setSessions(hostKey(host), { phase, filesReady });
+      setSessions(hostKey(host), status);
       if (phase === "online") {
         const models = await invoke<Model[]>("model_catalog", { host });
         if (epochs.get(host) === epoch) {
@@ -382,12 +389,40 @@ function App() {
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
-    setSessions(hostKey(host), { phase: "connecting", filesReady: false, error: undefined, models: undefined, model: undefined });
+    setSessions(hostKey(host), { phase: "connecting", filesReady: false, error: undefined, models: undefined, model: undefined, languageServerVersion: undefined, languageServerUpdate: null });
     try {
       await invoke("connect", { host });
       if (epochs.get(host) === epoch) await poll(host, epoch);
     } catch (error) {
       if (epochs.get(host) === epoch) setSessions(hostKey(host), { phase: "offline", error: String(error) });
+    }
+  }
+
+  async function upgradeLanguageServer(host: string) {
+    const key = hostKey(host);
+    const current = sessions[key]?.languageServerVersion;
+    const next = sessions[key]?.languageServerUpdate;
+    if (!current || !next || sessions[key].upgrading || !window.confirm(serverUpdate.confirm(host, current, next))) return;
+    clearPoll(host);
+    const epoch = (epochs.get(host) ?? 0) + 1;
+    epochs.set(host, epoch);
+    setSessions(key, { phase: "connecting", filesReady: false, upgrading: true, error: undefined });
+    try {
+      await invoke("upgrade_language_server", { host });
+      if (epochs.get(host) !== epoch) return;
+      resetHostChats(host);
+      if (selectedHost() === host) selectCascade("");
+      await poll(host, epoch);
+    } catch (error) {
+      if (epochs.get(host) !== epoch) return;
+      await connect(host);
+      if (epochs.get(host) === epoch + 1) {
+        setSessions(key, "error", `${serverUpdate.failed}：${String(error)}`);
+      }
+    } finally {
+      if (epochs.get(host) === epoch || epochs.get(host) === epoch + 1) {
+        setSessions(key, "upgrading", false);
+      }
     }
   }
 
@@ -810,7 +845,14 @@ function App() {
       <main>
         <header class="topbar">
           <div class="breadcrumbs"><span>{current()?.alias ?? t.topbar.workspace}</span><Show when={selectedPath()}><span class="slash">/</span><strong>{basename(selectedPath())}</strong></Show></div>
-          <div class="topbar-actions"><Show when={current()}><div class="connection"><i class={session().phase} />{t.phase[session().phase]}<Show when={session().phase !== "offline" && session().phase !== "connecting"}><button class="icon" title={t.topbar.disconnectHost} aria-label={t.topbar.disconnectHost} onClick={() => disconnect(selectedHost())}><Unplug size={15} /></button></Show></div></Show><button class="icon inspector-toggle" title={inspector() ? ui("hideDetails") : ui("showDetails")} aria-label={inspector() ? ui("hideDetails") : ui("showDetails")} aria-expanded={inspector()} onClick={() => setInspector(!inspector())}>{inspector() ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}</button></div>
+          <div class="topbar-actions">
+            <Show when={session().upgrading} fallback={
+              <Show when={session().languageServerUpdate}>
+                {(version) => <button class="secondary" onClick={() => void upgradeLanguageServer(selectedHost())}>{serverUpdate.upgrade(version())}</button>}
+              </Show>
+            }><span role="status" class="connection">{serverUpdate.updating}</span></Show>
+            <Show when={current()}><div class="connection" title={session().languageServerVersion ? serverUpdate.installed(session().languageServerVersion!) : undefined}><i class={session().phase} />{t.phase[session().phase]}<Show when={session().phase !== "offline" && session().phase !== "connecting"}><button class="icon" title={t.topbar.disconnectHost} aria-label={t.topbar.disconnectHost} onClick={() => disconnect(selectedHost())}><Unplug size={15} /></button></Show></div></Show><button class="icon inspector-toggle" title={inspector() ? ui("hideDetails") : ui("showDetails")} aria-label={inspector() ? ui("hideDetails") : ui("showDetails")} aria-expanded={inspector()} onClick={() => setInspector(!inspector())}>{inspector() ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}</button>
+          </div>
         </header>
         <div class="project-workspace">
 

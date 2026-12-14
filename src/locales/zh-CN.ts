@@ -13,6 +13,15 @@ export const appUpdate = {
   close: "关闭",
 };
 
+export const serverUpdate = {
+  installed: (version: string) => `语言服务器 ${version}`,
+  upgrade: (version: string) => `更新 LS 至 ${version}`,
+  confirm: (host: string, current: string, next: string) =>
+    `将 ${host} 的语言服务器从 ${current} 更新至 ${next}？更新会重启该服务器及此应用的 SSH 终端，并保留远程登录。`,
+  updating: "正在更新语言服务器…",
+  failed: "语言服务器更新失败",
+};
+
 export const swarm = {
   title: "协作看板",
   subtitle: "原生 Swarm",

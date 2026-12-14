@@ -17,6 +17,48 @@ use url::Url;
 use uuid::Uuid;
 
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
+const RELEASES: &[(&str, &str, &str)] = &[
+    (
+        "2.40.0",
+        "5902526466359296",
+        "00dfc9f2f7f4573eb7fc4c8f3f4d8e4117e135495e697985fd749a0e3fec3ece",
+    ),
+    (
+        "2.40.1",
+        "4785096906113024",
+        "e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630",
+    ),
+];
+
+pub fn latest_version() -> &'static str {
+    RELEASES.last().unwrap().0
+}
+
+fn setup_command(action: &str, version: &str, csrf: &str) -> String {
+    let mut command = [
+        "sh",
+        "-c",
+        include_str!("install.sh"),
+        "antigravity-desktop",
+        include_str!("supervise.py"),
+        csrf,
+        action,
+        version,
+        latest_version(),
+    ]
+    .map(String::from)
+    .to_vec();
+    for &(version, build, checksum) in RELEASES {
+        command.extend([
+            version.into(),
+            format!(
+                "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{build}/unsigned/language_server-linux-x64"
+            ),
+            checksum.into(),
+        ]);
+    }
+    shell_words::join(command)
+}
 
 #[derive(Default)]
 struct LaunchState {
@@ -42,6 +84,7 @@ pub struct Remote {
     base: String,
     csrf: String,
     remote_port: u16,
+    version: &'static str,
 }
 
 impl Drop for Remote {
@@ -70,6 +113,7 @@ fn https_port(line: &str) -> Option<u16> {
 
 enum LaunchLine {
     Port(u16),
+    Version(&'static str),
     OAuth(String),
     Error(String),
 }
@@ -80,6 +124,12 @@ fn launch_line(line: &str) -> Option<LaunchLine> {
     }
     if let Some(error) = line.strip_prefix("AGD_ERROR: ") {
         return Some(LaunchLine::Error(error.to_owned()));
+    }
+    if let Some(version) = line.strip_prefix("AGD_VERSION: ") {
+        return RELEASES
+            .iter()
+            .find(|release| release.0 == version)
+            .map(|release| LaunchLine::Version(release.0));
     }
     if let Some(start) = line.find("https://accounts.google.com/") {
         let end = line[start..]
@@ -152,6 +202,10 @@ impl Remote {
     }
 
     pub async fn connect_host(settings: ssh::Settings) -> Result<Self> {
+        Self::connect_host_version(settings, "").await
+    }
+
+    pub async fn connect_host_version(settings: ssh::Settings, version: &str) -> Result<Self> {
         let ssh = Arc::new(
             timeout(Duration::from_secs(25), ssh::connect(settings))
                 .await
@@ -159,21 +213,17 @@ impl Remote {
         );
         let channel = ssh.channel_open_session().await?;
         let csrf = Uuid::new_v4().to_string();
-        let command = [
-            "sh",
-            "-c",
-            include_str!("install.sh"),
-            "antigravity-desktop",
-            include_str!("supervise.py"),
-            csrf.as_str(),
-        ];
-        channel.exec(true, shell_words::join(command)).await?;
+        channel
+            .exec(true, setup_command("launch", version, &csrf))
+            .await?;
         let (mut output, stdin) = channel.split();
         let state = Arc::new(Mutex::new(LaunchState::default()));
         let monitor = state.clone();
         let (port_tx, port_rx) = oneshot::channel();
         let reader = tokio::spawn(async move {
             let mut port_tx = Some(port_tx);
+            let mut port = None;
+            let mut version = None;
             let mut buffers = [Vec::new(), Vec::new()];
             while let Some(event) = output.wait().await {
                 let (data, index) = match event {
@@ -186,11 +236,8 @@ impl Remote {
                     if byte == b'\n' {
                         let line = String::from_utf8_lossy(&buffers[index]);
                         match launch_line(line.trim()) {
-                            Some(LaunchLine::Port(port)) => {
-                                if let Some(tx) = port_tx.take() {
-                                    let _ = tx.send(port);
-                                }
-                            }
+                            Some(LaunchLine::Port(value)) => port = Some(value),
+                            Some(LaunchLine::Version(value)) => version = Some(value),
                             Some(LaunchLine::OAuth(url)) => {
                                 let mut state = monitor.lock().unwrap();
                                 if state.oauth_url.as_ref() != Some(&url) {
@@ -203,6 +250,11 @@ impl Remote {
                             }
                             None => {}
                         }
+                        if let (Some(port), Some(version)) = (port, version)
+                            && let Some(tx) = port_tx.take()
+                        {
+                            let _ = tx.send((port, version));
+                        }
                         buffers[index].clear();
                     } else if buffers[index].len() < 65_536 {
                         buffers[index].push(byte);
@@ -211,8 +263,8 @@ impl Remote {
             }
             monitor.lock().unwrap().closed = true;
         });
-        let remote_port = match timeout(Duration::from_secs(380), port_rx).await {
-            Ok(Ok(port)) => port,
+        let (remote_port, version) = match timeout(Duration::from_secs(380), port_rx).await {
+            Ok(Ok(launch)) => launch,
             result => {
                 reader.abort();
                 let _ = stdin.eof().await;
@@ -270,7 +322,64 @@ impl Remote {
             base,
             csrf,
             remote_port,
+            version,
         })
+    }
+
+    pub fn version(&self) -> &'static str {
+        self.version
+    }
+
+    async fn setup(&self, action: &str, version: &str) -> Result<()> {
+        timeout(Duration::from_secs(380), async {
+            let mut channel = self.ssh.channel_open_session().await?;
+            channel
+                .exec(true, setup_command(action, version, ""))
+                .await?;
+            let mut errors = Vec::new();
+            while let Some(event) = channel.wait().await {
+                match event {
+                    ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
+                    ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure | ChannelMsg::Close => {
+                        break;
+                    }
+                    ChannelMsg::ExtendedData { data, .. } if errors.len() < 4096 => {
+                        errors.extend_from_slice(&data[..data.len().min(4096 - errors.len())]);
+                    }
+                    _ => {}
+                }
+            }
+            let output = String::from_utf8_lossy(&errors);
+            bail!(
+                "{}",
+                output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("AGD_ERROR: "))
+                    .unwrap_or("Could not prepare the language server upgrade.")
+            )
+        })
+        .await
+        .context("Timed out preparing the language server upgrade")?
+    }
+
+    pub async fn stage_upgrade(&self) -> Result<()> {
+        self.setup("stage", latest_version()).await
+    }
+
+    pub async fn activate_version(&self) -> Result<()> {
+        self.setup("activate", self.version()).await
+    }
+
+    pub async fn stop_for_upgrade(&self) -> Result<()> {
+        self.stdin.eof().await?;
+        timeout(Duration::from_secs(15), async {
+            while !self.closed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("Timed out stopping the previous language server")?;
+        self.close().await
     }
 
     pub fn closed(&self) -> bool {
@@ -407,6 +516,61 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn staged_language_server_is_selected_only_after_verified_activation() {
+        let home = std::env::temp_dir().join(format!("agd-upgrade-{}", Uuid::new_v4()));
+        std::fs::create_dir(&home).unwrap();
+        let base = home.join(".antigravity-desktop");
+        std::fs::create_dir(&base).unwrap();
+        let marker = base.join("installed-version");
+        let legacy = base.join("language_server-2.40.0");
+        std::fs::write(&legacy, "abc").unwrap();
+        let artifact = home.join("artifact");
+        std::fs::write(&artifact, "bad").unwrap();
+        let url = Url::from_file_path(&artifact).unwrap();
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let run = |action: &str, version: &str| {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    include_str!("install.sh"),
+                    "antigravity-desktop",
+                    "import sys; print(*sys.argv[1:])",
+                    "fake-csrf",
+                    action,
+                    version,
+                    "2.40.1",
+                    "2.40.0",
+                    url.as_str(),
+                    sha,
+                    "2.40.1",
+                    url.as_str(),
+                    sha,
+                ])
+                .env("HOME", &home)
+                .output()
+                .unwrap()
+        };
+        let initial = run("launch", "");
+        assert!(initial.status.success());
+        assert!(String::from_utf8_lossy(&initial.stdout).contains("AGD_VERSION: 2.40.0"));
+        assert!(!run("stage", "2.40.1").status.success());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "2.40.0\n");
+        std::fs::write(&artifact, "abc").unwrap();
+        assert!(run("stage", "2.40.1").status.success());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "2.40.0\n");
+        assert!(run("activate", "2.40.1").status.success());
+        let upgraded = run("launch", "");
+        assert!(upgraded.status.success());
+        let args = String::from_utf8(upgraded.stdout).unwrap();
+        assert!(args.contains("AGD_VERSION: 2.40.1"));
+        assert!(args.contains("--override_ide_version=2.40.1"));
+        assert!(args.contains("--app_data_dir=antigravity-desktop"));
+        assert_eq!(std::fs::read(legacy).unwrap(), b"abc");
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn identifies_https_port_and_not_other_ports() {

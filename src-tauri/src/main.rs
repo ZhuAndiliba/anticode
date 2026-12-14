@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use antigravity_desktop::{chat, files, remote::Remote, ssh, swarm, terminal};
+use antigravity_desktop::{
+    chat, files,
+    remote::{Remote, latest_version},
+    ssh, swarm, terminal,
+};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
@@ -8,6 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
@@ -23,6 +28,18 @@ struct HostSession {
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
+}
+
+impl HostSession {
+    fn new(remote: Remote, authorized: bool) -> Self {
+        Self {
+            remote,
+            authorized: Mutex::new(authorized),
+            project_cascades: Mutex::new(HashMap::new()),
+            active_cascades: Mutex::new(HashMap::new()),
+            file_mutations: Mutex::new(()),
+        }
+    }
 }
 
 struct Connection {
@@ -63,6 +80,21 @@ enum HostStatus {
 struct HostReadiness {
     phase: HostStatus,
     files_ready: bool,
+    language_server_version: &'static str,
+    language_server_update: Option<&'static str>,
+}
+
+impl HostReadiness {
+    fn new(phase: HostStatus, files_ready: bool, remote: &Remote) -> Self {
+        Self {
+            language_server_version: remote.version(),
+            language_server_update: (matches!(phase, HostStatus::Online)
+                && remote.version() != latest_version())
+                .then(latest_version),
+            phase,
+            files_ready,
+        }
+    }
 }
 
 fn error(err: anyhow::Error) -> String {
@@ -184,13 +216,7 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                     host,
                     Connection {
                         endpoint,
-                        phase: ConnectionPhase::Open(Arc::new(HostSession {
-                            remote,
-                            authorized: Mutex::new(false),
-                            project_cascades: Mutex::new(HashMap::new()),
-                            active_cascades: Mutex::new(HashMap::new()),
-                            file_mutations: Mutex::new(()),
-                        })),
+                        phase: ConnectionPhase::Open(Arc::new(HostSession::new(remote, false))),
                     },
                 );
                 Ok(())
@@ -259,16 +285,10 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
         let session = session(&state, &host).await?;
         let mut authorized = session.authorized.lock().await;
         if *authorized {
-            return Ok(HostReadiness {
-                phase: HostStatus::Online,
-                files_ready: true,
-            });
+            return Ok(HostReadiness::new(HostStatus::Online, true, &session.remote));
         }
         if session.remote.waiting_for_callback() {
-            return Ok(HostReadiness {
-                phase: HostStatus::SignIn,
-                files_ready: false,
-            });
+            return Ok(HostReadiness::new(HostStatus::SignIn, false, &session.remote));
         }
         let files_ready = session.remote.unary("GetStatus", json!({})).await.is_ok();
         if files_ready
@@ -276,10 +296,7 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
             && chat::catalog_ready(&status)
         {
             *authorized = true;
-            return Ok(HostReadiness {
-                phase: HostStatus::Online,
-                files_ready: true,
-            });
+            return Ok(HostReadiness::new(HostStatus::Online, true, &session.remote));
         }
         if session.remote.closed() {
             bail!("The remote language server stopped. Reconnect to start it again.");
@@ -291,7 +308,97 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
         } else {
             HostStatus::Starting
         };
-        Ok(HostReadiness { phase, files_ready })
+        Ok(HostReadiness::new(phase, files_ready, &session.remote))
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> CommandResult<()> {
+    async {
+        let settings = ssh::configured_host(&host).await?;
+        let (endpoint, previous) = {
+            let mut hosts = state.hosts.lock().await;
+            let connection = hosts
+                .get_mut(&host)
+                .context("Connect to the SSH host first.")?;
+            let ConnectionPhase::Open(previous) = &connection.phase else {
+                bail!("Wait for SSH startup to finish.");
+            };
+            if settings.host != *connection.endpoint || previous.remote.closed() {
+                bail!("Reconnect to the current SSH host before updating.");
+            }
+            if previous.remote.version() == latest_version() {
+                return Ok(());
+            }
+            if !*previous
+                .authorized
+                .try_lock()
+                .context("SSH sign-in is still pending.")?
+            {
+                bail!("Sign in before updating the language server.");
+            }
+            if previous
+                .active_cascades
+                .try_lock()?
+                .values()
+                .any(|lock| lock.try_lock().is_err())
+                || previous.file_mutations.try_lock().is_err()
+            {
+                bail!("Wait for the current chat or file operation to finish before updating.");
+            }
+            let previous = previous.clone();
+            let endpoint = Arc::new(settings.host.clone());
+            connection.endpoint = endpoint.clone();
+            connection.phase = ConnectionPhase::Connecting;
+            (endpoint, previous)
+        };
+        let mut stopping = false;
+        let result = async {
+            previous.remote.stage_upgrade().await?;
+            stopping = true;
+            state.terminals.close_host(&host).await;
+            previous.remote.stop_for_upgrade().await?;
+            let remote = Remote::connect_host_version(settings, latest_version()).await?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if remote.waiting_for_callback() || remote.closed() {
+                        bail!("The upgraded language server did not resume the existing sign-in.");
+                    }
+                    if let Ok(status) = remote.unary("GetUserStatus", json!({})).await
+                        && chat::catalog_ready(&status)
+                    {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .context("Timed out checking the upgraded language server sign-in")??;
+            remote.activate_version().await?;
+            Ok::<_, anyhow::Error>(remote)
+        }
+        .await;
+        let mut hosts = state.hosts.lock().await;
+        let connection = hosts
+            .get_mut(&host)
+            .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
+            .context("SSH settings changed during the language server upgrade.")?;
+        match result {
+            Ok(remote) => {
+                connection.phase = ConnectionPhase::Open(Arc::new(HostSession::new(remote, true)));
+                Ok(())
+            }
+            Err(err) => {
+                if stopping {
+                    hosts.remove(&host);
+                } else {
+                    connection.phase = ConnectionPhase::Open(previous);
+                }
+                Err(err)
+            }
+        }
     }
     .await
     .map_err(error)
@@ -807,6 +914,7 @@ fn main() {
             connect,
             disconnect,
             host_status,
+            upgrade_language_server,
             open_login,
             submit_login,
             model_catalog,
