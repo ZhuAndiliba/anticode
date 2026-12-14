@@ -87,3 +87,117 @@ export const editorText = {
     unknownProject: "此项目不属于当前 SSH 主机。",
   } as Record<string, string>,
 };
+
+export const messages = {
+  brand: {
+    name: "Antigravity",
+    subtitle: "桌面端",
+    version: "v0.1",
+  },
+  phase: {
+    offline: "未连接",
+    connecting: "连接中",
+    starting: "启动中",
+    signIn: "需要登录",
+    authorizing: "登录中",
+    online: "已连接",
+  },
+  sidebar: {
+    newChat: "新建对话",
+    sshHosts: "SSH 主机",
+    sshBadge: "SSH",
+    reloadSshConfig: "重新加载 SSH 配置",
+    expandHost: "展开主机",
+    collapseHost: "收起主机",
+    addProjectFolder: "添加项目目录",
+    addProjectTo: (host: string) => `为 ${host} 添加项目目录`,
+    noHostsHintPrefix: "请在 ",
+    noHostsHintMiddle: " 中添加具名 ",
+    noHostsHintSuffix: "，然后点击刷新。",
+    otherConversations: "其他历史对话",
+    refreshHistory: "刷新对话历史",
+    loadingHistory: "加载历史中…",
+    noConversations: "暂无历史对话",
+    untitledConversation: "未命名对话",
+    deleteConversation: "删除对话",
+    confirmDeleteConversation: (title: string) => `确定要删除对话「${title}」吗？此操作无法撤销。`,
+    newChatInProject: "在此项目中新建对话",
+  },
+  topbar: {
+    workspace: "工作区",
+    disconnectHost: "断开主机连接",
+  },
+  empty: {
+    noHostTitle: "远程工作区",
+    noHostDescription: "在 ~/.ssh/config 中添加具名 SSH 主机即可开始。",
+    remoteWorkspace: "远程工作区",
+    signInTitle: "登录 Antigravity",
+    chooseProjectTitle: "选择一个项目目录",
+    offlineDescription: "通过 SSH 连接并在该主机上启动官方语言服务器。",
+    connectToHost: "连接主机",
+    startingDescription: "首次连接会在远端主机上自动下载并校验官方语言服务器。",
+    onlineNoProjectDescription: "项目是远端主机上的目录。在左侧栏选择或添加一个项目即可开始对话。",
+    signInDescription: "请在浏览器中完成登录。如果 localhost 页面无法打开，请从地址栏复制完整回调链接并粘贴到下方。",
+    openGoogleSignIn: "打开 Google 登录",
+    callbackUrlLabel: "回调链接",
+    callbackUrlPlaceholder: "http://localhost:…/auth/callback?…",
+    signingIn: "正在登录…",
+    completeSignIn: "完成登录",
+    authNote: "登录令牌仅保存在该 SSH 主机上。",
+    hostNotReadyError: "远端语言服务器未就绪，请检查登录状态或重新连接。",
+  },
+  chat: {
+    agentEyebrow: "ANTIGRAVITY 智能体",
+    newConversationTitle: "新对话",
+    historyCount: (count: number) => `${count} 条历史`,
+    loadingConversation: "正在加载对话记录…",
+    emptyTitle: "今天想做什么？",
+    emptyDescriptionPrefix: "可以询问关于 ",
+    emptyDescriptionSuffix: " 的任何问题，或从下方示例开始。",
+    starterPrompts: ["总结这个项目的结构", "解释核心代码是如何组织的"],
+    roleAssistant: "Antigravity",
+    roleYou: "你",
+    roleError: "错误",
+    thinking: "思考中…",
+    inputAriaLabel: "输入对话消息",
+    inputPlaceholder: "询问 Antigravity 关于此项目的问题…",
+    modelAriaLabel: "选择模型",
+    loadingModels: "加载模型中…",
+    sendMessage: "发送消息",
+    connectedViaSsh: "通过 SSH 连接",
+    enterToSend: "Enter 发送",
+    resumedBadge: "已恢复会话",
+    readOnlyHint: "该对话所属目录未添加到左侧项目列表，添加后即可继续发送消息。",
+    addThisProject: "添加为项目",
+  },
+  dialog: {
+    close: "关闭",
+    addProjectTitle: "添加项目目录",
+    addProjectDescPrefix: "输入远端主机 ",
+    addProjectDescSuffix: " 上的绝对路径。",
+    remotePathLabel: "远端路径",
+    remotePathPlaceholder: "/home/user/projects/my-app",
+    cancel: "取消",
+    addFolder: "添加目录",
+  },
+  time: {
+    justNow: "刚刚",
+    minutesAgo: (n: number) => `${n}分钟前`,
+    hoursAgo: (n: number) => `${n}小时前`,
+    daysAgo: (n: number) => `${n}天前`,
+  },
+} as const;
+
+export function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return messages.time.justNow;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return messages.time.minutesAgo(diffMin);
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return messages.time.hoursAgo(diffHour);
+  const diffDay = Math.floor(diffHour / 24);
+  return messages.time.daysAgo(diffDay);
+}

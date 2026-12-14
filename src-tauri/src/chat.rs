@@ -17,6 +17,37 @@ pub struct Model {
     label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub cascade_id: String,
+    pub title: String,
+    pub step_count: u32,
+    pub status: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub workspace_uris: Vec<String>,
+    pub workspace_paths: Vec<String>,
+    pub archived: bool,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryMessage {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedConversation {
+    pub cascade_id: String,
+    pub status: String,
+    pub step_count: usize,
+    pub messages: Vec<HistoryMessage>,
+}
+
 const MODEL_CONFIG: &str = "/userStatus/cascadeModelConfigData";
 
 pub fn catalog_ready(status: &Value) -> bool {
@@ -74,6 +105,314 @@ pub fn workspace_uri(path: &str) -> Result<String> {
         .clear()
         .extend(segments);
     Ok(uri.into())
+}
+
+pub fn workspace_path_from_uri(uri: &str) -> Option<String> {
+    let parsed = Url::parse(uri).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    let decoded = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| percent_decode(segment))
+        .collect::<Vec<_>>();
+    Some(format!("/{}", decoded.join("/")))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_uri_key(uri: &str) -> String {
+    if let Some(path) = workspace_path_from_uri(uri)
+        && let Ok(normalized) = workspace_uri(&path)
+    {
+        return normalized;
+    }
+    uri.trim_end_matches('/').to_owned()
+}
+
+fn normalize_status(raw: Option<&str>) -> String {
+    match raw.unwrap_or_default() {
+        "CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY" => "running".into(),
+        "CASCADE_RUN_STATUS_WAITING_FOR_USER" => "waiting".into(),
+        "CASCADE_RUN_STATUS_ERROR" => "error".into(),
+        "CASCADE_RUN_STATUS_CANCELED" | "CASCADE_RUN_STATUS_CANCELLED" => "canceled".into(),
+        _ => "idle".into(),
+    }
+}
+
+pub fn validate_cascade_id(cascade_id: &str) -> Result<&str> {
+    let id = cascade_id.trim();
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        bail!("Invalid conversation ID.");
+    }
+    Ok(id)
+}
+
+fn collect_workspace_uris(entry: &Value) -> Vec<String> {
+    let mut uris = Vec::new();
+    let mut push = |uri: &str| {
+        if !uri.is_empty() {
+            let normalized = normalize_uri_key(uri);
+            if !uris.contains(&normalized) {
+                uris.push(normalized);
+            }
+        }
+    };
+    for source in [
+        entry["workspaces"].as_array(),
+        entry.pointer("/trajectoryMetadata/workspaces").and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for workspace in source {
+            if let Some(uri) = workspace["workspaceFolderAbsoluteUri"].as_str() {
+                push(uri);
+            }
+        }
+    }
+    for uri in entry
+        .pointer("/trajectoryMetadata/workspaceUris")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        push(uri);
+    }
+    uris
+}
+
+pub fn parse_conversations(
+    response: &Value,
+    project_uri: Option<&str>,
+) -> Vec<ConversationSummary> {
+    let target_uri = project_uri.map(normalize_uri_key);
+    let mut items = Vec::new();
+    let Some(map) = response["trajectorySummaries"].as_object() else {
+        return items;
+    };
+    for (cascade_id, entry) in map {
+        if entry
+            .pointer("/trajectoryMetadata/parentConversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.is_empty())
+        {
+            continue;
+        }
+        let workspace_uris = collect_workspace_uris(entry);
+        if let Some(ref target) = target_uri
+            && !workspace_uris.iter().any(|uri| uri == target)
+        {
+            continue;
+        }
+        let workspace_paths = workspace_uris
+            .iter()
+            .filter_map(|uri| workspace_path_from_uri(uri))
+            .collect();
+        let title = entry
+            .pointer("/annotations/title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry["summary"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+            .to_owned();
+        let step_count = entry["stepCount"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| entry["stepCount"].as_str()?.parse().ok())
+            .unwrap_or(0);
+        let created_at = entry["createdTime"]
+            .as_str()
+            .or_else(|| {
+                entry
+                    .pointer("/trajectoryMetadata/createdAt")
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let updated_at = entry["lastModifiedTime"]
+            .as_str()
+            .or_else(|| entry["lastUserInputTime"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| created_at.clone());
+        items.push(ConversationSummary {
+            cascade_id: cascade_id.clone(),
+            title,
+            step_count,
+            status: normalize_status(entry["status"].as_str()),
+            created_at,
+            updated_at,
+            workspace_uris,
+            workspace_paths,
+            archived: entry
+                .pointer("/annotations/archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            pinned: entry
+                .pointer("/annotations/pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    items.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.cascade_id.cmp(&b.cascade_id))
+    });
+    items
+}
+
+fn user_input_text(step: &Value) -> Option<String> {
+    let input = step.get("userInput")?;
+    if let Some(items) = input["items"].as_array() {
+        let joined = items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("");
+        if !joined.trim().is_empty() {
+            return Some(joined);
+        }
+    }
+    for field in ["userResponse", "query"] {
+        if let Some(text) = input[field].as_str().filter(|text| !text.trim().is_empty()) {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn assistant_step_text(step: &Value) -> Option<&str> {
+    step.pointer("/plannerResponse/modifiedResponse")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .or_else(|| answer(step))
+        .or_else(|| {
+            step.pointer("/notifyUser/notificationContent")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
+}
+
+pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
+    let mut messages: Vec<HistoryMessage> = Vec::new();
+    for step in steps {
+        if let Some(text) = user_input_text(step) {
+            messages.push(HistoryMessage {
+                role: "you".into(),
+                text,
+            });
+            continue;
+        }
+        if let Some(text) = assistant_step_text(step) {
+            if let Some(last) = messages.last_mut()
+                && last.role == "assistant"
+            {
+                last.text.push_str("\n\n");
+                last.text.push_str(text);
+            } else {
+                messages.push(HistoryMessage {
+                    role: "assistant".into(),
+                    text: text.to_owned(),
+                });
+            }
+            continue;
+        }
+        if let Some(err) = step_error(step) {
+            messages.push(HistoryMessage {
+                role: "error".into(),
+                text: err.to_owned(),
+            });
+        }
+    }
+    messages
+}
+
+pub async fn list_conversations(
+    remote: &Remote,
+    project: Option<&str>,
+) -> Result<Vec<ConversationSummary>> {
+    let project_uri = project.map(workspace_uri).transpose()?;
+    let response = remote
+        .unary(
+            "GetAllCascadeTrajectories",
+            json!({"excludeSubtrajectories": true}),
+        )
+        .await?;
+    Ok(parse_conversations(&response, project_uri.as_deref()))
+}
+
+pub async fn load_conversation(remote: &Remote, cascade_id: &str) -> Result<LoadedConversation> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    let steps_resp = remote
+        .unary(
+            "GetCascadeTrajectorySteps",
+            json!({"cascadeId": cascade_id}),
+        )
+        .await?;
+    let steps = steps_resp["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let status = match remote
+        .unary("GetCascadeTrajectory", json!({"cascadeId": cascade_id}))
+        .await
+    {
+        Ok(meta) => normalize_status(meta["status"].as_str()),
+        Err(_) => "idle".into(),
+    };
+    Ok(LoadedConversation {
+        cascade_id: cascade_id.to_owned(),
+        status,
+        step_count: steps.len(),
+        messages: parse_history_steps(steps),
+    })
+}
+
+pub async fn delete_conversation(remote: &Remote, cascade_id: &str) -> Result<()> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    remote
+        .unary("DeleteCascadeTrajectory", json!({"cascadeId": cascade_id}))
+        .await?;
+    Ok(())
 }
 
 pub async fn start(remote: &Remote, path: &str) -> Result<String> {
@@ -582,9 +921,19 @@ fn cancellation_detected(update: &Value, offset: usize) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ChatEvent {
-    Reply { text: String },
-    Approvals { items: Vec<PendingApproval> },
-    Diffs { items: Vec<FileDiffItem> },
+    Started {
+        #[serde(rename = "cascadeId")]
+        cascade_id: String,
+    },
+    Reply {
+        text: String,
+    },
+    Approvals {
+        items: Vec<PendingApproval>,
+    },
+    Diffs {
+        items: Vec<FileDiffItem>,
+    },
     Cancelled,
 }
 
@@ -1084,5 +1433,114 @@ mod tests {
             0
         ));
         assert!(!cancellation_detected(&json!({}), 0));
+    }
+
+    #[test]
+    fn round_trips_workspace_uri_and_path() {
+        let path = "/tmp/my project#1/100%20";
+        let uri = workspace_uri(path).unwrap();
+        assert_eq!(workspace_path_from_uri(&uri).as_deref(), Some(path));
+        assert_eq!(workspace_path_from_uri("https://example.com/a"), None);
+    }
+
+    #[test]
+    fn parses_and_filters_conversation_summaries() {
+        let response = json!({
+            "trajectorySummaries": {
+                "older": {
+                    "summary": "Fix auth race",
+                    "stepCount": 4,
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "createdTime": "2026-12-14T10:00:00Z",
+                    "lastModifiedTime": "2026-12-14T11:00:00Z",
+                    "workspaces": [{"workspaceFolderAbsoluteUri": "file:///home/dev/my%20app"}]
+                },
+                "newer": {
+                    "summary": "Auto title",
+                    "annotations": {"title": "Custom title", "pinned": true},
+                    "stepCount": 2,
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "createdTime": "2026-12-14T12:00:00Z",
+                    "workspaces": [{"workspaceFolderAbsoluteUri": "file:///home/dev/my%20app/"}]
+                },
+                "subagent": {
+                    "summary": "Worker",
+                    "trajectoryMetadata": {
+                        "parentConversationId": "newer",
+                        "workspaceUris": ["file:///home/dev/my%20app"]
+                    }
+                },
+                "other-project": {
+                    "summary": "Other repo",
+                    "lastModifiedTime": "2026-12-14T13:00:00Z",
+                    "workspaces": [{"workspaceFolderAbsoluteUri": "file:///home/dev/other"}]
+                }
+            }
+        });
+
+        let all = parse_conversations(&response, None);
+        assert_eq!(
+            all.iter().map(|c| c.cascade_id.as_str()).collect::<Vec<_>>(),
+            ["newer", "other-project", "older"]
+        );
+        assert_eq!(all[0].title, "Custom title");
+        assert_eq!(all[0].status, "running");
+        assert_eq!(all[0].workspace_paths, ["/home/dev/my app"]);
+
+        let filtered = parse_conversations(&response, Some("file:///home/dev/my%20app"));
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|c| c.cascade_id.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+    }
+
+    #[test]
+    fn parses_history_steps_into_transcript() {
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"items": [{"text": "Hello "}, {"text": "world"}]}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "plannerResponse": {"response": "Part 1"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "plannerResponse": {"response": "Part 2"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"userResponse": "Second turn"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                "errorMessage": {"error": {"userErrorMessage": "Upstream 403"}}
+            }),
+        ];
+        assert_eq!(
+            parse_history_steps(&steps),
+            vec![
+                HistoryMessage {
+                    role: "you".into(),
+                    text: "Hello world".into()
+                },
+                HistoryMessage {
+                    role: "assistant".into(),
+                    text: "Part 1\n\nPart 2".into()
+                },
+                HistoryMessage {
+                    role: "you".into(),
+                    text: "Second turn".into()
+                },
+                HistoryMessage {
+                    role: "error".into(),
+                    text: "Upstream 403".into()
+                },
+            ]
+        );
     }
 }

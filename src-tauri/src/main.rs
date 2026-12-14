@@ -18,14 +18,9 @@ type CommandResult<T> = std::result::Result<T, String>;
 struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
-    chats: Mutex<HashMap<String, Arc<ProjectChat>>>,
+    project_cascades: Mutex<HashMap<String, String>>,
+    active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
-}
-
-#[derive(Default)]
-struct ProjectChat {
-    cascade_id: Mutex<Option<String>>,
-    sending: Mutex<()>,
 }
 
 struct Connection {
@@ -186,7 +181,8 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                         phase: ConnectionPhase::Open(Arc::new(HostSession {
                             remote,
                             authorized: Mutex::new(false),
-                            chats: Mutex::new(HashMap::new()),
+                            project_cascades: Mutex::new(HashMap::new()),
+                            active_cascades: Mutex::new(HashMap::new()),
                             file_mutations: Mutex::new(()),
                         })),
                     },
@@ -342,14 +338,85 @@ async fn model_catalog(
 }
 
 #[tauri::command]
+async fn list_conversations(
+    state: State<'_, AppState>,
+    host: String,
+    project: Option<String>,
+) -> CommandResult<Vec<chat::ConversationSummary>> {
+    async {
+        let session = session(&state, &host).await?;
+        chat::list_conversations(&session.remote, project.as_deref()).await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn load_conversation(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    project: Option<String>,
+) -> CommandResult<chat::LoadedConversation> {
+    async {
+        let session = session(&state, &host).await?;
+        let loaded = chat::load_conversation(&session.remote, &cascade_id).await?;
+        if let Some(project) = project.filter(|p| !p.is_empty()) {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(project, loaded.cascade_id.clone());
+        }
+        Ok(loaded)
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn delete_conversation(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+) -> CommandResult<()> {
+    async {
+        let session = session(&state, &host).await?;
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let lock = session
+            .active_cascades
+            .lock()
+            .await
+            .entry(cascade_id.clone())
+            .or_default()
+            .clone();
+        let _guard = lock
+            .try_lock()
+            .context("This conversation currently has a message in progress")?;
+        chat::delete_conversation(&session.remote, &cascade_id).await?;
+        drop(_guard);
+        session.active_cascades.lock().await.remove(&cascade_id);
+        session
+            .project_cascades
+            .lock()
+            .await
+            .retain(|_, active| active != &cascade_id);
+        Ok(())
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
     host: String,
     project: String,
     model: String,
     text: String,
+    cascade_id: Option<String>,
     on_update: Channel<chat::ChatEvent>,
-) -> CommandResult<()> {
+) -> CommandResult<String> {
     async {
         if !state
             .projects
@@ -361,17 +428,6 @@ async fn send_message(
             bail!("This project is not configured for the selected host.");
         }
         let session = session(&state, &host).await?;
-        let conversation = session
-            .chats
-            .lock()
-            .await
-            .entry(project.clone())
-            .or_default()
-            .clone();
-        let _sending = conversation
-            .sending
-            .try_lock()
-            .context("This project already has a message in progress")?;
         if text.trim().starts_with("/swarm ") {
             session
                 .remote
@@ -381,24 +437,41 @@ async fn send_message(
                 )
                 .await?;
         }
-        let existing = conversation.cascade_id.lock().await.clone();
-        let cascade = match existing {
-            Some(cascade) => cascade,
-            None => {
-                let cascade = chat::start(&session.remote, &project).await?;
-                *conversation.cascade_id.lock().await = Some(cascade.clone());
-                cascade
-            }
+        let cascade_id = match cascade_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => chat::validate_cascade_id(existing)?.to_owned(),
+            None => chat::start(&session.remote, &project).await?,
         };
-        chat::send(&session.remote, &cascade, &model, text, on_update).await
+        let lock = session
+            .active_cascades
+            .lock()
+            .await
+            .entry(cascade_id.clone())
+            .or_default()
+            .clone();
+        let _guard = lock
+            .try_lock()
+            .context("This conversation already has a message in progress")?;
+        session
+            .project_cascades
+            .lock()
+            .await
+            .insert(project, cascade_id.clone());
+        let _ = on_update.send(chat::ChatEvent::Started {
+            cascade_id: cascade_id.clone(),
+        });
+        chat::send(&session.remote, &cascade_id, &model, text, on_update).await?;
+        Ok(cascade_id)
     }
     .await
     .map_err(error)
 }
 
 async fn active_cascade(session: &HostSession, project: &str) -> Option<String> {
-    let conversation = session.chats.lock().await.get(project)?.clone();
-    conversation.cascade_id.lock().await.clone()
+    session.project_cascades.lock().await.get(project).cloned()
 }
 
 #[tauri::command]
@@ -674,6 +747,9 @@ fn main() {
             open_login,
             submit_login,
             model_catalog,
+            list_conversations,
+            load_conversation,
+            delete_conversation,
             send_message,
             swarm_snapshot,
             swarm_transcript,
