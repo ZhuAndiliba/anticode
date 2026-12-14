@@ -21,8 +21,15 @@ const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 #[derive(Default)]
 struct LaunchState {
     oauth_url: Option<String>,
+    callback_sent: bool,
     error: Option<String>,
     closed: bool,
+}
+
+impl LaunchState {
+    fn waiting_for_callback(&self) -> bool {
+        self.oauth_url.is_some() && !self.callback_sent
+    }
 }
 
 pub struct Remote {
@@ -181,7 +188,11 @@ impl Remote {
                                 }
                             }
                             Some(LaunchLine::OAuth(url)) => {
-                                monitor.lock().unwrap().oauth_url = Some(url)
+                                let mut state = monitor.lock().unwrap();
+                                if state.oauth_url.as_ref() != Some(&url) {
+                                    state.oauth_url = Some(url);
+                                    state.callback_sent = false;
+                                }
                             }
                             Some(LaunchLine::Error(error)) => {
                                 monitor.lock().unwrap().error = Some(error)
@@ -275,6 +286,14 @@ impl Remote {
         self.state.lock().unwrap().oauth_url.clone()
     }
 
+    pub fn waiting_for_callback(&self) -> bool {
+        self.state.lock().unwrap().waiting_for_callback()
+    }
+
+    pub fn callback_sent(&self) -> bool {
+        self.state.lock().unwrap().callback_sent
+    }
+
     pub async fn submit_callback(&self, callback: &str) -> Result<()> {
         let callback = callback.trim();
         if callback.len() > 8192 || callback.chars().any(char::is_control) {
@@ -287,10 +306,18 @@ impl Remote {
         self.stdin
             .data_bytes(format!("{callback}\n").into_bytes())
             .await
-            .context("Could not send the callback to the remote language server")
+            .context("Could not send the callback to the remote language server")?;
+        let mut state = self.state.lock().unwrap();
+        if state.oauth_url.as_ref() == Some(&oauth) {
+            state.callback_sent = true;
+        }
+        Ok(())
     }
 
     async fn request(&self, method: &str) -> Result<reqwest::RequestBuilder> {
+        if self.waiting_for_callback() {
+            bail!("The remote language server starts serving HTTPS after sign-in.");
+        }
         let http = self
             .http
             .get_or_try_init(|| async {
@@ -303,7 +330,6 @@ impl Remote {
                 Client::builder()
                     .tls_built_in_root_certs(false)
                     .add_root_certificate(cert)
-                    .danger_accept_invalid_hostnames(true)
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(5))
@@ -395,5 +421,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_printed_oauth_url_gates_rpc_until_the_callback_is_sent() {
+        let mut state = LaunchState::default();
+        assert!(!state.waiting_for_callback());
+        state.oauth_url = Some("https://accounts.google.com/".into());
+        assert!(state.waiting_for_callback());
+        state.callback_sent = true;
+        assert!(!state.waiting_for_callback());
     }
 }

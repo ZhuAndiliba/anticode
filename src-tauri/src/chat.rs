@@ -14,11 +14,20 @@ pub struct Model {
     label: String,
 }
 
+const MODEL_CONFIG: &str = "/userStatus/cascadeModelConfigData";
+
+pub fn catalog_ready(status: &Value) -> bool {
+    status.pointer(MODEL_CONFIG).is_some_and(|config| {
+        config["clientModelConfigs"].is_array()
+            && config["errorMessage"].as_str().is_none_or(str::is_empty)
+    })
+}
+
 pub fn models(status: &Value) -> Vec<Model> {
     let mut found = Vec::new();
     for config in status
-        .pointer("/userStatus/cascadeModelConfigData/clientModelConfigs")
-        .and_then(Value::as_array)
+        .pointer(MODEL_CONFIG)
+        .and_then(|config| config["clientModelConfigs"].as_array())
         .into_iter()
         .flatten()
     {
@@ -334,5 +343,9 @@ mod tests {
                 label: "Available".into()
             }]
         );
+        assert!(catalog_ready(&status));
+        assert!(!catalog_ready(&json!({
+            "userStatus": {"cascadeModelConfigData": {"errorMessage": "You are not logged into Antigravity."}}
+        })));
     }
 }
