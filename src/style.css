@@ -149,7 +149,7 @@ select { background: transparent; color: #626b83; border: 0; padding: 5px 3px; f
 
 .rail-tools { padding: 8px 11px 10px; }
 .open-project { width: 100%; display: flex; align-items: center; gap: 9px; border: 1px solid #dce1ef; background: #fff; padding: 8px 10px; color: #4f5b7d; font-size: 11px; box-shadow: 0 1px 3px #32395104; }
-.open-project > svg:last-child { margin-left: auto; color: #949db7; }
+.open-project > svg:last-child:not(:first-child) { margin-left: auto; color: #949db7; }
 .open-project:hover:not(:disabled) { border-color: #bac5fc; background: #fafbff; }
 .rail-summary { padding: 8px 13px; display: flex; justify-content: space-between; gap: 8px; font-size: 9px; color: #8992a8; border-top: 1px solid #e4e7f0; }
 .project-group { margin-bottom: 2px; }
