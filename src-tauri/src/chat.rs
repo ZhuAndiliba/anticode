@@ -1,8 +1,11 @@
 use crate::remote::Remote;
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 use tauri::ipc::Channel;
 use tokio::time::timeout;
 use url::Url;
@@ -146,19 +149,443 @@ fn update_steps<'a>(update: &'a Value) -> impl Iterator<Item = (usize, &'a Value
         .into_iter()
         .flatten()
         .zip(table["steps"].as_array().into_iter().flatten())
-        .filter_map(|(index, step)| {
-            let index = index
-                .as_u64()
-                .and_then(|i| i.try_into().ok())
-                .or_else(|| index.as_str()?.parse().ok())?;
-            Some((index, step))
-        })
+        .filter_map(|(index, step)| Some((step_index(index)? as usize, step)))
+}
+
+fn step_index(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|index| index.try_into().ok())
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+const CONFIRM_VARIANTS: &[&str] = &[
+    "openBrowserUrl",
+    "runExtensionCode",
+    "executeBrowserJavascript",
+    "captureBrowserScreenshot",
+    "clickBrowserPixel",
+    "browserAction",
+    "openBrowserSetup",
+    "confirmBrowserSetup",
+    "sendCommandInput",
+    "readUrlContent",
+    "mcp",
+    "approvalInteraction",
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalResponse {
+    trajectory_id: String,
+    step_index: u32,
+    variant: String,
+    confirm: bool,
+    proposed_command_line: Option<String>,
+    submitted_command_line: Option<String>,
+    path_uri: Option<String>,
+    scope: Option<String>,
+    edited_target: Option<String>,
+    deploy_target: Option<Value>,
+    subdomain: Option<String>,
+    responses: Option<Vec<Value>>,
+    action: Option<String>,
+    content_json: Option<String>,
+}
+
+fn string(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| !value.is_empty())
+}
+
+fn approval_payload(cascade: &str, response: ApprovalResponse) -> Result<Value> {
+    if response.trajectory_id.is_empty() {
+        bail!("The approval is missing its trajectory ID.");
+    }
+    let mut payload = serde_json::Map::new();
+    match response.variant.as_str() {
+        "runCommand" => {
+            payload.insert("confirm".into(), json!(response.confirm));
+            if let Some(command) = response.proposed_command_line {
+                payload.insert("proposedCommandLine".into(), json!(command));
+            }
+            if let Some(command) = response.submitted_command_line {
+                payload.insert("submittedCommandLine".into(), json!(command));
+            }
+        }
+        "filePermission" | "permission" => {
+            payload.insert("allow".into(), json!(response.confirm));
+            if let Some(scope) = response.scope {
+                if !matches!(
+                    scope.as_str(),
+                    "PERMISSION_SCOPE_UNSPECIFIED"
+                        | "PERMISSION_SCOPE_ONCE"
+                        | "PERMISSION_SCOPE_CONVERSATION"
+                        | "PERMISSION_SCOPE_WORKSPACE"
+                        | "PERMISSION_SCOPE_GLOBAL"
+                        | "PERMISSION_SCOPE_PROJECT"
+                ) {
+                    bail!("Invalid approval permission scope.");
+                }
+                payload.insert("scope".into(), json!(scope));
+            }
+            if response.variant == "filePermission" {
+                let path = response
+                    .path_uri
+                    .filter(|path| !path.is_empty())
+                    .context("The approval is missing its file URI.")?;
+                payload.insert("absolutePathUri".into(), json!(path));
+            } else if let Some(target) = response.edited_target {
+                payload.insert("editedTarget".into(), json!(target));
+            }
+        }
+        "deploy" => {
+            payload.insert("cancel".into(), json!(!response.confirm));
+            if let Some(target) = response.deploy_target {
+                payload.insert("deployTarget".into(), target);
+            }
+            if let Some(subdomain) = response.subdomain {
+                payload.insert("subdomain".into(), json!(subdomain));
+            }
+        }
+        "askQuestion" => {
+            payload.insert("cancelled".into(), json!(!response.confirm));
+            if let Some(responses) = response.responses {
+                payload.insert("responses".into(), json!(responses));
+            }
+        }
+        "elicitation" => {
+            let action = response
+                .action
+                .filter(|action| !action.is_empty())
+                .context("The approval is missing its elicitation action.")?;
+            payload.insert("action".into(), json!(action));
+            if let Some(content) = response.content_json {
+                payload.insert("contentJson".into(), json!(content));
+            }
+        }
+        variant if CONFIRM_VARIANTS.contains(&variant) => {
+            payload.insert("confirm".into(), json!(response.confirm));
+        }
+        _ => bail!("Unsupported approval variant."),
+    }
+    let mut body = json!({
+        "cascadeId": cascade,
+        "interaction": {
+            "trajectoryId": response.trajectory_id,
+            "stepIndex": response.step_index,
+        }
+    });
+    body["interaction"][response.variant] = Value::Object(payload);
+    Ok(body)
+}
+
+pub async fn cancel(remote: &Remote, cascade: &str) -> Result<()> {
+    remote
+        .unary(
+            "CancelCascadeInvocation",
+            json!({"cascadeId": cascade, "killBackgroundTasks": true}),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn respond_approval(
+    remote: &Remote,
+    cascade: &str,
+    response: ApprovalResponse,
+) -> Result<()> {
+    remote
+        .unary(
+            "HandleCascadeUserInteraction",
+            approval_payload(cascade, response)?,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn get_diffs(remote: &Remote, cascade: &str) -> Result<Vec<FileDiffItem>> {
+    let response = remote
+        .unary("GetTrajectoryFileDiffs", json!({"conversationId": cascade}))
+        .await?;
+    Ok(response["diffs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(file_diff)
+        .collect())
+}
+
+pub async fn acknowledge_diff(
+    remote: &Remote,
+    cascade: &str,
+    uris: Vec<String>,
+    accept: bool,
+) -> Result<()> {
+    remote
+        .unary(
+            "AcknowledgeCascadeCodeEdit",
+            json!({"cascadeId": cascade, "absoluteUri": uris, "accept": accept}),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn discard_diff(remote: &Remote, project: &str, uris: Vec<String>) -> Result<()> {
+    remote
+        .unary(
+            "DiscardFileChanges",
+            json!({"workspaceUri": workspace_uri(project)?, "uris": uris}),
+        )
+        .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    trajectory_id: String,
+    step_index: u32,
+    variant: String,
+    title: String,
+    detail: Option<String>,
+    command_line: Option<String>,
+    path_uri: Option<String>,
+    supports_scope: bool,
+}
+
+fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option<PendingApproval> {
+    let interaction = step["requestedInteraction"].as_object()?;
+    if interaction.len() != 1 {
+        return None;
+    }
+    let (variant, spec) = interaction.iter().next()?;
+    if !spec.is_object() {
+        return None;
+    }
+    let mut command_line = None;
+    let mut path_uri = None;
+    let mut supports_scope = false;
+    let detail = match variant.as_str() {
+        "runCommand" => {
+            let command = &step["runCommand"];
+            command_line =
+                string(&command["proposedCommandLine"]).or_else(|| string(&command["commandLine"]));
+            string(&command["cwd"])
+        }
+        "filePermission" => {
+            supports_scope = true;
+            path_uri = string(&spec["absolutePathUri"]);
+            path_uri
+        }
+        "permission" => {
+            supports_scope = true;
+            string(&spec["resource"]["target"])
+                .or_else(|| string(&spec["actionDescription"]))
+                .or_else(|| string(&spec["reason"]))
+        }
+        "mcp" => string(&step["mcpTool"]["toolCall"]["name"])
+            .or_else(|| string(&step["mcpTool"]["serverName"])),
+        "elicitation" => string(&spec["message"]),
+        "deploy" | "askQuestion" => string(&step["metadata"]["toolSummary"]),
+        variant if CONFIRM_VARIANTS.contains(&variant) => string(&step["metadata"]["toolSummary"]),
+        _ => return None,
+    };
+    Some(PendingApproval {
+        trajectory_id: trajectory_id.to_owned(),
+        step_index: index,
+        variant: variant.clone(),
+        title: format!("approval.{variant}"),
+        detail: detail.map(str::to_owned),
+        command_line: command_line.map(str::to_owned),
+        path_uri: path_uri.map(str::to_owned),
+        supports_scope,
+    })
+}
+
+fn update_approvals(
+    approvals: &mut BTreeMap<u32, PendingApproval>,
+    trajectory: &Value,
+    trajectory_id: &str,
+    offset: usize,
+) -> bool {
+    if trajectory_id.is_empty() {
+        return false;
+    }
+    if let Some(waiting) = trajectory["waitingSteps"].as_array() {
+        let snapshot = waiting
+            .iter()
+            .filter_map(|entry| {
+                let index = step_index(&entry["stepIndex"])?;
+                let step = &entry["step"];
+                if (index as usize) < offset
+                    || string(&step["status"]).is_some_and(|status| status != WAITING)
+                {
+                    return None;
+                }
+                Some((index, pending_approval(trajectory_id, index, step)?))
+            })
+            .collect();
+        if *approvals == snapshot {
+            return false;
+        }
+        *approvals = snapshot;
+        return true;
+    }
+
+    let mut changed = false;
+    for (index, step) in update_steps(trajectory).filter(|(index, _)| *index >= offset) {
+        let index = index as u32;
+        let approval = (step["status"].as_str() == Some(WAITING))
+            .then(|| pending_approval(trajectory_id, index, step))
+            .flatten();
+        match approval {
+            Some(approval) if approvals.get(&index) != Some(&approval) => {
+                approvals.insert(index, approval);
+                changed = true;
+            }
+            None => changed |= approvals.remove(&index).is_some(),
+            _ => (),
+        }
+    }
+    changed
+}
+
+const WAITING: &str = "CORTEX_STEP_STATUS_WAITING";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffItem {
+    uri: String,
+    path: String,
+    original_content: String,
+    modified_content: String,
+    additions: usize,
+    deletions: usize,
+}
+
+fn line_changes(original: &str, modified: &str) -> (usize, usize) {
+    let mut old: Vec<_> = original.split_inclusive('\n').collect();
+    let mut new: Vec<_> = modified.split_inclusive('\n').collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_len = old.len() - prefix - suffix;
+    let new_len = new.len() - prefix - suffix;
+    old.truncate(old.len() - suffix);
+    new.truncate(new.len() - suffix);
+    old.drain(..prefix);
+    new.drain(..prefix);
+    let old_lines: HashSet<_> = old.iter().copied().collect();
+    let new_lines: HashSet<_> = new.iter().copied().collect();
+    old.retain(|line| new_lines.contains(line));
+    new.retain(|line| old_lines.contains(line));
+    if old.is_empty() || new.is_empty() {
+        return (new_len, old_len);
+    }
+
+    let max = old.len() + new.len();
+    let center = max as isize + 1;
+    let mut furthest = vec![0; 2 * max + 3];
+    for distance in 0..=max as isize {
+        for diagonal in (-distance..=distance).step_by(2) {
+            let k = (center + diagonal) as usize;
+            let mut x = if diagonal == -distance
+                || (diagonal != distance && furthest[k - 1] < furthest[k + 1])
+            {
+                furthest[k + 1]
+            } else {
+                furthest[k - 1] + 1
+            };
+            let mut y = (x as isize - diagonal) as usize;
+            while x < old.len() && y < new.len() && old[x] == new[y] {
+                x += 1;
+                y += 1;
+            }
+            furthest[k] = x;
+            if x >= old.len() && y >= new.len() {
+                let common = (max - distance as usize) / 2;
+                return (new_len - common, old_len - common);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn file_diff(value: &Value) -> Option<FileDiffItem> {
+    let uri = string(&value["uri"])?;
+    if value["isNoop"].as_bool() == Some(true) {
+        return None;
+    }
+    let original = value["originalContent"].as_str().unwrap_or_default();
+    let modified = value["modifiedContent"].as_str().unwrap_or_default();
+    let (additions, deletions) = line_changes(original, modified);
+    let path = Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| uri.to_owned());
+    Some(FileDiffItem {
+        uri: uri.to_owned(),
+        path,
+        original_content: original.to_owned(),
+        modified_content: modified.to_owned(),
+        additions,
+        deletions,
+    })
+}
+
+fn update_diffs(diffs: &mut BTreeMap<u32, FileDiffItem>, update: &Value) -> bool {
+    let mut changed = false;
+    if let Some(length) = step_index(&update["totalLength"]) {
+        let previous = diffs.len();
+        diffs.retain(|index, _| *index < length);
+        changed = diffs.len() != previous;
+    }
+    let indices = update["indices"].as_array().into_iter().flatten();
+    let items = update["trajectoryFileDiffs"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    for (index, value) in indices.zip(items) {
+        let Some(index) = step_index(index) else {
+            continue;
+        };
+        match file_diff(value) {
+            Some(item) if diffs.get(&index) != Some(&item) => {
+                diffs.insert(index, item);
+                changed = true;
+            }
+            None => changed |= diffs.remove(&index).is_some(),
+            _ => (),
+        }
+    }
+    changed
+}
+
+fn cancelled_step(step: &Value) -> bool {
+    matches!(
+        step["status"].as_str(),
+        Some("CORTEX_STEP_STATUS_CANCELED" | "CORTEX_STEP_STATUS_INTERRUPTED")
+    )
+}
+
+fn cancellation_detected(update: &Value, offset: usize) -> bool {
+    update["status"].as_str() == Some("CASCADE_RUN_STATUS_CANCELING")
+        || update_steps(&update["mainTrajectoryUpdate"])
+            .any(|(index, step)| index >= offset && cancelled_step(step))
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ChatEvent {
     Reply { text: String },
+    Approvals { items: Vec<PendingApproval> },
+    Diffs { items: Vec<FileDiffItem> },
+    Cancelled,
 }
 
 fn publish(replies: &BTreeMap<usize, String>, stream: &Channel<ChatEvent>) -> Result<()> {
@@ -190,7 +617,7 @@ pub async fn send(
         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
         .await?;
     let offset = prior["steps"].as_array().map_or(0, Vec::len);
-    let mut response = remote
+    let response = remote
         .stream(
             "StreamAgentStateUpdates",
             envelope(json!({
@@ -236,13 +663,41 @@ pub async fn send(
         )
         .await?;
 
+    let turn = receive_turn(remote, cascade, response, offset, &stream).await;
+    let cleared = stream.send(ChatEvent::Approvals { items: Vec::new() });
+    let cancelled = turn?;
+    cleared?;
+    if cancelled {
+        stream.send(ChatEvent::Cancelled)?;
+    }
+    Ok(())
+}
+
+async fn receive_turn(
+    remote: &Remote,
+    cascade: &str,
+    mut response: reqwest::Response,
+    offset: usize,
+    stream: &Channel<ChatEvent>,
+) -> Result<bool> {
     let mut buffer = Vec::new();
     let mut replies = BTreeMap::new();
+    let mut approvals = BTreeMap::new();
+    let mut diffs = BTreeMap::new();
+    let mut trajectory_id = String::new();
     let mut busy = false;
-    while let Some(chunk) = timeout(Duration::from_secs(150), response.chunk())
-        .await
-        .context("Timed out waiting for agent updates")??
-    {
+    let mut cancelled = false;
+    loop {
+        let chunk = if approvals.is_empty() {
+            timeout(Duration::from_secs(150), response.chunk())
+                .await
+                .context("Timed out waiting for agent updates")??
+        } else {
+            response.chunk().await?
+        };
+        let Some(chunk) = chunk else {
+            bail!("The chat stream disconnected.");
+        };
         buffer.extend_from_slice(&chunk);
         let mut consumed = 0;
         while let Some((size, flag, frame)) = next_frame(&buffer[consumed..])? {
@@ -255,20 +710,34 @@ pub async fn send(
             }
             let update = &frame["update"];
             let trajectory = &update["mainTrajectoryUpdate"];
+            if let Some(id) = string(&update["trajectoryId"]) {
+                trajectory_id = id.to_owned();
+            }
+            if update_approvals(&mut approvals, trajectory, &trajectory_id, offset) {
+                stream.send(ChatEvent::Approvals {
+                    items: approvals.values().cloned().collect(),
+                })?;
+            }
+            if update_diffs(&mut diffs, &update["trajectoryFileDiffsUpdate"]) {
+                stream.send(ChatEvent::Diffs {
+                    items: diffs.values().cloned().collect(),
+                })?;
+            }
+            cancelled |= cancellation_detected(update, offset);
             let mut changed = false;
             for (index, step) in update_steps(trajectory).filter(|(index, _)| *index >= offset) {
-                if let Some(error) = step_error(step) {
+                if !cancelled && let Some(error) = step_error(step) {
                     bail!("{error}");
                 }
-                if let Some(text) = answer(step) {
-                    if !replies.get(&index).is_some_and(|previous| previous == text) {
-                        replies.insert(index, text.to_owned());
-                        changed = true;
-                    }
+                if let Some(text) = answer(step)
+                    && !replies.get(&index).is_some_and(|previous| previous == text)
+                {
+                    replies.insert(index, text.to_owned());
+                    changed = true;
                 }
             }
             if changed {
-                publish(&replies, &stream)?;
+                publish(&replies, stream)?;
             }
             if let Some(status) = update["status"].as_str() {
                 if matches!(
@@ -277,20 +746,32 @@ pub async fn send(
                 ) {
                     busy = true;
                 }
-                if status.ends_with("_IDLE") && (busy || !replies.is_empty()) {
+                if status.ends_with("_IDLE") && (busy || cancelled || !replies.is_empty()) {
+                    if let Ok(items) = get_diffs(remote, cascade).await
+                        && !items.is_empty()
+                        && !items.iter().eq(diffs.values())
+                    {
+                        stream.send(ChatEvent::Diffs { items })?;
+                    }
+                    if cancelled {
+                        return Ok(true);
+                    }
                     if let Some(error) = error_message(&trajectory["lastStepError"]) {
                         bail!("{error}");
                     }
                     let result = remote
                         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
                         .await?;
-                    for (index, step) in result["steps"]
+                    let steps = result["steps"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .enumerate()
-                        .skip(offset)
-                    {
+                        .skip(offset);
+                    if steps.clone().any(|(_, step)| cancelled_step(step)) {
+                        return Ok(true);
+                    }
+                    for (index, step) in steps {
                         if let Some(error) = step_error(step) {
                             bail!("{error}");
                         }
@@ -298,17 +779,16 @@ pub async fn send(
                             replies.insert(index, text.to_owned());
                         }
                     }
-                    publish(&replies, &stream)?;
+                    publish(&replies, stream)?;
                     if replies.is_empty() {
                         bail!("The agent stopped without returning a text reply.");
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
         buffer.drain(..consumed);
     }
-    bail!("The chat stream disconnected.")
 }
 
 #[cfg(test)]
@@ -366,5 +846,243 @@ mod tests {
         assert!(!catalog_ready(&json!({
             "userStatus": {"cascadeModelConfigData": {"errorMessage": "You are not logged into Antigravity."}}
         })));
+    }
+
+    #[test]
+    fn extracts_approvals_from_waiting_snapshots_and_step_deltas() {
+        let cases = [
+            (
+                "runCommand",
+                json!({"requestedInteraction": {"runCommand": {}}, "runCommand": {
+                    "proposedCommandLine": "echo example", "commandLine": "echo other", "cwd": "/project"
+                }}),
+                Some("/project"),
+                Some("echo example"),
+                None,
+                false,
+            ),
+            (
+                "filePermission",
+                json!({"requestedInteraction": {"filePermission": {"absolutePathUri": "file:///example"}}}),
+                Some("file:///example"),
+                None,
+                Some("file:///example"),
+                true,
+            ),
+            (
+                "permission",
+                json!({"requestedInteraction": {"permission": {"resource": {"target": "/example"}}}}),
+                Some("/example"),
+                None,
+                None,
+                true,
+            ),
+            (
+                "mcp",
+                json!({"requestedInteraction": {"mcp": {}}, "mcpTool": {"toolCall": {"name": "read_example"}}}),
+                Some("read_example"),
+                None,
+                None,
+                false,
+            ),
+        ];
+        for (variant, mut step, detail, command_line, path_uri, supports_scope) in cases {
+            let mut approvals = BTreeMap::new();
+            let snapshot = json!({"waitingSteps": [{"stepIndex": 2, "step": step}]});
+            assert!(update_approvals(&mut approvals, &snapshot, "trajectory", 2));
+            assert!(!update_approvals(
+                &mut approvals,
+                &snapshot,
+                "trajectory",
+                2
+            ));
+            assert_eq!(
+                approvals.get(&2),
+                Some(&PendingApproval {
+                    trajectory_id: "trajectory".into(),
+                    step_index: 2,
+                    variant: variant.into(),
+                    title: format!("approval.{variant}"),
+                    detail: detail.map(str::to_owned),
+                    command_line: command_line.map(str::to_owned),
+                    path_uri: path_uri.map(str::to_owned),
+                    supports_scope,
+                })
+            );
+            let from_snapshot = approvals.clone();
+            let empty = json!({"waitingSteps": []});
+            assert!(update_approvals(&mut approvals, &empty, "trajectory", 2));
+            assert!(approvals.is_empty());
+
+            step["status"] = json!(WAITING);
+            let delta = json!({"stepsUpdate": {"indices": ["2"], "steps": [step]}});
+            assert!(!update_approvals(&mut approvals, &delta, "trajectory", 3));
+            assert!(update_approvals(&mut approvals, &delta, "trajectory", 2));
+            assert_eq!(approvals, from_snapshot);
+            assert!(!update_approvals(
+                &mut approvals,
+                &json!({}),
+                "trajectory",
+                2
+            ));
+
+            step["status"] = json!("CORTEX_STEP_STATUS_DONE");
+            let done = json!({"stepsUpdate": {"indices": [2], "steps": [step]}});
+            assert!(update_approvals(&mut approvals, &done, "trajectory", 2));
+            assert!(approvals.is_empty());
+        }
+    }
+
+    #[test]
+    fn ignores_missing_or_invalid_approval_details() {
+        let mut approvals = BTreeMap::new();
+        let empty = json!({
+            "waitingSteps": [
+                {"stepIndex": 0, "step": {"requestedInteraction": {}}},
+                {"stepIndex": 1, "step": {"requestedInteraction": {"unknown": {}}}},
+                {"stepIndex": 2, "step": {"requestedInteraction": {"mcp": {}, "runCommand": {}}}},
+                {"stepIndex": 3, "step": {"requestedInteraction": {"mcp": null}}},
+                {"stepIndex": -1, "step": {"requestedInteraction": {"mcp": {}}}}
+            ]
+        });
+        assert!(!update_approvals(&mut approvals, &empty, "trajectory", 0));
+        assert!(approvals.is_empty());
+    }
+
+    #[test]
+    fn builds_variant_specific_approval_responses() {
+        let cases = [
+            (
+                "runCommand",
+                json!({"confirm": true, "proposedCommandLine": "echo original", "submittedCommandLine": "echo edited"}),
+                json!({"confirm": true, "proposedCommandLine": "echo original", "submittedCommandLine": "echo edited"}),
+            ),
+            (
+                "filePermission",
+                json!({"confirm": true, "pathUri": "file:///example", "scope": "PERMISSION_SCOPE_ONCE"}),
+                json!({"allow": true, "absolutePathUri": "file:///example", "scope": "PERMISSION_SCOPE_ONCE"}),
+            ),
+            (
+                "permission",
+                json!({"confirm": false, "scope": "PERMISSION_SCOPE_CONVERSATION"}),
+                json!({"allow": false, "scope": "PERMISSION_SCOPE_CONVERSATION"}),
+            ),
+            ("mcp", json!({"confirm": false}), json!({"confirm": false})),
+            (
+                "approvalInteraction",
+                json!({"confirm": true}),
+                json!({"confirm": true}),
+            ),
+        ];
+        for (variant, mut response, expected) in cases {
+            response["variant"] = json!(variant);
+            response["trajectoryId"] = json!("trajectory");
+            response["stepIndex"] = json!(0);
+            let mut body = json!({
+                "cascadeId": "cascade",
+                "interaction": {"trajectoryId": "trajectory", "stepIndex": 0}
+            });
+            body["interaction"][variant] = expected;
+            assert_eq!(
+                approval_payload("cascade", serde_json::from_value(response).unwrap()).unwrap(),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_or_incomplete_approval_responses() {
+        for (variant, trajectory, scope) in [
+            ("filePermission", "trajectory", None),
+            ("permission", "trajectory", Some("NOT_A_SCOPE")),
+            ("codeAction", "trajectory", None),
+            ("mcp", "", None),
+        ] {
+            let response = serde_json::from_value(json!({
+                "variant": variant, "trajectoryId": trajectory, "stepIndex": 0,
+                "confirm": false, "scope": scope
+            }))
+            .unwrap();
+            assert!(approval_payload("cascade", response).is_err());
+        }
+    }
+
+    #[test]
+    fn extracts_indexed_file_diffs_and_removes_noops() {
+        let mut diffs = BTreeMap::new();
+        let delta = json!({
+            "indices": [0, "1", 2, -1],
+            "trajectoryFileDiffs": [
+                {"uri": "file:///my%20file", "originalContent": "keep\nold\nend\n",
+                 "modifiedContent": "keep\nnew\nextra\nend\n"},
+                {"uri": "file:///noop", "isNoop": true},
+                {"uri": "file:///created", "modifiedContent": "new"},
+                {"uri": "file:///invalid"}
+            ],
+            "totalLength": 3
+        });
+        assert!(update_diffs(&mut diffs, &delta));
+        assert!(!update_diffs(&mut diffs, &delta));
+        assert_eq!(diffs.keys().copied().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(
+            diffs[&0],
+            FileDiffItem {
+                uri: "file:///my%20file".into(),
+                path: "/my file".into(),
+                original_content: "keep\nold\nend\n".into(),
+                modified_content: "keep\nnew\nextra\nend\n".into(),
+                additions: 2,
+                deletions: 1,
+            }
+        );
+        assert_eq!((diffs[&2].additions, diffs[&2].deletions), (1, 0));
+        assert!(update_diffs(
+            &mut diffs,
+            &json!({
+                "indices": [0],
+                "trajectoryFileDiffs": [{"uri": "file:///my%20file", "isNoop": true}]
+            })
+        ));
+        assert!(update_diffs(&mut diffs, &json!({"totalLength": 0})));
+        assert!(diffs.is_empty());
+        assert!(!update_diffs(&mut diffs, &json!({})));
+    }
+
+    #[test]
+    fn counts_diff_lines_using_an_ordered_match() {
+        for (old, new, expected) in [
+            ("", "", (0, 0)),
+            ("last line", "", (0, 1)),
+            ("line", "line\n", (1, 1)),
+            ("a\nb\na\n", "b\na\nb\n", (1, 1)),
+            ("a\nb\nc\nd\n", "b\nc\nd\na\n", (1, 1)),
+            ("x\na\nb\ny\n", "z\nb\na\nw\n", (3, 3)),
+        ] {
+            assert_eq!(line_changes(old, new), expected);
+        }
+    }
+
+    #[test]
+    fn detects_stream_cancellation_only_for_current_turn_steps() {
+        assert!(cancellation_detected(
+            &json!({"status": "CASCADE_RUN_STATUS_CANCELING"}),
+            2
+        ));
+        for status in [
+            "CORTEX_STEP_STATUS_CANCELED",
+            "CORTEX_STEP_STATUS_INTERRUPTED",
+        ] {
+            let update = json!({
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [2], "steps": [{"status": status}]}}
+            });
+            assert!(cancellation_detected(&update, 2));
+            assert!(!cancellation_detected(&update, 3));
+        }
+        assert!(!cancellation_detected(
+            &json!({"status": "CASCADE_RUN_STATUS_IDLE"}),
+            0
+        ));
+        assert!(!cancellation_detected(&json!({}), 0));
     }
 }

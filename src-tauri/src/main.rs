@@ -9,10 +9,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
-use tokio::{
-    fs,
-    sync::{Mutex, OnceCell},
-};
+use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
 
 type Projects = BTreeMap<String, Vec<String>>;
@@ -27,7 +24,7 @@ struct HostSession {
 
 #[derive(Default)]
 struct ProjectChat {
-    cascade: OnceCell<String>,
+    cascade_id: Mutex<Option<String>>,
     sending: Mutex<()>,
 }
 
@@ -219,6 +216,18 @@ async fn session(state: &AppState, host: &str) -> Result<Arc<HostSession>> {
     }
 }
 
+async fn require_cascade(
+    state: &AppState,
+    host: &str,
+    project: &str,
+) -> Result<(Arc<HostSession>, String)> {
+    let session = session(state, host).await?;
+    let cascade = active_cascade(&session, project)
+        .await
+        .context("This project does not have an active conversation.")?;
+    Ok((session, cascade))
+}
+
 #[tauri::command]
 async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
     let session = {
@@ -372,25 +381,24 @@ async fn send_message(
                 )
                 .await?;
         }
-        let cascade = conversation
-            .cascade
-            .get_or_try_init(|| chat::start(&session.remote, &project))
-            .await?;
-        chat::send(&session.remote, cascade, &model, text, on_update).await
+        let existing = conversation.cascade_id.lock().await.clone();
+        let cascade = match existing {
+            Some(cascade) => cascade,
+            None => {
+                let cascade = chat::start(&session.remote, &project).await?;
+                *conversation.cascade_id.lock().await = Some(cascade.clone());
+                cascade
+            }
+        };
+        chat::send(&session.remote, &cascade, &model, text, on_update).await
     }
     .await
     .map_err(error)
 }
 
 async fn active_cascade(session: &HostSession, project: &str) -> Option<String> {
-    session
-        .chats
-        .lock()
-        .await
-        .get(project)?
-        .cascade
-        .get()
-        .cloned()
+    let conversation = session.chats.lock().await.get(project)?.clone();
+    conversation.cascade_id.lock().await.clone()
 }
 
 #[tauri::command]
@@ -562,6 +570,80 @@ async fn delete_project_entry(
         .map_err(error)
 }
 
+#[tauri::command]
+async fn cancel_chat(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<()> {
+    let (session, cascade) = require_cascade(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    chat::cancel(&session.remote, &cascade).await.map_err(error)
+}
+
+#[tauri::command]
+async fn respond_approval(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    response: chat::ApprovalResponse,
+) -> CommandResult<()> {
+    let (session, cascade) = require_cascade(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    chat::respond_approval(&session.remote, &cascade, response)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn get_diffs(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<Vec<chat::FileDiffItem>> {
+    let (session, cascade) = require_cascade(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    chat::get_diffs(&session.remote, &cascade)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn acknowledge_diff(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    uris: Vec<String>,
+    accept: bool,
+) -> CommandResult<()> {
+    let (session, cascade) = require_cascade(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    chat::acknowledge_diff(&session.remote, &cascade, uris, accept)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn discard_diff(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    uris: Vec<String>,
+) -> CommandResult<()> {
+    let (session, _) = require_cascade(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    chat::discard_diff(&session.remote, &project, uris)
+        .await
+        .map_err(error)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -602,6 +684,11 @@ fn main() {
             create_project_entry,
             rename_project_entry,
             delete_project_entry,
+            cancel_chat,
+            respond_approval,
+            get_diffs,
+            acknowledge_diff,
+            discard_diff,
         ])
         .run(tauri::generate_context!())
         .expect("Could not run Antigravity Desktop");

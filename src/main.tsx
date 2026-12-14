@@ -1,8 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Files, Folder, FolderPlus, Globe2, LayoutGrid, Plus, RefreshCw, Server, Sparkles, Terminal, Unplug, X } from "lucide-solid";
+import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Files, Folder, FolderPlus, GitCompareArrows, Globe2, LayoutGrid, Plus, RefreshCw, Server, Sparkles, Square, Terminal, Unplug, X } from "lucide-solid";
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
+import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
+import { DiffReview, DiffStats, type FileDiffItem } from "./components/DiffReview";
+import { t } from "./i18n";
 import ProjectFiles from "./project-files";
 import "./style.css";
 import { SwarmBoard } from "./SwarmBoard";
@@ -11,8 +14,20 @@ import { editorText, swarm } from "./locales/zh-CN";
 type Host = { alias: string; hostname: string; user: string; port: number };
 type Phase = "offline" | "connecting" | "starting" | "signIn" | "authorizing" | "online";
 type Model = { id: string; label: string };
-type Message = { role: "you" | "assistant"; text: string };
-type Chat = { messages: Message[]; pending?: boolean; error?: string };
+type Message = { role: "you" | "assistant"; text: string; cancelled?: boolean };
+type Chat = {
+  messages: Message[];
+  pending?: boolean;
+  stopping?: boolean;
+  error?: string;
+  approvals?: PendingApproval[];
+  diffs?: FileDiffItem[];
+};
+type ChatEvent =
+  | { type: "reply"; text: string }
+  | { type: "approvals"; items: PendingApproval[] }
+  | { type: "diffs"; items: FileDiffItem[] }
+  | { type: "cancelled" };
 
 const labels: Record<Phase, string> = { offline: "Disconnected", connecting: "Connecting", starting: "Starting", signIn: "Sign-in required", authorizing: "Signing in", online: "Connected" };
 const basename = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
@@ -33,6 +48,7 @@ function App() {
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
   const [boardOpen, setBoardOpen] = createSignal(false);
+  const [diffOpen, setDiffOpen] = createSignal(false);
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
   const [filesVisible, showFiles] = createSignal(false);
   let messageList: HTMLDivElement | undefined;
@@ -42,6 +58,10 @@ function App() {
   const session = () => sessions[selectedHost()] ?? { phase: "offline" as Phase };
   const chatKey = () => JSON.stringify([selectedHost(), selectedPath()]);
   const chat = () => chats[chatKey()];
+  const diffStats = createMemo(() => (chat()?.diffs ?? []).reduce(
+    (total, item) => ({ additions: total.additions + item.additions, deletions: total.deletions + item.deletions }),
+    { additions: 0, deletions: 0 },
+  ));
   const ready = () => session().phase === "online" && !!session().model && !!selectedPath();
   const canBrowse = () => !!selectedPath() && (session().phase === "online" || !!session().filesReady);
 
@@ -49,13 +69,27 @@ function App() {
     if (!filesVisible() && !workbenches().some((item) => item.host === selectedHost() && item.project === selectedPath())) {
       setWorkbenches((items) => [...items, { host: selectedHost(), project: selectedPath() }]);
     }
-    if (!filesVisible()) setBoardOpen(false);
+    if (!filesVisible()) {
+      setBoardOpen(false);
+      setDiffOpen(false);
+    }
     showFiles(!filesVisible());
   }
 
   function toggleBoard() {
-    if (!boardOpen()) showFiles(false);
+    if (!boardOpen()) {
+      showFiles(false);
+      setDiffOpen(false);
+    }
     setBoardOpen(!boardOpen());
+  }
+
+  function toggleDiff() {
+    if (!diffOpen()) {
+      showFiles(false);
+      setBoardOpen(false);
+    }
+    setDiffOpen(!diffOpen());
   }
 
   async function refresh() {
@@ -77,7 +111,10 @@ function App() {
   onCleanup(() => timers.forEach(clearTimeout));
 
   function open(alias: string, path = "") {
-    if (alias !== selectedHost() || path !== selectedPath()) showFiles(false);
+    if (alias !== selectedHost() || path !== selectedPath()) {
+      showFiles(false);
+      setDiffOpen(false);
+    }
     selectHost(alias); selectPath(path); setCallback("");
   }
 
@@ -86,11 +123,18 @@ function App() {
     timers.delete(host);
   }
 
+  function resetHostChats(host: string) {
+    for (const path of projects()[host] ?? []) {
+      setChats(JSON.stringify([host, path]), { messages: [], pending: false, stopping: false, error: undefined, approvals: [], diffs: [] });
+    }
+    if (selectedHost() === host) setDiffOpen(false);
+  }
+
   function finishDisconnect(host: string) {
     clearPoll(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
     setSessions(host, { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
-    for (const path of projects()[host] ?? []) setChats(JSON.stringify([host, path]), { messages: [], pending: false, error: undefined });
+    resetHostChats(host);
   }
 
   async function poll(host: string, epoch: number, attempt = 0) {
@@ -131,7 +175,7 @@ function App() {
     try {
       await invoke("disconnect", { host });
       setSessions(host, { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
-      for (const path of projects()[host] ?? []) setChats(JSON.stringify([host, path]), { messages: [], pending: false, error: undefined });
+      resetHostChats(host);
     } catch (error) { setSessions(host, "error", String(error)); }
   }
 
@@ -178,27 +222,58 @@ function App() {
     const model = session().model;
     if (!text || !model || !ready() || chat()?.pending) return false;
     const host = selectedHost();
+    const project = selectedPath();
     const epoch = epochs.get(host);
     const messages = [...(chat()?.messages ?? []), { role: "you" as const, text }, { role: "assistant" as const, text: "" }];
-    setChats(key, { messages, error: undefined, pending: true });
+    setChats(key, { messages, error: undefined, pending: true, stopping: false, approvals: [] });
     if (!override) setDrafts(key, "");
     scroll();
-    const channel = new Channel<{ type: "reply"; text: string }>();
+    const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
-      if (epochs.get(host) === epoch) {
-        setChats(key, "messages", messages.length - 1, "text", event.text);
-        if (chatKey() === key) scroll();
+      if (epochs.get(host) !== epoch || chats[key]?.messages.length !== messages.length) return;
+      switch (event.type) {
+        case "reply":
+          setChats(key, "messages", messages.length - 1, "text", event.text);
+          break;
+        case "approvals":
+          setChats(key, "approvals", event.items);
+          break;
+        case "diffs":
+          setChats(key, "diffs", event.items);
+          return;
+        case "cancelled":
+          setChats(key, "messages", messages.length - 1, "cancelled", true);
+          break;
       }
+      if (chatKey() === key) scroll();
     };
     try {
-      await invoke("send_message", { host, project: selectedPath(), model, text, onUpdate: channel });
+      await invoke("send_message", { host, project, model, text, onUpdate: channel });
       return true;
     } catch (error) {
       if (epochs.get(host) === epoch) setChats(key, "error", String(error));
       return false;
     } finally {
-      if (epochs.get(host) === epoch) setChats(key, "pending", false);
+      if (epochs.get(host) === epoch) setChats(key, { pending: false, stopping: false, approvals: [] });
       if (chatKey() === key) scroll();
+    }
+  }
+
+  async function stopChat() {
+    const key = chatKey();
+    const currentChat = chats[key];
+    if (!currentChat?.pending || currentChat.stopping) return;
+    const host = selectedHost();
+    const project = selectedPath();
+    const epoch = epochs.get(host);
+    const messageCount = currentChat.messages.length;
+    setChats(key, { stopping: true, error: undefined });
+    try {
+      await invoke("cancel_chat", { host, project });
+    } catch (error) {
+      if (epochs.get(host) === epoch && chats[key]?.messages.length === messageCount && chats[key].pending) {
+        setChats(key, { stopping: false, error: `${t.chat.stopError}：${String(error)}` });
+      }
     }
   }
 
@@ -260,9 +335,19 @@ function App() {
               <Show when={session().error}><div class="notice error">{session().error}</div></Show>
             </div>
           </Show>}>
-            <div class="project-content" classList={{ "swarm-open": boardOpen() }}>
+            <div class="project-content" classList={{ "swarm-open": boardOpen(), "diff-open": diffOpen() }}>
             <div class="project-chat">
-            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div><div class="project-tools"><div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div><button type="button" class="swarm-toggle" aria-pressed={boardOpen()} title={boardOpen() ? swarm.close : swarm.open} onClick={toggleBoard}><LayoutGrid size={15} />{swarm.title}</button></div></div>
+            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div>
+              <div class="project-tools">
+                <div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div>
+                <button type="button" class="swarm-toggle" aria-pressed={boardOpen()} title={boardOpen() ? swarm.close : swarm.open} onClick={toggleBoard}><LayoutGrid size={15} />{swarm.title}</button>
+                <button type="button" class="diff-toggle" aria-pressed={diffOpen()} title={diffOpen() ? t.diff.close : t.diff.open} onClick={toggleDiff}>
+                  <GitCompareArrows size={15} />{t.diff.title}
+                  <span class="diff-count">{t.diff.fileCount(chat()?.diffs?.length ?? 0)}</span>
+                  <DiffStats additions={diffStats().additions} deletions={diffStats().deletions} />
+                </button>
+              </div>
+            </div>
             <div class="conversation" ref={messageList}>
               <Show when={chat()?.messages.length} fallback={
                 <div class="chat-empty"><div class="emblem"><Sparkles size={28} /></div><h2>What are we working on?</h2><p>Ask about <strong>{basename(selectedPath())}</strong> or start with one of these prompts.</p>
@@ -270,11 +355,22 @@ function App() {
                 </div>
               }>
                 <For each={chat()?.messages}>{(message, index) => (
-                  <Show when={message.text || chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1}>
-                    <article class="message"><div class={"avatar " + message.role}>{message.role === "assistant" ? <Sparkles size={16} /> : "Y"}</div><div class="message-body"><strong>{message.role === "assistant" ? "Antigravity" : "You"}</strong><p>{message.text || "Thinking…"}</p></div></article>
+                  <Show when={message.text || message.cancelled || chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1}>
+                    <article class="message"><div class={"avatar " + message.role}>{message.role === "assistant" ? <Sparkles size={16} /> : "Y"}</div>
+                      <div class="message-body">
+                        <strong>{message.role === "assistant" ? "Antigravity" : "You"}</strong>
+                        <Show when={message.cancelled}><span class="cancelled-badge">{t.chat.cancelled}</span></Show>
+                        <Show when={message.text || !message.cancelled}><p>{message.text || "Thinking…"}</p></Show>
+                      </div>
+                    </article>
                   </Show>
                 )}</For>
               </Show>
+              <For each={chat()?.approvals?.map(approvalKey)}>{(key) => (
+                <Show when={chat()?.approvals?.find((item) => approvalKey(item) === key)}>
+                  {(approval) => <ApprovalCard approval={approval()} host={selectedHost()} project={selectedPath()} />}
+                </Show>
+              )}</For>
               <Show when={chat()?.error || session().error}><div class="notice error">{chat()?.error ?? session().error}</div></Show>
             </div>
             <div class="compose-wrap"><form class="composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
@@ -283,12 +379,30 @@ function App() {
               <div class="compose-bar"><label><Sparkles size={15} /><select aria-label="Chat model" value={session().model ?? ""} onChange={(event) => setSessions(selectedHost(), "model", event.currentTarget.value)}>
                 <Show when={!session().models?.length}><option value="">Loading models…</option></Show>
                 <For each={session().models}>{(model) => <option value={model.id}>{model.label}</option>}</For>
-              </select></label><button class="send" title="Send message" aria-label="Send message" disabled={!ready() || !drafts[chatKey()]?.trim() || chat()?.pending}><ArrowUp size={19} /></button></div>
+              </select></label>
+                <Show when={chat()?.pending} fallback={
+                  <button class="send" title="Send message" aria-label="Send message" disabled={!ready() || !drafts[chatKey()]?.trim()}><ArrowUp size={19} /></button>
+                }>
+                  <button type="button" class="chat-stop secondary" disabled={chat()?.stopping} onClick={() => void stopChat()}>
+                    <Square size={14} />{chat()?.stopping ? t.chat.stopping : t.chat.stop}
+                  </button>
+                </Show>
+              </div>
             </form><div class="compose-foot">Connected through SSH <span /> {current()?.alias} <span /> Enter to send</div></div>
             </div>
             <Show when={boardOpen() && chatKey()} keyed>
               <SwarmBoard host={selectedHost()} project={selectedPath()} ready={ready()} busy={!!chat()?.pending}
                 onLaunch={(prompt) => send(`/swarm ${prompt}`)} onClose={() => setBoardOpen(false)} />
+            </Show>
+            <Show when={diffOpen() && chatKey()} keyed>
+              {(key) => {
+                const [host, project] = JSON.parse(key) as [string, string];
+                const epoch = epochs.get(host);
+                return <DiffReview host={host} project={project} items={chats[key]?.diffs ?? []}
+                  onItems={(items) => {
+                    if (epochs.get(host) === epoch) setChats(key, (previous) => ({ ...previous, messages: previous?.messages ?? [], diffs: items }));
+                  }} onClose={() => setDiffOpen(false)} />;
+              }}
             </Show>
             </div>
           </Show>
