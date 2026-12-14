@@ -55,11 +55,21 @@ pub fn workspace_uri(path: &str) -> Result<String> {
     if !path.starts_with('/') || path.chars().any(char::is_control) {
         bail!("Enter an absolute Linux project path such as /home/me/project.");
     }
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => (),
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
     let mut uri = Url::parse("file:///")?;
     uri.path_segments_mut()
         .map_err(|()| anyhow::anyhow!("Invalid file URI"))?
         .clear()
-        .extend(path[1..].split('/'));
+        .extend(segments);
     Ok(uri.into())
 }
 
@@ -325,6 +335,15 @@ mod tests {
             "file:///tmp/100%2520"
         );
         assert!(workspace_uri("~/project").is_err());
+    }
+
+    #[test]
+    fn resolves_parent_segments_without_escaping_root() {
+        assert_eq!(
+            workspace_uri("/tmp/sub//.././my project").unwrap(),
+            "file:///tmp/my%20project"
+        );
+        assert_eq!(workspace_uri("/../tmp/../..").unwrap(), "file:///");
     }
 
     #[test]
