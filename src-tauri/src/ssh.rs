@@ -24,10 +24,22 @@ pub struct Settings {
     pub host: Host,
     known_hosts: Vec<PathBuf>,
     host_key_name: Option<String>,
+    #[cfg(unix)]
     identities_only: bool,
     #[cfg(unix)]
     identity_agent: Option<PathBuf>,
     proxy: bool,
+}
+
+fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 fn home() -> Result<PathBuf> {
@@ -85,11 +97,16 @@ fn resolve_path(home: &Path, value: &str, host: &Host, local_user: &str) -> Opti
             expanded.push(ch);
         }
     }
-    Some(if let Some(rest) = expanded.strip_prefix("~/") {
-        home.join(rest)
-    } else {
-        home.join(expanded)
-    })
+    Some(
+        if let Some(rest) = expanded
+            .strip_prefix("~/")
+            .or_else(|| expanded.strip_prefix("~\\"))
+        {
+            home.join(rest)
+        } else {
+            home.join(expanded)
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -115,7 +132,7 @@ fn agent_socket(
 }
 
 async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
-    let output = Command::new("ssh")
+    let output = hidden_command("ssh")
         .args(["-G", "--", alias])
         .kill_on_drop(true)
         .output()
@@ -144,7 +161,9 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         port: get("port").context("Missing SSH port")?.parse()?,
         identities: Vec::new(),
     };
-    let local_user = std::env::var("USER").unwrap_or_default();
+    let local_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
     let resolve = |value: &str| resolve_path(&home, value, &host, &local_user);
     let identities = lines
         .iter()
@@ -168,6 +187,7 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         host_key_name: get("hostkeyalias")
             .filter(|val| *val != "none")
             .map(str::to_owned),
+        #[cfg(unix)]
         identities_only: get("identitiesonly") == Some("yes"),
         #[cfg(unix)]
         identity_agent,
@@ -262,7 +282,7 @@ async fn host_keys(name: &str, port: u16, paths: &[PathBuf]) -> Result<Vec<HostK
                 result.with_context(|| format!("Reading {}", path.display()))?;
             }
         }
-        let output = Command::new("ssh-keygen")
+        let output = hidden_command("ssh-keygen")
             .args(["-F", &host, "-f"])
             .arg(path)
             .kill_on_drop(true)

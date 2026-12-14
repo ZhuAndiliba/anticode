@@ -872,11 +872,7 @@ fn file_diff(value: &Value) -> Option<FileDiffItem> {
     let original = value["originalContent"].as_str().unwrap_or_default();
     let modified = value["modifiedContent"].as_str().unwrap_or_default();
     let (additions, deletions) = line_changes(original, modified);
-    let path = Url::parse(uri)
-        .ok()
-        .and_then(|url| url.to_file_path().ok())
-        .and_then(|path| path.into_os_string().into_string().ok())
-        .unwrap_or_else(|| uri.to_owned());
+    let path = workspace_path_from_uri(uri).unwrap_or_else(|| uri.to_owned());
     Some(FileDiffItem {
         uri: uri.to_owned(),
         path,

@@ -1,4 +1,7 @@
-use crate::{chat::workspace_uri, remote::Remote};
+use crate::{
+    chat::{workspace_path_from_uri, workspace_uri},
+    remote::Remote,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -23,6 +26,26 @@ struct ProjectPath {
 
 fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
+}
+
+fn remote_path(uri: &Url) -> Option<String> {
+    workspace_path_from_uri(uri.as_str())
+}
+
+fn join_remote(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn split_remote(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = path.rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((if parent.is_empty() { "/" } else { parent }, name))
 }
 
 impl ProjectPath {
@@ -61,9 +84,7 @@ impl ProjectPath {
 }
 
 fn entries(directory: &Url, result: &Value) -> Result<Vec<Entry>> {
-    let parent = directory
-        .to_file_path()
-        .map_err(|()| anyhow::anyhow!("invalidPath"))?;
+    let parent = remote_path(directory).context("invalidPath")?;
     let mut entries = Vec::new();
     for row in result["entries"].as_array().into_iter().flatten() {
         let directory = match row["fileType"].as_str() {
@@ -71,18 +92,13 @@ fn entries(directory: &Url, result: &Value) -> Result<Vec<Entry>> {
             Some(FILE) => false,
             _ => continue,
         };
-        let Some(path) = row["uri"]
-            .as_str()
-            .and_then(|uri| Url::parse(uri).ok())
-            .and_then(|uri| uri.to_file_path().ok())
-        else {
+        let Some(path) = row["uri"].as_str().and_then(workspace_path_from_uri) else {
             continue;
         };
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some((entry_parent, name)) = split_remote(&path) else {
             continue;
         };
-        if path.parent() == Some(parent.as_path()) && valid_name(name) && path == parent.join(name)
-        {
+        if entry_parent == parent && valid_name(name) && path == join_remote(&parent, name) {
             entries.push(Entry {
                 name: name.into(),
                 directory,
@@ -187,10 +203,7 @@ pub async fn create(
         let listing = remote
             .unary("ReadDir", json!({ "uri": uri.as_str() }))
             .await?;
-        let path = uri
-            .to_file_path()
-            .map_err(|()| anyhow::anyhow!("invalidPath"))?
-            .join(name);
+        let path = join_remote(&remote_path(&uri).context("invalidPath")?, name);
         ensure!(
             !listing["entries"]
                 .as_array()
@@ -199,8 +212,7 @@ pub async fn create(
                 .any(|entry| {
                     entry["uri"]
                         .as_str()
-                        .and_then(|uri| Url::parse(uri).ok())
-                        .and_then(|uri| uri.to_file_path().ok())
+                        .and_then(workspace_path_from_uri)
                         .is_some_and(|entry| entry == path)
                 }),
             "entryExists"
@@ -269,17 +281,14 @@ pub async fn rename(
     let uri = ProjectPath::new(project, path)?
         .resolve(remote, if directory { DIR } else { FILE })
         .await?;
-    let source = uri.to_file_path().ok().context("invalidPath")?;
-    let target = source.with_file_name(name);
+    let source = remote_path(&uri).context("invalidPath")?;
+    let (parent, _) = split_remote(&source).context("invalidPath")?;
+    let target = join_remote(parent, name);
     if target == source {
         return Ok(());
     }
     match remote
-        .rename_entry(rename_command(
-            source.to_str().context("invalidPath")?,
-            target.to_str().context("invalidPath")?,
-            directory,
-        ))
+        .rename_entry(rename_command(&source, &target, directory))
         .await?
     {
         0 => Ok(()),

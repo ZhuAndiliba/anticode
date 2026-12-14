@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use antigravity_desktop::{chat, files, remote::Remote, ssh, swarm, terminal};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
