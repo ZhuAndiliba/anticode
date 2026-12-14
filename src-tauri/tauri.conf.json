@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Antigravity Desktop",
+  "version": "0.1.0",
+  "identifier": "com.zhuandiliba.antigravitydesktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "title": "Antigravity Desktop", "width": 1150, "height": 750, "minWidth": 710, "minHeight": 550 }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": { "active": true, "targets": ["deb", "appimage"], "icon": ["icons/icon.png"] }
+}

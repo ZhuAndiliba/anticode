@@ -1,0 +1,399 @@
+use crate::ssh;
+use anyhow::{Context, Result, bail};
+use reqwest::{Certificate, Client, Response};
+use russh::{ChannelMsg, ChannelWriteHalf, client};
+use serde_json::Value;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{OnceCell, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+use url::Url;
+use uuid::Uuid;
+
+const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
+
+#[derive(Default)]
+struct LaunchState {
+    oauth_url: Option<String>,
+    error: Option<String>,
+    closed: bool,
+}
+
+pub struct Remote {
+    ssh: Arc<client::Handle<ssh::VerifyHost>>,
+    stdin: ChannelWriteHalf<client::Msg>,
+    state: Arc<Mutex<LaunchState>>,
+    forward: JoinHandle<()>,
+    reader: JoinHandle<()>,
+    http: OnceCell<Client>,
+    base: String,
+    csrf: String,
+    remote_port: u16,
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.forward.abort();
+        self.reader.abort();
+        let ssh = self.ssh.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = ssh
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            });
+        }
+    }
+}
+
+fn https_port(line: &str) -> Option<u16> {
+    let tail = line.split_once(" for HTTPS (gRPC)")?.0;
+    tail.split_whitespace()
+        .last()?
+        .parse()
+        .ok()
+        .filter(|port| *port > 0)
+}
+
+enum LaunchLine {
+    Port(u16),
+    OAuth(String),
+    Error(String),
+}
+
+fn launch_line(line: &str) -> Option<LaunchLine> {
+    if let Some(port) = https_port(line) {
+        return Some(LaunchLine::Port(port));
+    }
+    if let Some(error) = line.strip_prefix("AGD_ERROR: ") {
+        return Some(LaunchLine::Error(error.to_owned()));
+    }
+    if let Some(start) = line.find("https://accounts.google.com/") {
+        let end = line[start..]
+            .find(|c: char| c.is_whitespace() || c.is_control())
+            .unwrap_or(line.len() - start);
+        if let Ok(url) = Url::parse(&line[start..start + end]) {
+            if url.host_str() == Some("accounts.google.com") {
+                return Some(LaunchLine::OAuth(url.into()));
+            }
+        }
+    }
+    None
+}
+
+fn validate_callback(oauth: &str, callback: &str) -> Result<()> {
+    let oauth = Url::parse(oauth)?;
+    let query = |url: &Url, key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    };
+    let expected =
+        Url::parse(&query(&oauth, "redirect_uri").context("Missing OAuth redirect URI")?)?;
+    let callback = Url::parse(callback)
+        .map_err(|_| anyhow::anyhow!("Paste the complete callback URL from your browser."))?;
+    if callback.scheme() != "http"
+        || callback.host_str() != Some("localhost")
+        || callback.port() != expected.port()
+        || callback.path() != expected.path()
+        || !callback.username().is_empty()
+        || callback.password().is_some()
+        || callback.fragment().is_some()
+        || query(&callback, "code").is_none_or(|code| code.is_empty())
+        || query(&callback, "state").filter(|state| !state.is_empty()) != query(&oauth, "state")
+        || query(&oauth, "state").is_none()
+    {
+        bail!("The callback must come from this host’s current sign-in attempt.");
+    }
+    Ok(())
+}
+
+async fn read_certificate(ssh: &client::Handle<ssh::VerifyHost>, port: u16) -> Result<Certificate> {
+    let mut channel = ssh.channel_open_session().await?;
+    channel.exec(true, format!("timeout 4s openssl s_client -connect 127.0.0.1:{port} -showcerts </dev/null 2>/dev/null")).await?;
+    let mut bytes = Vec::new();
+    while let Some(event) = channel.wait().await {
+        match event {
+            ChannelMsg::Data { data } if bytes.len() + data.len() < 64 * 1024 => {
+                bytes.extend_from_slice(&data)
+            }
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text
+        .find("-----BEGIN CERTIFICATE-----")
+        .context("Cannot read the language server TLS certificate")?;
+    let end = text[start..]
+        .find("-----END CERTIFICATE-----")
+        .context("Incomplete language server TLS certificate")?;
+    Ok(Certificate::from_pem(
+        text[start..start + end + "-----END CERTIFICATE-----".len()].as_bytes(),
+    )?)
+}
+
+impl Remote {
+    pub async fn connect(alias: &str) -> Result<Self> {
+        let ssh = Arc::new(
+            timeout(Duration::from_secs(25), ssh::connect(alias))
+                .await
+                .context("Timed out connecting to SSH host")??,
+        );
+        let channel = ssh.channel_open_session().await?;
+        let csrf = Uuid::new_v4().to_string();
+        let command = [
+            "sh",
+            "-c",
+            include_str!("install.sh"),
+            "antigravity-desktop",
+            include_str!("supervise.py"),
+            csrf.as_str(),
+        ];
+        channel.exec(true, shell_words::join(command)).await?;
+        let (mut output, stdin) = channel.split();
+        let state = Arc::new(Mutex::new(LaunchState::default()));
+        let monitor = state.clone();
+        let (port_tx, port_rx) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut port_tx = Some(port_tx);
+            let mut buffers = [Vec::new(), Vec::new()];
+            while let Some(event) = output.wait().await {
+                let (data, index) = match event {
+                    ChannelMsg::Data { data } => (data, 0),
+                    ChannelMsg::ExtendedData { data, .. } => (data, 1),
+                    ChannelMsg::Close | ChannelMsg::Failure => break,
+                    _ => continue,
+                };
+                for &byte in &data[..] {
+                    if byte == b'\n' {
+                        let line = String::from_utf8_lossy(&buffers[index]);
+                        match launch_line(line.trim()) {
+                            Some(LaunchLine::Port(port)) => {
+                                if let Some(tx) = port_tx.take() {
+                                    let _ = tx.send(port);
+                                }
+                            }
+                            Some(LaunchLine::OAuth(url)) => {
+                                monitor.lock().unwrap().oauth_url = Some(url)
+                            }
+                            Some(LaunchLine::Error(error)) => {
+                                monitor.lock().unwrap().error = Some(error)
+                            }
+                            None => {}
+                        }
+                        buffers[index].clear();
+                    } else if buffers[index].len() < 65_536 {
+                        buffers[index].push(byte);
+                    }
+                }
+            }
+            monitor.lock().unwrap().closed = true;
+        });
+        let remote_port = match timeout(Duration::from_secs(380), port_rx).await {
+            Ok(Ok(port)) => port,
+            result => {
+                reader.abort();
+                let _ = stdin.eof().await;
+                if result.is_err() {
+                    bail!("Timed out installing or starting the language server.");
+                }
+                let message = state.lock().unwrap().error.clone();
+                bail!(
+                    "{}",
+                    message
+                        .as_deref()
+                        .unwrap_or("The language server exited before opening its HTTPS listener.")
+                );
+            }
+        };
+
+        let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(result) => result,
+            Err(err) => {
+                reader.abort();
+                let _ = stdin.eof().await;
+                return Err(err.into());
+            }
+        };
+        let base = format!("https://{}", listener.local_addr()?);
+        let session = ssh.clone();
+        let forward = tokio::spawn(async move {
+            while let Ok((mut socket, peer)) = listener.accept().await {
+                let session = session.clone();
+                tokio::spawn(async move {
+                    let channel = session
+                        .channel_open_direct_tcpip(
+                            "127.0.0.1",
+                            remote_port.into(),
+                            peer.ip().to_string(),
+                            peer.port().into(),
+                        )
+                        .await;
+                    drop(session);
+                    if let Ok(channel) = channel {
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            ssh,
+            stdin,
+            state,
+            forward,
+            reader,
+            http: OnceCell::new(),
+            base,
+            csrf,
+            remote_port,
+        })
+    }
+
+    pub fn closed(&self) -> bool {
+        self.ssh.is_closed() || self.state.lock().unwrap().closed
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        self.forward.abort();
+        let _ = self.stdin.eof().await;
+        self.ssh
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await?;
+        Ok(())
+    }
+
+    pub fn oauth_url(&self) -> Option<String> {
+        self.state.lock().unwrap().oauth_url.clone()
+    }
+
+    pub async fn submit_callback(&self, callback: &str) -> Result<()> {
+        let callback = callback.trim();
+        if callback.len() > 8192 || callback.chars().any(char::is_control) {
+            bail!("Paste a single complete callback URL.");
+        }
+        let oauth = self
+            .oauth_url()
+            .context("This host has not requested sign-in.")?;
+        validate_callback(&oauth, callback)?;
+        self.stdin
+            .data_bytes(format!("{callback}\n").into_bytes())
+            .await
+            .context("Could not send the callback to the remote language server")
+    }
+
+    async fn request(&self, method: &str) -> Result<reqwest::RequestBuilder> {
+        let http = self
+            .http
+            .get_or_try_init(|| async {
+                let cert = timeout(
+                    Duration::from_secs(5),
+                    read_certificate(&self.ssh, self.remote_port),
+                )
+                .await
+                .context("Timed out reading the language server TLS certificate")??;
+                Client::builder()
+                    .tls_built_in_root_certs(false)
+                    .add_root_certificate(cert)
+                    .danger_accept_invalid_hostnames(true)
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(5))
+                    .build()
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+        Ok(http
+            .post(format!("{}/{SERVICE}/{method}", self.base))
+            .header("Connect-Protocol-Version", "1")
+            .header("x-codeium-csrf-token", &self.csrf))
+    }
+
+    pub async fn unary(&self, method: &str, body: Value) -> Result<Value> {
+        let response = self
+            .request(method)
+            .await?
+            .timeout(Duration::from_secs(20))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let data: Value = response
+            .json()
+            .await
+            .with_context(|| format!("{method} returned HTTP {status}"))?;
+        if !status.is_success() {
+            bail!(
+                "{method}: {}",
+                data["message"].as_str().unwrap_or(status.as_str())
+            );
+        }
+        Ok(data)
+    }
+
+    pub async fn stream(&self, method: &str, body: Vec<u8>) -> Result<Response> {
+        Ok(timeout(
+            Duration::from_secs(20),
+            self.request(method)
+                .await?
+                .header("Content-Type", "application/connect+json")
+                .body(body)
+                .send(),
+        )
+        .await??
+        .error_for_status()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_https_port_and_not_other_ports() {
+        assert_eq!(
+            https_port(
+                "server.go:1558] Language server listening on random port at 40000 for HTTPS (gRPC)"
+            ),
+            Some(40000)
+        );
+        assert_eq!(
+            https_port("Language server listening on random port at 40001 for HTTP"),
+            None
+        );
+    }
+
+    #[test]
+    fn callbacks_must_match_remote_oauth_attempt() {
+        let oauth = "https://accounts.google.com/o/oauth2/v2/auth?state=abcd&redirect_uri=http%3A%2F%2Flocalhost%3A4444%2Fauth%2Fcallback";
+        assert!(
+            validate_callback(
+                oauth,
+                "http://localhost:4444/auth/callback?code=example&state=abcd"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_callback(
+                oauth,
+                "http://localhost:5555/auth/callback?code=example&state=abcd"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_callback(
+                oauth,
+                "http://localhost:4444/auth/callback?code=example&state=other"
+            )
+            .is_err()
+        );
+    }
+}
