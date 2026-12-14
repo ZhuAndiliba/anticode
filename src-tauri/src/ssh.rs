@@ -165,8 +165,95 @@ pub async fn hosts() -> Result<Vec<Host>> {
 
 pub struct VerifyHost {
     name: String,
-    port: u16,
-    files: Vec<PathBuf>,
+    keys: Vec<HostKey>,
+}
+
+struct HostKey {
+    key: keys::PublicKey,
+    revoked: bool,
+}
+
+fn parse_host_keys(matches: &str) -> Result<Vec<HostKey>> {
+    matches
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let revoked = match fields.next()? {
+                "@revoked" => {
+                    fields.next()?;
+                    true
+                }
+                token if token.starts_with('#') || token.starts_with('@') => return None,
+                _ => false,
+            };
+            fields.next()?;
+            Some(keys::parse_public_key_base64(fields.next()?).map(|key| HostKey { key, revoked }))
+        })
+        .collect::<Result<_, _>>()
+        .context("Reading SSH host keys from known_hosts")
+}
+
+async fn host_keys(name: &str, port: u16, paths: &[PathBuf]) -> Result<Vec<HostKey>> {
+    let host = if port == 22 {
+        name.to_owned()
+    } else {
+        format!("[{name}]:{port}")
+    };
+    let mut keys = Vec::new();
+    for path in paths {
+        match fs::metadata(path).await {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                result.with_context(|| format!("Reading {}", path.display()))?;
+            }
+        }
+        let output = Command::new("ssh-keygen")
+            .args(["-F", &host, "-f"])
+            .arg(path)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("OpenSSH ssh-keygen is required to read known_hosts")?;
+        if !output.status.success()
+            && (output.status.code() != Some(1) || !output.stderr.is_empty())
+        {
+            bail!(
+                "Could not search {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        keys.extend(parse_host_keys(&String::from_utf8_lossy(&output.stdout))?);
+    }
+    Ok(keys)
+}
+
+impl VerifyHost {
+    fn verify_key(&self, key: &keys::PublicKey) -> Result<bool> {
+        if self
+            .keys
+            .iter()
+            .any(|entry| entry.revoked && entry.key.key_data() == key.key_data())
+        {
+            bail!("Revoked SSH host key for {}.", self.name);
+        }
+        let mut verified = false;
+        for entry in self.keys.iter().filter(|entry| !entry.revoked) {
+            if entry.key.algorithm() == key.algorithm() {
+                if entry.key.key_data() != key.key_data() {
+                    bail!("SSH host key did not match known_hosts for {}.", self.name);
+                }
+                verified = true;
+            }
+        }
+        if !verified {
+            bail!(
+                "Untrusted SSH host key for {}. Verify the fingerprint with your administrator, then connect with OpenSSH first.",
+                self.name
+            );
+        }
+        Ok(true)
+    }
 }
 
 impl client::Handler for VerifyHost {
@@ -176,18 +263,7 @@ impl client::Handler for VerifyHost {
         let keys::PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             bail!("SSH host certificates are not supported in this version.");
         };
-        let mut verified = false;
-        for path in &self.files {
-            verified |= keys::known_hosts::check_known_hosts_path(&self.name, self.port, key, path)
-                .context("SSH host key did not match known_hosts")?;
-        }
-        if !verified {
-            bail!(
-                "Untrusted SSH host key for {}. Verify the fingerprint with your administrator, then connect with OpenSSH first.",
-                self.name
-            );
-        }
-        Ok(true)
+        self.verify_key(key)
     }
 }
 
@@ -201,17 +277,16 @@ pub async fn connect(alias: &str) -> Result<client::Handle<VerifyHost>> {
     if settings.proxy {
         bail!("ProxyJump and ProxyCommand are not supported in this version.");
     }
-    let verifier = VerifyHost {
-        port: if settings.host_key_name.is_some() {
-            22
-        } else {
-            host.port
-        },
-        name: settings
-            .host_key_name
-            .unwrap_or_else(|| host.hostname.clone()),
-        files: settings.known_hosts,
+    let port = if settings.host_key_name.is_some() {
+        22
+    } else {
+        host.port
     };
+    let name = settings
+        .host_key_name
+        .unwrap_or_else(|| host.hostname.clone());
+    let keys = host_keys(&name, port, &settings.known_hosts).await?;
+    let verifier = VerifyHost { name, keys };
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(25)),
         ..Default::default()
@@ -265,6 +340,30 @@ pub async fn connect(alias: &str) -> Result<client::Handle<VerifyHost>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revoked_host_key_overrides_an_ordinary_pin() {
+        let encoded = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let key = keys::parse_public_key_base64(encoded).unwrap();
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).await.unwrap();
+        let path = directory.join("known_hosts");
+        fs::write(&path, format!("other ssh-ed25519 {encoded}\n[example]:2222 ssh-ed25519 {encoded}\n@revoked [example]:2222 ssh-ed25519 {encoded}\n")).await.unwrap();
+        let keys = host_keys("example", 2222, &[path]).await.unwrap();
+        fs::remove_dir_all(directory).await.unwrap();
+        assert_eq!(keys.len(), 2);
+        let verifier = VerifyHost {
+            name: "example".into(),
+            keys,
+        };
+        assert!(
+            verifier
+                .verify_key(&key)
+                .unwrap_err()
+                .to_string()
+                .contains("Revoked")
+        );
+    }
 
     #[test]
     fn lists_only_explicit_hosts_once() {
