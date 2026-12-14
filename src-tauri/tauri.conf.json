@@ -12,8 +12,19 @@
   "app": {
     "windows": [{ "title": "Antigravity Desktop", "width": 1150, "height": 750, "minWidth": 710, "minHeight": 550 }],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "capabilities": [{
+        "identifier": "desktop-updates",
+        "windows": ["main"],
+        "permissions": ["updater:default", "process:allow-restart"]
+      }]
     }
   },
-  "bundle": { "active": true, "targets": ["deb", "appimage"], "icon": ["icons/icon.png", "icons/icon.ico"] }
+  "bundle": { "active": true, "targets": ["deb", "appimage"], "icon": ["icons/icon.png", "icons/icon.ico"], "createUpdaterArtifacts": true },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwMjZENDhBNkZENjc0QjAKUldTd2ROWnZpdFFtc0NVOWRvd2dFbFB1T3UzYXZOcllPWjRZSFZYYjhSd2FBTEtPYVY0OFp0SVEK",
+      "endpoints": ["https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest/download/latest.json"]
+    }
+  }
 }

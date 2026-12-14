@@ -29,6 +29,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
+import { AppUpdater } from "./components/AppUpdater";
 import { DiffReview, type FileDiffItem } from "./components/DiffReview";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { t as reviewText, ui, locale } from "./i18n";
@@ -801,6 +802,7 @@ function App() {
         <div class="rail-foot">
           <Terminal size={14} />
           <span>~/.ssh/config</span>
+          <AppUpdater />
           <span class="version">{t.brand.version}</span>
         </div>
       </aside>

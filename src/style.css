@@ -143,6 +143,7 @@ select { background: transparent; color: #626b83; border: 0; padding: 5px 3px; f
 .dialog p { margin: 8px 0 18px; color: #929bb0; font-size: 12px; }
 .dialog input { margin-top: 8px; }
 .dialog-buttons { display: flex; justify-content: end; gap: 8px; margin-top: 22px; }
+.dialog .update-notes { max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .muted { font-size: 10px; color: #a0a9bb; line-height: 1.9; }
 .spinner { width: 12px; height: 12px; border: 1.5px solid #d1daf9; border-top-color: #6880e4; border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

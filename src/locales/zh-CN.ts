@@ -1,5 +1,18 @@
 import { version } from "../../package.json";
 
+export const appUpdate = {
+  check: "检查更新",
+  checking: "正在检查更新…",
+  available: (version: string) => `发现新版本 v${version}`,
+  current: "当前已是最新版本。",
+  checkError: "无法检查更新。请稍后重试，或前往 GitHub 发布页面查看。",
+  install: "安装并重启",
+  downloading: "正在下载更新…",
+  installing: "正在安装更新…",
+  installError: "无法完成更新。请重试，或前往 GitHub 发布页面安装。",
+  close: "关闭",
+};
+
 export const swarm = {
   title: "协作看板",
   subtitle: "原生 Swarm",

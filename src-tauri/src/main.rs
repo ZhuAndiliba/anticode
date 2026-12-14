@@ -781,6 +781,8 @@ async fn terminal_close(state: State<'_, AppState>, id: String) -> CommandResult
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let projects = tauri::async_runtime::block_on(async {
                 let path = projects_file(app.handle()).await?;
