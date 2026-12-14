@@ -4,7 +4,7 @@ An early, unofficial desktop client for the official Antigravity language server
 
 ## Install and try
 
-The initial target is Linux x86-64. Install the `.deb` with `sudo apt install ./Antigravity*.deb`, run the executable AppImage, or launch the raw `antigravity-desktop` binary on a machine with GTK 3 and WebKitGTK 4.1 installed. OpenSSH (`ssh`) must be on your desktop's PATH.
+The initial target is Linux x86-64. Install the `.deb` with `sudo apt install ./Antigravity*.deb`, run the executable AppImage, or launch the raw `antigravity-desktop` binary on a machine with GTK 3 and WebKitGTK 4.1 installed. OpenSSH (`ssh` and `ssh-keygen`) must be on your desktop's PATH.
 
 1. Add an explicit alias to `~/.ssh/config`, for example:
 

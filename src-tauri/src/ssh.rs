@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use russh::{client, keys};
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -197,6 +198,28 @@ struct HostKey {
     revoked: bool,
 }
 
+fn preferred_host_keys(pinned: impl Iterator<Item = keys::Algorithm>) -> russh::Preferred {
+    let mut preferred = russh::Preferred::default();
+    let pinned: Vec<_> = pinned.collect();
+    if !pinned.is_empty() {
+        preferred.key = Cow::Owned(
+            preferred
+                .key
+                .iter()
+                .filter(|algorithm| {
+                    pinned.iter().any(|pin| {
+                        pin == *algorithm
+                            || matches!(pin, keys::Algorithm::Rsa { .. })
+                                && matches!(algorithm, keys::Algorithm::Rsa { .. })
+                    })
+                })
+                .cloned()
+                .collect(),
+        );
+    }
+    preferred
+}
+
 fn parse_host_keys(matches: &str) -> Result<Vec<HostKey>> {
     matches
         .lines()
@@ -313,9 +336,15 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
         .host_key_name
         .unwrap_or_else(|| host.hostname.clone());
     let keys = host_keys(&name, port, &settings.known_hosts).await?;
+    let preferred = preferred_host_keys(
+        keys.iter()
+            .filter(|entry| !entry.revoked)
+            .map(|entry| entry.key.algorithm()),
+    );
     let verifier = VerifyHost { name, keys };
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(25)),
+        preferred,
         ..Default::default()
     };
     let mut ssh = client::connect(
@@ -369,6 +398,28 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_pins_limit_negotiation_to_rsa_including_sha2() {
+        let default = russh::Preferred::default();
+        let preferred = preferred_host_keys(std::iter::once(keys::Algorithm::Rsa { hash: None }));
+        assert_eq!(
+            preferred.key,
+            default
+                .key
+                .iter()
+                .filter(|algorithm| matches!(algorithm, keys::Algorithm::Rsa { .. }))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            preferred
+                .key
+                .iter()
+                .any(|algorithm| matches!(algorithm, keys::Algorithm::Rsa { hash: Some(_) }))
+        );
+        assert_eq!(preferred_host_keys(std::iter::empty()).key, default.key);
+    }
 
     #[cfg(unix)]
     #[test]
