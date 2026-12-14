@@ -322,6 +322,14 @@ pub async fn configured_host(alias: &str) -> Result<Settings> {
     settings(home, alias).await
 }
 
+fn public_identity_path(path: &Path) -> PathBuf {
+    let mut public_path = path.as_os_str().to_os_string();
+    if path.extension().is_none_or(|extension| extension != "pub") {
+        public_path.push(".pub");
+    }
+    public_path.into()
+}
+
 pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
     let host = settings.host;
     if settings.proxy {
@@ -363,9 +371,7 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
                 return Ok(ssh);
             }
         }
-        let mut public_path = path.as_os_str().to_os_string();
-        public_path.push(".pub");
-        if let Ok(key) = keys::load_public_key(PathBuf::from(public_path)) {
+        if let Ok(key) = keys::load_public_key(public_identity_path(path)) {
             allowed_agent_keys.push(key);
         }
     }
@@ -398,6 +404,18 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_an_explicit_public_identity_path() {
+        assert_eq!(
+            public_identity_path(Path::new("key.pub")),
+            Path::new("key.pub")
+        );
+        assert_eq!(
+            public_identity_path(Path::new("key.pem")),
+            Path::new("key.pem.pub")
+        );
+    }
 
     #[test]
     fn rsa_pins_limit_negotiation_to_rsa_including_sha2() {
