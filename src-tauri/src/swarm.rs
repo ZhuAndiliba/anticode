@@ -72,7 +72,10 @@ fn board(cascade: &str, trajectory: &Value) -> Board {
     let mut members = Vec::<Member>::new();
     let mut messages = BTreeMap::new();
     for result in list(steps)
-        .filter_map(|step| step["generic"]["result"].as_str())
+        .filter_map(|step| {
+            let result = &step["generic"]["result"];
+            result.as_str().or_else(|| result["result"].as_str())
+        })
         .filter_map(|result| serde_json::from_str::<Value>(result).ok())
     {
         if result["status"] == "added"
@@ -246,6 +249,26 @@ mod tests {
             {"userInput": {"items": [{"text": "/swarm launch instructions\nMake a team"}]}}
         ]}});
         assert_eq!(board("root", &launch).members[0].status, Status::Idle);
+    }
+
+    #[test]
+    fn reads_wrapped_results_from_live_trajectories() {
+        let add = json!({
+            "status": "added",
+            "name": "arithmetic",
+            "conversation_id": WORKER,
+            "open_board": "[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)"
+        });
+        let read = json!({"head": 3, "messages": [
+            {"seq": 3, "agent": "arithmetic", "text": "@coordinator [done] 19 + 23 = 42"}
+        ]});
+        let data = json!({"trajectory": {"steps": [
+            {"generic": {"result": {"fullOutputUri": "file:///tmp/step/7/output.txt", "result": add.to_string()}}},
+            {"generic": {"result": {"fullOutputUri": "file:///tmp/step/13/output.txt", "result": read.to_string()}}}
+        ]}});
+        let board = board("root", &data);
+        assert_eq!(board.members[1].id, WORKER);
+        assert_eq!(board.messages[0].text, "@coordinator [done] 19 + 23 = 42");
     }
 
     #[test]
