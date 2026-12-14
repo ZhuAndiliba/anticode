@@ -1,11 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Folder, FolderPlus, Globe2, LayoutGrid, Plus, RefreshCw, Server, Sparkles, Terminal, Unplug, X } from "lucide-solid";
+import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Files, Folder, FolderPlus, Globe2, LayoutGrid, Plus, RefreshCw, Server, Sparkles, Terminal, Unplug, X } from "lucide-solid";
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
+import ProjectFiles from "./project-files";
 import "./style.css";
 import { SwarmBoard } from "./SwarmBoard";
-import { swarm } from "./locales/zh-CN";
+import { editorText, swarm } from "./locales/zh-CN";
 
 type Host = { alias: string; hostname: string; user: string; port: number };
 type Phase = "offline" | "connecting" | "starting" | "signIn" | "authorizing" | "online";
@@ -22,7 +23,7 @@ function App() {
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [collapsed, setCollapsed] = createStore<Record<string, boolean>>({});
-  const [sessions, setSessions] = createStore<Record<string, { phase: Phase; models?: Model[]; model?: string; error?: string }>>({});
+  const [sessions, setSessions] = createStore<Record<string, { phase: Phase; filesReady?: boolean; models?: Model[]; model?: string; error?: string }>>({});
   const [chats, setChats] = createStore<Record<string, Chat>>({});
   const [adding, setAdding] = createSignal("");
   const [newPath, setNewPath] = createSignal("");
@@ -32,6 +33,8 @@ function App() {
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
   const [boardOpen, setBoardOpen] = createSignal(false);
+  const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
+  const [filesVisible, showFiles] = createSignal(false);
   let messageList: HTMLDivElement | undefined;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const epochs = new Map<string, number>();
@@ -40,6 +43,20 @@ function App() {
   const chatKey = () => JSON.stringify([selectedHost(), selectedPath()]);
   const chat = () => chats[chatKey()];
   const ready = () => session().phase === "online" && !!session().model && !!selectedPath();
+  const canBrowse = () => !!selectedPath() && (session().phase === "online" || !!session().filesReady);
+
+  function toggleFiles() {
+    if (!filesVisible() && !workbenches().some((item) => item.host === selectedHost() && item.project === selectedPath())) {
+      setWorkbenches((items) => [...items, { host: selectedHost(), project: selectedPath() }]);
+    }
+    if (!filesVisible()) setBoardOpen(false);
+    showFiles(!filesVisible());
+  }
+
+  function toggleBoard() {
+    if (!boardOpen()) showFiles(false);
+    setBoardOpen(!boardOpen());
+  }
 
   async function refresh() {
     setImportError("");
@@ -60,6 +77,7 @@ function App() {
   onCleanup(() => timers.forEach(clearTimeout));
 
   function open(alias: string, path = "") {
+    if (alias !== selectedHost() || path !== selectedPath()) showFiles(false);
     selectHost(alias); selectPath(path); setCallback("");
   }
 
@@ -71,16 +89,16 @@ function App() {
   function finishDisconnect(host: string) {
     clearPoll(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
-    setSessions(host, { phase: "offline", models: undefined, model: undefined, error: undefined });
+    setSessions(host, { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
     for (const path of projects()[host] ?? []) setChats(JSON.stringify([host, path]), { messages: [], pending: false, error: undefined });
   }
 
   async function poll(host: string, epoch: number, attempt = 0) {
     if (epochs.get(host) !== epoch) return;
     try {
-      const { phase } = await invoke<{ phase: Phase }>("host_status", { host });
+      const { phase, filesReady } = await invoke<{ phase: Phase; filesReady: boolean }>("host_status", { host });
       if (epochs.get(host) !== epoch) return;
-      setSessions(host, "phase", phase);
+      setSessions(host, { phase, filesReady });
       if (phase === "online") {
         const models = await invoke<Model[]>("model_catalog", { host });
         if (epochs.get(host) === epoch) setSessions(host, { models, model: models[0]?.id, error: undefined });
@@ -98,7 +116,7 @@ function App() {
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
-    setSessions(host, { phase: "connecting", error: undefined, models: undefined, model: undefined });
+    setSessions(host, { phase: "connecting", filesReady: false, error: undefined, models: undefined, model: undefined });
     try {
       await invoke("connect", { host });
       if (epochs.get(host) === epoch) await poll(host, epoch);
@@ -112,7 +130,7 @@ function App() {
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
     try {
       await invoke("disconnect", { host });
-      setSessions(host, { phase: "offline", models: undefined, model: undefined, error: undefined });
+      setSessions(host, { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
       for (const path of projects()[host] ?? []) setChats(JSON.stringify([host, path]), { messages: [], pending: false, error: undefined });
     } catch (error) { setSessions(host, "error", String(error)); }
   }
@@ -219,10 +237,14 @@ function App() {
       <main>
         <header class="topbar">
           <div class="breadcrumbs"><Globe2 size={17} /><span>{current()?.alias ?? "Workspace"}</span><Show when={selectedPath()}><ChevronRight size={14} /><strong>{basename(selectedPath())}</strong></Show></div>
-          <Show when={current()}><div class="connection"><i class={session().phase} />{labels[session().phase]}<Show when={session().phase !== "offline" && session().phase !== "connecting"}><button class="icon" title="Disconnect host" aria-label="Disconnect host" onClick={() => disconnect(selectedHost())}><Unplug size={16} /></button></Show></div></Show>
+          <Show when={current()}><div class="connection"><Show when={canBrowse()}><button class="icon" title={filesVisible() ? editorText.hide : editorText.reveal} aria-label={filesVisible() ? editorText.hide : editorText.reveal} aria-pressed={filesVisible()} onClick={toggleFiles}><Files size={17} /></button></Show><i class={filesVisible() && canBrowse() ? "online" : session().phase} />{filesVisible() && canBrowse() ? editorText.filesReady : labels[session().phase]}<Show when={session().phase !== "offline" && session().phase !== "connecting"}><button class="icon" title="Disconnect host" aria-label="Disconnect host" onClick={() => disconnect(selectedHost())}><Unplug size={16} /></button></Show></div></Show>
         </header>
+        <div class="project-workspace" classList={{ "files-visible": filesVisible() && canBrowse() }}>
+          <For each={workbenches()}>{(item) => <ProjectFiles host={item.host} project={item.project}
+            connected={sessions[item.host]?.phase === "online" || !!sessions[item.host]?.filesReady}
+            visible={filesVisible() && selectedHost() === item.host && selectedPath() === item.project} />}</For>
         <Show when={current()} fallback={<div class="empty"><div class="emblem"><Terminal size={29} /></div><h1>Your remote workspaces</h1><p>Add a named SSH host to get started.</p></div>}>
-          <Show when={session().phase === "online" && selectedPath()} fallback={
+          <Show when={session().phase === "online" && selectedPath()} fallback={<Show when={!(filesVisible() && canBrowse())} fallback={<div class="remote-chat-pending"><Sparkles size={19} /><p>{editorText.chatPending}</p></div>}>
             <div class="empty">
               <div class="emblem"><Show when={session().phase === "online"} fallback={<Server size={28} />}><Folder size={28} /></Show></div>
               <div class="eyebrow">REMOTE WORKSPACE</div>
@@ -237,10 +259,10 @@ function App() {
               />
               <Show when={session().error}><div class="notice error">{session().error}</div></Show>
             </div>
-          }>
+          </Show>}>
             <div class="project-content" classList={{ "swarm-open": boardOpen() }}>
             <div class="project-chat">
-            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div><div class="project-tools"><div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div><button type="button" class="swarm-toggle" aria-pressed={boardOpen()} title={boardOpen() ? swarm.close : swarm.open} onClick={() => setBoardOpen(!boardOpen())}><LayoutGrid size={15} />{swarm.title}</button></div></div>
+            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div><div class="project-tools"><div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div><button type="button" class="swarm-toggle" aria-pressed={boardOpen()} title={boardOpen() ? swarm.close : swarm.open} onClick={toggleBoard}><LayoutGrid size={15} />{swarm.title}</button></div></div>
             <div class="conversation" ref={messageList}>
               <Show when={chat()?.messages.length} fallback={
                 <div class="chat-empty"><div class="emblem"><Sparkles size={28} /></div><h2>What are we working on?</h2><p>Ask about <strong>{basename(selectedPath())}</strong> or start with one of these prompts.</p>
@@ -271,6 +293,7 @@ function App() {
             </div>
           </Show>
         </Show>
+        </div>
       </main>
       <Show when={adding()}>
         <div class="overlay"><form class="dialog" role="dialog" aria-modal="true" aria-labelledby="add-title" onSubmit={addProject}>

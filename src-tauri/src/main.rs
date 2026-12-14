@@ -1,4 +1,4 @@
-use antigravity_desktop::{chat, remote::Remote, ssh, swarm};
+use antigravity_desktop::{chat, files, remote::Remote, ssh, swarm};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
@@ -22,6 +22,7 @@ struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
     chats: Mutex<HashMap<String, Arc<ProjectChat>>>,
+    file_mutations: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -54,12 +55,19 @@ struct Sidebar {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "phase", rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 enum HostStatus {
     Starting,
     SignIn,
     Authorizing,
     Online,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostReadiness {
+    phase: HostStatus,
+    files_ready: bool,
 }
 
 fn error(err: anyhow::Error) -> String {
@@ -182,6 +190,7 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                             remote,
                             authorized: Mutex::new(false),
                             chats: Mutex::new(HashMap::new()),
+                            file_mutations: Mutex::new(()),
                         })),
                     },
                 );
@@ -233,33 +242,44 @@ async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<(
 }
 
 #[tauri::command]
-async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<HostStatus> {
+async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<HostReadiness> {
     async {
         let session = session(&state, &host).await?;
         let mut authorized = session.authorized.lock().await;
         if *authorized {
-            return Ok(HostStatus::Online);
+            return Ok(HostReadiness {
+                phase: HostStatus::Online,
+                files_ready: true,
+            });
         }
         if session.remote.waiting_for_callback() {
-            return Ok(HostStatus::SignIn);
+            return Ok(HostReadiness {
+                phase: HostStatus::SignIn,
+                files_ready: false,
+            });
         }
-        if session.remote.unary("GetStatus", json!({})).await.is_ok()
+        let files_ready = session.remote.unary("GetStatus", json!({})).await.is_ok();
+        if files_ready
             && let Ok(status) = session.remote.unary("GetUserStatus", json!({})).await
             && chat::catalog_ready(&status)
         {
             *authorized = true;
-            return Ok(HostStatus::Online);
+            return Ok(HostReadiness {
+                phase: HostStatus::Online,
+                files_ready: true,
+            });
         }
         if session.remote.closed() {
             bail!("The remote language server stopped. Reconnect to start it again.");
         }
-        if session.remote.waiting_for_callback() {
-            Ok(HostStatus::SignIn)
+        let phase = if session.remote.waiting_for_callback() {
+            HostStatus::SignIn
         } else if session.remote.callback_sent() {
-            Ok(HostStatus::Authorizing)
+            HostStatus::Authorizing
         } else {
-            Ok(HostStatus::Starting)
-        }
+            HostStatus::Starting
+        };
+        Ok(HostReadiness { phase, files_ready })
     }
     .await
     .map_err(error)
@@ -426,6 +446,104 @@ async fn swarm_stop(
     .map_err(error)
 }
 
+async fn project_session(state: &AppState, host: &str, project: &str) -> Result<Arc<HostSession>> {
+    ensure_project(&*state.projects.lock().await, host, project)?;
+    session(state, host).await
+}
+
+fn ensure_project(projects: &Projects, host: &str, project: &str) -> Result<()> {
+    if !projects
+        .get(host)
+        .is_some_and(|paths| paths.iter().any(|path| path == project))
+    {
+        bail!("unknownProject");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_project_dir(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+) -> CommandResult<Vec<files::Entry>> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    files::list(&session.remote, &project, &path)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn read_project_file(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+) -> CommandResult<String> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    files::read(&session.remote, &project, &path)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn save_project_file(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    content: String,
+    previous: String,
+) -> CommandResult<()> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    files::write(&session.remote, &project, &path, &content, &previous)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn create_project_entry(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    name: String,
+    directory: bool,
+) -> CommandResult<()> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    files::create(&session.remote, &project, &path, &name, directory)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn delete_project_entry(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    directory: bool,
+) -> CommandResult<()> {
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let _mutation = session.file_mutations.lock().await;
+    files::delete(&session.remote, &project, &path, directory)
+        .await
+        .map_err(error)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -460,6 +578,11 @@ fn main() {
             swarm_snapshot,
             swarm_transcript,
             swarm_stop,
+            list_project_dir,
+            read_project_file,
+            save_project_file,
+            create_project_entry,
+            delete_project_entry,
         ])
         .run(tauri::generate_context!())
         .expect("Could not run Antigravity Desktop");

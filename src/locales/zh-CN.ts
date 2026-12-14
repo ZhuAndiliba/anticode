@@ -39,3 +39,48 @@ export const swarm = {
   addPrompt: (name: string, task: string) =>
     `使用原生 Swarm 工具在当前团队中仅添加一名成员（如果团队还未建立，请先建立）。成员名称：${name}\n任务：${task}`,
 };
+
+export const editorText = {
+  explorer: "资源管理器",
+  editor: "代码编辑器",
+  refresh: "刷新文件树",
+  newFile: "新建文件",
+  newFolder: "新建文件夹",
+  delete: "删除",
+  close: "关闭",
+  save: "保存（Ctrl+S）",
+  saving: "正在保存…",
+  loading: "正在加载…",
+  loadingEditor: "正在加载编辑器…",
+  emptyDirectory: "此文件夹为空",
+  noResults: "没有匹配的文件",
+  filter: "筛选已加载的文件",
+  emptyEditor: "从左侧打开文件",
+  textOnly: "支持编辑不超过 2 MiB 的 UTF-8 文本文件。",
+  unsaved: "有未保存的更改",
+  discard: (name: string) => `“${name}”有未保存的更改。放弃更改并关闭？`,
+  confirmDelete: (name: string, directory: boolean) => directory
+    ? `永久删除文件夹“${name}”及其所有内容？`
+    : `永久删除文件“${name}”？`,
+  entryName: "名称",
+  cancel: "取消",
+  create: "创建",
+  retry: "重试",
+  reveal: "显示文件",
+  hide: "隐藏文件",
+  filesReady: "文件已连接",
+  chatPending: "聊天尚未就绪。隐藏文件面板可查看连接和登录状态。",
+  openError: "无法打开文件",
+  saveError: "无法保存文件",
+  listError: "无法读取文件夹",
+  actionError: "文件操作失败",
+  errors: {
+    invalidPath: "请输入有效的文件或文件夹名称。",
+    missingEntry: "路径已不存在，或不是常规文件或文件夹。",
+    fileTooLarge: "文件超过 2 MiB。",
+    notText: "无法编辑二进制文件或非 UTF-8 文本。",
+    fileChanged: "远程文件已更改，未覆盖。请先复制本地修改，再关闭并重新打开文件。",
+    entryExists: "此名称已存在。",
+    unknownProject: "此项目不属于当前 SSH 主机。",
+  } as Record<string, string>,
+};

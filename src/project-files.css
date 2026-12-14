@@ -1,0 +1,76 @@
+.remote-workbench {
+  display: grid;
+  grid-template-columns: clamp(156px, 20vw, 250px) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+.remote-workbench[hidden], .remote-monaco[hidden] { display: none; }
+.remote-explorer, .remote-editor { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.remote-explorer { background: var(--panel, #1b231e); border-right: 1px solid var(--line); }
+.remote-editor { background: #1e1e1e; }
+.remote-toolbar {
+  display: flex;
+  align-items: center;
+  min-height: 39px;
+  gap: 2px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.remote-toolbar strong { flex: 1; min-width: 0; font-size: 12px; }
+.remote-icon, .remote-entry {
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.remote-icon { justify-content: center; flex: none; width: 24px; height: 25px; color: var(--muted); }
+.remote-icon:hover:not(:disabled), .remote-icon:focus-visible { color: var(--accent); background: color-mix(in srgb, currentColor 12%, transparent); }
+.remote-filter { padding: 8px; }
+.remote-filter input { padding: 5px 8px; min-width: 0; font-size: 12px; }
+.remote-tree { flex: 1; overflow: auto; padding-bottom: 8px; }
+.remote-tree-row { display: flex; min-height: 27px; padding-right: 4px; }
+.remote-tree-row:hover, .remote-tree-row:focus-within, .remote-tree-row.selected { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.remote-entry { gap: 5px; text-align: left; flex: 1; min-width: 0; font-size: 12px; }
+.remote-entry svg, .remote-chevron { flex: none; }
+.remote-chevron { width: 13px; }
+.remote-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-row-actions { display: none; align-items: center; }
+.remote-tree-row:hover .remote-row-actions, .remote-tree-row:focus-within .remote-row-actions { display: flex; }
+.remote-row-actions .remote-icon { width: 20px; }
+.remote-entry .folder-icon { color: #e1b973; }
+.remote-entry .code-file { color: #8ec5e9; }
+.remote-entry .text-file { color: #a8cea0; }
+.remote-tree-note, .remote-editor-path { padding: 6px 10px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.remote-tree-note button { border: 0; color: var(--accent); background: transparent; padding: 2px 4px; }
+.remote-editor-toolbar { padding-left: 0; background: var(--panel, #1b231e); }
+.remote-tabstrip { display: flex; align-self: stretch; flex: 1; min-width: 0; overflow: auto; scrollbar-width: thin; }
+.remote-tab { display: flex; align-items: center; flex: none; max-width: 190px; padding: 0 4px 0 9px; gap: 4px; border: 1px solid var(--line); border-top: 2px solid transparent; }
+.remote-tab.selected { border-top-color: var(--accent); background: #1e1e1e; }
+.remote-dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.remote-save { margin-left: 4px; }
+.remote-editor-path { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); }
+.remote-editor-empty { display: grid; justify-items: center; gap: 9px; margin: auto; padding: 18px; color: var(--muted); text-align: center; font-size: 12px; }
+.remote-editor-empty strong { font-size: 15px; }
+.remote-error { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 5px 10px; background: #3c2521; color: #f0baa7; font-size: 12px; overflow-wrap: anywhere; }
+.remote-monaco { flex: 1; min-height: 0; }
+.remote-overlay { z-index: 10; }
+.project-workspace { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.project-workspace > .empty { margin: auto; }
+.project-workspace > .project-content { min-width: 0; }
+.project-workspace.files-visible > .project-content, .remote-chat-pending {
+  flex: 0 0 clamp(265px, 29vw, 460px);
+  border-left: 1px solid var(--line);
+  padding-inline: 0;
+}
+.remote-chat-pending { display: grid; align-content: center; justify-items: center; color: var(--muted); text-align: center; }
+.project-workspace > .remote-chat-pending { padding: 16px; }
+.files-visible .chat-header, .files-visible .conversation, .files-visible .compose-wrap { padding-left: 14px; padding-right: 14px; }
+.files-visible .chat-header { align-items: flex-start; flex-direction: column; gap: 7px; padding-top: 14px; }
+.files-visible .composer select { max-width: 160px; }
+@media (max-width: 1050px) {
+  .project-workspace.files-visible > .project-content, .remote-chat-pending { display: none; }
+}
