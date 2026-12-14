@@ -1,9 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Folder, FolderPlus, Globe2, Plus, RefreshCw, Server, Sparkles, Terminal, Unplug, X } from "lucide-solid";
+import { ArrowDownLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight, CircleHelp, Folder, FolderPlus, Globe2, LayoutGrid, Plus, RefreshCw, Server, Sparkles, Terminal, Unplug, X } from "lucide-solid";
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import "./style.css";
+import { SwarmBoard } from "./SwarmBoard";
+import { swarm } from "./locales/zh-CN";
 
 type Host = { alias: string; hostname: string; user: string; port: number };
 type Phase = "offline" | "connecting" | "starting" | "signIn" | "authorizing" | "online";
@@ -29,6 +31,7 @@ function App() {
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
+  const [boardOpen, setBoardOpen] = createSignal(false);
   let messageList: HTMLDivElement | undefined;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const epochs = new Map<string, number>();
@@ -151,16 +154,16 @@ function App() {
     requestAnimationFrame(() => messageList?.scrollTo({ top: messageList.scrollHeight }));
   }
 
-  async function send() {
+  async function send(override?: string): Promise<boolean> {
     const key = chatKey();
-    const text = drafts[key]?.trim();
+    const text = override ?? drafts[key]?.trim();
     const model = session().model;
-    if (!text || !model || !ready() || chat()?.pending) return;
+    if (!text || !model || !ready() || chat()?.pending) return false;
     const host = selectedHost();
     const epoch = epochs.get(host);
     const messages = [...(chat()?.messages ?? []), { role: "you" as const, text }, { role: "assistant" as const, text: "" }];
     setChats(key, { messages, error: undefined, pending: true });
-    setDrafts(key, "");
+    if (!override) setDrafts(key, "");
     scroll();
     const channel = new Channel<{ type: "reply"; text: string }>();
     channel.onmessage = (event) => {
@@ -171,8 +174,10 @@ function App() {
     };
     try {
       await invoke("send_message", { host, project: selectedPath(), model, text, onUpdate: channel });
+      return true;
     } catch (error) {
       if (epochs.get(host) === epoch) setChats(key, "error", String(error));
+      return false;
     } finally {
       if (epochs.get(host) === epoch) setChats(key, "pending", false);
       if (chatKey() === key) scroll();
@@ -233,7 +238,9 @@ function App() {
               <Show when={session().error}><div class="notice error">{session().error}</div></Show>
             </div>
           }>
-            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div><div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div></div>
+            <div class="project-content" classList={{ "swarm-open": boardOpen() }}>
+            <div class="project-chat">
+            <div class="chat-header"><div><span class="eyebrow">ANTIGRAVITY AGENT</span><h1>Chat</h1></div><div class="project-tools"><div class="path"><Folder size={15} /><span title={selectedPath()}>{selectedPath()}</span></div><button type="button" class="swarm-toggle" aria-pressed={boardOpen()} title={boardOpen() ? swarm.close : swarm.open} onClick={() => setBoardOpen(!boardOpen())}><LayoutGrid size={15} />{swarm.title}</button></div></div>
             <div class="conversation" ref={messageList}>
               <Show when={chat()?.messages.length} fallback={
                 <div class="chat-empty"><div class="emblem"><Sparkles size={28} /></div><h2>What are we working on?</h2><p>Ask about <strong>{basename(selectedPath())}</strong> or start with one of these prompts.</p>
@@ -256,6 +263,12 @@ function App() {
                 <For each={session().models}>{(model) => <option value={model.id}>{model.label}</option>}</For>
               </select></label><button class="send" title="Send message" aria-label="Send message" disabled={!ready() || !drafts[chatKey()]?.trim() || chat()?.pending}><ArrowUp size={19} /></button></div>
             </form><div class="compose-foot">Connected through SSH <span /> {current()?.alias} <span /> Enter to send</div></div>
+            </div>
+            <Show when={boardOpen() && chatKey()} keyed>
+              <SwarmBoard host={selectedHost()} project={selectedPath()} ready={ready()} busy={!!chat()?.pending}
+                onLaunch={(prompt) => send(`/swarm ${prompt}`)} onClose={() => setBoardOpen(false)} />
+            </Show>
+            </div>
           </Show>
         </Show>
       </main>

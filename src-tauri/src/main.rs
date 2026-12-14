@@ -1,4 +1,4 @@
-use antigravity_desktop::{chat, remote::Remote, ssh};
+use antigravity_desktop::{chat, remote::Remote, ssh, swarm};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
@@ -9,7 +9,10 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
-use tokio::{fs, sync::Mutex};
+use tokio::{
+    fs,
+    sync::{Mutex, OnceCell},
+};
 use uuid::Uuid;
 
 type Projects = BTreeMap<String, Vec<String>>;
@@ -18,7 +21,13 @@ type CommandResult<T> = std::result::Result<T, String>;
 struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
-    chats: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
+    chats: Mutex<HashMap<String, Arc<ProjectChat>>>,
+}
+
+#[derive(Default)]
+struct ProjectChat {
+    cascade: OnceCell<String>,
+    sending: Mutex<()>,
 }
 
 struct Connection {
@@ -330,20 +339,88 @@ async fn send_message(
             .entry(project.clone())
             .or_default()
             .clone();
-        let mut cascade = conversation
+        let _sending = conversation
+            .sending
             .try_lock()
             .context("This project already has a message in progress")?;
-        if cascade.is_none() {
-            *cascade = Some(chat::start(&session.remote, &project).await?);
+        if text.trim().starts_with("/swarm ") {
+            session
+                .remote
+                .unary(
+                    "AddTrackedWorkspace",
+                    json!({"workspace": chat::workspace_uri(&project)?}),
+                )
+                .await?;
         }
-        chat::send(
-            &session.remote,
-            cascade.as_deref().unwrap(),
-            &model,
-            text,
-            on_update,
-        )
+        let cascade = conversation
+            .cascade
+            .get_or_try_init(|| chat::start(&session.remote, &project))
+            .await?;
+        chat::send(&session.remote, cascade, &model, text, on_update).await
+    }
+    .await
+    .map_err(error)
+}
+
+async fn active_cascade(session: &HostSession, project: &str) -> Option<String> {
+    session
+        .chats
+        .lock()
         .await
+        .get(project)?
+        .cascade
+        .get()
+        .cloned()
+}
+
+#[tauri::command]
+async fn swarm_snapshot(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<swarm::Board> {
+    async {
+        let session = session(&state, &host).await?;
+        match active_cascade(&session, &project).await {
+            Some(cascade) => swarm::snapshot(&session.remote, &cascade).await,
+            None => Ok(swarm::Board::default()),
+        }
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn swarm_transcript(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    member: String,
+) -> CommandResult<Vec<swarm::Entry>> {
+    async {
+        let session = session(&state, &host).await?;
+        let cascade = active_cascade(&session, &project)
+            .await
+            .context("No project conversation")?;
+        swarm::transcript(&session.remote, &cascade, &member).await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn swarm_stop(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    member: String,
+) -> CommandResult<()> {
+    async {
+        let session = session(&state, &host).await?;
+        let cascade = active_cascade(&session, &project)
+            .await
+            .context("No project conversation")?;
+        swarm::stop(&session.remote, &cascade, &member).await
     }
     .await
     .map_err(error)
@@ -380,6 +457,9 @@ fn main() {
             submit_login,
             model_catalog,
             send_message,
+            swarm_snapshot,
+            swarm_transcript,
+            swarm_stop,
         ])
         .run(tauri::generate_context!())
         .expect("Could not run Antigravity Desktop");

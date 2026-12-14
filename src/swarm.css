@@ -1,0 +1,53 @@
+.project-content { flex: 1; min-height: 0; display: flex; }
+.project-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.project-tools { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.project-tools .path { min-width: 0; }
+.project-tools .path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swarm-toggle, .swarm-back { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line); background: var(--panel); padding: 7px 10px; white-space: nowrap; }
+.swarm-toggle:hover, .swarm-toggle[aria-pressed="true"], .swarm-back:hover { color: var(--accent); }
+.swarm-panel { width: clamp(330px, 43%, 580px); flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+.swarm-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 18px; border-bottom: 1px solid var(--line); }
+.swarm-heading, .swarm-actions, .swarm-section-title h3, .swarm-member-status { display: flex; align-items: center; gap: 8px; }
+.swarm-heading > svg { color: var(--accent); }
+.swarm-heading small, .swarm-transcript small { color: var(--muted); font-size: 11px; }
+.swarm-heading h2 { font-size: 19px; }
+.swarm-body { flex: 1; overflow: auto; padding: 18px; }
+.swarm-body h3, .swarm-column h4 { margin: 0; }
+.swarm-empty { display: grid; gap: 8px; justify-items: start; padding: 20px 16px; border: 1px dashed var(--line); border-radius: 10px; }
+.swarm-empty svg { color: var(--accent); }
+.swarm-empty p, .swarm-message p { margin: 0; }
+.swarm-section-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0 0 10px; }
+.swarm-section-title h3 { font-size: 14px; }
+.swarm-section-title span, .swarm-source, .swarm-column-empty { font-size: 12px; color: var(--muted); }
+.swarm-live::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--accent); }
+.swarm-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.swarm-column { padding: 8px; border: 1px solid var(--line); border-radius: 9px; }
+.swarm-column h4 { display: flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap; }
+.swarm-column h4 span { margin-left: auto; color: var(--muted); }
+.swarm-dot { display: inline-block; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+.swarm-dot.running { background: var(--accent); }
+.swarm-dot.stopping { background: #e6b866; }
+.swarm-column-empty { display: block; margin: 12px 0 3px; }
+.swarm-card { display: block; text-align: left; width: 100%; padding: 8px 6px; margin-top: 7px; background: var(--panel); border: 1px solid var(--line); }
+.swarm-card:hover { border-color: var(--accent); }
+.swarm-card strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.swarm-card span { color: var(--muted); font-size: 10px; }
+.swarm-messages { margin-top: 20px; }
+.swarm-message { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 7px 0; overflow-wrap: anywhere; }
+.swarm-message div { display: flex; justify-content: space-between; gap: 8px; }
+.swarm-message strong, .swarm-message span, .swarm-transcript small { font-size: 11px; }
+.swarm-message span { color: var(--muted); }
+.swarm-message p { margin-top: 4px; white-space: pre-wrap; }
+.swarm-back { margin-bottom: 18px; }
+.swarm-stop { padding: 6px 9px; font-size: 12px; white-space: nowrap; }
+.swarm-member-status { margin: 4px 0 12px; }
+.swarm-compose { padding: 14px 18px 18px; border-top: 1px solid var(--line); display: grid; gap: 8px; }
+.swarm-compose label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.swarm-compose input, .swarm-compose textarea { width: 100%; padding: 8px; color: inherit; background: transparent; border: 1px solid var(--line); }
+.swarm-compose textarea { resize: vertical; max-height: 140px; }
+.swarm-compose button { justify-self: end; }
+
+@media (max-width: 900px) {
+  .swarm-open .project-chat { display: none; }
+  .swarm-panel { width: 100%; border-left: 0; }
+}

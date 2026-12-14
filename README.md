@@ -37,4 +37,8 @@ npm run tauri -- dev
 
 `npm run tauri -- build` builds the Linux release binary at `src-tauri/target/release/antigravity-desktop` and packages under `src-tauri/target/release/bundle/`. Run `cargo test --manifest-path src-tauri/Cargo.toml` for Rust tests.
 
-The LS calls use version-specific private RPCs; see [the RPC inventory](docs/antigravity-ls-rpc.md). The app does not provide the native Swarm board, an editor, or a plugin system.
+### Swarm board
+
+Open **协作看板** in a connected project and describe a task to start the server's native Swarm. With an active Swarm, supply a member name and task to ask the coordinator to add a worker. The board refreshes the current project conversation, groups discovered members by language-server run status, and shows board messages observed in the coordinator's trajectory. Select a member to view their conversation or request cancellation of their running invocation.
+
+The board covers the current project conversation in this desktop session. Idle does not mean completed, cancelling an invocation does not remove the member, and the board is not a full copy of the official sidecar: standalone LS 2.40.0 does not expose the sidecar board on the tested connection. The LS calls use version-specific private RPCs; see [the RPC inventory](docs/antigravity-ls-rpc.md). The app does not provide an editor or a plugin system.

@@ -126,7 +126,7 @@ fn answer(step: &Value) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-fn step_error(step: &Value) -> Option<&str> {
+pub(crate) fn step_error(step: &Value) -> Option<&str> {
     error_message(
         step.pointer("/errorMessage/error")
             .unwrap_or(&step["error"]),
