@@ -72,7 +72,9 @@ export function AppUpdater() {
         <Show when={update()?.body}>{(body) => <p class="update-notes">{body()}</p>}</Show>
         <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
         <Show when={stage() === "downloading"}>
-          <progress max={100} value={percent()} aria-label={t.downloading} />
+          <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
+            <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
+          </Show>
         </Show>
         <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
         <div class="dialog-buttons">
