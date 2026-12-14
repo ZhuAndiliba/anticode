@@ -464,11 +464,19 @@ async fn send_message(
             .project_cascades
             .lock()
             .await
-            .insert(project, cascade_id.clone());
+            .insert(project.clone(), cascade_id.clone());
         let _ = on_update.send(chat::ChatEvent::Started {
             cascade_id: cascade_id.clone(),
         });
-        chat::send(&session.remote, &cascade_id, &model, text, on_update).await?;
+        chat::send(
+            &session.remote,
+            &cascade_id,
+            &project,
+            &model,
+            text,
+            on_update,
+        )
+        .await?;
         Ok(cascade_id)
     }
     .await
@@ -684,7 +692,7 @@ async fn get_diffs(
     let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
-    chat::get_diffs(&session.remote, &cascade)
+    chat::get_diffs(&session.remote, &cascade, &project)
         .await
         .map_err(error)
 }

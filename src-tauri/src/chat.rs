@@ -1,4 +1,4 @@
-use crate::remote::Remote;
+use crate::{files, remote::Remote};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -642,16 +642,31 @@ pub async fn respond_approval(
     Ok(())
 }
 
-pub async fn get_diffs(remote: &Remote, cascade: &str) -> Result<Vec<FileDiffItem>> {
+pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<Vec<FileDiffItem>> {
     let response = remote
         .unary("GetTrajectoryFileDiffs", json!({"conversationId": cascade}))
         .await?;
-    Ok(response["diffs"]
+    let root = workspace_path_from_uri(&workspace_uri(project)?).context("Invalid project path")?;
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let mut diffs = Vec::new();
+    for diff in response["diffs"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(file_diff)
-        .collect())
+    {
+        let path = workspace_path_from_uri(&diff.uri);
+        if let Some(path) = path.as_deref().and_then(|path| path.strip_prefix(&prefix))
+            && !path.is_empty()
+        {
+            let disk = files::read(remote, project, path).await;
+            if !diff.matches_workspace(disk.as_deref()) {
+                continue;
+            }
+        }
+        diffs.push(diff);
+    }
+    Ok(diffs)
 }
 
 pub async fn acknowledge_diff(
@@ -800,6 +815,16 @@ pub struct FileDiffItem {
     modified_content: String,
     additions: usize,
     deletions: usize,
+}
+
+impl FileDiffItem {
+    fn matches_workspace(&self, disk: Result<&str, &anyhow::Error>) -> bool {
+        match disk {
+            Ok(contents) => contents == self.modified_content,
+            Err(err) if err.to_string() == "missingEntry" => self.modified_content.is_empty(),
+            Err(_) => true,
+        }
+    }
 }
 
 fn line_changes(original: &str, modified: &str) -> (usize, usize) {
@@ -952,6 +977,7 @@ fn publish(replies: &BTreeMap<usize, String>, stream: &Channel<ChatEvent>) -> Re
 pub async fn send(
     remote: &Remote,
     cascade: &str,
+    project: &str,
     model: &str,
     input: String,
     stream: Channel<ChatEvent>,
@@ -1012,7 +1038,7 @@ pub async fn send(
         )
         .await?;
 
-    let turn = receive_turn(remote, cascade, response, offset, &stream).await;
+    let turn = receive_turn(remote, cascade, project, response, offset, &stream).await;
     let cleared = stream.send(ChatEvent::Approvals { items: Vec::new() });
     let cancelled = turn?;
     cleared?;
@@ -1025,6 +1051,7 @@ pub async fn send(
 async fn receive_turn(
     remote: &Remote,
     cascade: &str,
+    project: &str,
     mut response: reqwest::Response,
     offset: usize,
     stream: &Channel<ChatEvent>,
@@ -1096,8 +1123,7 @@ async fn receive_turn(
                     busy = true;
                 }
                 if status.ends_with("_IDLE") && (busy || cancelled || !replies.is_empty()) {
-                    if let Ok(items) = get_diffs(remote, cascade).await
-                        && !items.is_empty()
+                    if let Ok(items) = get_diffs(remote, cascade, project).await
                         && !items.iter().eq(diffs.values())
                     {
                         stream.send(ChatEvent::Diffs { items })?;
@@ -1395,6 +1421,29 @@ mod tests {
         assert!(update_diffs(&mut diffs, &json!({"totalLength": 0})));
         assert!(diffs.is_empty());
         assert!(!update_diffs(&mut diffs, &json!({})));
+    }
+
+    #[test]
+    fn omits_agent_diffs_that_no_longer_match_the_workspace() {
+        let diff = file_diff(&json!({
+            "uri": "file:///fixture.txt",
+            "originalContent": "previous agent turn\n",
+            "modifiedContent": "new agent turn\n",
+        }))
+        .unwrap();
+        assert!(diff.matches_workspace(Ok("new agent turn\n")));
+        assert!(!diff.matches_workspace(Ok("workspace baseline\n")));
+        let missing = anyhow::anyhow!("missingEntry");
+        assert!(!diff.matches_workspace(Err(&missing)));
+        let unavailable = anyhow::anyhow!("Timed out");
+        assert!(diff.matches_workspace(Err(&unavailable)));
+
+        let deletion = FileDiffItem {
+            modified_content: String::new(),
+            ..diff
+        };
+        assert!(deletion.matches_workspace(Err(&missing)));
+        assert!(!deletion.matches_workspace(Ok("workspace baseline\n")));
     }
 
     #[test]
