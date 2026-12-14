@@ -24,6 +24,8 @@ pub struct Settings {
     known_hosts: Vec<PathBuf>,
     host_key_name: Option<String>,
     identities_only: bool,
+    #[cfg(unix)]
+    identity_agent: Option<PathBuf>,
     proxy: bool,
 }
 
@@ -89,6 +91,18 @@ fn resolve_path(home: &Path, value: &str, host: &Host, local_user: &str) -> Opti
     })
 }
 
+#[cfg(unix)]
+fn agent_socket(
+    configured: Option<&str>,
+    environment: Option<PathBuf>,
+    resolve: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match configured {
+        None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") => environment,
+        Some(value) => resolve(value),
+    }
+}
+
 async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
     let output = Command::new("ssh")
         .args(["-G", "--", alias])
@@ -120,7 +134,7 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         identities: Vec::new(),
     };
     let local_user = std::env::var("USER").unwrap_or_default();
-    let resolve = |value| resolve_path(&home, value, &host, &local_user);
+    let resolve = |value: &str| resolve_path(&home, value, &host, &local_user);
     let identities = lines
         .iter()
         .filter(|(key, _)| *key == "identityfile")
@@ -132,6 +146,12 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         .flat_map(str::split_whitespace)
         .filter_map(resolve)
         .collect();
+    #[cfg(unix)]
+    let identity_agent = agent_socket(
+        get("identityagent"),
+        std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+        resolve,
+    );
     host.identities = identities;
     Ok(Settings {
         host,
@@ -140,6 +160,8 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
             .filter(|val| *val != "none")
             .map(str::to_owned),
         identities_only: get("identitiesonly") == Some("yes"),
+        #[cfg(unix)]
+        identity_agent,
         proxy: ["proxyjump", "proxycommand"]
             .into_iter()
             .any(|key| get(key).is_some_and(|value| value != "none")),
@@ -319,7 +341,9 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
         }
     }
     #[cfg(unix)]
-    if let Ok(mut agent) = keys::agent::client::AgentClient::connect_env().await {
+    if let Some(socket) = settings.identity_agent
+        && let Ok(mut agent) = keys::agent::client::AgentClient::connect_uds(socket).await
+    {
         for key in agent
             .request_identities()
             .await?
@@ -345,6 +369,24 @@ pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_agent_socket_overrides_environment() {
+        let host = Host {
+            alias: "dev".into(),
+            hostname: "example".into(),
+            user: "me".into(),
+            port: 22,
+            identities: vec![],
+        };
+        let resolve = |value: &str| resolve_path(Path::new("/home/me"), value, &host, "me");
+        let socket = |configured| agent_socket(configured, Some("/tmp/env-agent".into()), resolve);
+        assert_eq!(socket(Some("~/custom")), Some("/home/me/custom".into()));
+        assert_eq!(socket(Some("none")), None);
+        assert_eq!(socket(Some("SSH_AUTH_SOCK")), Some("/tmp/env-agent".into()));
+        assert_eq!(socket(None), Some("/tmp/env-agent".into()));
+    }
 
     #[tokio::test]
     async fn revoked_host_key_overrides_an_ordinary_pin() {
