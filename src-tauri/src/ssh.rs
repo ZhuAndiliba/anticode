@@ -95,12 +95,22 @@ fn resolve_path(home: &Path, value: &str, host: &Host, local_user: &str) -> Opti
 #[cfg(unix)]
 fn agent_socket(
     configured: Option<&str>,
-    environment: Option<PathBuf>,
-    resolve: impl FnOnce(&str) -> Option<PathBuf>,
+    environment: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     match configured {
-        None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") => environment,
-        Some(value) => resolve(value),
+        None | Some("SSH_AUTH_SOCK") => environment("SSH_AUTH_SOCK"),
+        Some(value) if value.eq_ignore_ascii_case("none") => None,
+        Some(value) => match value.strip_prefix('$') {
+            Some(name)
+                if !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_') =>
+            {
+                environment(name)
+            }
+            _ => Some(PathBuf::from(value)),
+        },
     }
 }
 
@@ -148,11 +158,9 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         .filter_map(resolve)
         .collect();
     #[cfg(unix)]
-    let identity_agent = agent_socket(
-        get("identityagent"),
-        std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
-        resolve,
-    );
+    let identity_agent = agent_socket(get("identityagent"), |name| {
+        std::env::var_os(name).map(PathBuf::from)
+    });
     host.identities = identities;
     Ok(Settings {
         host,
@@ -442,19 +450,60 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configured_agent_socket_overrides_environment() {
-        let host = Host {
-            alias: "dev".into(),
-            hostname: "example".into(),
-            user: "me".into(),
-            port: 22,
-            identities: vec![],
+        let socket = |configured| {
+            agent_socket(configured, |name| {
+                (name == "SSH_AUTH_SOCK").then(|| "/tmp/env-agent".into())
+            })
         };
-        let resolve = |value: &str| resolve_path(Path::new("/home/me"), value, &host, "me");
-        let socket = |configured| agent_socket(configured, Some("/tmp/env-agent".into()), resolve);
-        assert_eq!(socket(Some("~/custom")), Some("/home/me/custom".into()));
+        assert_eq!(
+            socket(Some("/home/me/custom")),
+            Some("/home/me/custom".into())
+        );
         assert_eq!(socket(Some("none")), None);
         assert_eq!(socket(Some("SSH_AUTH_SOCK")), Some("/tmp/env-agent".into()));
+        assert_eq!(
+            socket(Some("$SSH_AUTH_SOCK")),
+            Some("/tmp/env-agent".into())
+        );
         assert_eq!(socket(None), Some("/tmp/env-agent".into()));
+        assert_eq!(socket(Some("$MISSING_AGENT")), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expands_identity_agent_environment_variables() {
+        let home_socket = home().unwrap().join("custom");
+        for (value, expected) in [
+            ("$WORK_AGENT", Path::new("/tmp/agent%work")),
+            ("${WORK_AGENT}", Path::new("/tmp/agent%work")),
+            ("~/custom", home_socket.as_path()),
+        ] {
+            let output = Command::new("ssh")
+                .args([
+                    "-G",
+                    "-F",
+                    "/dev/null",
+                    "-o",
+                    &format!("IdentityAgent={value}"),
+                    "example",
+                ])
+                .env("WORK_AGENT", "/tmp/agent%work")
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            let config = String::from_utf8(output.stdout).unwrap();
+            let configured = config
+                .lines()
+                .find_map(|line| line.strip_prefix("identityagent "));
+            assert_eq!(
+                agent_socket(configured, |name| {
+                    (name == "WORK_AGENT").then(|| "/tmp/agent%work".into())
+                }),
+                Some(expected.to_owned()),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
