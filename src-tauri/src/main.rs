@@ -1,4 +1,4 @@
-use antigravity_desktop::{chat, files, remote::Remote, ssh, swarm};
+use antigravity_desktop::{chat, files, remote::Remote, ssh, swarm, terminal};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
@@ -37,6 +37,7 @@ enum ConnectionPhase {
 struct AppState {
     hosts: Mutex<HashMap<String, Connection>>,
     projects: Mutex<Projects>,
+    terminals: terminal::TerminalManager,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,9 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
         }
         (hosts, invalidated)
     };
+    for alias in &invalidated {
+        state.terminals.close_host(alias).await;
+    }
     Ok(Sidebar {
         hosts,
         projects: state.projects.lock().await.clone(),
@@ -236,6 +240,7 @@ async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<(
         }
         hosts.remove(&host)
     };
+    state.terminals.close_host(&host).await;
     if let Some(Connection {
         phase: ConnectionPhase::Open(session),
         ..
@@ -717,6 +722,69 @@ async fn discard_diff(
         .map_err(error)
 }
 
+#[tauri::command]
+async fn terminal_open(
+    state: State<'_, AppState>,
+    host: String,
+    cwd: Option<String>,
+    cols: u32,
+    rows: u32,
+    on_event: Channel<terminal::TerminalEvent>,
+) -> CommandResult<String> {
+    async {
+        let existing = {
+            let hosts = state.hosts.lock().await;
+            hosts.get(&host).and_then(|connection| match &connection.phase {
+                ConnectionPhase::Open(session) if !session.remote.closed() => {
+                    Some(session.remote.ssh())
+                }
+                _ => None,
+            })
+        };
+
+        state
+            .terminals
+            .open(host, existing, cwd.as_deref(), cols, rows, move |event| {
+                let _ = on_event.send(event);
+            })
+            .await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn terminal_write(
+    state: State<'_, AppState>,
+    id: String,
+    data: String,
+) -> CommandResult<()> {
+    state
+        .terminals
+        .write(&id, data.as_bytes())
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn terminal_resize(
+    state: State<'_, AppState>,
+    id: String,
+    cols: u32,
+    rows: u32,
+) -> CommandResult<()> {
+    state
+        .terminals
+        .resize(&id, cols, rows)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn terminal_close(state: State<'_, AppState>, id: String) -> CommandResult<()> {
+    state.terminals.close(&id).await.map_err(error)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -765,6 +833,10 @@ fn main() {
             get_diffs,
             acknowledge_diff,
             discard_diff,
+            terminal_open,
+            terminal_write,
+            terminal_resize,
+            terminal_close,
         ])
         .run(tauri::generate_context!())
         .expect("Could not run Antigravity Desktop");

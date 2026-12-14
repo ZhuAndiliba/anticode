@@ -294,6 +294,10 @@ impl Remote {
         .context("renameFailed")?
     }
 
+    pub fn ssh(&self) -> Arc<client::Handle<ssh::VerifyHost>> {
+        self.ssh.clone()
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.forward.abort();
         let _ = self.stdin.eof().await;
