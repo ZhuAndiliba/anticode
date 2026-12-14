@@ -8,18 +8,19 @@ use std::{
 };
 use tokio::{fs, process::Command};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     pub alias: String,
     pub hostname: String,
     pub user: String,
     pub port: u16,
+    #[serde(skip)]
+    pub identities: Vec<PathBuf>,
 }
 
-struct Settings {
-    host: Host,
-    identities: Vec<PathBuf>,
+pub struct Settings {
+    pub host: Host,
     known_hosts: Vec<PathBuf>,
     host_key_name: Option<String>,
     identities_only: bool,
@@ -111,11 +112,12 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
             .iter()
             .find_map(|&(key, val)| (key == keyword).then_some(val))
     };
-    let host = Host {
+    let mut host = Host {
         alias: alias.to_owned(),
         hostname: get("hostname").context("Missing SSH hostname")?.to_owned(),
         user: get("user").context("Missing SSH username")?.to_owned(),
         port: get("port").context("Missing SSH port")?.parse()?,
+        identities: Vec::new(),
     };
     let local_user = std::env::var("USER").unwrap_or_default();
     let resolve = |value| resolve_path(&home, value, &host, &local_user);
@@ -130,9 +132,9 @@ async fn settings(home: PathBuf, alias: &str) -> Result<Settings> {
         .flat_map(str::split_whitespace)
         .filter_map(resolve)
         .collect();
+    host.identities = identities;
     Ok(Settings {
         host,
-        identities,
         known_hosts,
         host_key_name: get("hostkeyalias")
             .filter(|val| *val != "none")
@@ -267,12 +269,15 @@ impl client::Handler for VerifyHost {
     }
 }
 
-pub async fn connect(alias: &str) -> Result<client::Handle<VerifyHost>> {
+pub async fn configured_host(alias: &str) -> Result<Settings> {
     let (home, aliases) = configured().await?;
     if !aliases.iter().any(|name| name == alias) {
         bail!("Host is no longer listed in ~/.ssh/config.");
     }
-    let settings = settings(home, alias).await?;
+    settings(home, alias).await
+}
+
+pub async fn connect(settings: Settings) -> Result<client::Handle<VerifyHost>> {
     let host = settings.host;
     if settings.proxy {
         bail!("ProxyJump and ProxyCommand are not supported in this version.");
@@ -300,7 +305,7 @@ pub async fn connect(alias: &str) -> Result<client::Handle<VerifyHost>> {
     .with_context(|| format!("Connecting to {}", host.alias))?;
     let rsa_hash = ssh.best_supported_rsa_hash().await?.flatten();
     let mut allowed_agent_keys = Vec::new();
-    for path in &settings.identities {
+    for path in &host.identities {
         if let Ok(key) = keys::load_secret_key(path, None) {
             let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
             if ssh.authenticate_publickey(&host.user, key).await?.success() {

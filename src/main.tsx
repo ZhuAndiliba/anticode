@@ -41,7 +41,11 @@ function App() {
   async function refresh() {
     setImportError("");
     try {
-      const result = await invoke<{ hosts: Host[]; projects: Record<string, string[]> }>("sidebar");
+      const result = await invoke<{ hosts: Host[]; projects: Record<string, string[]>; invalidated: string[] }>("sidebar");
+      for (const alias of result.invalidated) {
+        finishDisconnect(alias);
+        if (selectedHost() === alias) setCallback("");
+      }
       setHosts(result.hosts); setProjects(result.projects);
       if (!result.hosts.some((host) => host.alias === selectedHost())) {
         const alias = result.hosts[0]?.alias ?? "";
@@ -59,6 +63,13 @@ function App() {
   function clearPoll(host: string) {
     clearTimeout(timers.get(host));
     timers.delete(host);
+  }
+
+  function finishDisconnect(host: string) {
+    clearPoll(host);
+    epochs.set(host, (epochs.get(host) ?? 0) + 1);
+    setSessions(host, { phase: "offline", models: undefined, model: undefined, error: undefined });
+    for (const path of projects()[host] ?? []) setChats(JSON.stringify([host, path]), { messages: [], pending: false, error: undefined });
   }
 
   async function poll(host: string, epoch: number, attempt = 0) {
@@ -105,14 +116,17 @@ function App() {
 
   async function login(action: "open_login" | "submit_login") {
     const host = selectedHost();
+    const epoch = epochs.get(host);
     setSessions(host, "error", undefined);
     try {
       await invoke(action, action === "submit_login" ? { host, callback: callback() } : { host });
-      if (action === "submit_login") {
+      if (action === "submit_login" && epochs.get(host) === epoch) {
         if (selectedHost() === host) setCallback("");
-        await poll(host, epochs.get(host)!);
+        await poll(host, epoch!);
       }
-    } catch (error) { setSessions(host, "error", String(error)); }
+    } catch (error) {
+      if (epochs.get(host) === epoch) setSessions(host, "error", String(error));
+    }
   }
 
   function showAdd(host: string) {

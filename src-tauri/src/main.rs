@@ -21,7 +21,12 @@ struct HostSession {
     chats: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
 }
 
-enum Connection {
+struct Connection {
+    endpoint: Arc<ssh::Host>,
+    phase: ConnectionPhase,
+}
+
+enum ConnectionPhase {
     Connecting,
     Open(Arc<HostSession>),
 }
@@ -36,6 +41,7 @@ struct AppState {
 struct Sidebar {
     hosts: Vec<ssh::Host>,
     projects: Projects,
+    invalidated: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -69,10 +75,36 @@ async fn save(path: &Path, projects: &Projects) -> Result<()> {
 
 #[tauri::command]
 async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
+    let (hosts, invalidated) = {
+        let mut connections = state.hosts.lock().await;
+        let hosts = ssh::hosts().await.map_err(error)?;
+        let invalidated = stale_hosts(&connections, &hosts);
+        for alias in &invalidated {
+            if let Some(Connection {
+                phase: ConnectionPhase::Open(session),
+                ..
+            }) = connections.remove(alias)
+            {
+                tauri::async_runtime::spawn(async move {
+                    let _ = session.remote.close().await;
+                });
+            }
+        }
+        (hosts, invalidated)
+    };
     Ok(Sidebar {
-        hosts: ssh::hosts().await.map_err(error)?,
+        hosts,
         projects: state.projects.lock().await.clone(),
+        invalidated,
     })
+}
+
+fn stale_hosts(connections: &HashMap<String, Connection>, hosts: &[ssh::Host]) -> Vec<String> {
+    connections
+        .iter()
+        .filter(|(_, connection)| !hosts.contains(connection.endpoint.as_ref()))
+        .map(|(alias, _)| alias.clone())
+        .collect()
 }
 
 #[tauri::command]
@@ -105,26 +137,44 @@ async fn add_project(
 #[tauri::command]
 async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
     async {
-        {
+        let (settings, endpoint) = {
             let mut hosts = state.hosts.lock().await;
-            match hosts.get(&host) {
-                Some(Connection::Connecting) => bail!("This host is already connecting."),
-                Some(Connection::Open(session)) if !session.remote.closed() => return Ok(()),
+            match hosts.get(&host).map(|connection| &connection.phase) {
+                Some(ConnectionPhase::Connecting) => bail!("This host is already connecting."),
+                Some(ConnectionPhase::Open(session)) if !session.remote.closed() => return Ok(()),
                 _ => {}
             }
-            hosts.insert(host.clone(), Connection::Connecting);
-        }
-        let result = Remote::connect(&host).await;
+            let settings = ssh::configured_host(&host).await?;
+            let endpoint = Arc::new(settings.host.clone());
+            hosts.insert(
+                host.clone(),
+                Connection {
+                    endpoint: endpoint.clone(),
+                    phase: ConnectionPhase::Connecting,
+                },
+            );
+            (settings, endpoint)
+        };
+        let result = Remote::connect_host(settings).await;
         let mut hosts = state.hosts.lock().await;
+        if !hosts
+            .get(&host)
+            .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
+        {
+            bail!("SSH settings changed during connection. Reconnect to start a new session.");
+        }
         match result {
             Ok(remote) => {
                 hosts.insert(
                     host,
-                    Connection::Open(Arc::new(HostSession {
-                        remote,
-                        authorized: Mutex::new(false),
-                        chats: Mutex::new(HashMap::new()),
-                    })),
+                    Connection {
+                        endpoint,
+                        phase: ConnectionPhase::Open(Arc::new(HostSession {
+                            remote,
+                            authorized: Mutex::new(false),
+                            chats: Mutex::new(HashMap::new()),
+                        })),
+                    },
                 );
                 Ok(())
             }
@@ -139,8 +189,14 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
 }
 
 async fn session(state: &AppState, host: &str) -> Result<Arc<HostSession>> {
-    match state.hosts.lock().await.get(host) {
-        Some(Connection::Open(session)) if !session.remote.closed() => Ok(session.clone()),
+    match state
+        .hosts
+        .lock()
+        .await
+        .get(host)
+        .map(|connection| &connection.phase)
+    {
+        Some(ConnectionPhase::Open(session)) if !session.remote.closed() => Ok(session.clone()),
         _ => bail!("This host is disconnected. Reconnect to start a new session."),
     }
 }
@@ -149,12 +205,19 @@ async fn session(state: &AppState, host: &str) -> Result<Arc<HostSession>> {
 async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
     let session = {
         let mut hosts = state.hosts.lock().await;
-        if matches!(hosts.get(&host), Some(Connection::Connecting)) {
+        if matches!(
+            hosts.get(&host).map(|connection| &connection.phase),
+            Some(ConnectionPhase::Connecting)
+        ) {
             return Err("Wait for SSH startup to finish before disconnecting.".into());
         }
         hosts.remove(&host)
     };
-    if let Some(Connection::Open(session)) = session {
+    if let Some(Connection {
+        phase: ConnectionPhase::Open(session),
+        ..
+    }) = session
+    {
         session.remote.close().await.map_err(error)?;
     }
     Ok(())
@@ -320,4 +383,49 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Could not run Antigravity Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_invalidates_only_changed_or_removed_endpoints() {
+        let host = ssh::Host {
+            alias: "dev".into(),
+            hostname: "example".into(),
+            user: "me".into(),
+            port: 22,
+            identities: vec!["key".into()],
+        };
+        let connections = HashMap::from([(
+            host.alias.clone(),
+            Connection {
+                endpoint: Arc::new(host.clone()),
+                phase: ConnectionPhase::Connecting,
+            },
+        )]);
+        assert!(stale_hosts(&connections, std::slice::from_ref(&host)).is_empty());
+        for changed in [
+            ssh::Host {
+                hostname: "new".into(),
+                ..host.clone()
+            },
+            ssh::Host {
+                user: "new".into(),
+                ..host.clone()
+            },
+            ssh::Host {
+                port: 2222,
+                ..host.clone()
+            },
+            ssh::Host {
+                identities: vec!["new".into()],
+                ..host
+            },
+        ] {
+            assert_eq!(stale_hosts(&connections, &[changed]), ["dev"]);
+        }
+        assert_eq!(stale_hosts(&connections, &[]), ["dev"]);
+    }
 }
