@@ -1,45 +1,166 @@
-# Antigravity Desktop
+<p align="center"><img src="website/assets/icon.svg" width="72" height="72" alt="Antigravity Desktop 标志"></p>
+<h1 align="center">Antigravity Desktop</h1>
+<p align="center"><strong>代码留在远端，心流回到桌面。</strong></p>
+<p align="center">通过 SSH 连接远程 Antigravity language server 的非官方桌面客户端。</p>
+<p align="center">
+  <a href="https://zhuandiliba.github.io/antigravity-desktop/">项目官网</a> ·
+  <a href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest">下载客户端</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="https://github.com/ZhuAndiliba/antigravity-desktop/issues">反馈问题</a>
+</p>
 
-An early, unofficial desktop client for the official Antigravity language server on your SSH hosts. Add remote project folders under each host, then chat with an Antigravity model in the context of a project. Responses stream over SSH; neither the language server nor your account token needs to run on the desktop.
+![工作区界面示意：SSH 项目、Antigravity 对话、代码和终端](website/assets/workspace.svg)
 
-## Install and try
+<p align="center"><sub>界面示意，非运行截图。项目处于早期开发阶段，以下功能以 main 分支为准，发行版可能滞后。</sub></p>
 
-The initial target is Linux x86-64. Install the `.deb` with `sudo apt install ./Antigravity*.deb`, run the executable AppImage, or launch the raw `antigravity-desktop` binary on a machine with GTK 3 and WebKitGTK 4.1 installed. OpenSSH (`ssh` and `ssh-keygen`) must be on your desktop's PATH.
+## 它能做什么
 
-1. Add an explicit alias to `~/.ssh/config`, for example:
+把远端项目的对话、代码与终端放进一个工作区，不需要把代码同步到本地。后端直接使用官方 Antigravity **language_server**，不是 `agy` CLI、ACP 或官方远程控制的包装。
 
-   ```sshconfig
-   Host dev-box
-       HostName 192.0.2.10
-       User developer
-       Port 22
-       IdentityFile ~/.ssh/id_ed25519
-   ```
+| 功能         | 当前实现                                                                 |
+| ------------ | ------------------------------------------------------------------------ |
+| SSH 项目管理 | 读取 `~/.ssh/config` 中的具名主机，按主机管理多个远程项目目录            |
+| 项目对话     | 选择可用模型、流式回复、停止执行，读取并恢复服务端会话历史               |
+| 远程文件     | 浏览目录；使用 Monaco 编辑 UTF-8 文本；新建、保存、重命名和删除文件/目录 |
+| 差异与交互   | 查看文件差异，处理命令等审批请求；差异操作有服务端限制，见下文           |
+| SSH 终端     | 在项目目录打开交互式终端，支持多个终端与尺寸调整                         |
+| 原生 Swarm   | 启动协作、请求添加成员、查看成员状态/对话及运行记录中的看板消息          |
+| 中文界面     | 默认中文，文案与界面代码分离                                             |
 
-2. Verify the host key fingerprint with your administrator and connect once with `ssh dev-box` so OpenSSH records the key in `known_hosts`. The app refuses unknown or changed SSH host keys. Use an unencrypted identity file or unlock your key in `ssh-agent` before launching the app. Password auth, SSH host certificates, ProxyJump and ProxyCommand are not supported in this version. Aliases are listed from explicit `Host` lines in the top-level config; OpenSSH resolves settings for those aliases.
-3. In the sidebar, add an **absolute path on that host** (for example, `/home/developer/repos/demo`). Select the project and choose **Connect to host**. The remote host needs Linux x86-64, access to the official Google download and Antigravity service, and `curl`, `tar`, `sha256sum`, `openssl` and Python 3.8+. SSH TCP forwarding to the host loopback must be permitted.
-4. If prompted, choose **Open Google sign-in**. After signing in, copy the **full** `http://localhost:…/auth/callback?code=…&state=…` URL from the browser address bar, even if the page fails to load. Paste it into **Callback URL** for the same SSH host and choose **Complete sign-in**. Do not share or save that callback URL.
-5. Pick an available model and send a message. Chats are scoped to a host and folder. The v1 transcript is in memory and does not survive a disconnect or app restart. Project paths are stored locally in the app's config directory.
-6. Use the file icon in the top bar to open the remote explorer. Expand directories, open UTF-8 text files up to 2 MiB, and save changes with Ctrl+S or the save button. The explorer can create files and folders, rename them over SSH with GNU `mv` without overwriting existing entries, delete them with confirmation, and filter the entries already loaded. Symbolic links are not browsable.
+## 下载
 
-On first connection the app installs the pinned Antigravity 2.40.0 language server in `~/.antigravity-desktop/` on the SSH host and verifies the binary's SHA-256 before executing it. The Rust client talks to a loopback HTTPS listener over `russh` direct TCP forwarding, trusts the certificate fetched through the verified SSH session, and keeps the CSRF token out of the WebView. Login uses the language server's stdin, and it stores the account token on that host. The app does not use `agy`, ACP, or official remote control.
+从 [最新发布页](https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest) 选择安装包。**远程主机目前必须是 Linux x86-64**，与桌面系统无关。
 
-On a new host, the standalone language server can bind its HTTPS port before it starts serving it. The app keeps stdin open for the OAuth callback and waits for that sign-in step before probing HTTPS.
+| 桌面系统 | 已发布安装包                        | 备注                                                     |
+| -------- | ----------------------------------- | -------------------------------------------------------- |
+| macOS    | Apple Silicon / `aarch64` 的 `.dmg` | 当前未提供 Intel Mac 安装包                              |
+| Windows  | x64 的 `-setup.exe`                 | 需要 WebView2 与 OpenSSH 客户端                          |
+| Linux    | x86-64 的 `.deb`、`.AppImage`       | 需要 GTK 3、WebKitGTK 4.1；AppImage 需要 FUSE 或自行解包 |
 
-## Build from source
+Linux 安装 `.deb` 示例：
 
-Install Node.js 22.12+ and stable Rust. On Debian/Ubuntu:
+```sh
+sudo apt install ./antigravity-desktop_*_amd64.deb
+```
+
+## 快速开始
+
+### 1. 准备 SSH 主机
+
+桌面上需要 OpenSSH（`ssh`、`ssh-keygen` 在 PATH 中）。在 `~/.ssh/config` 添加明确的 `Host` 别名：
+
+```sshconfig
+Host dev-box
+    HostName 192.0.2.10
+    User developer
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+`192.0.2.10` 是示例地址，请替换成你的服务器。Windows 配置文件通常位于 `%USERPROFILE%\.ssh\config`，私钥路径按实际位置填写。
+
+先向管理员核实主机密钥指纹，再执行一次 `ssh dev-box`，将已验证的密钥写入 `known_hosts`。客户端拒绝未知或变更的主机密钥，不会自动信任。
+
+当前支持密钥认证。使用未加密的专用私钥，或在支持的 Unix 桌面上先将私钥解锁到 `ssh-agent`。**暂不支持密码认证、SSH 主机证书、ProxyJump、ProxyCommand**。主机列表只枚举顶层配置文件中明确的 `Host` 别名，连接参数交由 OpenSSH 解析。
+
+远端需要 Linux x86-64、可访问的项目目录，以及 `curl`、`sha256sum`、`openssl`、`timeout` 和 Python 3.8+。它必须能访问官方下载地址和 Antigravity/Google 相关服务；SSH 需允许到远端 loopback 的 TCP 转发。模型使用需要有效的 Antigravity 账号和可用额度。
+
+### 2. 添加远程项目
+
+打开客户端，在侧边栏选择主机，添加**远端绝对路径**（例如 `/home/developer/projects/demo`），然后连接。
+
+首次连接会在 SSH 主机的 `~/.antigravity-desktop/` 下安装应用支持的官方语言服务器，验证内置清单中的 SHA-256 后启动；已有受支持的安装会继续使用。下载和运行都发生在远端，无需在桌面安装完整官方应用。
+
+### 3. 登录并开始对话
+
+如果提示登录，点击「打开 Google 登录」。完成登录后，复制浏览器地址栏中**完整的** `http://localhost:…/auth/callback?code=…&state=…` 回调链接，即使页面无法打开也可以复制。
+
+将链接粘贴到**同一 SSH 主机**的「回调链接」，点击「完成登录」。令牌由语言服务器保存在远程主机。**不要分享、截图或保存回调链接。**
+
+选择可用模型并发送消息。对话按主机和项目组织；历史来自远端语言服务器，不是桌面本地备份。右侧面板可以浏览文件、编辑代码、查看更改、使用终端或进入「协作看板」。
+
+文件编辑支持不超过 **2 MiB** 的 UTF-8 文本，保存可使用 `Ctrl+S`。文件树只筛选已加载的条目，不浏览符号链接。删除需要确认；重命名通过 SSH 上的 GNU `mv` 执行，拒绝覆盖同名条目。
+
+## 连接与安全
+
+```text
+桌面客户端（Tauri / SolidJS）
+    │ Tauri IPC
+Rust 后端（russh）
+    │ 校验 known_hosts 的 SSH 隧道
+远程 Linux x86-64 主机
+    ├── 项目文件 / 交互式终端
+    └── Antigravity language_server → Antigravity 服务
+```
+
+- 语言服务器、项目文件和账号令牌留在远端；项目目录列表保存在桌面应用配置目录。
+- Rust 后端通过 `russh` direct TCP forwarding 连接远端 loopback HTTPS，并信任通过已验证 SSH 会话读取的证书。
+- 语言服务器的 CSRF 令牌不暴露给 WebView；登录回调通过语言服务器 stdin 传入。
+- 远程运行**不是离线运行**：对话和项目上下文仍可能由语言服务器发送到模型服务，使用时需遵守相应条款。
+
+## 当前边界
+
+这是早期客户端，不是官方应用的完整替代品：
+
+- **私有接口**：依赖版本相关的私有 RPC，上游变更可能导致不兼容。见 [RPC 清单](docs/antigravity-ls-rpc.md)。
+- **Swarm 视图**：仅覆盖当前项目会话内可观察的协作记录，不是完整官方 sidecar 看板。「空闲」不代表完成，取消执行不会移除成员。
+- **代码差异**：LS 2.40.0 的 `AcknowledgeCascadeCodeEdit` 是废弃接口，不能把接受/拒绝视为可靠的逐次编辑确认；`DiscardFileChanges` 可能回退到工作区基线，而非仅撤回最近修改。重要工作请用 Git 保存检查点。
+- **文件操作**：仅编辑 UTF-8 文本，不浏览符号链接；重命名依赖远端 GNU `mv`。尚未覆盖完整 IDE 能力。
+- **扩展能力**：目前没有用户插件系统，不承诺与官方应用功能完全一致。
+
+## 本地开发
+
+需要 Node.js **22.12+**（或满足 Vite 7 要求的版本）、npm，以及支持 Rust 2024 edition 的 stable Rust。桌面系统依赖见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
+
+Debian / Ubuntu 示例：
 
 ```sh
 sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+git clone https://github.com/ZhuAndiliba/antigravity-desktop.git
+cd antigravity-desktop
 npm ci
 npm run tauri -- dev
 ```
 
-`npm run tauri -- build` builds the Linux release binary at `src-tauri/target/release/antigravity-desktop` and packages under `src-tauri/target/release/bundle/`. Run `cargo test --manifest-path src-tauri/Cargo.toml` for Rust tests.
+macOS 需要 Xcode Command Line Tools；Windows 需要 Microsoft C++ Build Tools、WebView2 与 OpenSSH。先完成平台前置安装，再运行 `npm ci` 与 `npm run tauri -- dev`。
 
-### Swarm board
+| 命令                                                                | 用途                                                   |
+| ------------------------------------------------------------------- | ------------------------------------------------------ |
+| `npm run tauri -- dev`                                              | 原生桌面开发环境                                       |
+| `npm run dev`                                                       | 仅启动前端；普通浏览器没有 Tauri IPC，无法真实连接 SSH |
+| `npm run build`                                                     | TypeScript 检查与前端生产构建                          |
+| `cargo test --manifest-path src-tauri/Cargo.toml`                   | Rust 单元测试                                          |
+| `npm run tauri -- build`                                            | 构建当前平台原生应用和安装包                           |
+| `npm run tauri -- build --config src-tauri/tauri.windows.conf.json` | 在 Windows 上构建 NSIS 安装包                          |
 
-Open **协作看板** in a connected project and describe a task to start the server's native Swarm. With an active Swarm, supply a member name and task to ask the coordinator to add a worker. The board refreshes the current project conversation, groups discovered members by language-server run status, and shows board messages observed in the coordinator's trajectory. Select a member to view their conversation or request cancellation of their running invocation.
+产物位于 `src-tauri/target/release/`，安装包在其 `bundle/` 目录。普通浏览器预览不能代替原生 SSH 联调。
 
-The board covers the current project conversation in this desktop session. Idle does not mean completed, cancelling an invocation does not remove the member, and the board is not a full copy of the official sidecar: standalone LS 2.40.0 does not expose the sidecar board on the tested connection. The LS calls use version-specific private RPCs; see [the RPC inventory](docs/antigravity-ls-rpc.md). The app does not provide a plugin system.
+```text
+src/                    SolidJS 界面、Monaco 编辑器、终端和协作看板
+src/locales/            界面中文文案
+src/i18n/               界面语言工具与其他文案
+src-tauri/src/          Rust SSH、远端进程、RPC、文件与终端
+docs/                   language server RPC 清单
+website/                独立静态官网（无需 Node 构建）
+.github/workflows/      GitHub Pages 自动部署
+```
+
+### 官网开发与部署
+
+官网是无第三方运行时依赖的静态 HTML/CSS，与桌面前端独立。仓库根目录运行：
+
+```sh
+python3 -m http.server 4173 --directory website
+```
+
+打开 `http://localhost:4173`。修改 `website/` 并提交 `main` 后，Pages 工作流会自动发布该目录，也可以从 Actions 手动触发。首次发布需在 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。官网地址为 <https://zhuandiliba.github.io/antigravity-desktop/>。
+
+## 参与贡献
+
+欢迎提交 Issue 和代码改进。报告问题时附上桌面系统、应用版本、远端系统、复现步骤与脱敏错误信息；不要附上 SSH 私钥、账号令牌或完整登录回调。提交前运行相关的前端构建和 Rust 测试；涉及连接的变更请说明原生客户端验证情况。
+
+## 协议与声明
+
+本项目以 [GNU GPL v3.0](LICENSE)（`GPL-3.0-only`）发布。官方二进制、服务及商标不属于本项目，使用遵循其各自条款；本仓库不分发官方语言服务器二进制，而是在用户 SSH 主机上从官方来源下载。
+
+这是非官方独立项目，与 Google 或 Antigravity 官方团队无隶属、合作或背书关系。Antigravity 名称及相关商标属于其各自所有者。
