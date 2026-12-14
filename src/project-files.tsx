@@ -104,7 +104,7 @@ export default function ProjectFiles(props: Props) {
     const { monaco } = await editorModule();
     if (alive && !instance) {
       instance = monaco.editor.create(container, {
-        model: null, theme: "vs-dark", automaticLayout: true, minimap: { enabled: false },
+        model: null, theme: "vs", automaticLayout: true, minimap: { enabled: false },
         scrollBeyondLastLine: false, fontSize: 13, tabSize: 2, accessibilitySupport: "auto",
       });
       instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void save());

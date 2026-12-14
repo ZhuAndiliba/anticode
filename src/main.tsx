@@ -6,13 +6,14 @@ import {
   ChevronDown,
   ChevronRight,
   CircleHelp,
-  Files,
   Folder,
   FolderPlus,
   GitCompareArrows,
-  Globe2,
   History,
   LayoutGrid,
+  Search,
+  PanelRightClose,
+  PanelRightOpen,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -24,15 +25,15 @@ import {
   Unplug,
   X,
 } from "lucide-solid";
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
-import { DiffReview, DiffStats, type FileDiffItem } from "./components/DiffReview";
-import { t as reviewText } from "./i18n";
+import { DiffReview, type FileDiffItem } from "./components/DiffReview";
+import { t as reviewText, ui, locale } from "./i18n";
 import ProjectFiles from "./project-files";
 import { SwarmBoard } from "./SwarmBoard";
-import { editorText, formatRelativeTime, messages as t, swarm } from "./locales/zh-CN";
+import { editorText, formatRelativeTime, messages as t } from "./locales/zh-CN";
 import "./style.css";
 
 type Host = { alias: string; hostname: string; user: string; port: number };
@@ -84,7 +85,16 @@ const normalizePath = (path: string) => {
 const makeChatKey = (host: string, path: string, cascadeId: string) =>
   JSON.stringify([host, path, cascadeId || NEW_CHAT_KEY]);
 
+// Encode SSH aliases so inherited and reserved Solid store keys remain usable.
+const hostKey = (alias: string) => JSON.stringify(alias);
+
+function OrbitMark() {
+  return <svg class="orbit-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true"><ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(43 16 16)" /><ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(43 16 16) translate(0 -5)" /></svg>;
+}
+
 function App() {
+  document.documentElement.lang = locale;
+  document.title = ui("appTitle");
   const [hosts, setHosts] = createSignal<Host[]>([]);
   const [projects, setProjects] = createSignal<Record<string, string[]>>({});
   const [selectedHost, selectHost] = createSignal("");
@@ -105,28 +115,38 @@ function App() {
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
-  const [boardOpen, setBoardOpen] = createSignal(false);
-  const [diffOpen, setDiffOpen] = createSignal(false);
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
-  const [filesVisible, showFiles] = createSignal(false);
+  const filesVisible = () => inspector() && tab() === "Files";
+  const [query, setQuery] = createSignal("");
+  const [tab, setTab] = createSignal<"Files" | "Changes" | "Terminal" | "Swarm" | "Usage">("Changes");
+  const [inspector, setInspector] = createSignal(window.innerWidth >= 1050);
+  let dialogTrigger: HTMLElement | undefined;
+  let openProjectButton: HTMLButtonElement | undefined;
   let messageList: HTMLDivElement | undefined;
   let loadSeq = 0;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const epochs = new Map<string, number>();
 
+  const projectPaths = (alias: string): string[] => Object.hasOwn(projects(), alias) ? projects()[alias] : [];
+  const matches = (value: string) => value.toLowerCase().includes(query().trim().toLowerCase());
   const current = createMemo(() => hosts().find((host) => host.alias === selectedHost()));
-  const session = () => sessions[selectedHost()] ?? { phase: "offline" as Phase };
-  const hostHistory = (host: string) => history[host] ?? { items: [] };
+  const session = () => sessions[hostKey(selectedHost())] ?? { phase: "offline" as Phase };
+  const hostHistory = (host: string) => history[hostKey(host)] ?? { items: [] };
+  const visibleHosts = createMemo(() => hosts().filter((host) =>
+    matches(host.alias) || projectPaths(host.alias).some(matches) ||
+    hostHistory(host.alias).items.some((conv) => matches(conv.title))));
+  createEffect(() => {
+    if (!inspector() || tab() !== "Files" || !isConfiguredProject()) return;
+    const host = selectedHost(), project = selectedPath();
+    setWorkbenches((items) => items.some((item) => item.host === host && item.project === project)
+      ? items : [...items, { host, project }]);
+  });
   const chatKey = () => makeChatKey(selectedHost(), selectedPath(), selectedCascade());
   const chat = () => chats[chatKey()];
-  const diffStats = createMemo(() => (chat()?.diffs ?? []).reduce(
-    (total, item) => ({ additions: total.additions + item.additions, deletions: total.deletions + item.deletions }),
-    { additions: 0, deletions: 0 },
-  ));
   const isConfiguredProject = createMemo(() => {
     const host = selectedHost();
     const path = selectedPath();
-    return !!path && (projects()[host] ?? []).includes(path);
+    return !!path && (projectPaths(host)).includes(path);
   });
   const activeConversation = createMemo(() => {
     const id = selectedCascade();
@@ -141,42 +161,21 @@ function App() {
   const ready = () => session().phase === "online" && !!session().model && isConfiguredProject();
   const canBrowse = () => isConfiguredProject() && (session().phase === "online" || !!session().filesReady);
 
-  function toggleFiles() {
-    if (!filesVisible() && !workbenches().some((item) => item.host === selectedHost() && item.project === selectedPath())) {
-      setWorkbenches((items) => [...items, { host: selectedHost(), project: selectedPath() }]);
-    }
-    if (!filesVisible()) {
-      setBoardOpen(false);
-      setDiffOpen(false);
-    }
-    showFiles(!filesVisible());
-  }
-
-  function toggleBoard() {
-    if (!boardOpen()) {
-      showFiles(false);
-      setDiffOpen(false);
-    }
-    setBoardOpen(!boardOpen());
-  }
-
-  function toggleDiff() {
-    if (!diffOpen()) {
-      showFiles(false);
-      setBoardOpen(false);
-    }
-    setDiffOpen(!diffOpen());
+  function selectPanel(name: "Files" | "Changes" | "Terminal" | "Swarm" | "Usage") {
+    setTab(name);
+    setInspector(true);
   }
 
   function conversationsForProject(host: string, projectPath: string): ConversationSummary[] {
     const target = normalizePath(projectPath);
     return hostHistory(host).items.filter(
-      (item) => !item.archived && item.workspacePaths.some((p) => normalizePath(p) === target),
+      (item) => !item.archived && item.workspacePaths.some((p) => normalizePath(p) === target) &&
+        (matches(host) || matches(projectPath) || matches(item.title)),
     );
   }
 
   function unmappedConversations(host: string): ConversationSummary[] {
-    const configured = new Set((projects()[host] ?? []).map(normalizePath));
+    const configured = new Set((projectPaths(host)).map(normalizePath));
     return hostHistory(host).items.filter(
       (item) => !item.archived && !item.workspacePaths.some((p) => configured.has(normalizePath(p))),
     );
@@ -198,7 +197,7 @@ function App() {
         open(alias, result.projects[alias]?.[0] ?? "");
       }
       for (const host of result.hosts) {
-        if (sessions[host.alias]?.phase === "online") {
+        if (sessions[hostKey(host.alias)]?.phase === "online") {
           void loadHistory(host.alias, epochs.get(host.alias));
         }
       }
@@ -210,10 +209,6 @@ function App() {
   onCleanup(() => timers.forEach(clearTimeout));
 
   function open(alias: string, path = "", cascadeId = "") {
-    if (alias !== selectedHost() || path !== selectedPath()) {
-      showFiles(false);
-      setDiffOpen(false);
-    }
     selectHost(alias);
     selectPath(path);
     selectCascade(cascadeId);
@@ -240,20 +235,21 @@ function App() {
   }
 
   function resetHostChats(host: string) {
-    for (const path of projects()[host] ?? []) {
-      setChats(JSON.stringify([host, path]), { messages: [], pending: false, stopping: false, error: undefined, approvals: [], diffs: [] });
+    for (const key of Object.keys(chats)) {
+      if ((JSON.parse(key) as string[])[0] === host) {
+        setChats(key, { messages: [], pending: false, stopping: false, error: undefined, approvals: [], diffs: [] });
+      }
     }
-    if (selectedHost() === host) setDiffOpen(false);
+    if (selectedHost() === host && tab() === "Changes") setInspector(false);
   }
 
   function finishDisconnect(host: string) {
     clearPoll(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
-    setSessions(host, { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
-    setHistory(host, { items: [], loading: false, error: undefined });
+    setSessions(hostKey(host), { phase: "offline", filesReady: false, models: undefined, model: undefined, error: undefined });
+    setHistory(hostKey(host), { items: [], loading: false, error: undefined });
     if (selectedHost() === host) {
       selectCascade("");
-      setDiffOpen(false);
     }
     for (const key of Object.keys(chats)) {
       if (key.startsWith(`["${host}",`)) {
@@ -264,15 +260,15 @@ function App() {
 
   async function loadHistory(host: string, epoch = epochs.get(host)) {
     if (epochs.get(host) !== epoch) return;
-    setHistory(host, { items: hostHistory(host).items, loading: true, error: undefined });
+    setHistory(hostKey(host), { items: hostHistory(host).items, loading: true, error: undefined });
     try {
       const items = await invoke<ConversationSummary[]>("list_conversations", { host });
       if (epochs.get(host) === epoch) {
-        setHistory(host, { items, loading: false, error: undefined });
+        setHistory(hostKey(host), { items, loading: false, error: undefined });
       }
     } catch (error) {
       if (epochs.get(host) === epoch) {
-        setHistory(host, { items: hostHistory(host).items, loading: false, error: String(error) });
+        setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: String(error) });
       }
     }
   }
@@ -325,8 +321,7 @@ function App() {
     try {
       await invoke("delete_conversation", { host, cascadeId: conv.cascadeId });
       if (epochs.get(host) !== epoch) return;
-      setHistory(
-        host,
+      setHistory(hostKey(host),
         "items",
         hostHistory(host).items.filter((item) => item.cascadeId !== conv.cascadeId),
       );
@@ -335,7 +330,7 @@ function App() {
       }
     } catch (error) {
       if (epochs.get(host) === epoch) {
-        setHistory(host, "error", String(error));
+        setHistory(hostKey(host), "error", String(error));
       }
     }
   }
@@ -345,23 +340,23 @@ function App() {
     try {
       const { phase, filesReady } = await invoke<{ phase: Phase; filesReady: boolean }>("host_status", { host });
       if (epochs.get(host) !== epoch) return;
-      setSessions(host, { phase, filesReady });
+      setSessions(hostKey(host), { phase, filesReady });
       if (phase === "online") {
         const models = await invoke<Model[]>("model_catalog", { host });
         if (epochs.get(host) === epoch) {
-          setSessions(host, { models, model: models[0]?.id, error: undefined });
+          setSessions(hostKey(host), { models, model: models[0]?.id, error: undefined });
           void loadHistory(host, epoch);
         }
       } else if (phase !== "signIn" && attempt < 12) {
         timers.set(host, setTimeout(() => void poll(host, epoch, attempt + 1), 1100));
       } else if (phase !== "signIn") {
-        setSessions(host, {
+        setSessions(hostKey(host), {
           phase: phase === "authorizing" ? "signIn" : phase,
           error: t.empty.hostNotReadyError,
         });
       }
     } catch (error) {
-      if (epochs.get(host) === epoch) setSessions(host, { error: String(error) });
+      if (epochs.get(host) === epoch) setSessions(hostKey(host), { error: String(error) });
     }
   }
 
@@ -369,12 +364,12 @@ function App() {
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
-    setSessions(host, { phase: "connecting", filesReady: false, error: undefined, models: undefined, model: undefined });
+    setSessions(hostKey(host), { phase: "connecting", filesReady: false, error: undefined, models: undefined, model: undefined });
     try {
       await invoke("connect", { host });
       if (epochs.get(host) === epoch) await poll(host, epoch);
     } catch (error) {
-      if (epochs.get(host) === epoch) setSessions(host, { phase: "offline", error: String(error) });
+      if (epochs.get(host) === epoch) setSessions(hostKey(host), { phase: "offline", error: String(error) });
     }
   }
 
@@ -385,14 +380,14 @@ function App() {
       await invoke("disconnect", { host });
       finishDisconnect(host);
     } catch (error) {
-      setSessions(host, "error", String(error));
+      setSessions(hostKey(host), "error", String(error));
     }
   }
 
   async function login(action: "open_login" | "submit_login") {
     const host = selectedHost();
     const epoch = epochs.get(host);
-    setSessions(host, "error", undefined);
+    setSessions(hostKey(host), "error", undefined);
     try {
       await invoke(action, action === "submit_login" ? { host, callback: callback() } : { host });
       if (action === "submit_login" && epochs.get(host) === epoch) {
@@ -400,14 +395,21 @@ function App() {
         await poll(host, epoch!);
       }
     } catch (error) {
-      if (epochs.get(host) === epoch) setSessions(host, "error", String(error));
+      if (epochs.get(host) === epoch) setSessions(hostKey(host), "error", String(error));
     }
   }
 
   function showAdd(host: string, initialPath = "") {
+    dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     setAdding(host);
     setNewPath(initialPath);
     setProjectError("");
+  }
+
+  function closeAdd() {
+    const trigger = dialogTrigger;
+    setAdding("");
+    queueMicrotask(() => (trigger?.isConnected ? trigger : openProjectButton)?.focus());
   }
 
   async function addProject(event: SubmitEvent) {
@@ -419,9 +421,9 @@ function App() {
     try {
       await invoke("add_project", { host, path });
       await refresh();
-      setCollapsed(host, false);
+      setCollapsed(hostKey(host), false);
       open(host, path, selectedCascade());
-      setAdding("");
+      closeAdd();
     } catch (error) {
       setProjectError(String(error));
     } finally {
@@ -565,25 +567,11 @@ function App() {
   return (
     <div class="shell">
       <aside class="rail">
-        <div class="brand">
-          <div class="logo">
-            <Sparkles size={19} />
-          </div>
-          <div>
-            <strong>{t.brand.name}</strong>
-            <span>{t.brand.subtitle}</span>
-          </div>
-        </div>
-        <div class="rail-actions">
-          <button
-            class="new-chat-btn"
-            disabled={!ready()}
-            onClick={() => startNewChat()}
-            title={t.sidebar.newChat}
-          >
-            <Plus size={15} />
-            <span>{t.sidebar.newChat}</span>
-          </button>
+        <div class="brand"><OrbitMark /><strong>Antigravity</strong><span class="studio-badge">{ui("studio")}</span></div>
+        <div class="rail-tools">
+          <button class="new-chat-btn" disabled={!ready()} onClick={() => startNewChat()}><Plus size={15} />{t.sidebar.newChat}</button>
+          <button ref={openProjectButton} class="open-project" disabled={!current()} onClick={() => showAdd(selectedHost())}><FolderPlus size={15} />{ui("openProject")}</button>
+          <div class="search-box"><Search size={14} /><input aria-label={ui("searchLabel")} placeholder={ui("searchPlaceholder")} value={query()} onInput={(event) => setQuery(event.currentTarget.value)} /><Show when={query()}><button class="icon" aria-label={ui("clearSearch")} onClick={() => setQuery("")}><X size={13} /></button></Show></div>
         </div>
         <div class="rail-head">
           <span>{t.sidebar.sshHosts}</span>
@@ -610,27 +598,27 @@ function App() {
                 </p>
               }
             >
-              <For each={hosts()}>
+              <For each={visibleHosts()}>
                 {(host) => {
-                  const hostOnline = () => sessions[host.alias]?.phase === "online";
-                  const unmapped = () => (hostOnline() ? unmappedConversations(host.alias) : []);
+                  const hostOnline = () => sessions[hostKey(host.alias)]?.phase === "online";
+                  const unmapped = () => (hostOnline() ? unmappedConversations(host.alias).filter((conv) => matches(host.alias) || matches(conv.title) || conv.workspacePaths.some(matches)) : []);
                   return (
                     <div class="host-group">
                       <div class="host-row" classList={{ chosen: selectedHost() === host.alias && !selectedPath() }}>
                         <button
                           class="icon caret"
-                          aria-label={collapsed[host.alias] ? t.sidebar.expandHost : t.sidebar.collapseHost}
-                          onClick={() => setCollapsed(host.alias, !collapsed[host.alias])}
+                          aria-label={ui(collapsed[hostKey(host.alias)] ? "expandHost" : "collapseHost", { host: host.alias })}
+                          aria-expanded={!collapsed[hostKey(host.alias)]}
+                          onClick={() => setCollapsed(hostKey(host.alias), !collapsed[hostKey(host.alias)])}
                         >
-                          <Show when={collapsed[host.alias]} fallback={<ChevronDown size={13} />}>
+                          <Show when={collapsed[hostKey(host.alias)]} fallback={<ChevronDown size={13} />}>
                             <ChevronRight size={13} />
                           </Show>
                         </button>
                         <button class="host-name" onClick={() => open(host.alias)}>
-                          <Server size={15} />
+                          <i class={sessions[hostKey(host.alias)]?.phase ?? "offline"} />
                           <span>{host.alias}</span>
                           <span class="ssh-pill">{t.sidebar.sshBadge}</span>
-                          <i class={sessions[host.alias]?.phase ?? "offline"} />
                         </button>
                         <button
                           class="icon"
@@ -641,9 +629,9 @@ function App() {
                           <Plus size={15} />
                         </button>
                       </div>
-                      <Show when={!collapsed[host.alias]}>
+                      <Show when={!collapsed[hostKey(host.alias)]}>
                         <div class="branches">
-                          <For each={projects()[host.alias] ?? []}>
+                          <For each={projectPaths(host.alias).filter((path) => matches(host.alias) || matches(path) || conversationsForProject(host.alias, path).length > 0)}>
                             {(path) => {
                               const convs = () => (hostOnline() ? conversationsForProject(host.alias, path) : []);
                               const projectActive = () =>
@@ -778,7 +766,7 @@ function App() {
                           <Show when={hostOnline() && hostHistory(host.alias).error}>
                             <div class="history-status error">{hostHistory(host.alias).error}</div>
                           </Show>
-                          <Show when={!(projects()[host.alias]?.length)}>
+                          <Show when={!(projectPaths(host.alias).length)}>
                             <button class="project add" onClick={() => showAdd(host.alias)}>
                               <FolderPlus size={15} /> {t.sidebar.addProjectFolder}
                             </button>
@@ -792,65 +780,21 @@ function App() {
             </Show>
           </Show>
         </div>
+        <Show when={hosts().length > 0 && !visibleHosts().length}><p class="rail-note">{ui("noProjects")}</p></Show>
         <div class="rail-foot">
           <Terminal size={14} />
           <span>~/.ssh/config</span>
           <span class="version">{t.brand.version}</span>
         </div>
       </aside>
+      <div class="workspace" classList={{ "inspector-hidden": !inspector(), "files-active": inspector() && tab() === "Files" }}>
       <main>
         <header class="topbar">
-          <div class="breadcrumbs">
-            <Globe2 size={16} />
-            <span>{current()?.alias ?? t.topbar.workspace}</span>
-            <Show when={selectedPath()}>
-              <ChevronRight size={13} />
-              <span>{basename(selectedPath())}</span>
-            </Show>
-            <Show when={session().phase === "online" && (selectedPath() || selectedCascade())}>
-              <ChevronRight size={13} />
-              <strong>{activeTitle()}</strong>
-            </Show>
-          </div>
-          <Show when={current()}>
-            <div class="connection">
-              <Show when={canBrowse()}>
-                <button
-                  class="icon"
-                  title={filesVisible() ? editorText.hide : editorText.reveal}
-                  aria-label={filesVisible() ? editorText.hide : editorText.reveal}
-                  aria-pressed={filesVisible()}
-                  onClick={toggleFiles}
-                >
-                  <Files size={16} />
-                </button>
-              </Show>
-              <i class={filesVisible() && canBrowse() ? "online" : session().phase} />
-              {filesVisible() && canBrowse() ? editorText.filesReady : t.phase[session().phase]}
-              <Show when={session().phase !== "offline" && session().phase !== "connecting"}>
-                <button
-                  class="icon"
-                  title={t.topbar.disconnectHost}
-                  aria-label={t.topbar.disconnectHost}
-                  onClick={() => disconnect(selectedHost())}
-                >
-                  <Unplug size={15} />
-                </button>
-              </Show>
-            </div>
-          </Show>
+          <div class="breadcrumbs"><span>{current()?.alias ?? t.topbar.workspace}</span><Show when={selectedPath()}><span class="slash">/</span><strong>{basename(selectedPath())}</strong></Show></div>
+          <div class="topbar-actions"><Show when={current()}><div class="connection"><i class={session().phase} />{t.phase[session().phase]}<Show when={session().phase !== "offline" && session().phase !== "connecting"}><button class="icon" title={t.topbar.disconnectHost} aria-label={t.topbar.disconnectHost} onClick={() => disconnect(selectedHost())}><Unplug size={15} /></button></Show></div></Show><button class="icon inspector-toggle" title={inspector() ? ui("hideDetails") : ui("showDetails")} aria-label={inspector() ? ui("hideDetails") : ui("showDetails")} aria-expanded={inspector()} onClick={() => setInspector(!inspector())}>{inspector() ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}</button></div>
         </header>
-        <div class="project-workspace" classList={{ "files-visible": filesVisible() && canBrowse() }}>
-          <For each={workbenches()}>
-            {(item) => (
-              <ProjectFiles
-                host={item.host}
-                project={item.project}
-                connected={sessions[item.host]?.phase === "online" || !!sessions[item.host]?.filesReady}
-                visible={filesVisible() && selectedHost() === item.host && selectedPath() === item.project}
-              />
-            )}
-          </For>
+        <div class="project-workspace">
+
         <Show
           when={current()}
           fallback={
@@ -908,67 +852,9 @@ function App() {
               </Show>
             }
           >
-            <div class="project-content" classList={{ "swarm-open": boardOpen(), "diff-open": diffOpen() }}>
+            <div class="project-content">
               <div class="project-chat">
-                <div class="chat-header">
-                  <div class="chat-header-title">
-                    <span class="eyebrow">{t.chat.agentEyebrow}</span>
-                    <h1>{activeTitle()}</h1>
-                  </div>
-                  <div class="chat-header-meta">
-                    <Show when={selectedPath()}>
-                      <div class="path">
-                        <Folder size={14} />
-                        <span title={selectedPath()}>{selectedPath()}</span>
-                      </div>
-                    </Show>
-                    <div class="chat-header-actions">
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        title={t.sidebar.refreshHistory}
-                        aria-label={t.sidebar.refreshHistory}
-                        onClick={() => void loadHistory(selectedHost())}
-                      >
-                        <RefreshCw size={14} classList={{ spin: !!hostHistory(selectedHost()).loading }} />
-                      </button>
-                      <Show when={isConfiguredProject()}>
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          title={t.sidebar.newChat}
-                          aria-label={t.sidebar.newChat}
-                          onClick={() => startNewChat()}
-                        >
-                          <Plus size={14} />
-                          <span>{t.sidebar.newChat}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="swarm-toggle"
-                          aria-pressed={boardOpen()}
-                          title={boardOpen() ? swarm.close : swarm.open}
-                          onClick={toggleBoard}
-                        >
-                          <LayoutGrid size={14} />
-                          {swarm.title}
-                        </button>
-                        <button
-                          type="button"
-                          class="diff-toggle"
-                          aria-pressed={diffOpen()}
-                          title={diffOpen() ? reviewText.diff.close : reviewText.diff.open}
-                          onClick={toggleDiff}
-                        >
-                          <GitCompareArrows size={14} />
-                          {reviewText.diff.title}
-                          <span class="diff-count">{reviewText.diff.fileCount(chat()?.diffs?.length ?? 0)}</span>
-                          <DiffStats additions={diffStats().additions} deletions={diffStats().deletions} />
-                        </button>
-                      </Show>
-                    </div>
-                  </div>
-                </div>
+                <div class="chat-header"><MessageSquare size={14} /><h1 title={activeTitle()}>{activeTitle()}</h1><div class="chat-header-actions"><button class="icon" title={t.sidebar.refreshHistory} aria-label={t.sidebar.refreshHistory} onClick={() => void loadHistory(selectedHost())}><RefreshCw size={13} classList={{ spin: !!hostHistory(selectedHost()).loading }} /></button><Show when={isConfiguredProject()}><button class="icon" title={t.sidebar.newChat} aria-label={t.sidebar.newChat} onClick={() => startNewChat()}><Plus size={15} /></button></Show></div></div>
                 <Show when={selectedCascade() && selectedPath() && !isConfiguredProject()}>
                   <div class="unmapped-banner">
                     <span>{t.chat.readOnlyHint}</span>
@@ -993,9 +879,7 @@ function App() {
                       when={chat()?.messages.length}
                       fallback={
                         <div class="chat-empty">
-                          <div class="emblem">
-                            <Sparkles size={26} />
-                          </div>
+                          <OrbitMark />
                           <h2>{t.chat.emptyTitle}</h2>
                           <p>
                             {t.chat.emptyDescriptionPrefix}
@@ -1024,10 +908,8 @@ function App() {
                               when={message.role !== "error"}
                               fallback={<div class="notice error">{message.text}</div>}
                             >
-                              <article class="message">
-                                <div class={"avatar " + message.role}>
-                                  {message.role === "assistant" ? <Sparkles size={15} /> : t.chat.roleYou}
-                                </div>
+                              <article class={"message " + message.role}>
+                                <Show when={message.role === "assistant"}><div class="avatar assistant"><OrbitMark /></div></Show>
                                 <div class="message-body">
                                   <strong>
                                     {message.role === "assistant" ? t.chat.roleAssistant : t.chat.roleYou}
@@ -1084,7 +966,7 @@ function App() {
                         <select
                           aria-label={t.chat.modelAriaLabel}
                           value={session().model ?? ""}
-                          onChange={(event) => setSessions(selectedHost(), "model", event.currentTarget.value)}
+                          onChange={(event) => setSessions(hostKey(selectedHost()), "model", event.currentTarget.value)}
                         >
                           <Show when={!session().models?.length}>
                             <option value="">{t.chat.loadingModels}</option>
@@ -1127,17 +1009,37 @@ function App() {
                   </div>
                 </div>
               </div>
-              <Show when={boardOpen() && isConfiguredProject() && chatKey()} keyed>
+
+            </div>
+          </Show>
+        </Show>
+        </div>
+      </main>
+      <aside class="inspector" hidden={!inspector()} aria-label={ui("panel")}>
+        <nav class="panel-tabs" aria-label={ui("workspaceViews")}><For each={[{ name: "Files" as const, icon: Folder }, { name: "Changes" as const, icon: GitCompareArrows }, { name: "Terminal" as const, icon: Terminal }, { name: "Swarm" as const, icon: LayoutGrid }, { name: "Usage" as const, icon: Sparkles }]}>{(item) => <button classList={{ selected: tab() === item.name }} aria-current={tab() === item.name ? "page" : undefined} onClick={() => selectPanel(item.name)}><item.icon size={13} />{ui(item.name)}<Show when={item.name === "Changes" && chat()?.diffs?.length}><span class="count">{chat()?.diffs?.length}</span></Show></button>}</For><button class="icon panel-close" aria-label={ui("hideDetails")} onClick={() => setInspector(false)}><X size={14} /></button></nav>
+        <div class="panel-context"><Folder size={13} /><span title={selectedPath()}>{selectedPath() ? basename(selectedPath()) : ui("workspace")}</span><Show when={tab() === "Terminal" || tab() === "Usage"}><span class="preview-badge">{ui("preview")}</span></Show></div>
+          <For each={workbenches()}>
+            {(item) => (
+              <ProjectFiles
+                host={item.host}
+                project={item.project}
+                connected={projectPaths(item.host).includes(item.project) && (sessions[hostKey(item.host)]?.phase === "online" || !!sessions[hostKey(item.host)]?.filesReady)}
+                visible={inspector() && tab() === "Files" && isConfiguredProject() && selectedHost() === item.host && selectedPath() === item.project}
+              />
+            )}
+          </For>
+              <Show when={inspector() && tab() === "Swarm" && session().phase === "online" && isConfiguredProject() && chatKey()} keyed>
                 <SwarmBoard
                   host={selectedHost()}
                   project={selectedPath()}
                   ready={ready()}
                   busy={!!chat()?.pending}
                   onLaunch={(prompt) => send(`/swarm ${prompt}`)}
-                  onClose={() => setBoardOpen(false)}
+                  onClose={() => setInspector(false)}
                 />
               </Show>
-              <Show when={diffOpen() && isConfiguredProject() && chatKey()} keyed>
+
+              <Show when={inspector() && tab() === "Changes" && session().phase === "online" && isConfiguredProject() && chatKey()} keyed>
                 {(key) => {
                   const [host, project] = JSON.parse(key) as [string, string, string];
                   const epoch = epochs.get(host);
@@ -1151,23 +1053,19 @@ function App() {
                           setChats(key, (previous) => ({ ...previous, messages: previous?.messages ?? [], diffs: items }));
                         }
                       }}
-                      onClose={() => setDiffOpen(false)}
+                      onClose={() => setInspector(false)}
                     />
                   );
                 }}
               </Show>
-            </div>
-          </Show>
+        <Show when={tab() === "Terminal" || tab() === "Usage" || tab() === "Files" && !isConfiguredProject() || (tab() === "Swarm" || tab() === "Changes") && (!isConfiguredProject() || session().phase !== "online")}>
+          <div class="feature-placeholder"><div class="emblem">{tab() === "Files" ? <Folder size={25} /> : tab() === "Swarm" ? <LayoutGrid size={25} /> : tab() === "Changes" ? <GitCompareArrows size={25} /> : tab() === "Terminal" ? <Terminal size={25} /> : <Sparkles size={25} />}</div><h1>{ui(tab() === "Files" ? "filesTitle" : tab() === "Swarm" ? "swarmTitle" : tab() === "Changes" ? "changesTitle" : tab() === "Terminal" ? "terminalTitle" : "usageTitle")}</h1><p>{tab() === "Terminal" ? ui("terminalDescription") : tab() === "Usage" ? ui("usageDescription") : ui("selectProject")}</p><Show when={tab() === "Terminal" || tab() === "Usage"}><span class="not-connected"><i />{ui("notConnected")}</span></Show></div>
         </Show>
-        </div>
-      </main>
+      </aside>
+      </div>
       <Show when={adding()}>
-        <div class="overlay">
+        <dialog class="dialog" ref={(element) => queueMicrotask(() => element.showModal())} aria-labelledby="add-title" onClose={closeAdd} onCancel={(event) => { event.preventDefault(); closeAdd(); }}>
           <form
-            class="dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="add-title"
             onSubmit={addProject}
           >
             <div class="dialog-top">
@@ -1179,7 +1077,7 @@ function App() {
                 type="button"
                 title={t.dialog.close}
                 aria-label={t.dialog.close}
-                onClick={() => setAdding("")}
+                onClick={closeAdd}
               >
                 <X size={18} />
               </button>
@@ -1202,7 +1100,7 @@ function App() {
               <div class="notice error">{projectError()}</div>
             </Show>
             <div class="dialog-buttons">
-              <button type="button" class="secondary" onClick={() => setAdding("")}>
+              <button type="button" class="secondary" onClick={closeAdd}>
                 {t.dialog.cancel}
               </button>
               <button class="primary" disabled={addingBusy() || !newPath().trim()}>
@@ -1210,7 +1108,7 @@ function App() {
               </button>
             </div>
           </form>
-        </div>
+        </dialog>
       </Show>
     </div>
   );
