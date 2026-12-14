@@ -148,8 +148,12 @@ async fn read_certificate(ssh: &client::Handle<ssh::VerifyHost>, port: u16) -> R
 
 impl Remote {
     pub async fn connect(alias: &str) -> Result<Self> {
+        Self::connect_host(ssh::configured_host(alias).await?).await
+    }
+
+    pub async fn connect_host(settings: ssh::Settings) -> Result<Self> {
         let ssh = Arc::new(
-            timeout(Duration::from_secs(25), ssh::connect(alias))
+            timeout(Duration::from_secs(25), ssh::connect(settings))
                 .await
                 .context("Timed out connecting to SSH host")??,
         );
