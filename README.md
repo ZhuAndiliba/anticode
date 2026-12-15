@@ -1,7 +1,8 @@
 <p align="center"><img src="website/assets/icon.svg" width="72" height="72" alt="Antigravity Desktop 标志"></p>
 <h1 align="center">Antigravity Desktop</h1>
-<p align="center"><strong>代码留在远端，心流回到桌面。</strong></p>
-<p align="center">通过 SSH 连接远程 Antigravity language server 的非官方桌面客户端。</p>
+<p align="center"><strong>让 Antigravity 在你的服务器上开发。</strong></p>
+<p align="center">无需安装完整官方桌面应用，通过 SSH 使用远端的官方语言服务器与原生 Swarm。</p>
+<p align="center">非官方开源客户端 · macOS / Windows / Linux · GPL-3.0</p>
 <p align="center">
   <a href="https://zhuandiliba.github.io/antigravity-desktop/">项目官网</a> ·
   <a href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest">下载客户端</a> ·
@@ -13,9 +14,16 @@
 
 <p align="center"><sub>界面示意，非运行截图。项目处于早期开发阶段，以下功能以 main 分支为准，发行版可能滞后。</sub></p>
 
-## 它能做什么
+## 为什么用它
 
-把远端项目的对话、代码与终端放进一个工作区，不需要把代码同步到本地。后端直接使用官方 Antigravity **language_server**，不是 `agy` CLI、ACP 或官方远程控制的包装。
+- **复用现有服务器与开发环境**：Agent、项目文件和终端都在远端，沿用已有依赖、路径与工具链，无需把仓库同步到本地再配置一遍。
+- **无需完整官方桌面应用**：本地使用 Tauri 桌面客户端；远端独立运行官方语言服务器，无需桌面环境，首次连接自动下载并校验支持版本。
+- **一个客户端管理多台主机**：复用已有 SSH 配置，按主机组织多个项目，集中访问各项目的对话、文件与终端。
+- **直接使用官方能力**：接入官方 Antigravity `language_server`，而非 `agy` CLI、ACP 或官方远程控制包装；支持模型选择、流式对话、服务端历史与原生 Swarm 协作。
+
+客户端免费开源；模型服务仍需有效的 Antigravity 账号和可用额度。远程主机目前仅支持 Linux x86-64，客户端尚未覆盖官方应用的全部功能，详见[当前边界](#当前边界)。
+
+## 它能做什么
 
 | 功能         | 当前实现                                                                 |
 | ------------ | ------------------------------------------------------------------------ |

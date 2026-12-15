@@ -1516,6 +1516,14 @@ pre {
     display: none;
   }
 }
+@media (max-width: 360px) {
+  h1 {
+    font-size: 35px;
+  }
+  .download-intro h2 {
+    font-size: 32px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

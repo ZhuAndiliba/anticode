@@ -4,19 +4,19 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#fafaf8" />
-    <title>Antigravity Desktop — 远程开发，回到桌面</title>
+    <title>Antigravity Desktop — 让 Antigravity 在服务器上开发</title>
     <meta
       name="description"
-      content="非官方 Antigravity 桌面客户端。通过 SSH 连接远程项目，把 AI 对话、代码编辑、终端与原生 Swarm 放进一个工作区。支持 macOS、Windows 和 Linux。"
+      content="让 Antigravity 在你的 Linux 服务器上开发。无需安装完整官方桌面应用，通过 SSH 统一管理多台主机和项目，直接使用官方语言服务器与原生 Swarm。非官方开源客户端，支持 macOS、Windows 和 Linux。"
     />
     <meta property="og:type" content="website" />
     <meta
       property="og:title"
-      content="Antigravity Desktop — 远程开发，回到桌面"
+      content="Antigravity Desktop — 让 Antigravity 在服务器上开发"
     />
     <meta
       property="og:description"
-      content="远程的算力，本地的专注。通过 SSH 连接 Antigravity 的开源桌面工作区。"
+      content="无需安装完整官方桌面应用。连接已有 SSH 服务器，复用远端项目与依赖，使用官方语言服务器和原生 Swarm。"
     />
     <meta
       property="og:url"
@@ -57,14 +57,16 @@
     <main id="main">
       <section class="hero wrap" aria-labelledby="hero-title">
         <p class="eyebrow">
-          <span class="status-dot" aria-hidden="true"></span> 独立开源 /
-          为远程开发而做
+          <span class="status-dot" aria-hidden="true"></span> 远端运行官方引擎 /
+          本地使用开源客户端
         </p>
         <div class="hero-heading">
-          <h1 id="hero-title">远程的算力。<br /><span>本地的专注。</span></h1>
+          <h1 id="hero-title">
+            让 Antigravity<br /><span>在服务器上开发。</span>
+          </h1>
           <div class="hero-intro">
             <p>
-              通过 SSH 连接 Antigravity。<br />把对话、代码与终端，<br />放回同一个桌面工作区。
+              复用你的 Linux 服务器与项目环境。<br />官方语言服务器在远端运行，<br />本地无需安装完整官方桌面应用。
             </p>
             <div class="hero-actions">
               <a class="button button-primary" href="#download"
@@ -96,15 +98,15 @@
             />
           </div>
           <figcaption>
-            <span>一个窗口，从想法到代码。</span
+            <span>Agent、代码与终端，共用远端项目环境。</span
             ><span>界面示意，非运行截图 · 以当前版本为准</span>
           </figcaption>
         </figure>
         <div class="principles" aria-label="项目特性">
-          <span>SSH 直连</span><i aria-hidden="true"></i
-          ><span>官方 language_server</span><i aria-hidden="true"></i
-          ><span>Tauri + Rust</span><i aria-hidden="true"></i
-          ><span>GPL-3.0 开源</span>
+          <span>无需完整官方桌面应用</span><i aria-hidden="true"></i
+          ><span>多主机 · 多项目</span><i aria-hidden="true"></i
+          ><span>原生 Swarm 协作</span><i aria-hidden="true"></i
+          ><span>项目无需同步到本地</span>
         </div>
       </section>
 
@@ -116,10 +118,13 @@
         <div class="section-heading">
           <p class="kicker">01 / THE WORKSPACE</p>
           <h2 id="features-title">
-            不换上下文。<br /><span class="muted">继续把事情做完。</span>
+            不止连上服务器。<br /><span class="muted"
+              >让 Agent 在项目现场工作。</span
+            >
           </h2>
           <p>
-            不用来回切换终端、编辑器和聊天窗口。<br />围绕远程项目组织你的工作，而不是反过来。
+            不绕 CLI，直接接入官方语言服务器。<br />让 Agent
+            使用远端现成的项目、依赖和工具链，本地不必再配一遍。
           </p>
         </div>
         <article class="feature-row">
@@ -127,8 +132,8 @@
             <span class="feature-index">01.1 / CONNECT</span>
             <h3>所有远程项目，<br />一个侧边栏。</h3>
             <p>
-              读取已有 SSH
-              配置，按主机收好项目目录。切换项目时，对话、文件和终端都在手边。
+              开发机、云服务器、测试机，复用已有 SSH 配置统一接入。
+              按主机管理多个项目，不用为每台机器开一个独立客户端。
             </p>
           </div>
           <div class="host-visual visual" aria-label="远程项目管理示意">
@@ -190,10 +195,11 @@
             </div>
             <div class="feature-card-copy">
               <span class="feature-index">01.2 / BUILD</span>
-              <h3>对话、文件、终端。就在一起。</h3>
+              <h3>直接使用官方语言服务器。</h3>
               <p>
-                与官方 language_server 直接交互。查看流式回复，用 Monaco
-                编辑远程文件，再到 SSH 终端运行命令。
+                模型选择、流式对话、历史会话与工具审批，直接对接官方
+                language_server，而非 agy CLI 或 ACP 包装。
+                Agent、文件编辑器与终端共用远端项目目录。
               </p>
             </div>
           </article>
@@ -226,10 +232,10 @@
             </div>
             <div class="feature-card-copy">
               <span class="feature-index">01.3 / COLLABORATE</span>
-              <h3>一个任务，不止一个视角。</h3>
+              <h3>原生多智能体，不是多个聊天框。</h3>
               <p>
-                由 Antigravity 原生 Swarm
-                协调成员。查看运行状态、成员对话，以及当前会话运行记录中的看板消息。
+                直接调用 Antigravity 原生 Swarm，由协调员组织成员分工。
+                在当前项目内追踪成员状态、对话和运行记录中的看板消息，而不是手动来回复制上下文。
               </p>
             </div>
           </article>
@@ -242,11 +248,11 @@
           <div class="remote-copy">
             <p class="kicker">02 / REMOTE BY DESIGN</p>
             <h2 id="remote-title">
-              项目不搬家。<br /><span>工作不用绕路。</span>
+              保留远端环境。<br /><span>不在本地重新搭一遍。</span>
             </h2>
             <p>
-              语言服务器和账号令牌保存在 SSH 主机。<br />桌面通过校验主机密钥的
-              SSH 隧道连接远端，<br />不需要把项目同步到本地。
+              项目文件、依赖和工具链继续放在服务器上。<br />语言服务器与终端在远端运行，服务器无需桌面环境。<br />本地通过
+              SSH 操作现有项目，无需同步整个仓库。
             </p>
             <a
               class="text-link"
@@ -310,7 +316,7 @@
           </article>
           <article>
             <span class="step-number">02</span>
-            <h3>接入项目</h3>
+            <h3>接入项目，自动准备引擎</h3>
             <p>
               选择主机，添加远端绝对路径。首次连接时，客户端会下载并校验支持的官方语言服务器。
             </p>
@@ -342,8 +348,8 @@
         <div class="wrap">
           <div class="download-intro">
             <p class="kicker">YOUR NEXT WORKSPACE</p>
-            <h2 id="download-title">下一次开发，<br />在这里开始。</h2>
-            <p>开源，免费。为你的桌面选择一个版本。</p>
+            <h2 id="download-title">把服务器，<br />变成 Agent 工作区。</h2>
+            <p>客户端免费开源。<br />模型服务另需有效账号与可用额度。</p>
           </div>
           <div class="downloads">
             <a
