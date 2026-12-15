@@ -1,6 +1,8 @@
 pub mod chat;
 pub mod chat_ops;
+pub mod diagnostics;
 pub mod files;
+pub mod git_ops;
 pub mod logging;
 pub mod ls;
 pub mod remote;

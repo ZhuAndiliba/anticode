@@ -1,16 +1,40 @@
 use crate::{
-    chat::{workspace_path_from_uri, workspace_uri},
+    chat::{is_windows_drive_path, workspace_path_from_uri, workspace_uri},
     remote::Remote,
+    ssh::{self, ResolvedTarget, TargetTransport, hidden_command},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, time::timeout};
 use url::Url;
 
 const MAX_FILE: usize = 2 * 1024 * 1024;
 const DIR: &str = "FILE_TYPE_DIRECTORY";
 const FILE: &str = "FILE_TYPE_FILE";
+const DEFAULT_LIST_LIMIT: usize = 2000;
+const MAX_LIST_LIMIT: usize = 50_000;
+const DEFAULT_SEARCH_LIMIT: usize = 500;
+const MAX_SEARCH_LIMIT: usize = 5000;
+const MAX_PREVIEW_CHARS: usize = 300;
+const REMOTE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".next",
+    "__pycache__",
+    ".venv",
+];
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -313,6 +337,1581 @@ pub async fn rename(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceResult {
+    pub files_changed: usize,
+    pub replacements: usize,
+}
+
+pub(crate) fn normalize_project_root(project: &str) -> Result<String> {
+    let trimmed = project.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed.chars().any(char::is_control)
+            && !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
+        "invalidProjectPath"
+    );
+    let uri = workspace_uri(trimmed)?;
+    workspace_path_from_uri(&uri).context("invalidProjectPath")
+}
+
+pub(crate) fn validate_relative_path(path: &str) -> Result<String> {
+    ensure!(!path.is_empty(), "invalidPath");
+    let normalized = path.trim_start_matches("./");
+    ensure!(!normalized.is_empty(), "invalidPath");
+    ensure!(normalized.split('/').all(valid_name), "invalidPath");
+    Ok(normalized.to_owned())
+}
+
+pub(crate) fn build_sh_command(script: &str, args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(4 + args.len());
+    parts.push("sh");
+    parts.push("-c");
+    parts.push(script);
+    parts.push("agd");
+    parts.extend_from_slice(args);
+    shell_words::join(parts)
+}
+
+pub(crate) async fn run_remote_shell(
+    transport: &TargetTransport,
+    script: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    limit: Duration,
+) -> Result<(u32, String, String)> {
+    match transport {
+        TargetTransport::Local => bail!("run_remote_shell requires WSL or SSH transport"),
+        TargetTransport::Wsl { distro } => {
+            let mut cmd = hidden_command("wsl.exe");
+            cmd.args(["-d", distro, "--exec", "sh", "-c", script, "agd"])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(input) = stdin_data {
+                cmd.stdin(Stdio::piped());
+                let mut child = cmd.spawn().context("Launching wsl.exe")?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(input).await.context("Writing WSL stdin")?;
+                    let _ = stdin.shutdown().await;
+                }
+                let output = timeout(limit, child.wait_with_output())
+                    .await
+                    .context("Timed out running command in WSL")?
+                    .context("Waiting for wsl.exe command")?;
+                Ok((
+                    output.status.code().unwrap_or(1) as u32,
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+            } else {
+                cmd.stdin(Stdio::null());
+                let output = timeout(limit, cmd.output())
+                    .await
+                    .context("Timed out running command in WSL")?
+                    .context("Launching wsl.exe")?;
+                Ok((
+                    output.status.code().unwrap_or(1) as u32,
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+            }
+        }
+        TargetTransport::Ssh(settings) => {
+            let handle = timeout(
+                Duration::from_secs(25),
+                Box::pin(ssh::connect(settings.clone())),
+            )
+            .await
+            .context("Timed out connecting to SSH host")??;
+            let command = build_sh_command(script, args);
+            let result = if let Some(input) = stdin_data {
+                timeout(limit, exec_ssh_with_stdin(&handle, &command, input))
+                    .await
+                    .context("Timed out running SSH command")
+            } else {
+                timeout(limit, ssh::exec_output(&handle, &command))
+                    .await
+                    .context("Timed out running SSH command")
+            };
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            result?
+        }
+    }
+}
+
+async fn exec_ssh_with_stdin(
+    ssh_handle: &russh::client::Handle<ssh::VerifyHost>,
+    command: &str,
+    stdin_data: &[u8],
+) -> Result<(u32, String, String)> {
+    let mut channel = ssh_handle.channel_open_session().await?;
+    channel.exec(true, command).await?;
+    for chunk in stdin_data.chunks(32 * 1024) {
+        channel.data(chunk).await?;
+    }
+    channel.eof().await?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = None;
+    while let Some(event) = channel.wait().await {
+        match event {
+            russh::ChannelMsg::Data { data } if stdout.len() < 4 * 1024 * 1024 => {
+                let remaining = (4 * 1024 * 1024usize).saturating_sub(stdout.len());
+                stdout.extend_from_slice(&data[..data.len().min(remaining)]);
+            }
+            russh::ChannelMsg::ExtendedData { data, .. } if stderr.len() < 1024 * 1024 => {
+                let remaining = (1024 * 1024usize).saturating_sub(stderr.len());
+                stderr.extend_from_slice(&data[..data.len().min(remaining)]);
+            }
+            russh::ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+            russh::ChannelMsg::Close | russh::ChannelMsg::Failure => break,
+            _ => {}
+        }
+    }
+    Ok((
+        exit_code.unwrap_or(1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    IGNORED_DIRS.contains(&name)
+}
+
+fn list_all_files_local(root: &Path, limit: usize) -> Result<Vec<String>> {
+    ensure!(
+        root.is_dir(),
+        "Project directory does not exist: {}",
+        root.display()
+    );
+    let mut files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(PathBuf::new());
+
+    while let Some(rel_dir) = queue.pop_front() {
+        if files.len() >= limit {
+            break;
+        }
+        let abs_dir = if rel_dir.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel_dir)
+        };
+        let Ok(read_dir) = std::fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut entries_list: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
+        entries_list.sort_unstable_by_key(|e| e.file_name());
+
+        for entry in entries_list {
+            if files.len() >= limit {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !valid_name(&name) {
+                continue;
+            }
+            let next_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            if ft.is_dir() {
+                if !is_ignored_dir(&name) {
+                    queue.push_back(next_rel);
+                }
+            } else if ft.is_file() {
+                let rel_str = next_rel.to_string_lossy().replace('\\', "/");
+                files.push(rel_str);
+            }
+        }
+    }
+
+    files.sort_unstable();
+    files.truncate(limit);
+    Ok(files)
+}
+
+pub async fn list_all_files(
+    target: &ResolvedTarget,
+    project: &str,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let project_root = normalize_project_root(project)?;
+    let cap = if limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        limit.min(MAX_LIST_LIMIT)
+    };
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let root = PathBuf::from(&project_root);
+            tokio::task::spawn_blocking(move || list_all_files_local(&root, cap))
+                .await
+                .context("list_all_files worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+if [ ! -d "$1" ]; then
+  echo "Project directory does not exist" >&2
+  exit 2
+fi
+cd -- "$1" || exit 2
+if command -v rg >/dev/null 2>&1; then
+  rg --files --hidden --no-messages \
+    -g '!.git' -g '!.git/**' \
+    -g '!node_modules' -g '!node_modules/**' \
+    -g '!target' -g '!target/**' \
+    -g '!dist' -g '!dist/**' \
+    -g '!.next' -g '!.next/**' \
+    -g '!__pycache__' -g '!__pycache__/**' \
+    -g '!.venv' -g '!.venv/**' \
+    . 2>/dev/null | sed 's|^\./||' | head -n "$2"
+  exit 0
+fi
+find . \( -name .git -o -name node_modules -o -name target -o -name dist -o -name .next -o -name __pycache__ -o -name .venv \) -prune -o -type f -print 2>/dev/null | sed 's|^\./||' | head -n "$2"
+"#;
+            let cap_str = cap.to_string();
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&project_root, &cap_str],
+                None,
+                REMOTE_CMD_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                let err = stderr.trim();
+                bail!(
+                    "{}",
+                    if err.is_empty() {
+                        "Failed to list project files."
+                    } else {
+                        err
+                    }
+                );
+            }
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for line in stdout.lines() {
+                let trimmed = line.trim_end_matches('\r').trim_start_matches("./");
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if ProjectPath::new(project, trimmed).is_ok() && seen.insert(trimmed.to_owned()) {
+                    out.push(trimmed.to_owned());
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            out.sort_unstable();
+            Ok(out)
+        }
+    }
+}
+
+fn truncate_preview(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let mut chars = trimmed.chars();
+    let collected: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn byte_offset_to_column(line: &str, byte_offset: usize) -> usize {
+    if byte_offset == 0 {
+        return 1;
+    }
+    if let Some(prefix) = line.get(..byte_offset) {
+        return prefix.chars().count() + 1;
+    }
+    line.char_indices()
+        .take_while(|(idx, _)| *idx < byte_offset)
+        .count()
+        + 1
+}
+
+fn normalize_match_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+pub(crate) fn parse_rg_json_output(stdout: &str, max_results: usize) -> Vec<WorkspaceSearchMatch> {
+    let mut matches = Vec::new();
+    for line in stdout.lines() {
+        if matches.len() >= max_results {
+            break;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("match") {
+            continue;
+        }
+        let Some(data) = value.get("data") else {
+            continue;
+        };
+        let Some(raw_path) = data.pointer("/path/text").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = normalize_match_path(raw_path);
+        if path.is_empty() || validate_relative_path(&path).is_err() {
+            continue;
+        }
+        let line_number = data
+            .get("line_number")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let line_text = data
+            .pointer("/lines/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let preview = truncate_preview(line_text);
+        let submatches = data.get("submatches").and_then(Value::as_array);
+        if let Some(subs) = submatches
+            && !subs.is_empty()
+        {
+            for sub in subs {
+                if matches.len() >= max_results {
+                    break;
+                }
+                let start = sub
+                    .get("start")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                matches.push(WorkspaceSearchMatch {
+                    path: path.clone(),
+                    line: line_number,
+                    column: byte_offset_to_column(line_text, start),
+                    preview: preview.clone(),
+                });
+            }
+        } else {
+            matches.push(WorkspaceSearchMatch {
+                path,
+                line: line_number,
+                column: 1,
+                preview,
+            });
+        }
+    }
+    matches
+}
+
+pub(crate) fn parse_grep_output(
+    stdout: &str,
+    query: &str,
+    case_sensitive: bool,
+    is_regex: bool,
+    max_results: usize,
+) -> Vec<WorkspaceSearchMatch> {
+    let mut matches = Vec::new();
+    for raw_line in stdout.lines() {
+        if matches.len() >= max_results {
+            break;
+        }
+        let line = raw_line.trim_end_matches('\r');
+        let Some((raw_path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((line_str, content)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line_number) = line_str.parse::<usize>() else {
+            continue;
+        };
+        let path = normalize_match_path(raw_path);
+        if path.is_empty() || validate_relative_path(&path).is_err() {
+            continue;
+        }
+        let preview = truncate_preview(content);
+        if !is_regex {
+            let cols = find_literal_columns(content, query, case_sensitive);
+            if !cols.is_empty() {
+                for col in cols {
+                    if matches.len() >= max_results {
+                        break;
+                    }
+                    matches.push(WorkspaceSearchMatch {
+                        path: path.clone(),
+                        line: line_number.max(1),
+                        column: col,
+                        preview: preview.clone(),
+                    });
+                }
+                continue;
+            }
+        }
+        matches.push(WorkspaceSearchMatch {
+            path,
+            line: line_number.max(1),
+            column: 1,
+            preview,
+        });
+    }
+    matches
+}
+
+fn find_literal_byte_ranges(
+    haystack: &str,
+    needle: &str,
+    case_sensitive: bool,
+) -> Vec<(usize, usize)> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    if case_sensitive {
+        let mut offset = 0;
+        while offset <= haystack.len() {
+            let Some(found) = haystack[offset..].find(needle) else {
+                break;
+            };
+            let start = offset + found;
+            let end = start + needle.len();
+            ranges.push((start, end));
+            offset = end;
+        }
+        return ranges;
+    }
+    if needle.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_bytes = needle.as_bytes();
+        let n_len = n_bytes.len();
+        if n_len > h_bytes.len() {
+            return ranges;
+        }
+        let mut i = 0;
+        while i + n_len <= h_bytes.len() {
+            if h_bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes) {
+                ranges.push((i, i + n_len));
+                i += n_len;
+            } else {
+                i += 1;
+            }
+        }
+        return ranges;
+    }
+
+    let needle_chars: Vec<String> = needle.chars().map(|c| c.to_lowercase().to_string()).collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let n_chars = needle_chars.len();
+    if n_chars == 0 || n_chars > hay_chars.len() {
+        return ranges;
+    }
+    let mut i = 0;
+    while i + n_chars <= hay_chars.len() {
+        let matched = (0..n_chars).all(|j| {
+            hay_chars[i + j]
+                .1
+                .to_lowercase()
+                .to_string()
+                == needle_chars[j]
+        });
+        if matched {
+            let start = hay_chars[i].0;
+            let end = if i + n_chars < hay_chars.len() {
+                hay_chars[i + n_chars].0
+            } else {
+                haystack.len()
+            };
+            ranges.push((start, end));
+            i += n_chars;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+fn find_literal_columns(line: &str, query: &str, case_sensitive: bool) -> Vec<usize> {
+    find_literal_byte_ranges(line, query, case_sensitive)
+        .into_iter()
+        .map(|(start, _)| byte_offset_to_column(line, start))
+        .collect()
+}
+
+pub(crate) fn replace_literal(
+    content: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    let ranges = find_literal_byte_ranges(content, query, case_sensitive);
+    if ranges.is_empty() {
+        return (content.to_owned(), 0);
+    }
+    let count = ranges.len();
+    let mut out = String::with_capacity(content.len());
+    let mut last = 0;
+    for (start, end) in ranges {
+        out.push_str(&content[last..start]);
+        out.push_str(replacement);
+        last = end;
+    }
+    out.push_str(&content[last..]);
+    (out, count)
+}
+
+fn search_local_fallback(
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+    max_results: usize,
+) -> Result<Vec<WorkspaceSearchMatch>> {
+    let files = list_all_files_local(root, MAX_LIST_LIMIT)?;
+    let mut matches = Vec::new();
+    for rel_path in files {
+        if matches.len() >= max_results {
+            break;
+        }
+        let full = root.join(&rel_path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE as u64 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if matches.len() >= max_results {
+                break;
+            }
+            let cols = find_literal_columns(line, query, case_sensitive);
+            if cols.is_empty() {
+                continue;
+            }
+            let preview = truncate_preview(line);
+            for col in cols {
+                if matches.len() >= max_results {
+                    break;
+                }
+                matches.push(WorkspaceSearchMatch {
+                    path: rel_path.clone(),
+                    line: idx + 1,
+                    column: col,
+                    preview: preview.clone(),
+                });
+            }
+        }
+    }
+    Ok(matches)
+}
+
+pub async fn search_workspace(
+    target: &ResolvedTarget,
+    project: &str,
+    query: &str,
+    case_sensitive: bool,
+    is_regex: bool,
+    max_results: usize,
+) -> Result<Vec<WorkspaceSearchMatch>> {
+    let project_root = normalize_project_root(project)?;
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(!query.contains('\0'), "Invalid search query.");
+    let cap = if max_results == 0 {
+        DEFAULT_SEARCH_LIMIT
+    } else {
+        max_results.min(MAX_SEARCH_LIMIT)
+    };
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let root = PathBuf::from(&project_root);
+            ensure!(
+                root.is_dir(),
+                "Project directory does not exist: {}",
+                root.display()
+            );
+            let mut cmd = hidden_command("rg");
+            cmd.current_dir(&root)
+                .args([
+                    "--json",
+                    "--no-heading",
+                    "--hidden",
+                    "--max-filesize",
+                    "2M",
+                    "-g",
+                    "!.git",
+                    "-g",
+                    "!.git/**",
+                    "-g",
+                    "!node_modules",
+                    "-g",
+                    "!node_modules/**",
+                    "-g",
+                    "!target",
+                    "-g",
+                    "!target/**",
+                    "-g",
+                    "!dist",
+                    "-g",
+                    "!dist/**",
+                    "-g",
+                    "!.next",
+                    "-g",
+                    "!.next/**",
+                    "-g",
+                    "!__pycache__",
+                    "-g",
+                    "!__pycache__/**",
+                    "-g",
+                    "!.venv",
+                    "-g",
+                    "!.venv/**",
+                ])
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            if !case_sensitive {
+                cmd.arg("-i");
+            }
+            if !is_regex {
+                cmd.arg("-F");
+            }
+            cmd.args(["--", query, "."]);
+
+            match timeout(REMOTE_CMD_TIMEOUT, cmd.output()).await {
+                Ok(Ok(output)) => {
+                    let code = output.status.code().unwrap_or(2);
+                    if code == 0 || code == 1 {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        return Ok(parse_rg_json_output(&stdout, cap));
+                    }
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let msg = stderr.trim();
+                    bail!(
+                        "{}",
+                        if msg.is_empty() {
+                            "Workspace search failed."
+                        } else {
+                            msg
+                        }
+                    );
+                }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_regex {
+                        let q = query.to_owned();
+                        return tokio::task::spawn_blocking(move || {
+                            search_local_fallback(&root, &q, case_sensitive, cap)
+                        })
+                        .await
+                        .context("Local search worker panicked")?;
+                    }
+                    #[cfg(unix)]
+                    {
+                        let mut grep = hidden_command("grep");
+                        grep.current_dir(&root)
+                            .args([
+                                "-rnIE",
+                                "--exclude-dir=.git",
+                                "--exclude-dir=node_modules",
+                                "--exclude-dir=target",
+                                "--exclude-dir=dist",
+                                "--exclude-dir=.next",
+                                "--exclude-dir=__pycache__",
+                                "--exclude-dir=.venv",
+                            ])
+                            .stdin(Stdio::null())
+                            .kill_on_drop(true);
+                        if !case_sensitive {
+                            grep.arg("-i");
+                        }
+                        grep.args(["--", query, "."]);
+                        if let Ok(Ok(output)) = timeout(REMOTE_CMD_TIMEOUT, grep.output()).await {
+                            let code = output.status.code().unwrap_or(2);
+                            if code == 0 || code == 1 {
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                return Ok(parse_grep_output(
+                                    &stdout,
+                                    query,
+                                    case_sensitive,
+                                    true,
+                                    cap,
+                                ));
+                            }
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            bail!("Regex search failed: {}", stderr.trim());
+                        }
+                    }
+                    bail!("当前环境未安装 ripgrep (rg)，正则搜索需要 rg 支持，请切换为纯文本搜索或安装 rg。")
+                }
+                Ok(Err(err)) => Err(err).context("Running ripgrep search"),
+                Err(_) => bail!("Workspace search timed out."),
+            }
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+if [ ! -d "$1" ]; then
+  echo "Project directory does not exist" >&2
+  exit 2
+fi
+cd -- "$1" || exit 2
+QUERY="$2"
+CASE_SENSITIVE="$3"
+IS_REGEX="$4"
+if command -v rg >/dev/null 2>&1; then
+  printf 'AGD_FORMAT:rg-json\n'
+  set -- --json --no-heading --hidden --max-filesize 2M \
+    -g '!.git' -g '!.git/**' \
+    -g '!node_modules' -g '!node_modules/**' \
+    -g '!target' -g '!target/**' \
+    -g '!dist' -g '!dist/**' \
+    -g '!.next' -g '!.next/**' \
+    -g '!__pycache__' -g '!__pycache__/**' \
+    -g '!.venv' -g '!.venv/**'
+  if [ "$CASE_SENSITIVE" = "0" ]; then set -- "$@" -i; fi
+  if [ "$IS_REGEX" = "0" ]; then set -- "$@" -F; fi
+  rg "$@" -- "$QUERY" .
+  rc=$?
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then exit 0; fi
+  exit "$rc"
+fi
+printf 'AGD_FORMAT:grep\n'
+set -- -rnI \
+  --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
+  --exclude-dir=dist --exclude-dir=.next --exclude-dir=__pycache__ --exclude-dir=.venv
+if [ "$CASE_SENSITIVE" = "0" ]; then set -- "$@" -i; fi
+if [ "$IS_REGEX" = "1" ]; then set -- "$@" -E; else set -- "$@" -F; fi
+grep "$@" -- "$QUERY" .
+rc=$?
+if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then exit 0; fi
+exit "$rc"
+"#;
+            let case_flag = if case_sensitive { "1" } else { "0" };
+            let regex_flag = if is_regex { "1" } else { "0" };
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&project_root, query, case_flag, regex_flag],
+                None,
+                REMOTE_CMD_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                let msg = stderr.trim();
+                bail!(
+                    "{}",
+                    if msg.is_empty() {
+                        "Remote workspace search failed."
+                    } else {
+                        msg
+                    }
+                );
+            }
+            if let Some(rest) = stdout.strip_prefix("AGD_FORMAT:rg-json\n") {
+                Ok(parse_rg_json_output(rest, cap))
+            } else if let Some(rest) = stdout.strip_prefix("AGD_FORMAT:grep\n") {
+                Ok(parse_grep_output(rest, query, case_sensitive, is_regex, cap))
+            } else {
+                Ok(parse_grep_output(
+                    &stdout,
+                    query,
+                    case_sensitive,
+                    is_regex,
+                    cap,
+                ))
+            }
+        }
+    }
+}
+
+fn replace_in_local_files(
+    root: &Path,
+    rel_paths: &[String],
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> Result<ReplaceResult> {
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("Resolving project directory {}", root.display()))?;
+    let mut files_changed = 0usize;
+    let mut replacements = 0usize;
+
+    for rel in rel_paths {
+        let mut target_path = root.to_path_buf();
+        for seg in rel.split('/') {
+            target_path.push(seg);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&target_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE as u64 {
+            continue;
+        }
+        let Ok(canonical_file) = std::fs::canonicalize(&target_path) else {
+            continue;
+        };
+        ensure!(
+            canonical_file.starts_with(&canonical_root),
+            "invalidPath"
+        );
+        let bytes = std::fs::read(&canonical_file)?;
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if check_text(&content).is_err() {
+            continue;
+        }
+        let (updated, count) = replace_literal(&content, query, replacement, case_sensitive);
+        if count > 0 && updated != content {
+            ensure!(updated.len() <= MAX_FILE, "fileTooLarge");
+            let parent = canonical_file.parent().context("invalidPath")?;
+            let tmp = parent.join(format!(".agd-replace-{}.tmp", uuid::Uuid::new_v4()));
+            if let Err(err) = std::fs::write(&tmp, updated.as_bytes())
+                .and_then(|()| std::fs::rename(&tmp, &canonical_file))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            files_changed += 1;
+            replacements += count;
+        }
+    }
+
+    Ok(ReplaceResult {
+        files_changed,
+        replacements,
+    })
+}
+
+pub async fn replace_in_workspace(
+    target: &ResolvedTarget,
+    project: &str,
+    query: &str,
+    replacement: &str,
+    paths: Option<Vec<String>>,
+    case_sensitive: bool,
+) -> Result<ReplaceResult> {
+    let project_root = normalize_project_root(project)?;
+    ensure!(!query.is_empty(), "Search query cannot be empty.");
+    ensure!(
+        !query.contains('\0') && !replacement.contains('\0'),
+        "Null bytes are not allowed in replace text."
+    );
+
+    let candidate_paths: Vec<String> = match paths {
+        Some(raw_paths) => {
+            let mut seen = HashSet::new();
+            let mut validated = Vec::with_capacity(raw_paths.len());
+            for raw in raw_paths {
+                let clean = raw.replace('\\', "/");
+                let pp = ProjectPath::new(project, &clean)?;
+                ensure!(!pp.parts.is_empty(), "invalidPath");
+                let rel = pp.parts.join("/");
+                if seen.insert(rel.clone()) {
+                    validated.push(rel);
+                }
+            }
+            validated
+        }
+        None => {
+            let matches =
+                search_workspace(target, project, query, case_sensitive, false, MAX_SEARCH_LIMIT)
+                    .await?;
+            let mut seen = HashSet::new();
+            let mut validated = Vec::new();
+            for m in matches {
+                if let Ok(pp) = ProjectPath::new(project, &m.path)
+                    && !pp.parts.is_empty()
+                {
+                    let rel = pp.parts.join("/");
+                    if seen.insert(rel.clone()) {
+                        validated.push(rel);
+                    }
+                }
+            }
+            validated
+        }
+    };
+
+    if candidate_paths.is_empty() {
+        return Ok(ReplaceResult {
+            files_changed: 0,
+            replacements: 0,
+        });
+    }
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let root = PathBuf::from(&project_root);
+            let q = query.to_owned();
+            let r = replacement.to_owned();
+            tokio::task::spawn_blocking(move || {
+                replace_in_local_files(&root, &candidate_paths, &q, &r, case_sensitive)
+            })
+            .await
+            .context("Local replace worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let payload = json!({
+                "project": project_root,
+                "query": query,
+                "replacement": replacement,
+                "caseSensitive": case_sensitive,
+                "paths": candidate_paths,
+                "maxFile": MAX_FILE,
+            });
+            let payload_bytes = serde_json::to_vec(&payload)?;
+            let py_script = r#"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import json, os, sys, tempfile
+
+cfg = json.load(sys.stdin)
+root = os.path.realpath(cfg["project"])
+query = cfg["query"]
+replacement = cfg["replacement"]
+case_sensitive = bool(cfg["caseSensitive"])
+max_file = int(cfg["maxFile"])
+files_changed = 0
+replacements = 0
+
+def replace_ci(text, needle, repl):
+    if not needle:
+        return text, 0
+    if needle.isascii():
+        low_t = text.lower()
+        low_n = needle.lower()
+        if len(low_t) == len(text):
+            out = []
+            idx = 0
+            cnt = 0
+            nlen = len(needle)
+            while True:
+                pos = low_t.find(low_n, idx)
+                if pos == -1:
+                    out.append(text[idx:])
+                    break
+                out.append(text[idx:pos])
+                out.append(repl)
+                idx = pos + nlen
+                cnt += 1
+            return "".join(out), cnt
+    n_folded = [c.lower() for c in needle]
+    n_len = len(n_folded)
+    chars = list(text)
+    out = []
+    i = 0
+    cnt = 0
+    while i < len(chars):
+        if i + n_len <= len(chars) and all(chars[i + j].lower() == n_folded[j] for j in range(n_len)):
+            out.append(repl)
+            i += n_len
+            cnt += 1
+        else:
+            out.append(chars[i])
+            i += 1
+    return "".join(out), cnt
+
+for rel in cfg["paths"]:
+    parts = rel.split("/")
+    if not parts or any(p in ("", ".", "..") or "\\" in p for p in parts):
+        continue
+    full = os.path.join(root, *parts)
+    if os.path.islink(full) or not os.path.isfile(full):
+        continue
+    real_full = os.path.realpath(full)
+    if real_full != root and not real_full.startswith(root + os.sep):
+        continue
+    if os.path.getsize(real_full) > max_file:
+        continue
+    with open(real_full, "rb") as f:
+        raw = f.read()
+    if b"\x00" in raw:
+        continue
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        continue
+    if case_sensitive:
+        cnt = text.count(query)
+        updated = text.replace(query, replacement) if cnt else text
+    else:
+        updated, cnt = replace_ci(text, query, replacement)
+    if cnt > 0 and updated != text:
+        encoded = updated.encode("utf-8")
+        if len(encoded) > max_file:
+            continue
+        fd, tmp = tempfile.mkstemp(prefix=".agd-replace-", dir=os.path.dirname(real_full))
+        try:
+            with os.fdopen(fd, "wb") as out_f:
+                out_f.write(encoded)
+            os.replace(tmp, real_full)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        files_changed += 1
+        replacements += cnt
+
+print(json.dumps({"filesChanged": files_changed, "replacements": replacements}))
+'
+fi
+exit 127
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                py_script,
+                &[],
+                Some(&payload_bytes),
+                REMOTE_CMD_TIMEOUT,
+            )
+            .await?;
+            if code == 0 {
+                let parsed: ReplaceResult = serde_json::from_str(stdout.trim())
+                    .context("Parsing remote replace result")?;
+                return Ok(parsed);
+            }
+            if code != 127 {
+                bail!("Remote replace failed: {}", stderr.trim());
+            }
+
+            // Pure POSIX fallback when python3 is unavailable on target
+            let mut files_changed = 0usize;
+            let mut replacements = 0usize;
+            for rel in &candidate_paths {
+                let read_script = r#"
+target="$1/$2"
+if [ -L "$target" ] || [ ! -f "$target" ]; then exit 3; fi
+size=$(wc -c < "$target")
+if [ "$size" -gt "$3" ]; then exit 4; fi
+base64 < "$target"
+"#;
+                let max_str = MAX_FILE.to_string();
+                let (rc, b64_out, _) = run_remote_shell(
+                    &target.transport,
+                    read_script,
+                    &[&project_root, rel, &max_str],
+                    None,
+                    REMOTE_CMD_TIMEOUT,
+                )
+                .await?;
+                if rc != 0 {
+                    continue;
+                }
+                let cleaned_b64: String = b64_out.chars().filter(|c| !c.is_whitespace()).collect();
+                let Ok(raw) = STANDARD.decode(&cleaned_b64) else {
+                    continue;
+                };
+                if raw.contains(&0) {
+                    continue;
+                }
+                let Ok(content) = String::from_utf8(raw) else {
+                    continue;
+                };
+                if check_text(&content).is_err() {
+                    continue;
+                }
+                let (updated, count) = replace_literal(&content, query, replacement, case_sensitive);
+                if count > 0 && updated != content && updated.len() <= MAX_FILE {
+                    let write_script = r#"
+target="$1/$2"
+if [ -L "$target" ] || [ ! -f "$target" ]; then exit 3; fi
+tmp="${target}.agd-tmp-$$"
+if base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
+  exit 0
+fi
+rm -f -- "$tmp"
+exit 1
+"#;
+                    let encoded = STANDARD.encode(updated.as_bytes());
+                    let (wrc, _, werr) = run_remote_shell(
+                        &target.transport,
+                        write_script,
+                        &[&project_root, rel],
+                        Some(encoded.as_bytes()),
+                        REMOTE_CMD_TIMEOUT,
+                    )
+                    .await?;
+                    if wrc != 0 {
+                        bail!("Failed writing replaced file '{rel}': {}", werr.trim());
+                    }
+                    files_changed += 1;
+                    replacements += count;
+                }
+            }
+            Ok(ReplaceResult {
+                files_changed,
+                replacements,
+            })
+        }
+    }
+}
+
+pub fn wsl_path_to_windows_unc(distro: &str, linux_path: &str) -> Result<String> {
+    let distro = distro.trim();
+    ensure!(
+        !distro.is_empty()
+            && !distro.contains('/')
+            && !distro.contains('\\')
+            && !distro.contains("..")
+            && !distro.chars().any(char::is_control),
+        "Invalid WSL distribution name."
+    );
+    let trimmed = linux_path.trim();
+    ensure!(
+        trimmed.starts_with('/') && !trimmed.chars().any(char::is_control),
+        "WSL path must be an absolute Linux path."
+    );
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => bail!("WSL path cannot contain parent traversal ('..')."),
+            other => {
+                ensure!(!other.contains('\\'), "Invalid WSL path segment.");
+                segments.push(other);
+            }
+        }
+    }
+    if segments.is_empty() {
+        Ok(format!(r"\\wsl.localhost\{distro}\"))
+    } else {
+        Ok(format!(r"\\wsl.localhost\{distro}\{}", segments.join(r"\")))
+    }
+}
+
+pub(crate) fn validate_local_absolute_path(path: &str) -> Result<String> {
+    let trimmed = path.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "Invalid path."
+    );
+    ensure!(
+        !trimmed.starts_with('-'),
+        "Path cannot start with '-'."
+    );
+    ensure!(
+        !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
+        "Path cannot contain parent traversal ('..')."
+    );
+    let is_unc = if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        parts.next().is_some() && parts.next().is_some()
+    } else {
+        false
+    };
+    let is_posix = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    ensure!(
+        is_posix || is_windows_drive_path(trimmed) || is_unc,
+        "Path must be an absolute local path."
+    );
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_path(path: &str) -> String {
+    path.trim().replace('/', r"\")
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WindowsExplorerLaunch {
+    SelectRawArg(String),
+    OpenRootDir(String),
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_explorer_launch(win_path: &str) -> Result<WindowsExplorerLaunch> {
+    let clean = normalize_windows_path(win_path);
+    ensure!(
+        !clean.is_empty()
+            && !clean.contains('"')
+            && !clean.chars().any(char::is_control)
+            && !clean.split('\\').any(|seg| seg == ".."),
+        "Invalid Windows path for Explorer."
+    );
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && clean[2..].chars().all(|c| c == '\\')
+    {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return Ok(WindowsExplorerLaunch::OpenRootDir(format!(r"{drive}:\")));
+    }
+    if let Some(rest) = clean.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        ensure!(parts.len() >= 2, "Invalid UNC path for Explorer.");
+        if parts.len() == 2 {
+            return Ok(WindowsExplorerLaunch::OpenRootDir(format!(
+                r"\\{}\{}\",
+                parts[0], parts[1]
+            )));
+        }
+        return Ok(WindowsExplorerLaunch::SelectRawArg(format!(
+            r#"/select,"\\{}""#,
+            parts.join(r"\")
+        )));
+    }
+    let trimmed = clean.trim_end_matches('\\');
+    ensure!(!trimmed.is_empty(), "Invalid Windows path for Explorer.");
+    Ok(WindowsExplorerLaunch::SelectRawArg(format!(
+        r#"/select,"{trimmed}""#
+    )))
+}
+
+#[cfg(windows)]
+fn spawn_windows_explorer(path: &str) -> Result<()> {
+    match windows_explorer_launch(path)? {
+        WindowsExplorerLaunch::SelectRawArg(select_arg) => {
+            let mut cmd = hidden_command("explorer.exe");
+            cmd.raw_arg(select_arg);
+            cmd.spawn().context("Launching Windows Explorer")?;
+        }
+        WindowsExplorerLaunch::OpenRootDir(root_dir) => {
+            hidden_command("explorer.exe")
+                .arg(&root_dir)
+                .spawn()
+                .context("Launching Windows Explorer")?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn reveal_in_explorer(target: &ResolvedTarget, path: &str) -> Result<()> {
+    let trimmed = path.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "Invalid path."
+    );
+
+    match &target.transport {
+        TargetTransport::Ssh(_) => {
+            bail!("远程 SSH 主机上的路径暂不支持在本地文件管理器中显示，请复制路径或在内置文件树中查看。")
+        }
+        TargetTransport::Wsl { distro } => {
+            let unc = wsl_path_to_windows_unc(distro, trimmed)?;
+            #[cfg(windows)]
+            {
+                return spawn_windows_explorer(&unc);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = unc;
+                bail!("WSL 路径仅在 Windows 环境下支持在资源管理器中显示。")
+            }
+        }
+        TargetTransport::Local => {
+            let clean = validate_local_absolute_path(trimmed)?;
+            #[cfg(target_os = "windows")]
+            {
+                return spawn_windows_explorer(&clean);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                hidden_command("open")
+                    .args(["-R", &clean])
+                    .spawn()
+                    .context("Launching Finder")?;
+                return Ok(());
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let p = Path::new(&clean);
+                let dir = if p.is_dir() {
+                    p
+                } else {
+                    p.parent().unwrap_or_else(|| Path::new("/"))
+                };
+                hidden_command("xdg-open")
+                    .arg(dir)
+                    .spawn()
+                    .context("Launching xdg-open")?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditorKind {
+    Cursor,
+    VsCode,
+    Windsurf,
+    Zed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalEditorPlan {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+fn parse_editor_preference(editor: &str) -> Result<Vec<EditorKind>> {
+    match editor.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(vec![
+            EditorKind::Cursor,
+            EditorKind::VsCode,
+            EditorKind::Windsurf,
+            EditorKind::Zed,
+        ]),
+        "cursor" => Ok(vec![EditorKind::Cursor]),
+        "vscode" | "code" => Ok(vec![EditorKind::VsCode]),
+        "windsurf" => Ok(vec![EditorKind::Windsurf]),
+        "zed" => Ok(vec![EditorKind::Zed]),
+        other => bail!("Unsupported external editor '{other}'."),
+    }
+}
+
+fn editor_binary_candidates(kind: EditorKind) -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        match kind {
+            EditorKind::Cursor => &["cursor.cmd", "cursor.exe", "cursor"],
+            EditorKind::VsCode => &["code.cmd", "code.exe", "code"],
+            EditorKind::Windsurf => &["windsurf.cmd", "windsurf.exe", "windsurf"],
+            EditorKind::Zed => &["zed.exe", "zed"],
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match kind {
+            EditorKind::Cursor => &["cursor"],
+            EditorKind::VsCode => &["code"],
+            EditorKind::Windsurf => &["windsurf"],
+            EditorKind::Zed => &["zed"],
+        }
+    }
+}
+
+fn find_executable_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_windows_known_editor(kind: EditorKind) -> Option<String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let base = PathBuf::from(local_app_data).join("Programs");
+    let rels: &[&str] = match kind {
+        EditorKind::Cursor => &[r"cursor\resources\app\bin\cursor.cmd", r"cursor\Cursor.exe"],
+        EditorKind::VsCode => &[
+            r"Microsoft VS Code\bin\code.cmd",
+            r"Microsoft VS Code\Code.exe",
+        ],
+        EditorKind::Windsurf => &[
+            r"Windsurf\bin\windsurf.cmd",
+            r"Windsurf\Windsurf.exe",
+        ],
+        EditorKind::Zed => &[r"Zed\Zed.exe"],
+    };
+    for rel in rels {
+        let p = base.join(rel);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn resolve_editor_binary(kind: EditorKind) -> Option<String> {
+    if let Some(found) = find_executable_in_path(editor_binary_candidates(kind)) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    if let Some(found) = find_windows_known_editor(kind) {
+        return Some(found);
+    }
+    None
+}
+
+pub(crate) fn format_path_with_location(
+    path: &str,
+    line: Option<usize>,
+    column: Option<usize>,
+) -> String {
+    match (line.filter(|&l| l > 0), column.filter(|&c| c > 0)) {
+        (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
+        (Some(l), None) => format!("{path}:{l}"),
+        _ => path.to_owned(),
+    }
+}
+
+pub(crate) fn build_editor_plan(
+    kind: EditorKind,
+    binary: &str,
+    wsl_distro: Option<&str>,
+    path: &str,
+    line: Option<usize>,
+    column: Option<usize>,
+) -> Result<ExternalEditorPlan> {
+    let trimmed = if let Some(distro) = wsl_distro {
+        let _ = wsl_path_to_windows_unc(distro, path)?;
+        path.trim().to_owned()
+    } else {
+        validate_local_absolute_path(path)?
+    };
+    let has_line = line.is_some_and(|l| l > 0);
+
+    match kind {
+        EditorKind::Cursor | EditorKind::VsCode | EditorKind::Windsurf => {
+            let mut args = Vec::new();
+            if let Some(distro) = wsl_distro {
+                args.push("--remote".to_owned());
+                args.push(format!("wsl+{distro}"));
+            }
+            if has_line {
+                args.push("--goto".to_owned());
+                args.push(format_path_with_location(&trimmed, line, column));
+            } else {
+                args.push(trimmed);
+            }
+            Ok(ExternalEditorPlan {
+                program: binary.to_owned(),
+                args,
+            })
+        }
+        EditorKind::Zed => {
+            let effective_path = if let Some(distro) = wsl_distro {
+                wsl_path_to_windows_unc(distro, &trimmed)?
+            } else {
+                trimmed
+            };
+            Ok(ExternalEditorPlan {
+                program: binary.to_owned(),
+                args: vec![format_path_with_location(&effective_path, line, column)],
+            })
+        }
+    }
+}
+
+fn open_with_system_default(path: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = normalize_windows_path(path);
+        ensure!(
+            !win_path.is_empty() && !win_path.contains('"') && !win_path.chars().any(char::is_control),
+            "Invalid Windows path."
+        );
+        hidden_command("explorer.exe")
+            .arg(&win_path)
+            .spawn()
+            .context("Opening path with default Windows handler")?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        hidden_command("open")
+            .arg(path)
+            .spawn()
+            .context("Opening path with macOS open")?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        hidden_command("xdg-open")
+            .arg(path)
+            .spawn()
+            .context("Opening path with xdg-open")?;
+        Ok(())
+    }
+}
+
+pub async fn open_in_external_editor(
+    target: &ResolvedTarget,
+    path: &str,
+    line: Option<usize>,
+    column: Option<usize>,
+    editor: &str,
+) -> Result<()> {
+    let preferences = parse_editor_preference(editor)?;
+
+    let (validated_path, wsl_distro) = match &target.transport {
+        TargetTransport::Local => (validate_local_absolute_path(path)?, None),
+        TargetTransport::Wsl { distro } => {
+            let _ = wsl_path_to_windows_unc(distro, path)?;
+            #[cfg(not(windows))]
+            {
+                bail!("WSL 路径仅在 Windows 环境下支持使用外部编辑器打开。")
+            }
+            #[cfg(windows)]
+            {
+                (path.trim().to_owned(), Some(distro.as_str()))
+            }
+        }
+        TargetTransport::Ssh(_) => {
+            bail!("远程 SSH 主机上的文件暂不支持直接用本机外部编辑器打开，请在内置编辑器中查看。")
+        }
+    };
+
+    for kind in preferences {
+        if let Some(binary) = resolve_editor_binary(kind) {
+            let plan =
+                build_editor_plan(kind, &binary, wsl_distro, &validated_path, line, column)?;
+            hidden_command(&plan.program)
+                .args(&plan.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("Launching external editor {}", plan.program))?;
+            return Ok(());
+        }
+    }
+
+    // Fallback to system default opener when no configured IDE is found
+    let fallback_path = if let Some(distro) = wsl_distro {
+        wsl_path_to_windows_unc(distro, &validated_path)?
+    } else {
+        validated_path
+    };
+    open_with_system_default(&fallback_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +2038,338 @@ mod tests {
                 .to_string(),
             "fileTooLarge"
         );
+    }
+
+    #[test]
+    fn wsl_unc_path_translation_and_guards() {
+        assert_eq!(
+            wsl_path_to_windows_unc("Ubuntu-24.04", "/home/alice/my project/src/main.rs").unwrap(),
+            r"\\wsl.localhost\Ubuntu-24.04\home\alice\my project\src\main.rs"
+        );
+        assert_eq!(
+            wsl_path_to_windows_unc("Debian", "/").unwrap(),
+            r"\\wsl.localhost\Debian\"
+        );
+        assert_eq!(
+            wsl_path_to_windows_unc("Ubuntu", "/var//log/./app.log").unwrap(),
+            r"\\wsl.localhost\Ubuntu\var\log\app.log"
+        );
+        assert!(wsl_path_to_windows_unc("Ubuntu", "/home/../etc/passwd").is_err());
+        assert!(wsl_path_to_windows_unc("Ubuntu", "relative/path").is_err());
+        assert!(wsl_path_to_windows_unc("../bad", "/home/alice").is_err());
+        assert!(wsl_path_to_windows_unc("", "/home/alice").is_err());
+
+        assert_eq!(
+            windows_explorer_launch("D:/code/my app/main.rs").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(r#"/select,"D:\code\my app\main.rs""#.into())
+        );
+        // Trailing backslash on non-root directory must be stripped so \" does not escape closing quote
+        assert_eq!(
+            windows_explorer_launch(r"D:\code\my app\").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(r#"/select,"D:\code\my app""#.into())
+        );
+        assert_eq!(
+            windows_explorer_launch(r"\\wsl.localhost\Ubuntu-24.04\home\alice\app\").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(
+                r#"/select,"\\wsl.localhost\Ubuntu-24.04\home\alice\app""#.into()
+            )
+        );
+        // Root paths open directly without /select,"...\"
+        assert_eq!(
+            windows_explorer_launch(r"c:/").unwrap(),
+            WindowsExplorerLaunch::OpenRootDir(r"C:\".into())
+        );
+        assert_eq!(
+            windows_explorer_launch(r"\\wsl.localhost\Debian\").unwrap(),
+            WindowsExplorerLaunch::OpenRootDir(r"\\wsl.localhost\Debian\".into())
+        );
+        assert!(windows_explorer_launch(r#"C:\bad"quote"#).is_err());
+        assert!(windows_explorer_launch(r"C:\proj\..\secret").is_err());
+    }
+
+    #[test]
+    fn rejects_traversal_and_flag_injection_in_project_root_and_local_openers() {
+        // normalize_project_root explicitly rejects .. segments
+        assert!(normalize_project_root("/home/me/proj").is_ok());
+        assert!(normalize_project_root(r"D:\code\app").is_ok());
+        for bad_root in [
+            "/home/me/proj/../../etc",
+            r"C:\proj\..\..\secret",
+            "../relative",
+            "-flag",
+            "",
+        ] {
+            assert!(
+                normalize_project_root(bad_root).is_err(),
+                "expected error for project root {bad_root:?}"
+            );
+        }
+
+        // validate_local_absolute_path accepts POSIX, Windows drive, and UNC absolute paths only
+        assert!(validate_local_absolute_path("/home/me/file.rs").is_ok());
+        assert!(validate_local_absolute_path("/").is_ok());
+        assert!(validate_local_absolute_path(r"C:\Users\me\file.rs").is_ok());
+        assert!(validate_local_absolute_path("D:/code/app/").is_ok());
+        assert!(validate_local_absolute_path(r"\\wsl.localhost\Ubuntu\home\me").is_ok());
+        for bad_local in [
+            "",
+            "-n",
+            "--remote=evil",
+            "relative/file.rs",
+            "/home/me/proj/../../etc/passwd",
+            r"C:\proj\..\..\secret",
+            r"\\wsl.localhost\Ubuntu\home\..\etc",
+            r"\\onlyserver",
+            "//network/share",
+            "/bad\npath",
+        ] {
+            assert!(
+                validate_local_absolute_path(bad_local).is_err(),
+                "expected error for local path {bad_local:?}"
+            );
+            assert!(
+                build_editor_plan(EditorKind::Zed, "zed", None, bad_local, Some(1), None).is_err(),
+                "build_editor_plan should reject {bad_local:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_editor_plans_cover_ide_variants_and_wsl() {
+        let cursor = build_editor_plan(
+            EditorKind::Cursor,
+            "cursor",
+            None,
+            "/work/app/src/main.rs",
+            Some(42),
+            Some(7),
+        )
+        .unwrap();
+        assert_eq!(cursor.program, "cursor");
+        assert_eq!(cursor.args, ["--goto", "/work/app/src/main.rs:42:7"]);
+
+        let vscode_wsl = build_editor_plan(
+            EditorKind::VsCode,
+            "code.cmd",
+            Some("Ubuntu-24.04"),
+            "/home/dev/repo/lib.rs",
+            Some(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            vscode_wsl.args,
+            ["--remote", "wsl+Ubuntu-24.04", "--goto", "/home/dev/repo/lib.rs:10"]
+        );
+
+        let windsurf = build_editor_plan(
+            EditorKind::Windsurf,
+            "windsurf",
+            None,
+            "/work/README.md",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(windsurf.args, ["/work/README.md"]);
+
+        let zed_wsl = build_editor_plan(
+            EditorKind::Zed,
+            "zed.exe",
+            Some("Ubuntu"),
+            "/home/dev/repo/main.rs",
+            Some(5),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(
+            zed_wsl.args,
+            [r"\\wsl.localhost\Ubuntu\home\dev\repo\main.rs:5:2"]
+        );
+
+        assert!(parse_editor_preference("auto").is_ok());
+        assert!(parse_editor_preference("cursor").is_ok());
+        assert!(parse_editor_preference("vscode").is_ok());
+        assert!(parse_editor_preference("zed").is_ok());
+        assert!(parse_editor_preference("windsurf").is_ok());
+        assert!(parse_editor_preference("sh").is_err());
+    }
+
+    #[test]
+    fn parses_rg_json_and_grep_outputs_safely() {
+        let rg_out = concat!(
+            "{\"type\":\"begin\",\"data\":{}}\n",
+            "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./src\\\\main.rs\"},\"lines\":{\"text\":\"你好 alpha alpha\\n\"},\"line_number\":7,\"submatches\":[{\"start\":7,\"end\":12},{\"start\":13,\"end\":18}]}}\n",
+            "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"../escape.rs\"},\"lines\":{\"text\":\"alpha\\n\"},\"line_number\":1,\"submatches\":[{\"start\":0,\"end\":5}]}}\n"
+        );
+        let parsed = parse_rg_json_output(rg_out, 10);
+        assert_eq!(
+            parsed,
+            vec![
+                WorkspaceSearchMatch {
+                    path: "src/main.rs".into(),
+                    line: 7,
+                    column: 4,
+                    preview: "你好 alpha alpha".into(),
+                },
+                WorkspaceSearchMatch {
+                    path: "src/main.rs".into(),
+                    line: 7,
+                    column: 10,
+                    preview: "你好 alpha alpha".into(),
+                },
+            ]
+        );
+
+        let grep_out = "./src/app.ts:12:  const Hello = 'hello';\n../bad.ts:1:hello\n";
+        let grep_matches = parse_grep_output(grep_out, "hello", false, false, 10);
+        assert_eq!(grep_matches.len(), 2);
+        assert_eq!(grep_matches[0].path, "src/app.ts");
+        assert_eq!(grep_matches[0].line, 12);
+        assert_eq!(grep_matches[0].column, 9);
+        assert_eq!(grep_matches[1].column, 18);
+    }
+
+    #[test]
+    fn replace_literal_handles_case_sensitivity_and_unicode() {
+        let (out, count) = replace_literal("Foo foo FOO bar", "foo", "baz", true);
+        assert_eq!(out, "Foo baz FOO bar");
+        assert_eq!(count, 1);
+
+        let (out_ci, count_ci) = replace_literal("Foo foo FOO bar", "foo", "baz", false);
+        assert_eq!(out_ci, "baz baz baz bar");
+        assert_eq!(count_ci, 3);
+
+        let (out_uni, count_uni) = replace_literal("你好世界 你好", "你好", "您好", false);
+        assert_eq!(out_uni, "您好世界 您好");
+        assert_eq!(count_uni, 2);
+    }
+
+    #[tokio::test]
+    async fn local_list_search_and_replace_respect_ignores_and_boundaries() {
+        let root = std::env::temp_dir().join(format!("agd-files-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "needle\n").unwrap();
+        std::fs::write(root.join("target/debug/out.txt"), "needle\n").unwrap();
+        std::fs::write(root.join("README.md"), "# Hello Needle\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "let a = \"needle\";\nlet b = \"NEEDLE\";\n")
+            .unwrap();
+        std::fs::write(root.join("src/bin.dat"), b"needle\0binary").unwrap();
+
+        let target = ResolvedTarget {
+            host: ssh::local_host(),
+            transport: TargetTransport::Local,
+        };
+        let project = root.to_string_lossy().into_owned();
+
+        let files = list_all_files(&target, &project, 2000).await.unwrap();
+        assert_eq!(files, vec!["README.md", "src/bin.dat", "src/lib.rs"]);
+
+        let capped = list_all_files(&target, &project, 1).await.unwrap();
+        assert_eq!(capped.len(), 1);
+
+        let fallback = search_local_fallback(&root, "needle", false, 50).unwrap();
+        assert_eq!(fallback.len(), 3);
+        assert!(fallback.iter().all(|m| m.path != "src/bin.dat"));
+
+        let matches = search_workspace(&target, &project, "needle", true, false, 50)
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "src/lib.rs");
+        assert_eq!(matches[0].line, 1);
+
+        // Traversal path must be rejected
+        let bad = replace_in_workspace(
+            &target,
+            &project,
+            "needle",
+            "pin",
+            Some(vec!["../outside.txt".into()]),
+            true,
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // Safe replace inside workspace
+        let res = replace_in_workspace(&target, &project, "needle", "pin", None, false)
+            .await
+            .unwrap();
+        assert_eq!(res.files_changed, 2);
+        assert_eq!(res.replacements, 3);
+        let res_json = serde_json::to_value(&res).unwrap();
+        assert_eq!(res_json["filesChanged"], 2);
+        assert_eq!(res_json["replacements"], 3);
+        let match_json = serde_json::to_value(&matches[0]).unwrap();
+        assert_eq!(match_json["path"], "src/lib.rs");
+        assert_eq!(match_json["line"], 1);
+        assert!(match_json.get("column").is_some());
+        assert!(match_json.get("preview").is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "let a = \"pin\";\nlet b = \"pin\";\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("src/bin.dat")).unwrap(),
+            b"needle\0binary"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssh_targets_return_friendly_errors_for_local_openers() {
+        let ssh_target = ResolvedTarget {
+            host: ssh::Host {
+                alias: "prod".into(),
+                label: "prod".into(),
+                kind: ssh::TargetKind::Ssh,
+                hostname: "10.0.0.1".into(),
+                user: "alice".into(),
+                port: 22,
+                wsl_distro: None,
+                auth_method: Some(ssh::AuthMethod::Password),
+                private_key_path: None,
+                has_password: true,
+                has_passphrase: false,
+            },
+            transport: TargetTransport::Ssh(ssh::SshSettings {
+                host: ssh::local_host(),
+                auth: ssh::ResolvedAuth::Password {
+                    password: "x".into(),
+                },
+                expected_host_key: None,
+            }),
+        };
+        assert!(reveal_in_explorer(&ssh_target, "/home/alice/app").await.is_err());
+        assert!(
+            open_in_external_editor(&ssh_target, "/home/alice/app/main.rs", Some(1), None, "auto")
+                .await
+                .is_err()
+        );
+
+        let local_target = ResolvedTarget {
+            host: ssh::local_host(),
+            transport: TargetTransport::Local,
+        };
+        for bad in [
+            "/home/me/proj/../../etc/passwd",
+            r"C:\proj\..\..\secret",
+            "-rf",
+            "--help",
+            "relative/path.rs",
+        ] {
+            assert!(reveal_in_explorer(&local_target, bad).await.is_err());
+            assert!(
+                open_in_external_editor(&local_target, bad, Some(1), None, "zed")
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

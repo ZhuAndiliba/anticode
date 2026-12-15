@@ -1,0 +1,1463 @@
+use crate::{
+    files::run_remote_shell,
+    ssh::{ResolvedTarget, TargetTransport},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::fs;
+use uuid::Uuid;
+
+const DIAG_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_TAIL_LINES: usize = 5000;
+const MAX_DESC_CHARS: usize = 180;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerItem {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub source_path: String,
+    pub status_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomItem {
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomizationInventory {
+    pub mcp_servers: Vec<McpServerItem>,
+    pub skills: Vec<CustomItem>,
+    pub rules: Vec<CustomItem>,
+    pub workflows: Vec<CustomItem>,
+    pub plugins: Vec<CustomItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanConversation {
+    pub cascade_id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotResult {
+    pub snapshot_path: String,
+    pub count: usize,
+}
+
+pub(crate) fn validate_data_dir_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("antigravity".to_owned());
+    }
+    ensure!(
+        trimmed.len() <= 64
+            && !trimmed.starts_with('.')
+            && !trimmed.contains("..")
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+        "Invalid data directory name '{raw}'."
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    (year, month, day)
+}
+
+pub(crate) fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+pub(crate) fn format_utc_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn system_time_to_iso8601(ts: SystemTime) -> String {
+    let secs = ts
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_iso8601(secs)
+}
+
+fn truncate_text(raw: &str, max_chars: usize) -> String {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn extract_markdown_metadata(content: &str) -> (Option<String>, String) {
+    let mut name: Option<String> = None;
+    let mut description = String::new();
+    let mut lines = content.lines().peekable();
+
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(val) = trimmed.strip_prefix("name:") {
+                let unquoted = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !unquoted.is_empty() {
+                    name = Some(unquoted.to_owned());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("description:") {
+                let unquoted = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !unquoted.is_empty() {
+                    description = truncate_text(unquoted, MAX_DESC_CHARS);
+                }
+            }
+        }
+    }
+
+    if description.is_empty() {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("```") {
+                continue;
+            }
+            let cleaned = trimmed.trim_start_matches('#').trim();
+            if !cleaned.is_empty() {
+                description = truncate_text(cleaned, MAX_DESC_CHARS);
+                break;
+            }
+        }
+    }
+
+    (name, description)
+}
+
+pub(crate) fn parse_mcp_config_json(raw: &str, source_path: &str) -> Vec<McpServerItem> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut items = Vec::with_capacity(servers.len());
+    for (name, entry) in servers {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let command = obj
+            .get("command")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("serverUrl").and_then(Value::as_str))
+            .or_else(|| obj.get("url").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        let args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            .or_else(|| v.as_bool().map(|b| b.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let enabled = if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
+            !disabled
+        } else if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
+            en
+        } else {
+            true
+        };
+        let is_remote_url = obj.contains_key("serverUrl") || obj.contains_key("url");
+        let status_note = if !enabled {
+            "已禁用".to_owned()
+        } else if is_remote_url {
+            "远程服务".to_owned()
+        } else {
+            "本地命令".to_owned()
+        };
+        items.push(McpServerItem {
+            name: name.clone(),
+            command,
+            args,
+            enabled,
+            source_path: source_path.to_owned(),
+            status_note,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+pub fn toggle_mcp_server_in_json(
+    raw_json: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<Option<String>> {
+    let mut root: Value =
+        serde_json::from_str(raw_json).context("Invalid JSON in mcp_config.json")?;
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    let Some(entry) = servers.get_mut(name) else {
+        return Ok(None);
+    };
+    let obj = entry
+        .as_object_mut()
+        .with_context(|| format!("MCP server entry '{name}' is not a JSON object."))?;
+    obj.insert("disabled".to_owned(), Value::Bool(!enabled));
+    let mut formatted = serde_json::to_string_pretty(&root)?;
+    formatted.push('\n');
+    Ok(Some(formatted))
+}
+
+fn read_small_text(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn scan_markdown_items(
+    dir: &Path,
+    kind: &str,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CustomItem>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() && kind == "skill" {
+            let skill_md = path.join("SKILL.md");
+            let doc_path = if skill_md.is_file() {
+                skill_md
+            } else {
+                path.clone()
+            };
+            let path_str = doc_path.to_string_lossy().into_owned();
+            if !seen_paths.insert(path_str.clone()) {
+                continue;
+            }
+            let (fm_name, description) = read_small_text(&doc_path)
+                .map(|c| extract_markdown_metadata(&c))
+                .unwrap_or((None, String::new()));
+            let enabled = !file_name.ends_with(".disabled");
+            out.push(CustomItem {
+                name: fm_name.unwrap_or_else(|| file_name.trim_end_matches(".disabled").to_owned()),
+                kind: kind.to_owned(),
+                path: path_str,
+                description,
+                enabled,
+            });
+        } else if meta.is_file() {
+            let lower = file_name.to_ascii_lowercase();
+            let is_disabled = lower.ends_with(".disabled");
+            let base = if is_disabled {
+                &lower[..lower.len() - ".disabled".len()]
+            } else {
+                lower.as_str()
+            };
+            if !matches!(
+                Path::new(base).extension().and_then(|e| e.to_str()),
+                Some("md" | "txt" | "mdc")
+            ) {
+                continue;
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            if !seen_paths.insert(path_str.clone()) {
+                continue;
+            }
+            let (fm_name, description) = read_small_text(&path)
+                .map(|c| extract_markdown_metadata(&c))
+                .unwrap_or((None, String::new()));
+            let stem = Path::new(file_name.trim_end_matches(".disabled"))
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name.clone());
+            out.push(CustomItem {
+                name: fm_name.unwrap_or(stem),
+                kind: kind.to_owned(),
+                path: path_str,
+                description,
+                enabled: !is_disabled,
+            });
+        }
+    }
+}
+
+fn scan_plugins_dir(
+    dir: &Path,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CustomItem>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        if !seen_paths.insert(path_str.clone()) {
+            continue;
+        }
+        let mut display_name = file_name.trim_end_matches(".disabled").to_owned();
+        let mut description = String::new();
+        let mut enabled = !file_name.ends_with(".disabled");
+
+        for manifest_name in ["plugin.json", "package.json", "manifest.json"] {
+            let manifest_path = path.join(manifest_name);
+            if let Some(raw) = read_small_text(&manifest_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(n) = val.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    display_name = n.to_owned();
+                }
+                if let Some(d) = val
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    description = truncate_text(d, MAX_DESC_CHARS);
+                }
+                if let Some(dis) = val.get("disabled").and_then(Value::as_bool) {
+                    enabled = !dis;
+                } else if let Some(en) = val.get("enabled").and_then(Value::as_bool) {
+                    enabled = en;
+                }
+                break;
+            }
+        }
+        if description.is_empty()
+            && let Some(readme) = read_small_text(&path.join("README.md"))
+                .or_else(|| read_small_text(&path.join("SKILL.md")))
+        {
+            let (_, desc) = extract_markdown_metadata(&readme);
+            description = desc;
+        }
+
+        out.push(CustomItem {
+            name: display_name,
+            kind: "plugin".to_owned(),
+            path: path_str,
+            description,
+            enabled,
+        });
+    }
+}
+
+pub(crate) fn list_customizations_from_home(
+    home: &Path,
+    data_dir_name: &str,
+) -> Result<CustomizationInventory> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let gemini = home.join(".gemini");
+    let app_dir = gemini.join(&data_dir);
+    let config_dir = gemini.join("config");
+
+    let mut mcp_servers = Vec::new();
+    let mut seen_mcp = HashSet::new();
+    for mcp_path in [
+        app_dir.join("mcp_config.json"),
+        config_dir.join("mcp_config.json"),
+    ] {
+        if let Some(raw) = read_small_text(&mcp_path) {
+            let source = mcp_path.to_string_lossy().into_owned();
+            for item in parse_mcp_config_json(&raw, &source) {
+                if seen_mcp.insert(item.name.clone()) {
+                    mcp_servers.push(item);
+                }
+            }
+        }
+    }
+    mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut seen_skills = HashSet::new();
+    let mut skills = Vec::new();
+    for dir in [
+        app_dir.join("skills"),
+        app_dir.join("global_skills"),
+        gemini.join("skills"),
+    ] {
+        scan_markdown_items(&dir, "skill", &mut seen_skills, &mut skills);
+    }
+
+    let mut seen_rules = HashSet::new();
+    let mut rules = Vec::new();
+    for dir in [app_dir.join("rules"), gemini.join("rules")] {
+        scan_markdown_items(&dir, "rule", &mut seen_rules, &mut rules);
+    }
+    let gemini_md = gemini.join("GEMINI.md");
+    if gemini_md.is_file() {
+        let p = gemini_md.to_string_lossy().into_owned();
+        if seen_rules.insert(p.clone()) {
+            let (_, desc) = read_small_text(&gemini_md)
+                .map(|c| extract_markdown_metadata(&c))
+                .unwrap_or((None, String::new()));
+            rules.push(CustomItem {
+                name: "GEMINI.md".to_owned(),
+                kind: "rule".to_owned(),
+                path: p,
+                description: desc,
+                enabled: true,
+            });
+        }
+    }
+
+    let mut seen_workflows = HashSet::new();
+    let mut workflows = Vec::new();
+    for dir in [
+        app_dir.join("workflows"),
+        app_dir.join("global_workflows"),
+        gemini.join("workflows"),
+    ] {
+        scan_markdown_items(&dir, "workflow", &mut seen_workflows, &mut workflows);
+    }
+
+    let mut seen_plugins = HashSet::new();
+    let mut plugins = Vec::new();
+    for dir in [config_dir.join("plugins"), app_dir.join("plugins")] {
+        scan_plugins_dir(&dir, &mut seen_plugins, &mut plugins);
+    }
+
+    Ok(CustomizationInventory {
+        mcp_servers,
+        skills,
+        rules,
+        workflows,
+        plugins,
+    })
+}
+
+pub async fn list_customizations(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+) -> Result<CustomizationInventory> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            tokio::task::spawn_blocking(move || list_customizations_from_home(&home, &data_dir))
+                .await
+                .context("list_customizations worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r##"
+DATA_DIR="$1"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 - "$DATA_DIR" <<'PYEOF'
+import json, os, sys
+
+data_dir = sys.argv[1]
+home = os.path.expanduser("~")
+gemini = os.path.join(home, ".gemini")
+app_dir = os.path.join(gemini, data_dir)
+config_dir = os.path.join(gemini, "config")
+MAX_BYTES = 4 * 1024 * 1024
+
+def read_text(path):
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > MAX_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+def trunc(s, n=180):
+    clean = " ".join(s.split())
+    return clean[:n] + "..." if len(clean) > n else clean
+
+def extract_md(content):
+    name = None
+    desc = ""
+    lines = content.splitlines()
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        idx = 1
+        while idx < len(lines):
+            t = lines[idx].strip()
+            idx += 1
+            if t == "---":
+                break
+            if t.startswith("name:"):
+                v = t[5:].strip().strip("\"'").strip()
+                if v:
+                    name = v
+            elif t.startswith("description:"):
+                v = t[12:].strip().strip("\"'").strip()
+                if v:
+                    desc = trunc(v)
+    if not desc:
+        for line in lines[idx:]:
+            t = line.strip()
+            if not t or t.startswith("```"):
+                continue
+            c = t.lstrip("#").strip()
+            if c:
+                desc = trunc(c)
+                break
+    return name, desc
+
+mcp_servers = []
+seen_mcp = set()
+for mcp_path in [os.path.join(app_dir, "mcp_config.json"), os.path.join(config_dir, "mcp_config.json")]:
+    raw = read_text(mcp_path)
+    if not raw:
+        continue
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        continue
+    servers = obj.get("mcpServers")
+    if not isinstance(servers, dict):
+        continue
+    for name, entry in sorted(servers.items()):
+        if not isinstance(entry, dict) or name in seen_mcp:
+            continue
+        seen_mcp.add(name)
+        cmd = entry.get("command") or entry.get("serverUrl") or entry.get("url") or ""
+        raw_args = entry.get("args") if isinstance(entry.get("args"), list) else []
+        args = [str(a) for a in raw_args if isinstance(a, (str, int, bool))]
+        if isinstance(entry.get("disabled"), bool):
+            enabled = not entry["disabled"]
+        elif isinstance(entry.get("enabled"), bool):
+            enabled = entry["enabled"]
+        else:
+            enabled = True
+        is_remote = "serverUrl" in entry or "url" in entry
+        note = "已禁用" if not enabled else ("远程服务" if is_remote else "本地命令")
+        mcp_servers.append({
+            "name": name,
+            "command": str(cmd),
+            "args": args,
+            "enabled": enabled,
+            "sourcePath": mcp_path,
+            "statusNote": note,
+        })
+mcp_servers.sort(key=lambda x: x["name"])
+
+def scan_md(dirs, kind):
+    seen = set()
+    out = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fname in names:
+            if fname.startswith("."):
+                continue
+            full = os.path.join(d, fname)
+            if os.path.isdir(full) and kind == "skill":
+                skill_md = os.path.join(full, "SKILL.md")
+                doc = skill_md if os.path.isfile(skill_md) else full
+                if doc in seen:
+                    continue
+                seen.add(doc)
+                txt = read_text(doc) or ""
+                fm_name, desc = extract_md(txt)
+                enabled = not fname.endswith(".disabled")
+                out.append({
+                    "name": fm_name or fname[:-9] if fname.endswith(".disabled") else (fm_name or fname),
+                    "kind": kind,
+                    "path": doc,
+                    "description": desc,
+                    "enabled": enabled,
+                })
+            elif os.path.isfile(full):
+                low = fname.lower()
+                disabled = low.endswith(".disabled")
+                base = low[:-9] if disabled else low
+                if not (base.endswith(".md") or base.endswith(".txt") or base.endswith(".mdc")):
+                    continue
+                if full in seen:
+                    continue
+                seen.add(full)
+                txt = read_text(full) or ""
+                fm_name, desc = extract_md(txt)
+                raw_stem = fname[:-9] if disabled else fname
+                stem = os.path.splitext(raw_stem)[0]
+                out.append({
+                    "name": fm_name or stem,
+                    "kind": kind,
+                    "path": full,
+                    "description": desc,
+                    "enabled": not disabled,
+                })
+    return out
+
+skills = scan_md([os.path.join(app_dir, "skills"), os.path.join(app_dir, "global_skills"), os.path.join(gemini, "skills")], "skill")
+rules = scan_md([os.path.join(app_dir, "rules"), os.path.join(gemini, "rules")], "rule")
+gemini_md = os.path.join(gemini, "GEMINI.md")
+if os.path.isfile(gemini_md):
+    _, desc = extract_md(read_text(gemini_md) or "")
+    rules.append({"name": "GEMINI.md", "kind": "rule", "path": gemini_md, "description": desc, "enabled": True})
+workflows = scan_md([os.path.join(app_dir, "workflows"), os.path.join(app_dir, "global_workflows"), os.path.join(gemini, "workflows")], "workflow")
+
+plugins = []
+seen_plugins = set()
+for pdir in [os.path.join(config_dir, "plugins"), os.path.join(app_dir, "plugins")]:
+    if not os.path.isdir(pdir):
+        continue
+    try:
+        names = sorted(os.listdir(pdir))
+    except OSError:
+        continue
+    for fname in names:
+        if fname.startswith("."):
+            continue
+        full = os.path.join(pdir, fname)
+        if not os.path.isdir(full) or full in seen_plugins:
+            continue
+        seen_plugins.add(full)
+        dname = fname[:-9] if fname.endswith(".disabled") else fname
+        desc = ""
+        enabled = not fname.endswith(".disabled")
+        for mname in ("plugin.json", "package.json", "manifest.json"):
+            raw = read_text(os.path.join(full, mname))
+            if raw:
+                try:
+                    mv = json.loads(raw)
+                    if isinstance(mv.get("name"), str) and mv["name"]:
+                        dname = mv["name"]
+                    if isinstance(mv.get("description"), str) and mv["description"]:
+                        desc = trunc(mv["description"])
+                    if isinstance(mv.get("disabled"), bool):
+                        enabled = not mv["disabled"]
+                    elif isinstance(mv.get("enabled"), bool):
+                        enabled = mv["enabled"]
+                except Exception:
+                    pass
+                break
+        if not desc:
+            rtxt = read_text(os.path.join(full, "README.md")) or read_text(os.path.join(full, "SKILL.md")) or ""
+            _, desc = extract_md(rtxt)
+        plugins.append({
+            "name": dname,
+            "kind": "plugin",
+            "path": full,
+            "description": desc,
+            "enabled": enabled,
+        })
+
+print(json.dumps({
+    "mcpServers": mcp_servers,
+    "skills": skills,
+    "rules": rules,
+    "workflows": workflows,
+    "plugins": plugins,
+}))
+PYEOF
+fi
+# POSIX fallback when python3 is absent
+printf 'AGD_FALLBACK\n'
+for p in "$HOME/.gemini/$DATA_DIR/mcp_config.json" "$HOME/.gemini/config/mcp_config.json"; do
+  if [ -f "$p" ]; then
+    printf 'MCP_FILE:%s\n' "$p"
+    base64 < "$p" | tr -d '\n'
+    printf '\n'
+  fi
+done
+for pair in \
+  "skill:$HOME/.gemini/$DATA_DIR/skills" \
+  "skill:$HOME/.gemini/skills" \
+  "rule:$HOME/.gemini/$DATA_DIR/rules" \
+  "rule:$HOME/.gemini/rules" \
+  "workflow:$HOME/.gemini/$DATA_DIR/workflows" \
+  "workflow:$HOME/.gemini/workflows" \
+  "plugin:$HOME/.gemini/config/plugins" \
+  "plugin:$HOME/.gemini/$DATA_DIR/plugins"; do
+  kind="${pair%%:*}"
+  dir="${pair#*:}"
+  if [ -d "$dir" ]; then
+    for entry in "$dir"/*; do
+      [ -e "$entry" ] || continue
+      printf 'ITEM:%s\t%s\n' "$kind" "$entry"
+    done
+  fi
+done
+"##;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&data_dir],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("Failed to scan remote customizations: {}", stderr.trim());
+            }
+            if let Some(fallback) = stdout.strip_prefix("AGD_FALLBACK\n") {
+                return Ok(parse_remote_customization_fallback(fallback));
+            }
+            let inventory: CustomizationInventory = serde_json::from_str(stdout.trim())
+                .context("Parsing remote customizations inventory")?;
+            Ok(inventory)
+        }
+    }
+}
+
+pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInventory {
+    let mut inv = CustomizationInventory::default();
+    let mut seen_mcp = HashSet::new();
+    let mut lines = raw.lines();
+
+    while let Some(line) = lines.next() {
+        if let Some(mcp_path) = line.strip_prefix("MCP_FILE:") {
+            if let Some(b64) = lines.next()
+                && let Ok(bytes) = STANDARD.decode(b64.trim())
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                for item in parse_mcp_config_json(&text, mcp_path.trim()) {
+                    if seen_mcp.insert(item.name.clone()) {
+                        inv.mcp_servers.push(item);
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("ITEM:")
+            && let Some((kind, path)) = rest.split_once('\t')
+        {
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            let enabled = !file_name.ends_with(".disabled");
+            let clean_name = file_name
+                .trim_end_matches(".disabled")
+                .trim_end_matches(".md")
+                .trim_end_matches(".txt")
+                .trim_end_matches(".mdc")
+                .to_owned();
+            let item = CustomItem {
+                name: clean_name,
+                kind: kind.to_owned(),
+                path: path.to_owned(),
+                description: String::new(),
+                enabled,
+            };
+            match kind {
+                "skill" => inv.skills.push(item),
+                "rule" => inv.rules.push(item),
+                "workflow" => inv.workflows.push(item),
+                "plugin" => inv.plugins.push(item),
+                _ => {}
+            }
+        }
+    }
+    inv.mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+    inv
+}
+
+async fn write_atomic_local(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    if let Err(err) = async {
+        fs::write(&tmp, content.as_bytes()).await?;
+        fs::rename(&tmp, path).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await
+    {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) async fn toggle_mcp_server_in_home(
+    home: &Path,
+    data_dir_name: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let server_name = name.trim();
+    ensure!(
+        !server_name.is_empty() && !server_name.chars().any(char::is_control),
+        "Invalid MCP server name."
+    );
+
+    let candidates = [
+        home.join(".gemini").join(&data_dir).join("mcp_config.json"),
+        home.join(".gemini").join("config").join("mcp_config.json"),
+    ];
+    for candidate in candidates {
+        if !fs::try_exists(&candidate).await.unwrap_or(false) {
+            continue;
+        }
+        let raw = fs::read_to_string(&candidate)
+            .await
+            .with_context(|| format!("Reading {}", candidate.display()))?;
+        if let Some(updated) = toggle_mcp_server_in_json(&raw, server_name, enabled)? {
+            write_atomic_local(&candidate, &updated).await?;
+            return Ok(());
+        }
+    }
+    bail!("MCP server '{server_name}' was not found in mcp_config.json.")
+}
+
+pub async fn toggle_mcp_server(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let server_name = name.trim();
+    ensure!(
+        !server_name.is_empty() && !server_name.chars().any(char::is_control),
+        "Invalid MCP server name."
+    );
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            toggle_mcp_server_in_home(&home, &data_dir, server_name, enabled).await
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let rel_paths = [
+                format!(".gemini/{data_dir}/mcp_config.json"),
+                ".gemini/config/mcp_config.json".to_owned(),
+            ];
+            let read_script = r#"
+target="$HOME/$1"
+if [ ! -f "$target" ]; then exit 3; fi
+base64 < "$target"
+"#;
+            let write_script = r#"
+target="$HOME/$1"
+dir="$(dirname -- "$target")"
+mkdir -p -- "$dir"
+tmp="${target}.agd-tmp-$$"
+if base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
+  exit 0
+fi
+rm -f -- "$tmp"
+exit 1
+"#;
+            for rel in &rel_paths {
+                let (rc, b64_out, _) = run_remote_shell(
+                    &target.transport,
+                    read_script,
+                    &[rel],
+                    None,
+                    DIAG_TIMEOUT,
+                )
+                .await?;
+                if rc == 3 {
+                    continue;
+                }
+                if rc != 0 {
+                    continue;
+                }
+                let compact: String = b64_out.chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = STANDARD
+                    .decode(&compact)
+                    .context("Decoding remote mcp_config.json")?;
+                let raw = String::from_utf8(bytes).context("Invalid UTF-8 in mcp_config.json")?;
+                if let Some(updated) = toggle_mcp_server_in_json(&raw, server_name, enabled)? {
+                    let encoded = STANDARD.encode(updated.as_bytes());
+                    let (wrc, _, werr) = run_remote_shell(
+                        &target.transport,
+                        write_script,
+                        &[rel],
+                        Some(encoded.as_bytes()),
+                        DIAG_TIMEOUT,
+                    )
+                    .await?;
+                    if wrc != 0 {
+                        bail!("Failed updating remote mcp_config.json: {}", werr.trim());
+                    }
+                    return Ok(());
+                }
+            }
+            bail!("MCP server '{server_name}' was not found in remote mcp_config.json.")
+        }
+    }
+}
+
+fn conversation_stem(file_name: &str) -> Option<String> {
+    let path = Path::new(file_name);
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("db") && !ext.eq_ignore_ascii_case("pb") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some(stem.to_owned())
+}
+
+pub(crate) fn scan_orphan_conversations_in_dir(
+    dir: &Path,
+    known_ids: &[String],
+) -> Result<Vec<OrphanConversation>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let known: HashSet<&str> = known_ids.iter().map(String::as_str).collect();
+    let mut by_id: HashMap<String, OrphanConversation> = HashMap::new();
+
+    let read_dir = std::fs::read_dir(dir)
+        .with_context(|| format!("Scanning conversations directory {}", dir.display()))?;
+    for entry in read_dir.filter_map(std::result::Result::ok) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(cascade_id) = conversation_stem(&file_name) else {
+            continue;
+        };
+        if known.contains(cascade_id.as_str()) {
+            continue;
+        }
+        let size_bytes = meta.len();
+        let modified_at = meta
+            .modified()
+            .map(system_time_to_iso8601)
+            .unwrap_or_else(|_| format_unix_secs_iso8601(0));
+        let candidate = OrphanConversation {
+            cascade_id: cascade_id.clone(),
+            path: entry.path().to_string_lossy().into_owned(),
+            size_bytes,
+            modified_at,
+        };
+        match by_id.get(&cascade_id) {
+            Some(existing) if existing.size_bytes >= candidate.size_bytes => {}
+            _ => {
+                by_id.insert(cascade_id, candidate);
+            }
+        }
+    }
+
+    let mut list: Vec<OrphanConversation> = by_id.into_values().collect();
+    list.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.cascade_id.cmp(&b.cascade_id))
+    });
+    Ok(list)
+}
+
+pub(crate) fn parse_remote_orphan_lines(
+    stdout: &str,
+    known_ids: &[String],
+) -> Vec<OrphanConversation> {
+    let known: HashSet<&str> = known_ids.iter().map(String::as_str).collect();
+    let mut by_id: HashMap<String, OrphanConversation> = HashMap::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let mut parts = line.splitn(3, '\t');
+        let (Some(size_s), Some(mtime_s), Some(path_s)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let file_name = path_s.rsplit('/').next().unwrap_or(path_s);
+        let Some(cascade_id) = conversation_stem(file_name) else {
+            continue;
+        };
+        if known.contains(cascade_id.as_str()) {
+            continue;
+        }
+        let size_bytes = size_s.trim().parse::<u64>().unwrap_or(0);
+        let mtime_secs = mtime_s.trim().parse::<u64>().unwrap_or(0);
+        let candidate = OrphanConversation {
+            cascade_id: cascade_id.clone(),
+            path: path_s.to_owned(),
+            size_bytes,
+            modified_at: format_unix_secs_iso8601(mtime_secs),
+        };
+        match by_id.get(&cascade_id) {
+            Some(existing) if existing.size_bytes >= candidate.size_bytes => {}
+            _ => {
+                by_id.insert(cascade_id, candidate);
+            }
+        }
+    }
+
+    let mut list: Vec<OrphanConversation> = by_id.into_values().collect();
+    list.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.cascade_id.cmp(&b.cascade_id))
+    });
+    list
+}
+
+pub async fn scan_orphan_conversations(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    known_ids: &[String],
+) -> Result<Vec<OrphanConversation>> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            let conv_dir = home.join(".gemini").join(&data_dir).join("conversations");
+            let known_owned = known_ids.to_vec();
+            tokio::task::spawn_blocking(move || {
+                scan_orphan_conversations_in_dir(&conv_dir, &known_owned)
+            })
+            .await
+            .context("scan_orphan_conversations worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+dir="$HOME/.gemini/$1/conversations"
+if [ ! -d "$dir" ]; then
+  exit 0
+fi
+for f in "$dir"/*.db "$dir"/*.pb; do
+  [ -f "$f" ] || continue
+  if size_mtime=$(stat -c '%s	%Y' -- "$f" 2>/dev/null); then
+    printf '%s\t%s\n' "$size_mtime" "$f"
+  elif size_mtime=$(stat -f '%z	%m' -- "$f" 2>/dev/null); then
+    printf '%s\t%s\n' "$size_mtime" "$f"
+  else
+    sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+    printf '%s\t0\t%s\n' "${sz:-0}" "$f"
+  fi
+done
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&data_dir],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("Failed scanning remote conversations: {}", stderr.trim());
+            }
+            Ok(parse_remote_orphan_lines(&stdout, known_ids))
+        }
+    }
+}
+
+fn sanitize_host_filename(host: &str) -> String {
+    let cleaned: String = host
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "local".to_owned()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+pub async fn snapshot_conversation_index(
+    app_data_dir: &Path,
+    host: &str,
+    ids: &[String],
+) -> Result<SnapshotResult> {
+    let snapshots_dir = app_data_dir.join("snapshots");
+    fs::create_dir_all(&snapshots_dir)
+        .await
+        .with_context(|| format!("Creating snapshots directory {}", snapshots_dir.display()))?;
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let date_str = format_utc_date(now_secs);
+    let created_at = format_unix_secs_iso8601(now_secs);
+    let safe_host = sanitize_host_filename(host);
+
+    let mut seen = HashSet::new();
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            unique_ids.push(trimmed.to_owned());
+        }
+    }
+    let count = unique_ids.len();
+
+    let payload = json!({
+        "host": host,
+        "date": date_str,
+        "createdAt": created_at,
+        "count": count,
+        "cascadeIds": unique_ids,
+    });
+    let serialized = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+    let target_path = snapshots_dir.join(format!("{date_str}_{safe_host}.json"));
+    write_atomic_local(&target_path, &serialized).await?;
+
+    Ok(SnapshotResult {
+        snapshot_path: target_path.display().to_string(),
+        count,
+    })
+}
+
+pub(crate) fn tail_lines_from_str(text: &str, lines: usize) -> String {
+    if lines == 0 || text.is_empty() {
+        return String::new();
+    }
+    let collected: Vec<&str> = text.lines().collect();
+    let start = collected.len().saturating_sub(lines);
+    collected[start..].join("\n")
+}
+
+fn read_app_log_tail_sync(log_path: &Path, lines: usize) -> Result<String> {
+    if lines == 0 {
+        return Ok(String::new());
+    }
+    let cap_lines = lines.min(MAX_LOG_TAIL_LINES);
+    let mut file = match std::fs::File::open(log_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(err) => return Err(err).with_context(|| format!("Opening log {}", log_path.display())),
+    };
+    let len = file.metadata()?.len();
+    let mut seeked = false;
+    if len > MAX_LOG_TAIL_BYTES {
+        file.seek(SeekFrom::Start(len - MAX_LOG_TAIL_BYTES))?;
+        seeked = true;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let lossy = String::from_utf8_lossy(&buf);
+    let slice = if seeked {
+        match lossy.find('\n') {
+            Some(pos) => &lossy[pos + 1..],
+            None => lossy.as_ref(),
+        }
+    } else {
+        lossy.as_ref()
+    };
+    Ok(tail_lines_from_str(slice, cap_lines))
+}
+
+pub async fn read_app_log_tail(log_path: &Path, lines: usize) -> Result<String> {
+    let path: PathBuf = log_path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_app_log_tail_sync(&path, lines))
+        .await
+        .context("read_app_log_tail worker panicked")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_data_dir_name_against_traversal() {
+        assert_eq!(validate_data_dir_name("").unwrap(), "antigravity");
+        assert_eq!(
+            validate_data_dir_name("antigravity-desktop").unwrap(),
+            "antigravity-desktop"
+        );
+        for bad in ["../etc", "a/b", r"a\b", ".hidden", "has space", "bad\nname"] {
+            assert!(validate_data_dir_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn toggle_mcp_server_preserves_all_other_fields() {
+        let original = r#"{
+  "customTopLevel": { "keep": true },
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "env": { "LOG_LEVEL": "debug" },
+      "timeoutMs": 30000
+    },
+    "other": {
+      "serverUrl": "https://example.com/mcp",
+      "disabled": true
+    }
+  }
+}"#;
+        let disabled = toggle_mcp_server_in_json(original, "filesystem", false)
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&disabled).unwrap();
+        assert_eq!(parsed["customTopLevel"]["keep"], true);
+        assert_eq!(parsed["mcpServers"]["filesystem"]["disabled"], true);
+        assert_eq!(parsed["mcpServers"]["filesystem"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["filesystem"]["env"]["LOG_LEVEL"], "debug");
+        assert_eq!(parsed["mcpServers"]["filesystem"]["timeoutMs"], 30000);
+        assert_eq!(parsed["mcpServers"]["other"]["disabled"], true);
+        assert_eq!(
+            parsed["mcpServers"]["other"]["serverUrl"],
+            "https://example.com/mcp"
+        );
+
+        let re_enabled = toggle_mcp_server_in_json(&disabled, "filesystem", true)
+            .unwrap()
+            .unwrap();
+        let parsed2: Value = serde_json::from_str(&re_enabled).unwrap();
+        assert_eq!(parsed2["mcpServers"]["filesystem"]["disabled"], false);
+        assert_eq!(parsed2["mcpServers"]["filesystem"]["args"][1], "@modelcontextprotocol/server-filesystem");
+
+        assert!(
+            toggle_mcp_server_in_json(original, "nonexistent", false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_customizations_and_toggles_mcp_from_home() {
+        let home = std::env::temp_dir().join(format!("agd-diag-home-{}", Uuid::new_v4()));
+        let app_dir = home.join(".gemini/antigravity");
+        let cfg_dir = home.join(".gemini/config");
+        std::fs::create_dir_all(app_dir.join("skills/my-skill")).unwrap();
+        std::fs::create_dir_all(app_dir.join("rules")).unwrap();
+        std::fs::create_dir_all(app_dir.join("workflows")).unwrap();
+        std::fs::create_dir_all(cfg_dir.join("plugins/fast-tools")).unwrap();
+
+        std::fs::write(
+            app_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"alpha":{"command":"node","args":["srv.js"],"env":{"A":"1"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"alpha":{"command":"ignored-dup"},"beta":{"serverUrl":"https://beta.local","disabled":true}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join("skills/my-skill/SKILL.md"),
+            "---\nname: My Skill\ndescription: Helps build code cleanly\n---\n# Body\n",
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("rules/style.md"), "# Always write tests\n").unwrap();
+        std::fs::write(
+            app_dir.join("workflows/deploy.md"),
+            "---\ndescription: Deploy workflow\n---\nRun checks\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("plugins/fast-tools/plugin.json"),
+            r#"{"name":"fast-tools","description":"Fast search plugin"}"#,
+        )
+        .unwrap();
+
+        let inv = list_customizations_from_home(&home, "antigravity").unwrap();
+        assert_eq!(inv.mcp_servers.len(), 2);
+        assert_eq!(inv.mcp_servers[0].name, "alpha");
+        assert_eq!(inv.mcp_servers[0].command, "node");
+        assert!(inv.mcp_servers[0].enabled);
+        assert_eq!(inv.mcp_servers[1].name, "beta");
+        assert!(!inv.mcp_servers[1].enabled);
+
+        assert_eq!(inv.skills.len(), 1);
+        assert_eq!(inv.skills[0].name, "My Skill");
+        assert_eq!(inv.skills[0].description, "Helps build code cleanly");
+        assert_eq!(inv.rules.len(), 1);
+        assert_eq!(inv.workflows.len(), 1);
+        assert_eq!(inv.plugins.len(), 1);
+        assert_eq!(inv.plugins[0].name, "fast-tools");
+
+        // Toggle alpha (in app_dir) and beta (in config_dir)
+        toggle_mcp_server_in_home(&home, "antigravity", "alpha", false)
+            .await
+            .unwrap();
+        toggle_mcp_server_in_home(&home, "antigravity", "beta", true)
+            .await
+            .unwrap();
+
+        let inv2 = list_customizations_from_home(&home, "antigravity").unwrap();
+        assert!(!inv2.mcp_servers[0].enabled);
+        assert!(inv2.mcp_servers[1].enabled);
+        // Ensure env was preserved in alpha
+        let raw_alpha = std::fs::read_to_string(app_dir.join("mcp_config.json")).unwrap();
+        assert!(raw_alpha.contains("\"A\": \"1\""));
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn detects_orphan_conversations_local_and_remote() {
+        let dir = std::env::temp_dir().join(format!("agd-orphan-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("known-1.pb"), b"abc").unwrap();
+        std::fs::write(dir.join("orphan-a.pb"), b"12345").unwrap();
+        std::fs::write(dir.join("orphan-b.db"), b"123456789").unwrap();
+        std::fs::write(dir.join("orphan-b.db-wal"), b"ignore").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"ignore").unwrap();
+
+        let found = scan_orphan_conversations_in_dir(&dir, &["known-1".into()]).unwrap();
+        assert_eq!(found.len(), 2);
+        let ids: HashSet<&str> = found.iter().map(|o| o.cascade_id.as_str()).collect();
+        assert!(ids.contains("orphan-a"));
+        assert!(ids.contains("orphan-b"));
+        assert!(!ids.contains("known-1"));
+
+        let remote_raw = "1024\t1700000000\t/home/u/.gemini/antigravity/conversations/r1.pb\n\
+                          2048\t1700000100\t/home/u/.gemini/antigravity/conversations/r2.db\n\
+                          512\t1700000200\t/home/u/.gemini/antigravity/conversations/known.pb\n";
+        let remote = parse_remote_orphan_lines(remote_raw, &["known".into()]);
+        assert_eq!(remote.len(), 2);
+        assert_eq!(remote[0].cascade_id, "r2");
+        assert_eq!(remote[0].size_bytes, 2048);
+        assert_eq!(remote[1].cascade_id, "r1");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_daily_snapshot_and_reads_log_tail() {
+        let dir = std::env::temp_dir().join(format!("agd-snap-log-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let snap = snapshot_conversation_index(
+            &dir,
+            "wsl:Ubuntu-24.04",
+            &["c1".into(), "c2".into(), "c1".into(), "".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap.count, 2);
+        assert!(snap.snapshot_path.contains("snapshots"));
+        assert!(snap.snapshot_path.ends_with("_wsl_Ubuntu-24.04.json"));
+        let snap_text = std::fs::read_to_string(&snap.snapshot_path).unwrap();
+        let snap_json: Value = serde_json::from_str(&snap_text).unwrap();
+        assert_eq!(snap_json["count"], 2);
+        assert_eq!(snap_json["cascadeIds"], json!(["c1", "c2"]));
+
+        // Missing log returns empty string cleanly
+        let missing = read_app_log_tail(&dir.join("missing.log"), 50)
+            .await
+            .unwrap();
+        assert_eq!(missing, "");
+
+        let log_file = dir.join("app.log");
+        let content: String = (1..=100).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(&log_file, content).unwrap();
+        let tail = read_app_log_tail(&log_file, 3).await.unwrap();
+        assert_eq!(tail, "line-98\nline-99\nline-100");
+
+        let zero = read_app_log_tail(&log_file, 0).await.unwrap();
+        assert_eq!(zero, "");
+
+        let snap_val = serde_json::to_value(&snap).unwrap();
+        assert!(snap_val.get("snapshotPath").is_some());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_remote_customization_fallback_and_camel_case_json() {
+        let mcp_b64 = STANDARD.encode(
+            r#"{"mcpServers":{"docs":{"command":"node","args":["mcp.js"]}}}"#,
+        );
+        let fallback = format!(
+            "MCP_FILE:/home/u/.gemini/antigravity/mcp_config.json\n{mcp_b64}\n\
+             ITEM:skill\t/home/u/.gemini/skills/refactor\n\
+             ITEM:rule\t/home/u/.gemini/rules/coding.md.disabled\n\
+             ITEM:workflow\t/home/u/.gemini/workflows/release.md\n\
+             ITEM:plugin\t/home/u/.gemini/config/plugins/fast-search\n"
+        );
+        let inv = parse_remote_customization_fallback(&fallback);
+        assert_eq!(inv.mcp_servers.len(), 1);
+        assert_eq!(inv.mcp_servers[0].name, "docs");
+        assert_eq!(inv.skills.len(), 1);
+        assert_eq!(inv.rules.len(), 1);
+        assert!(!inv.rules[0].enabled);
+        assert_eq!(inv.workflows.len(), 1);
+        assert_eq!(inv.plugins.len(), 1);
+
+        let val = serde_json::to_value(&inv).unwrap();
+        assert!(val.get("mcpServers").is_some());
+        assert!(val["mcpServers"][0].get("sourcePath").is_some());
+        assert!(val["mcpServers"][0].get("statusNote").is_some());
+    }
+}
