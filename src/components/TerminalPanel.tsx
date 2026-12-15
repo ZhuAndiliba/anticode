@@ -46,6 +46,8 @@ type MountedTerm = {
   observer: ResizeObserver;
   resizeTimer?: ReturnType<typeof setTimeout>;
   backendId?: string;
+  // Bumped per startSession so a closed session's late events cannot clobber its successor.
+  session?: number;
 };
 
 type Props = {
@@ -234,10 +236,12 @@ export function TerminalPanel(props: Props) {
     const cols = Math.max(entry.term.cols || 80, 20);
     const rows = Math.max(entry.term.rows || 24, 6);
 
+    const sessionToken = (entry.session ?? 0) + 1;
+    entry.session = sessionToken;
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = (event) => {
       const current = mounted.get(localId);
-      if (!current) return;
+      if (!current || current.session !== sessionToken) return;
       if (event.type === "output") {
         current.term.write(event.data);
       } else if (event.type === "exit") {
@@ -260,7 +264,7 @@ export function TerminalPanel(props: Props) {
         onEvent: channel,
       });
       const current = mounted.get(localId);
-      if (!current) {
+      if (!current || current.session !== sessionToken) {
         void invoke("terminal_close", { id: backendId }).catch(() => {});
         return;
       }
@@ -271,7 +275,7 @@ export function TerminalPanel(props: Props) {
       const parsed = parseHostKeyError(error);
       if (parsed && props.onHostKeyPrompt && retryCount < 2) {
         const trusted = await props.onHostKeyPrompt(parsed);
-        if (!mounted.has(localId)) return;
+        if (mounted.get(localId)?.session !== sessionToken) return;
         if (trusted) {
           await startSession(localId, host, cwd, retryCount + 1);
           return;
@@ -283,6 +287,7 @@ export function TerminalPanel(props: Props) {
         });
         return;
       }
+      if (mounted.get(localId)?.session !== sessionToken) return;
       updateTab(localId, { status: "error", backendId: undefined, error: String(error) });
     }
   }

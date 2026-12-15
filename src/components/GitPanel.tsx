@@ -202,6 +202,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   const [stashes, setStashes] = createSignal<GitStashEntry[]>([]);
 
   let statusSeq = 0;
+  // Only the most recently requested diff may be shown.
+  let diffSeq = 0;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const isVisible = () => props.visible !== false;
@@ -280,6 +282,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     const host = props.host;
     const project = props.project;
     if (!visible || !connected || !host || !project) return;
+    diffSeq++;
+    setLoadingDiff(false);
     setInlineDiff(null);
     setSelectedFile(null);
     setSelectedCommitFile(null);
@@ -492,6 +496,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setSelectedCommitFile(null);
     setLoadingDiff(true);
     setError("");
+    const token = ++diffSeq;
     try {
       const diff = await invoke<GitFileDiff>("git_file_diff", {
         host: props.host,
@@ -499,6 +504,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         path: entry.path,
         staged,
       });
+      if (token !== diffSeq) return;
       const enriched = { ...diff, staged };
       if (props.onOpenGitDiff) {
         props.onOpenGitDiff(enriched);
@@ -506,9 +512,9 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         setInlineDiff(enriched);
       }
     } catch (err) {
-      setError(copy.diffError(String(err)));
+      if (token === diffSeq) setError(copy.diffError(String(err)));
     } finally {
-      setLoadingDiff(false);
+      if (token === diffSeq) setLoadingDiff(false);
     }
   }
 
@@ -548,6 +554,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setSelectedCommitFile({ hash: commit.hash, path: file.path });
     setLoadingDiff(true);
     setError("");
+    const token = ++diffSeq;
     try {
       const diff = await invoke<GitFileDiff>("git_commit_file_diff", {
         host: props.host,
@@ -555,6 +562,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         hash: commit.hash,
         path: file.path,
       });
+      if (token !== diffSeq) return;
       if (props.onOpenGitDiff) {
         props.onOpenGitDiff({ ...diff, staged: false });
       } else {
@@ -565,9 +573,9 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         });
       }
     } catch (err) {
-      setError(`无法加载提交文件差异：${String(err)}`);
+      if (token === diffSeq) setError(`无法加载提交文件差异：${String(err)}`);
     } finally {
-      setLoadingDiff(false);
+      if (token === diffSeq) setLoadingDiff(false);
     }
   }
 

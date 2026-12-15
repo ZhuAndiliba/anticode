@@ -2215,6 +2215,7 @@ mod tests {
                     activities: vec![],
                     tool_count: 0,
                     segments: vec![],
+                    step_index: None,
                 },
                 HistoryMessage {
                     role: "assistant".into(),
@@ -2233,6 +2234,7 @@ mod tests {
                     ],
                     tool_count: 1,
                     segments: vec![],
+                    step_index: None,
                 },
             ],
         };

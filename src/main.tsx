@@ -170,6 +170,7 @@ type Message = {
   activities?: HistoryActivityItem[];
   toolCount?: number;
   segments?: HistorySegment[];
+  stepIndex?: number;
 };
 type Chat = {
   cascadeId?: string;
@@ -2872,7 +2873,7 @@ function App() {
       await invoke("add_project", { host, path });
       await refresh();
       setCollapsed(hostKey(host), false);
-      openInWorkspace(host, path, selectedCascade());
+      openInWorkspace(host, path, host === selectedHost() ? selectedCascade() : "");
       closeAdd();
     } catch (error) {
       setProjectError(String(error));
@@ -3728,13 +3729,13 @@ function App() {
     }
   }
 
-  async function editAndResendMessage(msgIndex: number, nextText: string) {
+  async function editAndResendMessage(msgIndex: number, stepIndex: number | undefined, nextText: string) {
     const host = selectedHost();
     const project = selectedPath();
     const cascadeId = selectedCascade();
     const model = session().model;
     const trimmed = nextText.trim();
-    if (!host || !cascadeId || !model || !trimmed) return;
+    if (!host || !cascadeId || !model || !trimmed || stepIndex == null) return;
     let activeKey = makeChatKey(host, project, cascadeId);
     if (chats[activeKey]?.pending) return;
 
@@ -3817,7 +3818,7 @@ function App() {
       const result = await invoke<EditResendResult>("edit_and_resend", {
         host,
         cascadeId,
-        stepIndex: msgIndex,
+        stepIndex,
         text: trimmed,
         model,
         project: project || null,
@@ -4893,13 +4894,13 @@ function App() {
                                                                 void forkConversation(
                                                                   selectedHost(),
                                                                   selectedCascade(),
-                                                                  index(),
+                                                                  message.stepIndex,
                                                                 )
                                                             : undefined
                                                         }
                                                         onEditResend={
-                                                          selectedCascade() && !chat()?.pending && ready()
-                                                            ? (nextText) => void editAndResendMessage(index(), nextText)
+                                                          selectedCascade() && !chat()?.pending && ready() && message.stepIndex != null
+                                                            ? (nextText) => void editAndResendMessage(index(), message.stepIndex, nextText)
                                                             : undefined
                                                         }
                                                         onQuote={(txt) => quoteTextToComposer(txt)}
@@ -4975,7 +4976,7 @@ function App() {
                                                                     void forkConversation(
                                                                       selectedHost(),
                                                                       selectedCascade(),
-                                                                      index(),
+                                                                      message.stepIndex,
                                                                     )
                                                                 : undefined
                                                             }
@@ -5002,7 +5003,7 @@ function App() {
                                                               void forkConversation(
                                                                 selectedHost(),
                                                                 selectedCascade(),
-                                                                index(),
+                                                                message.stepIndex,
                                                               )
                                                           : undefined
                                                       }

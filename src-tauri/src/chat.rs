@@ -112,6 +112,9 @@ pub struct HistoryMessage {
     pub tool_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<HistorySegment>,
+    /// Trajectory step index of a user message; fork and edit-resend address steps, not UI rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -1282,6 +1285,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
                 activities,
                 tool_count,
                 segments,
+                step_index: None,
             });
         }
         return;
@@ -1305,6 +1309,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
             activities: Vec::new(),
             tool_count: 0,
             segments: Vec::new(),
+            step_index: None,
         });
         return;
     }
@@ -1368,6 +1373,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
         activities,
         tool_count,
         segments,
+        step_index: None,
     });
 }
 
@@ -1379,10 +1385,23 @@ fn parse_indexed_steps(
     let mut messages: Vec<HistoryMessage> = Vec::new();
     let mut current_turn: Vec<TurnChunk> = Vec::new();
     let (task_completions, last_restart_step) = extract_task_completions(indexed);
+    // Last trajectory step folded into the assistant turn being collected.
+    let mut turn_last_step: Option<usize> = None;
+    let flush = |turn: &mut Vec<TurnChunk>,
+                 messages: &mut Vec<HistoryMessage>,
+                 last_step: &mut Option<usize>| {
+        let before = messages.len();
+        flush_assistant_turn(turn, messages);
+        let step = last_step.take();
+        for message in &mut messages[before..] {
+            message.step_index = step;
+        }
+    };
 
     for &(step_idx, step) in indexed {
         if let Some((label, detail)) = describe_system_event_step(step) {
             current_turn.push(TurnChunk::Event { label, detail });
+            turn_last_step = Some(step_idx);
             continue;
         }
 
@@ -1397,7 +1416,7 @@ fn parse_indexed_steps(
         let has_any_images = has_cached_imgs || !inline_imgs.is_empty();
 
         if user_text.is_some() || has_any_images {
-            flush_assistant_turn(&mut current_turn, &mut messages);
+            flush(&mut current_turn, &mut messages, &mut turn_last_step);
             let (images, preserve_images) = if include_images {
                 if let Some(cached) = cached_imgs {
                     (cached.clone(), false)
@@ -1426,15 +1445,17 @@ fn parse_indexed_steps(
                 activities: Vec::new(),
                 tool_count: 0,
                 segments: Vec::new(),
+                step_index: Some(step_idx),
             });
             continue;
         }
         if let Some(text) = assistant_step_text(step) {
             current_turn.push(TurnChunk::Text(text.to_owned()));
+            turn_last_step = Some(step_idx);
             continue;
         }
         if let Some(err) = fatal_step_error(step) {
-            flush_assistant_turn(&mut current_turn, &mut messages);
+            flush(&mut current_turn, &mut messages, &mut turn_last_step);
             messages.push(HistoryMessage {
                 role: "error".into(),
                 text: err.to_owned(),
@@ -1443,6 +1464,7 @@ fn parse_indexed_steps(
                 activities: Vec::new(),
                 tool_count: 0,
                 segments: Vec::new(),
+                step_index: Some(step_idx),
             });
             continue;
         }
@@ -1450,13 +1472,15 @@ fn parse_indexed_steps(
             extract_background_task_step(step_idx, step, &task_completions, last_restart_step)
         {
             current_turn.push(TurnChunk::Task(task));
+            turn_last_step = Some(step_idx);
             continue;
         }
         if let Some(tool_label) = describe_tool_step(step) {
             current_turn.push(TurnChunk::Tool(tool_label));
+            turn_last_step = Some(step_idx);
         }
     }
-    flush_assistant_turn(&mut current_turn, &mut messages);
+    flush(&mut current_turn, &mut messages, &mut turn_last_step);
     messages
 }
 
@@ -3755,6 +3779,7 @@ pub(crate) fn build_conversation_snapshot(
             activities: Vec::new(),
             tool_count: 0,
             segments: Vec::new(),
+            step_index: None,
         });
     }
 
@@ -3821,6 +3846,7 @@ pub(crate) fn build_turn_delta(
             activities: Vec::new(),
             tool_count: 0,
             segments: Vec::new(),
+            step_index: None,
         });
     }
 
@@ -5379,6 +5405,7 @@ mod tests {
                     activities: Vec::new(),
                     tool_count: 0,
                     segments: Vec::new(),
+                    step_index: Some(0),
                 },
                 HistoryMessage {
                     role: "assistant".into(),
@@ -5388,6 +5415,7 @@ mod tests {
                     activities: Vec::new(),
                     tool_count: 0,
                     segments: Vec::new(),
+                    step_index: Some(2),
                 },
                 HistoryMessage {
                     role: "you".into(),
@@ -5397,6 +5425,7 @@ mod tests {
                     activities: Vec::new(),
                     tool_count: 0,
                     segments: Vec::new(),
+                    step_index: Some(3),
                 },
                 HistoryMessage {
                     role: "error".into(),
@@ -5406,6 +5435,7 @@ mod tests {
                     activities: Vec::new(),
                     tool_count: 0,
                     segments: Vec::new(),
+                    step_index: Some(4),
                 },
             ]
         );

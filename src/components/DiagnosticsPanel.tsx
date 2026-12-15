@@ -320,6 +320,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     setCustomError("");
     try {
       const data = await invoke<CustomizationInventory>("list_customizations", { host });
+      // A slower reply for a previously selected host must not replace this host's data.
+      if (props.host !== host) return;
       customLoadedHost = host;
       setInventory(data);
     } catch (err) {
@@ -368,6 +370,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     setRecoveryError("");
     try {
       const list = await invoke<OrphanConversation[]>("scan_orphan_conversations", { host });
+      // A slower reply for a previously selected host must not replace this host's data.
+      if (props.host !== host) return;
       recoveryLoadedHost = host;
       setOrphans(list);
       setOrphansLoaded(true);
@@ -428,6 +432,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     setMemoryError("");
     try {
       const info = await invoke<LsMemoryInfo>("get_ls_memory_usage", { host });
+      // A slower reply for a previously selected host must not replace this host's data.
+      if (props.host !== host) return;
       memoryLoadedHost = host;
       setMemoryInfo(info);
     } catch (err) {
