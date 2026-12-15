@@ -235,19 +235,24 @@ fn calc_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
 }
 
 async fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .await
-        .with_context(|| format!("Opening {} for SHA-256", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf).await?;
-        if read == 0 {
-            break;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path)
+            .with_context(|| format!("Opening {} for SHA-256", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
         }
-        hasher.update(&buf[..read]);
-    }
-    Ok(format_hex(&hasher.finalize()))
+        Ok(format_hex(&hasher.finalize()))
+    })
+    .await
+    .context("SHA-256 worker task failed")?
 }
 
 fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<String>) {
@@ -587,27 +592,29 @@ impl LsManager {
             entry.custom_path = normalized;
             self.write_config_unlocked(&cfg).await?;
         }
-        self.status(target).await
+        Box::pin(self.status(target)).await
     }
 
     pub async fn status(&self, target: &ResolvedTarget) -> Result<LsStatus> {
         let host_cfg = self.host_config(&target.host.alias).await?;
         match &target.transport {
-            TargetTransport::Local => self.status_local(&target.host.alias, &host_cfg).await,
+            TargetTransport::Local => {
+                Box::pin(self.status_local(&target.host.alias, &host_cfg)).await
+            }
             TargetTransport::Wsl { distro } => {
-                self.status_remote_shell(
+                Box::pin(self.status_remote_shell(
                     &target.host.alias,
                     RemoteShellTarget::Wsl(distro),
                     &host_cfg,
-                )
+                ))
                 .await
             }
             TargetTransport::Ssh(settings) => {
-                self.status_remote_shell(
+                Box::pin(self.status_remote_shell(
                     &target.host.alias,
                     RemoteShellTarget::Ssh(settings),
                     &host_cfg,
-                )
+                ))
                 .await
             }
         }
@@ -955,32 +962,32 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
 
         match &target.transport {
             TargetTransport::Local => {
-                self.install_local_from_url(
+                Box::pin(self.install_local_from_url(
                     &version,
                     &url,
                     expected_sha.as_deref(),
                     on_progress.clone(),
-                )
+                ))
                 .await?;
             }
             TargetTransport::Wsl { distro } => {
-                self.install_remote_shell(
+                Box::pin(self.install_remote_shell(
                     RemoteShellTarget::Wsl(distro),
                     &version,
                     &url,
                     expected_sha.as_deref(),
                     on_progress.clone(),
-                )
+                ))
                 .await?;
             }
             TargetTransport::Ssh(settings) => {
-                self.install_remote_shell(
+                Box::pin(self.install_remote_shell(
                     RemoteShellTarget::Ssh(settings),
                     &version,
                     &url,
                     expected_sha.as_deref(),
                     on_progress.clone(),
-                )
+                ))
                 .await?;
             }
         }
@@ -994,7 +1001,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
             percent: Some(100),
             message: "安装完成".to_owned(),
         });
-        self.status(target).await
+        Box::pin(self.status(target)).await
     }
 
     pub(crate) async fn install_local_from_url(
@@ -1243,30 +1250,35 @@ trap - EXIT HUP INT TERM
 
         let imported_version = match &target.transport {
             TargetTransport::Local => {
-                self.import_official_local(Path::new(candidate_path), requested_version.as_deref())
-                    .await?
-            }
-            TargetTransport::Wsl { distro } => {
-                self.import_official_remote(
-                    RemoteShellTarget::Wsl(distro),
-                    candidate_path,
-                    requested_version.as_deref(),
+                Box::pin(
+                    self.import_official_local(
+                        Path::new(candidate_path),
+                        requested_version.as_deref(),
+                    ),
                 )
                 .await?
             }
+            TargetTransport::Wsl { distro } => {
+                Box::pin(self.import_official_remote(
+                    RemoteShellTarget::Wsl(distro),
+                    candidate_path,
+                    requested_version.as_deref(),
+                ))
+                .await?
+            }
             TargetTransport::Ssh(settings) => {
-                self.import_official_remote(
+                Box::pin(self.import_official_remote(
                     RemoteShellTarget::Ssh(settings),
                     candidate_path,
                     requested_version.as_deref(),
-                )
+                ))
                 .await?
             }
         };
 
         self.mark_imported(&target.host.alias, &imported_version)
             .await?;
-        self.status(target).await
+        Box::pin(self.status(target)).await
     }
 
     async fn import_official_local(
@@ -1415,7 +1427,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         self.verify_version_installed(target, &version).await?;
         self.write_active_marker(target, &version).await?;
         self.clear_custom_path_internal(&target.host.alias).await?;
-        self.status(target).await
+        Box::pin(self.status(target)).await
     }
 
     pub async fn write_active_marker(
@@ -1468,14 +1480,14 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                 }
             }
             TargetTransport::Wsl { distro } => {
-                uninstall_remote(RemoteShellTarget::Wsl(distro), &version).await?;
+                Box::pin(uninstall_remote(RemoteShellTarget::Wsl(distro), &version)).await?;
             }
             TargetTransport::Ssh(settings) => {
-                uninstall_remote(RemoteShellTarget::Ssh(settings), &version).await?;
+                Box::pin(uninstall_remote(RemoteShellTarget::Ssh(settings), &version)).await?;
             }
         }
         self.unmark_imported(&target.host.alias, &version).await?;
-        self.status(target).await
+        Box::pin(self.status(target)).await
     }
 
     /// Resolve (and if on Linux x86_64 local and nothing installed yet, download) the local LS binary to launch.
@@ -1536,9 +1548,13 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         // Auto-install on Linux x86_64 local if it is a verified release
         if let Some(&(_, exec_id, sha, _)) = VERIFIED_RELEASES.iter().find(|&&(v, _, _, _)| v == version) {
             let url = linux_download_url(&version, exec_id);
-            let path = self
-                .install_local_from_url(&version, &url, Some(sha), Arc::new(|_| {}))
-                .await?;
+            let path = Box::pin(self.install_local_from_url(
+                &version,
+                &url,
+                Some(sha),
+                Arc::new(|_| {}),
+            ))
+            .await?;
             if should_record {
                 write_local_marker(&base, &version).await?;
             }
@@ -1743,9 +1759,12 @@ async fn run_remote_shell(
             ))
         }
         RemoteShellTarget::Ssh(settings) => {
-            let handle = timeout(Duration::from_secs(25), ssh::connect(settings.clone()))
-                .await
-                .context("Timed out connecting to SSH host")??;
+            let handle = timeout(
+                Duration::from_secs(25),
+                Box::pin(ssh::connect(settings.clone())),
+            )
+            .await
+            .context("Timed out connecting to SSH host")??;
             let cmd = build_sh_command(script, args);
             let result = timeout(limit, ssh::exec_output(&handle, &cmd))
                 .await
@@ -1810,9 +1829,12 @@ async fn run_remote_shell_streaming(
             Ok(())
         }
         RemoteShellTarget::Ssh(settings) => {
-            let handle = timeout(Duration::from_secs(25), ssh::connect(settings.clone()))
-                .await
-                .context("Timed out connecting to SSH host")??;
+            let handle = timeout(
+                Duration::from_secs(25),
+                Box::pin(ssh::connect(settings.clone())),
+            )
+            .await
+            .context("Timed out connecting to SSH host")??;
             let cmd = build_sh_command(script, args);
             let run_result = timeout(limit, async {
                 let mut channel = handle.channel_open_session().await?;

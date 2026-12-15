@@ -509,13 +509,13 @@ impl Remote {
     ) -> Result<Self> {
         match target.transport {
             TargetTransport::Local => {
-                Self::connect_local(ls_manager, version, custom_path).await
+                Box::pin(Self::connect_local(ls_manager, version, custom_path)).await
             }
             TargetTransport::Wsl { distro } => {
-                Self::connect_wsl(distro, version, custom_path).await
+                Box::pin(Self::connect_wsl(distro, version, custom_path)).await
             }
             TargetTransport::Ssh(settings) => {
-                Self::connect_ssh_version(settings, version, custom_path).await
+                Box::pin(Self::connect_ssh_version(settings, version, custom_path)).await
             }
         }
     }
@@ -679,7 +679,7 @@ impl Remote {
         custom_path: Option<&str>,
     ) -> Result<Self> {
         let ssh = Arc::new(
-            timeout(Duration::from_secs(25), ssh::connect(settings))
+            timeout(Duration::from_secs(25), Box::pin(ssh::connect(settings)))
                 .await
                 .context("Timed out connecting to SSH host")??,
         );

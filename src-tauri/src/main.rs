@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, files, ls,
+    chat, files, logging, ls,
     remote::{Remote, latest_version},
     ssh, swarm, terminal,
 };
@@ -102,9 +102,27 @@ impl HostReadiness {
 
 fn error(err: anyhow::Error) -> String {
     if let Some(raw) = ssh::extract_host_key_error(&err) {
+        logging::info("command returned SSH host key verification prompt");
         return raw;
     }
-    format!("{err:#}")
+    let message = format!("{err:#}");
+    let preview: String = message.chars().take(400).collect();
+    logging::error(&format!("command error: {preview}"));
+    message
+}
+
+#[tauri::command]
+async fn get_app_log_path() -> CommandResult<String> {
+    Ok(logging::log_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+async fn log_frontend_error(message: String) -> CommandResult<()> {
+    let preview: String = message.chars().take(800).collect();
+    logging::error(&format!("frontend: {preview}"));
+    Ok(())
 }
 
 async fn projects_file(app: &AppHandle) -> Result<PathBuf> {
@@ -149,33 +167,36 @@ async fn disconnect_host_internal(state: &AppState, host: &str, close_terminals:
 
 #[tauri::command]
 async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
-    let (hosts, invalidated) = {
-        let mut connections = state.hosts.lock().await;
-        let hosts = state.ssh.list_targets().await.map_err(error)?;
-        let invalidated = stale_hosts(&connections, &hosts);
-        for alias in &invalidated {
-            if let Some(Connection {
-                phase: ConnectionPhase::Open(session),
-                ..
-            }) = connections.remove(alias)
-            {
-                tauri::async_runtime::spawn(async move {
-                    let _ = session.remote.close().await;
-                });
+    Box::pin(async {
+        let (hosts, invalidated) = {
+            let mut connections = state.hosts.lock().await;
+            let hosts = state.ssh.list_targets().await.map_err(error)?;
+            let invalidated = stale_hosts(&connections, &hosts);
+            for alias in &invalidated {
+                if let Some(Connection {
+                    phase: ConnectionPhase::Open(session),
+                    ..
+                }) = connections.remove(alias)
+                {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = session.remote.close().await;
+                    });
+                }
             }
+            (hosts, invalidated)
+        };
+        for alias in &invalidated {
+            state.terminals.close_host(alias).await;
         }
-        (hosts, invalidated)
-    };
-    for alias in &invalidated {
-        state.terminals.close_host(alias).await;
-    }
-    let settings = state.ssh.get_settings().await.map_err(error)?;
-    Ok(Sidebar {
-        hosts,
-        projects: state.projects.lock().await.clone(),
-        invalidated,
-        settings,
+        let settings = state.ssh.get_settings().await.map_err(error)?;
+        Ok(Sidebar {
+            hosts,
+            projects: state.projects.lock().await.clone(),
+            invalidated,
+            settings,
+        })
     })
+    .await
 }
 
 fn stale_hosts(connections: &HashMap<String, Connection>, hosts: &[ssh::Host]) -> Vec<String> {
@@ -210,7 +231,7 @@ async fn save_ssh_host(
     state: State<'_, AppState>,
     input: ssh::SshHostInput,
 ) -> CommandResult<ssh::Host> {
-    async {
+    Box::pin(async {
         let previous_alias = input
             .previous_alias
             .as_deref()
@@ -255,7 +276,7 @@ async fn save_ssh_host(
         }
 
         Ok(saved)
-    }
+    })
     .await
     .map_err(error)
 }
@@ -266,7 +287,7 @@ async fn delete_ssh_host(
     state: State<'_, AppState>,
     alias: String,
 ) -> CommandResult<()> {
-    async {
+    Box::pin(async {
         let alias = alias.trim().to_owned();
         if alias.eq_ignore_ascii_case(ssh::LOCAL_ALIAS)
             || alias.to_ascii_lowercase().starts_with(ssh::WSL_PREFIX)
@@ -291,14 +312,16 @@ async fn delete_ssh_host(
             .update_default_target_if_matches(&alias, ssh::LOCAL_ALIAS)
             .await;
         Ok(())
-    }
+    })
     .await
     .map_err(error)
 }
 
 #[tauri::command]
 async fn test_ssh_host(state: State<'_, AppState>, alias: String) -> CommandResult<String> {
-    state.ssh.test_ssh_host(&alias).await.map_err(error)
+    Box::pin(state.ssh.test_ssh_host(&alias))
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -338,17 +361,20 @@ async fn remove_known_host(state: State<'_, AppState>, endpoint: String) -> Comm
 
 #[tauri::command]
 async fn ls_status(state: State<'_, AppState>, host: String) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_status host={host}"));
         let target = state.ssh.resolve_target(&host).await?;
         state.ls.status(&target).await
-    }
+    })
     .await
     .map_err(error)
 }
 
 #[tauri::command]
 async fn ls_fetch_official_releases() -> CommandResult<Vec<ls::LsReleaseItem>> {
-    ls::fetch_official_releases().await.map_err(error)
+    Box::pin(ls::fetch_official_releases())
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -359,7 +385,8 @@ async fn ls_install(
     execution_id: Option<String>,
     on_progress: Channel<ls::LsInstallProgress>,
 ) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_install host={host} version={version}"));
         let target = state.ssh.resolve_target(&host).await?;
         state
             .ls
@@ -367,7 +394,7 @@ async fn ls_install(
                 let _ = on_progress.send(progress);
             })
             .await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -379,13 +406,14 @@ async fn ls_import_official(
     candidate_path: String,
     version: Option<String>,
 ) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_import_official host={host}"));
         let target = state.ssh.resolve_target(&host).await?;
         state
             .ls
             .import_official(&target, &candidate_path, version.as_deref())
             .await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -548,7 +576,8 @@ async fn ls_activate(
     host: String,
     version: String,
 ) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_activate host={host} version={version}"));
         let version = ls::validate_version(&version)?;
         let target = state.ssh.resolve_target(&host).await?;
         state.ls.verify_version_installed(&target, &version).await?;
@@ -569,11 +598,18 @@ async fn ls_activate(
         if let Some(current_ver) = is_connected {
             let has_custom = state.ls.custom_path(&host).await?.is_some();
             if current_ver != version || has_custom {
-                switch_connected_version(&state, &host, target.clone(), &version, false).await?;
+                Box::pin(switch_connected_version(
+                    &state,
+                    &host,
+                    target.clone(),
+                    &version,
+                    false,
+                ))
+                .await?;
             }
         }
         state.ls.activate_marker_only(&target, &version).await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -584,7 +620,8 @@ async fn ls_uninstall(
     host: String,
     version: String,
 ) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_uninstall host={host} version={version}"));
         let running_version = {
             let hosts = state.hosts.lock().await;
             hosts.get(&host).and_then(|connection| match &connection.phase {
@@ -599,7 +636,7 @@ async fn ls_uninstall(
             .ls
             .uninstall(&target, &version, running_version.as_deref())
             .await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -610,10 +647,11 @@ async fn ls_set_custom_path(
     host: String,
     path: Option<String>,
 ) -> CommandResult<ls::LsStatus> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("ls_set_custom_path host={host}"));
         let target = state.ssh.resolve_target(&host).await?;
         state.ls.set_custom_path(&target, path.as_deref()).await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -625,7 +663,7 @@ async fn add_project(
     host: String,
     path: String,
 ) -> CommandResult<()> {
-    async {
+    Box::pin(async {
         let path = path.trim().to_owned();
         chat::workspace_uri(&path)?;
         if !state
@@ -646,14 +684,15 @@ async fn add_project(
             *projects = next;
         }
         Ok(())
-    }
+    })
     .await
     .map_err(error)
 }
 
 #[tauri::command]
 async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("connect host={host}"));
         let (target, endpoint) = {
             let mut hosts = state.hosts.lock().await;
             match hosts.get(&host).map(|connection| &connection.phase) {
@@ -683,6 +722,10 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
         }
         match result {
             Ok(remote) => {
+                logging::info(&format!(
+                    "connect ok host={host} ls_version={}",
+                    remote.version()
+                ));
                 hosts.insert(
                     host,
                     Connection {
@@ -697,7 +740,7 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                 Err(err)
             }
         }
-    }
+    })
     .await
     .map_err(error)
 }
@@ -771,7 +814,8 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
 
 #[tauri::command]
 async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> CommandResult<()> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("upgrade_language_server host={host}"));
         let target = state.ssh.resolve_target(&host).await?;
         {
             let hosts = state.hosts.lock().await;
@@ -784,10 +828,17 @@ async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> Co
                 return Ok(());
             }
         }
-        switch_connected_version(&state, &host, target.clone(), latest_version(), true).await?;
+        Box::pin(switch_connected_version(
+            &state,
+            &host,
+            target.clone(),
+            latest_version(),
+            true,
+        ))
+        .await?;
         let _ = state.ls.activate_marker_only(&target, latest_version()).await;
         Ok(())
-    }
+    })
     .await
     .map_err(error)
 }
@@ -919,7 +970,7 @@ async fn send_message(
     cascade_id: Option<String>,
     on_update: Channel<chat::ChatEvent>,
 ) -> CommandResult<String> {
-    async {
+    Box::pin(async {
         if !state
             .projects
             .lock()
@@ -975,7 +1026,7 @@ async fn send_message(
         )
         .await?;
         Ok(cascade_id)
-    }
+    })
     .await
     .map_err(error)
 }
@@ -1219,7 +1270,8 @@ async fn terminal_open(
     rows: u32,
     on_event: Channel<terminal::TerminalEvent>,
 ) -> CommandResult<String> {
-    async {
+    Box::pin(async {
+        logging::info(&format!("terminal_open host={host}"));
         // Independent terminal: resolves target directly and NEVER reuses Remote's SSH handle.
         let target = state.ssh.resolve_target(&host).await?;
         state
@@ -1228,7 +1280,7 @@ async fn terminal_open(
                 let _ = on_event.send(event);
             })
             .await
-    }
+    })
     .await
     .map_err(error)
 }
@@ -1266,12 +1318,14 @@ async fn terminal_close(state: State<'_, AppState>, id: String) -> CommandResult
 }
 
 fn main() {
-    tauri::Builder::default()
+    logging::init();
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
+            logging::info(&format!("setup config_dir={}", config_dir.display()));
             let projects = tauri::async_runtime::block_on(async {
                 fs::create_dir_all(&config_dir).await?;
                 let path = config_dir.join("projects.json");
@@ -1283,7 +1337,8 @@ fn main() {
                     }
                     Err(err) => Err(anyhow::Error::from(err)),
                 }
-            })?;
+            })
+            .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
             app.manage(AppState {
                 ssh: ssh::SshStore::new(config_dir.clone()),
                 ls: ls::LsManager::new(config_dir),
@@ -1291,9 +1346,12 @@ fn main() {
                 projects: Mutex::new(projects),
                 terminals: terminal::TerminalManager::default(),
             });
+            logging::info("setup completed");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_log_path,
+            log_frontend_error,
             sidebar,
             get_app_settings,
             save_app_settings,
@@ -1343,8 +1401,11 @@ fn main() {
             terminal_resize,
             terminal_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("Could not run Antigravity Desktop");
+        .run(tauri::generate_context!());
+    if let Err(err) = result {
+        logging::error(&format!("fatal tauri run error: {err:#}"));
+        panic!("Could not run Antigravity Desktop: {err}");
+    }
 }
 
 #[cfg(test)]

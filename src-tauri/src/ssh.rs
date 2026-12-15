@@ -884,7 +884,7 @@ impl SshStore {
 
     pub async fn test_ssh_host(&self, alias: &str) -> Result<String> {
         let settings = self.resolve_settings(alias).await?;
-        let ssh = timeout(Duration::from_secs(25), connect(settings))
+        let ssh = timeout(Duration::from_secs(25), Box::pin(connect(settings)))
             .await
             .context("Timed out connecting to SSH host")??;
         let output = exec_output(&ssh, "uname -sm").await;
@@ -1009,11 +1009,11 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
         preferred,
         ..Default::default()
     };
-    let mut ssh = client::connect(
+    let mut ssh = Box::pin(client::connect(
         Arc::new(config),
         (host.hostname.as_str(), host.port),
         verifier,
-    )
+    ))
     .await
     .map_err(|err| wrap_preserving_host_key(err, format!("Connecting to {}", host.alias)))?;
 

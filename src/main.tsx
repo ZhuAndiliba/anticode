@@ -350,6 +350,21 @@ function App() {
   }
 
   onMount(() => {
+    const reportFrontendError = (message: string) => {
+      void invoke("log_frontend_error", { message }).catch(() => {});
+    };
+    const onWindowError = (event: ErrorEvent) => {
+      const detail = event.error instanceof Error ? event.error.stack || event.error.message : event.message;
+      reportFrontendError(`window.error: ${detail || "unknown"} (${event.filename}:${event.lineno}:${event.colno})`);
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason =
+        event.reason instanceof Error ? event.reason.stack || event.reason.message : String(event.reason ?? "unknown");
+      reportFrontendError(`unhandledrejection: ${reason}`);
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+
     void refresh();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
@@ -367,7 +382,11 @@ function App() {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+    onCleanup(() => {
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+      window.removeEventListener("keydown", onKeyDown);
+    });
   });
   onCleanup(() => timers.forEach(clearTimeout));
 
