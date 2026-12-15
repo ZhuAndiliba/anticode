@@ -50,6 +50,46 @@ function sanitizeHref(raw: string): string | null {
   }
 }
 
+type ParsedFileLink = {
+  path: string;
+  lineRange?: string;
+};
+
+function parseFileHref(raw: string): ParsedFileLink | null {
+  const trimmed = raw.trim();
+  if (!/^file:\/\//i.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "file:") return null;
+    let decoded = decodeURIComponent(parsed.pathname);
+    // Normalize /D:/path -> D:/path on Windows drive URIs
+    if (/^\/[a-zA-Z]:\//.test(decoded)) {
+      decoded = decoded.slice(1);
+    }
+    if (!decoded) return null;
+    const hash = parsed.hash ? parsed.hash.replace(/^#/, "") : "";
+    const lineRange = /^L\d+(?:-L?\d+)?$/i.test(hash) ? hash : undefined;
+    return { path: decoded, lineRange };
+  } catch {
+    return null;
+  }
+}
+
+function fileChipBadge(labelOrPath: string): { tag: string; tone: string } {
+  const clean = labelOrPath.toLowerCase();
+  if (clean.endsWith(".tsx") || clean.endsWith(".jsx")) return { tag: "TSX", tone: "react" };
+  if (clean.endsWith(".ts")) return { tag: "TS", tone: "ts" };
+  if (clean.endsWith(".js") || clean.endsWith(".mjs") || clean.endsWith(".cjs")) return { tag: "JS", tone: "js" };
+  if (clean.endsWith(".css") || clean.endsWith(".scss")) return { tag: "{}", tone: "css" };
+  if (clean.endsWith(".rs")) return { tag: "RS", tone: "rust" };
+  if (clean.endsWith(".json") || clean.endsWith(".toml") || clean.endsWith(".yaml") || clean.endsWith(".yml")) {
+    return { tag: "{}", tone: "data" };
+  }
+  if (clean.endsWith(".md")) return { tag: "MD", tone: "doc" };
+  if (clean.endsWith(".exe") || clean.endsWith(".sh") || clean.endsWith(".ps1")) return { tag: "BIN", tone: "bin" };
+  return { tag: "FILE", tone: "plain" };
+}
+
 // ---------------------------------------------------------------------------
 // Lightweight Regex Syntax Highlighter (zero-dependency, linear time)
 // ---------------------------------------------------------------------------
@@ -370,6 +410,7 @@ type InlineNode =
   | { type: "em"; children: InlineNode[] }
   | { type: "del"; children: InlineNode[] }
   | { type: "link"; href: string; children: InlineNode[] }
+  | { type: "fileLink"; label: string; path: string; lineRange?: string }
   | { type: "br" };
 
 function parseInline(input: string, depth = 0): InlineNode[] {
@@ -629,6 +670,20 @@ function tryParseLink(
   }
   if (urlRaw.startsWith("<") && urlRaw.endsWith(">")) {
     urlRaw = urlRaw.slice(1, -1);
+  }
+
+  const fileLink = parseFileHref(urlRaw);
+  if (fileLink) {
+    const baseName = fileLink.path.split(/[\\/]/).filter(Boolean).pop() || fileLink.path;
+    return {
+      node: {
+        type: "fileLink",
+        label: label || baseName,
+        path: fileLink.path,
+        lineRange: fileLink.lineRange,
+      },
+      nextIndex: closeParen + 1,
+    };
   }
 
   const safeHref = sanitizeHref(urlRaw);
@@ -966,7 +1021,44 @@ function parseBlocks(lines: string[], depth: number): BlockNode[] {
 // ---------------------------------------------------------------------------
 // JSX Renderers
 // ---------------------------------------------------------------------------
-function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
+function FileLinkChip(props: {
+  label: string;
+  path: string;
+  lineRange?: string;
+  onOpenFile?: (path: string) => void;
+}): JSX.Element {
+  const [copied, setCopied] = createSignal(false);
+  const badge = () => fileChipBadge(props.path || props.label);
+
+  async function handleClick() {
+    if (props.onOpenFile) {
+      props.onOpenFile(props.path);
+    } else {
+      const ok = await copyPlainText(props.path);
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      }
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      class="md-file-chip"
+      title={copied() ? `已复制路径：${props.path}` : props.lineRange ? `${props.path}#${props.lineRange}` : props.path}
+      onClick={() => void handleClick()}
+    >
+      <span class={`md-file-badge tone-${badge().tone}`}>{badge().tag}</span>
+      <span class="md-file-label">{props.label}</span>
+      <Show when={props.lineRange}>
+        <span class="md-file-lines">{props.lineRange}</span>
+      </Show>
+    </button>
+  );
+}
+
+function renderInlineNodes(nodes: InlineNode[], onOpenFile?: (path: string) => void): JSX.Element {
   return (
     <For each={nodes}>
       {(node) => (
@@ -981,19 +1073,29 @@ function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
             {(n) => <code class="md-inline-code">{n().value}</code>}
           </Match>
           <Match when={node.type === "strong" && node}>
-            {(n) => <strong>{renderInlineNodes(n().children)}</strong>}
+            {(n) => <strong>{renderInlineNodes(n().children, onOpenFile)}</strong>}
           </Match>
           <Match when={node.type === "em" && node}>
-            {(n) => <em>{renderInlineNodes(n().children)}</em>}
+            {(n) => <em>{renderInlineNodes(n().children, onOpenFile)}</em>}
           </Match>
           <Match when={node.type === "del" && node}>
-            {(n) => <del>{renderInlineNodes(n().children)}</del>}
+            {(n) => <del>{renderInlineNodes(n().children, onOpenFile)}</del>}
           </Match>
           <Match when={node.type === "link" && node}>
             {(n) => (
               <a class="md-link" href={n().href} target="_blank" rel="noopener noreferrer">
-                {renderInlineNodes(n().children)}
+                {renderInlineNodes(n().children, onOpenFile)}
               </a>
+            )}
+          </Match>
+          <Match when={node.type === "fileLink" && node}>
+            {(n) => (
+              <FileLinkChip
+                label={n().label}
+                path={n().path}
+                lineRange={n().lineRange}
+                onOpenFile={onOpenFile}
+              />
             )}
           </Match>
         </Switch>
@@ -1069,7 +1171,11 @@ function asBlock<T extends BlockNode["type"]>(
   return block.type === type ? (block as Extract<BlockNode, { type: T }>) : undefined;
 }
 
-function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean }): JSX.Element {
+function BlockList(props: {
+  blocks: BlockNode[];
+  showTrailingCursor?: boolean;
+  onOpenFile?: (path: string) => void;
+}): JSX.Element {
   return (
     <Index each={props.blocks}>
       {(block, index) => {
@@ -1078,7 +1184,7 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
           <Switch>
             <Match when={asBlock(block(), "heading")}>
               {(b) => {
-                const inline = () => renderInlineNodes(parseInline(b().content));
+                const inline = () => renderInlineNodes(parseInline(b().content), props.onOpenFile);
                 return (
                   <Switch>
                     <Match when={b().level === 1}>
@@ -1113,7 +1219,7 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
             <Match when={asBlock(block(), "paragraph")}>
               {(b) => (
                 <p class="md-p">
-                  {renderInlineNodes(parseInline(b().content))}
+                  {renderInlineNodes(parseInline(b().content), props.onOpenFile)}
                   <Show when={isLast()}><StreamCursor /></Show>
                 </p>
               )}
@@ -1132,7 +1238,11 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
             <Match when={asBlock(block(), "blockquote")}>
               {(b) => (
                 <blockquote class="md-blockquote">
-                  <BlockList blocks={b().blocks} showTrailingCursor={isLast()} />
+                  <BlockList
+                    blocks={b().blocks}
+                    showTrailingCursor={isLast()}
+                    onOpenFile={props.onOpenFile}
+                  />
                 </blockquote>
               )}
             </Match>
@@ -1166,11 +1276,15 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
                           </Show>
                           <div class="md-li-body">
                             <span class="md-li-text" classList={{ "is-done": item().checked === true }}>
-                              {renderInlineNodes(parseInline(item().content))}
+                              {renderInlineNodes(parseInline(item().content), props.onOpenFile)}
                               <Show when={isLastItem() && !hasChildren()}><StreamCursor /></Show>
                             </span>
                             <Show when={hasChildren()}>
-                              <BlockList blocks={item().children} showTrailingCursor={isLastItem()} />
+                              <BlockList
+                                blocks={item().children}
+                                showTrailingCursor={isLastItem()}
+                                onOpenFile={props.onOpenFile}
+                              />
                             </Show>
                           </div>
                         </li>
@@ -1209,7 +1323,7 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
                           <Index each={b().headers}>
                             {(cell, colIdx) => (
                               <th style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
-                                {renderInlineNodes(parseInline(cell()))}
+                                {renderInlineNodes(parseInline(cell()), props.onOpenFile)}
                               </th>
                             )}
                           </Index>
@@ -1222,7 +1336,7 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
                               <Index each={row()}>
                                 {(cell, colIdx) => (
                                   <td style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
-                                    {renderInlineNodes(parseInline(cell()))}
+                                    {renderInlineNodes(parseInline(cell()), props.onOpenFile)}
                                   </td>
                                 )}
                               </Index>
@@ -1313,6 +1427,7 @@ export function MarkdownMessage(props: {
   streaming?: boolean;
   showSuggestions?: boolean;
   onSelectSuggestion?: (text: string) => void;
+  onOpenFile?: (path: string) => void;
 }): JSX.Element {
   const parsed = createMemo(() => extractNextButtons(props.text ?? "", Boolean(props.streaming)));
   const blocks = createMemo(() => parseMarkdown(parsed().body));
@@ -1329,7 +1444,11 @@ export function MarkdownMessage(props: {
           </Show>
         }
       >
-        <BlockList blocks={blocks()} showTrailingCursor={Boolean(props.streaming)} />
+        <BlockList
+          blocks={blocks()}
+          showTrailingCursor={Boolean(props.streaming)}
+          onOpenFile={props.onOpenFile}
+        />
       </Show>
       <Show when={suggestions().length > 0}>
         <div class="md-next-buttons" role="group" aria-label="快捷追问建议">

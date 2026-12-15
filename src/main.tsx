@@ -72,7 +72,14 @@ import {
 import "./style.css";
 
 type Model = { id: string; label: string };
-type Message = { role: "you" | "assistant" | "error"; text: string; cancelled?: boolean };
+type HistoryActivityItem = { kind: string; text: string };
+type Message = {
+  role: "you" | "assistant" | "error";
+  text: string;
+  cancelled?: boolean;
+  activities?: HistoryActivityItem[];
+  toolCount?: number;
+};
 type Chat = {
   cascadeId?: string;
   messages: Message[];
@@ -88,6 +95,7 @@ type LoadedConversation = {
   status: string;
   stepCount: number;
   messages: Message[];
+  workspacePaths?: string[];
 };
 type ChatEvent =
   | { type: "started"; cascadeId: string }
@@ -306,7 +314,8 @@ function App() {
     if (conv) return conv.title || t.sidebar.untitledConversation;
     return selectedCascade() ? t.sidebar.untitledConversation : t.chat.newConversationTitle;
   });
-  const ready = () => session().phase === "online" && !!session().model && isConfiguredProject();
+  const canChat = () => isConfiguredProject() || Boolean(selectedCascade());
+  const ready = () => session().phase === "online" && !!session().model && canChat();
   const canBrowse = () => isConfiguredProject() && (session().phase === "online" || !!session().filesReady);
 
   function promptHostKeyTrust(parsed: ParsedHostKeyError): Promise<boolean> {
@@ -666,6 +675,14 @@ function App() {
       const items = await invoke<ConversationSummary[]>("list_conversations", { host, forceRefresh });
       if (epochs.get(host) === epoch) {
         setHistory(hostKey(host), { items, loading: false, error: undefined });
+        try {
+          const syncedProjects = await invoke<string[]>("list_host_projects", { host });
+          if (epochs.get(host) === epoch && syncedProjects.length > 0) {
+            setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+          }
+        } catch {
+          // Ignore non-fatal project sync refresh error
+        }
       }
     } catch (error) {
       if (epochs.get(host) === epoch) {
@@ -689,13 +706,17 @@ function App() {
     const key = makeChatKey(host, resolvedPath, conv.cascadeId);
     const epoch = epochs.get(host);
     const seq = ++loadSeq;
+    const hadMessages = (chats[key]?.messages?.length ?? 0) > 0;
     setChats(key, {
       cascadeId: conv.cascadeId,
       messages: chats[key]?.messages ?? [],
-      loading: true,
+      loading: !hadMessages,
       pending: chats[key]?.pending ?? false,
       error: undefined,
     });
+    if (hadMessages) {
+      scroll(true);
+    }
     try {
       const loaded = await invoke<LoadedConversation>("load_conversation", {
         host,
@@ -703,14 +724,19 @@ function App() {
         project: resolvedPath || null,
       });
       if (epochs.get(host) !== epoch || seq !== loadSeq) return;
-      setChats(key, {
+      const finalPath = resolvedPath || loaded.workspacePaths?.[0] || "";
+      const finalKey = makeChatKey(host, finalPath, conv.cascadeId);
+      if (finalPath && finalPath !== resolvedPath) {
+        openInWorkspace(host, finalPath, conv.cascadeId);
+      }
+      setChats(finalKey, {
         cascadeId: loaded.cascadeId,
         messages: loaded.messages,
         loading: false,
-        pending: chats[key]?.pending ?? false,
+        pending: chats[finalKey]?.pending ?? false,
         error: undefined,
       });
-      scroll();
+      scroll(true);
     } catch (error) {
       if (epochs.get(host) !== epoch || seq !== loadSeq) return;
       setChats(key, {
@@ -1044,10 +1070,18 @@ function App() {
     }
   }
 
-  function scroll() {
-    requestAnimationFrame(() => {
+  function scroll(force = false) {
+    const snap = () => {
       const el = messageListEl();
-      if (el) el.scrollTo({ top: el.scrollHeight });
+      if (!el) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (force || distanceFromBottom < 180) {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    requestAnimationFrame(() => {
+      snap();
+      if (force) requestAnimationFrame(snap);
     });
   }
 
@@ -1093,7 +1127,7 @@ function App() {
       approvals: [],
     });
     if (!override) setDrafts(activeKey, "");
-    scroll();
+    scroll(true);
 
     const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
@@ -1998,6 +2032,7 @@ function App() {
                                     when={
                                       message.text ||
                                       message.cancelled ||
+                                      (message.activities?.length ?? 0) > 0 ||
                                       (chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1)
                                     }
                                   >
@@ -2042,32 +2077,46 @@ function App() {
                                                 </div>
                                               </Show>
                                             </div>
-                                            <Show
-                                              when={message.text}
-                                              fallback={
-                                                <Show when={!message.cancelled}>
-                                                  <ThinkingDots label={t.chat.thinking} />
-                                                </Show>
-                                              }
-                                            >
-                                              <MarkdownMessage
-                                                text={message.text}
-                                                streaming={Boolean(
-                                                  chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1,
-                                                )}
-                                                showSuggestions={
-                                                  !chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1
+                                              <Show when={message.activities && message.activities.length > 0}>
+                                                <AssistantActivityTrace
+                                                  activities={message.activities!}
+                                                  toolCount={message.toolCount ?? 0}
+                                                />
+                                              </Show>
+                                              <Show
+                                                when={message.text}
+                                                fallback={
+                                                  <Show
+                                                    when={!message.cancelled && !(message.activities?.length ?? 0)}
+                                                  >
+                                                    <ThinkingDots label={t.chat.thinking} />
+                                                  </Show>
                                                 }
-                                                onSelectSuggestion={(suggestion) => {
-                                                  if (ready() && isConfiguredProject() && !chat()?.pending) {
-                                                    void send(suggestion);
-                                                  } else {
-                                                    setDrafts(chatKey(), suggestion);
-                                                    queueMicrotask(() => composerInputRef?.focus());
+                                              >
+                                                <MarkdownMessage
+                                                  text={message.text}
+                                                  streaming={Boolean(
+                                                    chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1,
+                                                  )}
+                                                  showSuggestions={
+                                                    !chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1
                                                   }
-                                                }}
-                                              />
-                                            </Show>
+                                                  onSelectSuggestion={(suggestion) => {
+                                                    if (ready() && !chat()?.pending) {
+                                                      void send(suggestion);
+                                                    } else {
+                                                      setDrafts(chatKey(), suggestion);
+                                                      queueMicrotask(() => composerInputRef?.focus());
+                                                    }
+                                                  }}
+                                                  onOpenFile={(filePath) => {
+                                                    if (isConfiguredProject()) {
+                                                      selectPanel("Files");
+                                                    }
+                                                    void navigator.clipboard?.writeText(filePath).catch(() => {});
+                                                  }}
+                                                />
+                                              </Show>
                                           </div>
                                         </article>
                                       </Show>
@@ -2106,7 +2155,7 @@ function App() {
                           onInput={(val) => setDrafts(chatKey(), val)}
                           onSend={() => void send()}
                           onStop={() => void stopChat()}
-                          disabled={!isConfiguredProject()}
+                          disabled={!canChat()}
                           canSend={ready() && !!drafts[chatKey()]?.trim()}
                           pending={!!chat()?.pending}
                           stopping={!!chat()?.stopping}
@@ -2456,6 +2505,49 @@ function App() {
 
       {/* Global Confirm Dialog Host */}
       <ConfirmDialogHost />
+    </div>
+  );
+}
+
+function AssistantActivityTrace(props: { activities: HistoryActivityItem[]; toolCount: number }) {
+  const [open, setOpen] = createSignal(false);
+  const summary = () => {
+    const commentaryCount = props.activities.filter((a) => a.kind === "commentary").length;
+    if (props.toolCount > 0 && commentaryCount > 0) {
+      return `已执行 ${props.toolCount} 次操作，含 ${commentaryCount} 条过程播报`;
+    }
+    if (props.toolCount > 0) {
+      return `已执行 ${props.toolCount} 步工具操作`;
+    }
+    return `查看 ${props.activities.length} 条过程记录`;
+  };
+
+  return (
+    <div class="activity-trace">
+      <button
+        type="button"
+        class="activity-toggle"
+        classList={{ open: open() }}
+        aria-expanded={open()}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <ChevronRight size={12} />
+        <span>{summary()}</span>
+      </button>
+      <Show when={open()}>
+        <div class="activity-list">
+          <For each={props.activities}>
+            {(item) => (
+              <Show
+                when={item.kind === "tool"}
+                fallback={<div class="activity-commentary">{item.text}</div>}
+              >
+                <div class="activity-tool">{item.text}</div>
+              </Show>
+            )}
+          </For>
+        </div>
+      </Show>
     </div>
   );
 }

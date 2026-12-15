@@ -1540,7 +1540,77 @@ main.chat-pane {
   display: flex;
   flex-direction: column;
   padding: 16px max(58px, calc((100% - 760px) / 2)) 16px max(32px, calc((100% - 760px) / 2));
-  scroll-behavior: smooth;
+}
+
+/* Collapsible assistant intermediate progress & tool steps */
+.activity-trace {
+  margin: 4px 0 10px;
+}
+
+.activity-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.activity-toggle:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.activity-toggle svg {
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.activity-toggle.open svg {
+  transform: rotate(90deg);
+}
+
+.activity-list {
+  margin: 6px 0 2px 6px;
+  padding: 6px 0 4px 12px;
+  border-left: 2px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.activity-commentary {
+  font-size: var(--text-xs);
+  line-height: 1.65;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.activity-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .chat-empty {

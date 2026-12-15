@@ -1092,6 +1092,43 @@ async fn list_conversations(
             merged.len()
         ));
 
+        // Auto-sync official projects from LS and conversation workspace paths into the host's project list.
+        let mut discovered_paths: Vec<String> = chat::list_discovered_projects(&session.remote)
+            .await
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        for item in &merged {
+            for p in &item.workspace_paths {
+                discovered_paths.push(p.clone());
+            }
+        }
+        if !discovered_paths.is_empty() {
+            let mut projects = state.projects.lock().await;
+            let mut next = projects.clone();
+            let entry = next.entry(host.clone()).or_default();
+            let mut existing_keys: std::collections::HashSet<String> = entry
+                .iter()
+                .filter_map(|p| chat::workspace_uri(p).ok())
+                .collect();
+            let mut changed = false;
+            for path in discovered_paths {
+                let Ok(uri) = chat::workspace_uri(&path) else {
+                    continue;
+                };
+                if existing_keys.insert(uri) {
+                    entry.push(path);
+                    changed = true;
+                }
+            }
+            if changed
+                && let Ok(file) = projects_file(&app).await
+                && save_projects(&file, &next).await.is_ok()
+            {
+                *projects = next;
+            }
+        }
+
         {
             let mut guard = state.conversations.lock().await;
             guard.insert(cache_key, merged.clone());
@@ -1104,6 +1141,20 @@ async fn list_conversations(
     })
     .await
     .map_err(error)
+}
+
+#[tauri::command]
+async fn list_host_projects(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<Vec<String>> {
+    Ok(state
+        .projects
+        .lock()
+        .await
+        .get(&host)
+        .cloned()
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1301,32 +1352,34 @@ async fn send_message(
     on_update: Channel<chat::ChatEvent>,
 ) -> CommandResult<String> {
     Box::pin(async {
-        if !state
-            .projects
-            .lock()
-            .await
-            .get(&host)
-            .is_some_and(|paths| paths.contains(&project))
+        let existing_cascade = cascade_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let project_trimmed = project.trim().to_owned();
+        if existing_cascade.is_none()
+            && !state
+                .projects
+                .lock()
+                .await
+                .get(&host)
+                .is_some_and(|paths| paths.contains(&project_trimmed))
         {
             bail!("This project is not configured for the selected host.");
         }
         let session = session(&state, &host).await?;
-        if text.trim().starts_with("/swarm ") {
+        if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
             session
                 .remote
                 .unary(
                     "AddTrackedWorkspace",
-                    json!({"workspace": chat::workspace_uri(&project)?}),
+                    json!({"workspace": chat::workspace_uri(&project_trimmed)?}),
                 )
                 .await?;
         }
-        let cascade_id = match cascade_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let cascade_id = match existing_cascade {
             Some(existing) => chat::validate_cascade_id(existing)?.to_owned(),
-            None => chat::start(&session.remote, &project).await?,
+            None => chat::start(&session.remote, &project_trimmed).await?,
         };
         let lock = session
             .active_cascades
@@ -1338,11 +1391,13 @@ async fn send_message(
         let _guard = lock
             .try_lock()
             .context("This conversation already has a message in progress")?;
-        session
-            .project_cascades
-            .lock()
-            .await
-            .insert(project.clone(), cascade_id.clone());
+        if !project_trimmed.is_empty() {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(project_trimmed.clone(), cascade_id.clone());
+        }
         let _ = on_update.send(chat::ChatEvent::Started {
             cascade_id: cascade_id.clone(),
         });
@@ -1350,8 +1405,15 @@ async fn send_message(
         let fallback_title = fallback_title_from_input(&text);
         let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
         let now = logging::now_utc_iso8601();
-        if let Ok(uri) = chat::workspace_uri(&project) {
-            let norm_path = chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project.clone());
+        {
+            let uri_and_path = (!project_trimmed.is_empty())
+                .then(|| chat::workspace_uri(&project_trimmed).ok())
+                .flatten()
+                .map(|uri| {
+                    let norm_path = chat::workspace_path_from_uri(&uri)
+                        .unwrap_or_else(|| project_trimmed.clone());
+                    (uri, norm_path)
+                });
             let mut guard = state.conversations.lock().await;
             let list = guard.entry(cache_key.clone()).or_default();
             if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
@@ -1360,6 +1422,10 @@ async fn send_message(
                     existing.title = fallback_title;
                 }
             } else {
+                let (workspace_uris, workspace_paths) = match uri_and_path {
+                    Some((uri, norm_path)) => (vec![uri], vec![norm_path]),
+                    None => (Vec::new(), Vec::new()),
+                };
                 list.insert(
                     0,
                     chat::ConversationSummary {
@@ -1369,8 +1435,9 @@ async fn send_message(
                         status: "running".to_owned(),
                         created_at: Some(now.clone()),
                         updated_at: Some(now),
-                        workspace_uris: vec![uri],
-                        workspace_paths: vec![norm_path],
+                        workspace_uris,
+                        workspace_paths,
+                        project_id: None,
                         archived: false,
                         pinned: false,
                     },
@@ -1385,7 +1452,7 @@ async fn send_message(
         chat::send(
             &session.remote,
             &cascade_id,
-            &project,
+            &project_trimmed,
             &model,
             text,
             on_update,
@@ -1743,6 +1810,7 @@ fn main() {
             ls_uninstall,
             ls_set_custom_path,
             add_project,
+            list_host_projects,
             connect,
             check_official_conflict,
             stop_official_conflict,

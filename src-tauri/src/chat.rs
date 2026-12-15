@@ -28,8 +28,26 @@ pub struct ConversationSummary {
     pub updated_at: Option<String>,
     pub workspace_uris: Vec<String>,
     pub workspace_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub archived: bool,
     pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredProject {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub uri: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryActivityItem {
+    pub kind: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -37,6 +55,14 @@ pub struct ConversationSummary {
 pub struct HistoryMessage {
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<HistoryActivityItem>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tool_count: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -46,6 +72,8 @@ pub struct LoadedConversation {
     pub status: String,
     pub step_count: usize,
     pub messages: Vec<HistoryMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -376,6 +404,12 @@ pub fn parse_conversations(
             updated_at,
             workspace_uris,
             workspace_paths,
+            project_id: entry
+                .pointer("/trajectoryMetadata/projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             archived: entry
                 .pointer("/annotations/archived")
                 .and_then(Value::as_bool)
@@ -429,38 +463,403 @@ fn assistant_step_text(step: &Value) -> Option<&str> {
         })
 }
 
+fn short_path_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let decoded = workspace_path_from_uri(trimmed).unwrap_or_else(|| trimmed.to_owned());
+    decoded
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&decoded)
+        .to_owned()
+}
+
+fn truncate_activity(text: &str, max_chars: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = clean.chars().take(max_chars).collect();
+    if clean.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn describe_tool_step(step: &Value) -> Option<String> {
+    if let Some(cmd) = step
+        .pointer("/runCommand/commandLine")
+        .or_else(|| step.pointer("/runCommand/command"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(format!("运行命令：{}", truncate_activity(cmd, 72)));
+    }
+    for (ptr, verb) in [
+        ("/viewFile/absolutePathUri", "查看文件"),
+        ("/viewFile/path", "查看文件"),
+        ("/readFile/absolutePathUri", "读取文件"),
+        ("/readFile/path", "读取文件"),
+        ("/writeToFile/targetFile", "写入文件"),
+        ("/writeFile/path", "写入文件"),
+        ("/codeAction/targetFile", "编辑文件"),
+        ("/replaceFileContent/targetFile", "编辑文件"),
+        ("/multiReplaceFileContent/targetFile", "编辑文件"),
+        ("/listDir/directoryPath", "列出目录"),
+        ("/findByName/pattern", "查找文件"),
+        ("/grepSearch/query", "搜索代码"),
+    ] {
+        if let Some(target) = step.pointer(ptr).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            let detail = if verb == "搜索代码" || verb == "查找文件" {
+                truncate_activity(target, 48)
+            } else {
+                short_path_label(target)
+            };
+            return Some(format!("{verb}：{detail}"));
+        }
+    }
+    if let Some(tool) = step
+        .pointer("/mcpToolCall/toolName")
+        .or_else(|| step.pointer("/generic/toolName"))
+        .or_else(|| step.pointer("/generic/name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(format!("调用工具：{tool}"));
+    }
+    let step_type = step["type"].as_str().unwrap_or_default();
+    if step_type.is_empty()
+        || matches!(
+            step_type,
+            "CORTEX_STEP_TYPE_USER_INPUT"
+                | "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+                | "CORTEX_STEP_TYPE_NOTIFY_USER"
+                | "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                | "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
+                | "CORTEX_STEP_TYPE_CHECKPOINT"
+                | "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE"
+                | "CORTEX_STEP_TYPE_CONVERSATION_HISTORY"
+                | "CORTEX_STEP_TYPE_KNOWLEDGE_ARTIFACTS"
+                | "CORTEX_STEP_TYPE_TASK_BOUNDARY"
+        )
+    {
+        return None;
+    }
+    let nice = step_type
+        .strip_prefix("CORTEX_STEP_TYPE_")
+        .unwrap_or(step_type)
+        .to_ascii_lowercase()
+        .replace('_', " ");
+    (!nice.is_empty()).then_some(format!("执行步骤：{nice}"))
+}
+
+enum TurnChunk {
+    Text(String),
+    Tool(String),
+}
+
+fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessage>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let taken = std::mem::take(chunks);
+    let last_text_idx = taken.iter().rposition(|c| matches!(c, TurnChunk::Text(_)));
+    let has_tool = taken.iter().any(|c| matches!(c, TurnChunk::Tool(_)));
+
+    let Some(last_text_idx) = last_text_idx else {
+        // Turn only had tool calls and no text reply yet
+        let mut activities = Vec::new();
+        let mut tool_count = 0usize;
+        for chunk in taken {
+            if let TurnChunk::Tool(label) = chunk {
+                tool_count += 1;
+                activities.push(HistoryActivityItem {
+                    kind: "tool".into(),
+                    text: label,
+                });
+            }
+        }
+        if !activities.is_empty() {
+            out.push(HistoryMessage {
+                role: "assistant".into(),
+                text: String::new(),
+                activities,
+                tool_count,
+            });
+        }
+        return;
+    };
+
+    if !has_tool {
+        // Preserve joining adjacent planner responses when no tool steps intervened
+        let mut combined = String::new();
+        for chunk in taken {
+            if let TurnChunk::Text(text) = chunk {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(&text);
+            }
+        }
+        out.push(HistoryMessage {
+            role: "assistant".into(),
+            text: combined,
+            activities: Vec::new(),
+            tool_count: 0,
+        });
+        return;
+    }
+
+    // Find the start of the final contiguous block of text responses after the last tool step.
+    let mut final_text_start = last_text_idx;
+    while final_text_start > 0 && matches!(taken[final_text_start - 1], TurnChunk::Text(_)) {
+        final_text_start -= 1;
+    }
+
+    let mut activities = Vec::new();
+    let mut tool_count = 0usize;
+    let mut final_text = String::new();
+
+    for (idx, chunk) in taken.into_iter().enumerate() {
+        if idx >= final_text_start && idx <= last_text_idx {
+            if let TurnChunk::Text(text) = chunk {
+                if !final_text.is_empty() {
+                    final_text.push_str("\n\n");
+                }
+                final_text.push_str(&text);
+            }
+        } else {
+            match chunk {
+                TurnChunk::Text(text) => {
+                    activities.push(HistoryActivityItem {
+                        kind: "commentary".into(),
+                        text,
+                    });
+                }
+                TurnChunk::Tool(label) => {
+                    tool_count += 1;
+                    activities.push(HistoryActivityItem {
+                        kind: "tool".into(),
+                        text: label,
+                    });
+                }
+            }
+        }
+    }
+
+    out.push(HistoryMessage {
+        role: "assistant".into(),
+        text: final_text,
+        activities,
+        tool_count,
+    });
+}
+
 pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
     let mut messages: Vec<HistoryMessage> = Vec::new();
+    let mut current_turn: Vec<TurnChunk> = Vec::new();
+
     for step in steps {
         if let Some(text) = user_input_text(step) {
+            flush_assistant_turn(&mut current_turn, &mut messages);
             messages.push(HistoryMessage {
                 role: "you".into(),
                 text,
+                activities: Vec::new(),
+                tool_count: 0,
             });
             continue;
         }
         if let Some(text) = assistant_step_text(step) {
-            if let Some(last) = messages.last_mut()
-                && last.role == "assistant"
-            {
-                last.text.push_str("\n\n");
-                last.text.push_str(text);
-            } else {
-                messages.push(HistoryMessage {
-                    role: "assistant".into(),
-                    text: text.to_owned(),
-                });
-            }
+            current_turn.push(TurnChunk::Text(text.to_owned()));
             continue;
         }
         if let Some(err) = step_error(step) {
+            flush_assistant_turn(&mut current_turn, &mut messages);
             messages.push(HistoryMessage {
                 role: "error".into(),
                 text: err.to_owned(),
+                activities: Vec::new(),
+                tool_count: 0,
             });
+            continue;
+        }
+        if let Some(tool_label) = describe_tool_step(step) {
+            current_turn.push(TurnChunk::Tool(tool_label));
         }
     }
+    flush_assistant_turn(&mut current_turn, &mut messages);
     messages
+}
+
+fn try_extract_path_and_uri(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        let path = workspace_path_from_uri(trimmed)?;
+        let uri = workspace_uri(&path).ok()?;
+        return Some((path, uri));
+    }
+    if trimmed.starts_with('/') || is_windows_drive_path(trimmed) {
+        let uri = workspace_uri(trimmed).ok()?;
+        let path = workspace_path_from_uri(&uri).unwrap_or_else(|| trimmed.to_owned());
+        return Some((path, uri));
+    }
+    None
+}
+
+fn find_first_path_and_uri(value: &Value, depth: usize) -> Option<(String, String)> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::String(s) => try_extract_path_and_uri(s),
+        Value::Object(map) => {
+            for key in [
+                "workspaceFolderAbsoluteUri",
+                "workspaceUri",
+                "rootPath",
+                "path",
+                "directory",
+                "directoryPath",
+                "localPath",
+                "workspacePath",
+                "gitRoot",
+                "uri",
+                "folderUri",
+            ] {
+                if let Some(val) = map.get(key)
+                    && let Some(found) = find_first_path_and_uri(val, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            for key in [
+                "defaultEnvironment",
+                "environments",
+                "workspaces",
+                "folders",
+                "worktrees",
+                "workspace",
+                "config",
+                "metadata",
+            ] {
+                if let Some(val) = map.get(key)
+                    && let Some(found) = find_first_path_and_uri(val, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|item| find_first_path_and_uri(item, depth + 1)),
+        _ => None,
+    }
+}
+
+pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
+    let mut found: Vec<DiscoveredProject> = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
+
+    let mut push_project = |fallback_id: Option<&str>, entry: &Value| {
+        if entry
+            .pointer("/archived")
+            .or_else(|| entry.pointer("/metadata/archived"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return;
+        }
+        let Some((path, uri)) = find_first_path_and_uri(entry, 0) else {
+            return;
+        };
+        let norm_uri = normalize_uri_key(&uri);
+        if !seen_uris.insert(norm_uri.clone()) {
+            return;
+        }
+        let id = ["id", "projectId"]
+            .into_iter()
+            .find_map(|k| entry.get(k).and_then(Value::as_str))
+            .or(fallback_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&path)
+            .to_owned();
+        let name = ["name", "displayName", "title"]
+            .into_iter()
+            .find_map(|k| entry.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| short_path_label(&path));
+        found.push(DiscoveredProject {
+            id,
+            name,
+            path,
+            uri: norm_uri,
+        });
+    };
+
+    let mut had_entries = false;
+    for list_key in ["projects", "workspaceInfos", "workspaces", "items"] {
+        if let Some(arr) = response.get(list_key).and_then(Value::as_array) {
+            for item in arr {
+                had_entries = true;
+                push_project(None, item);
+            }
+        } else if let Some(map) = response.get(list_key).and_then(Value::as_object) {
+            for (k, v) in map {
+                had_entries = true;
+                push_project(Some(k), v);
+            }
+        }
+    }
+    if !had_entries
+        && let Some(arr) = response.as_array()
+    {
+        for item in arr {
+            push_project(None, item);
+        }
+    }
+    found
+}
+
+pub async fn list_discovered_projects(remote: &Remote) -> Vec<DiscoveredProject> {
+    let mut combined: Vec<DiscoveredProject> = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
+
+    for method in ["ListProjects", "ReadProjects", "GetWorkspaceInfos"] {
+        match timeout(Duration::from_secs(5), remote.unary(method, json!({}))).await {
+            Ok(Ok(resp)) => {
+                let parsed = parse_discovered_projects(&resp);
+                let top_keys: Vec<&str> = resp
+                    .as_object()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                crate::logging::info(&format!(
+                    "discover_projects method={method} parsed={} keys={top_keys:?}",
+                    parsed.len()
+                ));
+                for proj in parsed {
+                    if seen_uris.insert(proj.uri.clone()) {
+                        combined.push(proj);
+                    }
+                }
+                if !combined.is_empty() && method == "ListProjects" {
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                crate::logging::info(&format!("discover_projects method={method} err={err:#}"));
+            }
+            Err(_) => {
+                crate::logging::info(&format!("discover_projects method={method} timed out"));
+            }
+        }
+    }
+    combined
 }
 
 fn normalize_product_run_state(raw: Option<&str>) -> String {
@@ -537,6 +936,12 @@ pub fn parse_single_product_conversation(entry: &Value) -> Option<ConversationSu
         updated_at,
         workspace_uris,
         workspace_paths,
+        project_id: entry
+            .pointer("/metadata/projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         archived: entry
             .pointer("/annotations/archived")
             .and_then(Value::as_bool)
@@ -719,8 +1124,27 @@ pub async fn list_conversations_hydrated(
         ));
     }
 
+    let discovered_projects = list_discovered_projects(remote).await;
+    let project_map: std::collections::HashMap<String, (String, String)> = discovered_projects
+        .iter()
+        .map(|p| (p.id.clone(), (p.uri.clone(), p.path.clone())))
+        .collect();
+
     let traj_items = parse_conversations(&response, None);
     let mut merged = merge_conversation_summaries(traj_items, &product_items);
+    for item in &mut merged {
+        if item.workspace_uris.is_empty()
+            && let Some(ref pid) = item.project_id
+        {
+            if let Some((uri, path)) = project_map.get(pid) {
+                item.workspace_uris.push(uri.clone());
+                item.workspace_paths.push(path.clone());
+            } else if let Some((path, uri)) = try_extract_path_and_uri(pid) {
+                item.workspace_uris.push(normalize_uri_key(&uri));
+                item.workspace_paths.push(path);
+            }
+        }
+    }
     if let Some(ref target) = project_uri.as_deref().map(normalize_uri_key) {
         merged.retain(|item| item.workspace_uris.iter().any(|uri| uri == target));
     }
@@ -776,6 +1200,9 @@ pub fn merge_conversation_summaries(
             if item.workspace_paths.is_empty() && !prev.workspace_paths.is_empty() {
                 item.workspace_paths = prev.workspace_paths.clone();
                 item.workspace_uris = prev.workspace_uris.clone();
+            }
+            if item.project_id.is_none() {
+                item.project_id = prev.project_id.clone();
             }
             if item.created_at.is_none() {
                 item.created_at = prev.created_at.clone();
@@ -837,18 +1264,26 @@ pub async fn load_conversation(remote: &Remote, cascade_id: &str) -> Result<Load
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let status = match remote
+    let (status, workspace_paths) = match remote
         .unary("GetCascadeTrajectory", json!({"cascadeId": cascade_id}))
         .await
     {
-        Ok(meta) => normalize_status(meta["status"].as_str()),
-        Err(_) => "idle".into(),
+        Ok(meta) => {
+            let uris = collect_workspace_uris(&meta);
+            let paths = uris
+                .iter()
+                .filter_map(|uri| workspace_path_from_uri(uri))
+                .collect();
+            (normalize_status(meta["status"].as_str()), paths)
+        }
+        Err(_) => ("idle".into(), Vec::new()),
     };
     Ok(LoadedConversation {
         cascade_id: cascade_id.to_owned(),
         status,
         step_count: steps.len(),
         messages: parse_history_steps(steps),
+        workspace_paths,
     })
 }
 
@@ -2246,22 +2681,85 @@ mod tests {
             vec![
                 HistoryMessage {
                     role: "you".into(),
-                    text: "Hello world".into()
+                    text: "Hello world".into(),
+                    activities: Vec::new(),
+                    tool_count: 0,
                 },
                 HistoryMessage {
                     role: "assistant".into(),
-                    text: "Part 1\n\nPart 2".into()
+                    text: "Part 1\n\nPart 2".into(),
+                    activities: Vec::new(),
+                    tool_count: 0,
                 },
                 HistoryMessage {
                     role: "you".into(),
-                    text: "Second turn".into()
+                    text: "Second turn".into(),
+                    activities: Vec::new(),
+                    tool_count: 0,
                 },
                 HistoryMessage {
                     role: "error".into(),
-                    text: "Upstream 403".into()
+                    text: "Upstream 403".into(),
+                    activities: Vec::new(),
+                    tool_count: 0,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn separates_intermediate_commentary_and_tools_from_final_reply_and_discovers_projects() {
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"items": [{"text": "帮我改一下"}]}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "plannerResponse": {"response": "我先读取 main.tsx 看看。"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+                "viewFile": {"absolutePathUri": "file:///code/antigravity-desktop/src/main.tsx"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                "runCommand": {"commandLine": "npm run build"}
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "plannerResponse": {"response": "已经改完并通过编译。"}
+            }),
+        ];
+        let msgs = parse_history_steps(&steps);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].text, "已经改完并通过编译。");
+        assert_eq!(msgs[1].tool_count, 2);
+        assert_eq!(msgs[1].activities.len(), 3);
+        assert_eq!(msgs[1].activities[0].kind, "commentary");
+        assert_eq!(msgs[1].activities[1].kind, "tool");
+        assert!(msgs[1].activities[1].text.contains("main.tsx"));
+        assert!(msgs[1].activities[2].text.contains("npm run build"));
+
+        let discovered = parse_discovered_projects(&json!({
+            "projects": [
+                {
+                    "id": "proj-1",
+                    "name": "antigravity-desktop",
+                    "defaultEnvironment": {"path": "/code/antigravity-desktop"}
+                },
+                {
+                    "id": "proj-2",
+                    "workspaceUri": "file:///D:/code/agy-max"
+                }
+            ]
+        }));
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].id, "proj-1");
+        assert_eq!(discovered[0].path, "/code/antigravity-desktop");
+        assert_eq!(discovered[1].id, "proj-2");
+        assert_eq!(discovered[1].path, "D:/code/agy-max");
     }
 
     #[test]
