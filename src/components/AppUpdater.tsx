@@ -4,6 +4,18 @@ import { Download, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, messages } from "../locales/zh-CN";
 
+function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
+  if (e.target !== e.currentTarget) return false;
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return true;
+  return (
+    e.clientX < rect.left ||
+    e.clientX > rect.right ||
+    e.clientY < rect.top ||
+    e.clientY > rect.bottom
+  );
+}
+
 export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;
   const [update, setUpdate] = createSignal<Update>();
@@ -69,6 +81,30 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     }
   });
 
+  function ProgressBar() {
+    return (
+      <div class="updater-progress">
+        <div
+          class="ag-progress-track"
+          role="progressbar"
+          aria-label={t.downloading}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent()}
+        >
+          <div
+            class="ag-progress-fill"
+            classList={{ indeterminate: percent() === undefined }}
+            style={percent() !== undefined ? { width: `${percent()}%` } : undefined}
+          />
+        </div>
+        <Show when={percent() !== undefined}>
+          <span>{percent()}%</span>
+        </Show>
+      </div>
+    );
+  }
+
   return (
     <Show
       when={!isPanel()}
@@ -115,14 +151,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             </div>
           </div>
           <Show when={stage() === "downloading"}>
-            <div class="updater-progress">
-              <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
-                <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
-              </Show>
-              <Show when={percent() !== undefined}>
-                <span>{percent()}%</span>
-              </Show>
-            </div>
+            <ProgressBar />
           </Show>
           <Show when={update()?.body}>
             {(body) => <pre class="updater-notes">{body()}</pre>}
@@ -131,23 +160,30 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
       }
     >
       <>
-        <button class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
+        <button type="button" class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
           <RefreshCw size={13} />
         </button>
-        <dialog class="dialog" ref={dialog} onCancel={(event) => { if (installing()) event.preventDefault(); }}>
+        <dialog
+          class="dialog"
+          ref={dialog}
+          onClick={(e) => {
+            if (!installing() && isBackdropClick(e)) dialog.close();
+          }}
+          onCancel={(event) => {
+            if (installing()) event.preventDefault();
+          }}
+        >
           <h2>{update() ? t.available(update()!.version) : t.check}</h2>
           <Show when={update()?.body}>{(body) => <p class="update-notes">{body()}</p>}</Show>
           <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
           <Show when={stage() === "downloading"}>
-            <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
-              <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
-            </Show>
+            <ProgressBar />
           </Show>
           <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
           <div class="dialog-buttons">
-            <button class="secondary" disabled={installing()} onClick={() => dialog.close()}>{t.close}</button>
+            <button type="button" class="secondary" disabled={installing()} onClick={() => dialog.close()}>{t.close}</button>
             <Show when={update()}>{(candidate) => (
-              <button class="primary" disabled={installing()} onClick={() => void install(candidate())}>
+              <button type="button" class="primary" disabled={installing()} onClick={() => void install(candidate())}>
                 {t.install}
               </button>
             )}</Show>

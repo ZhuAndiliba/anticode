@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { FileCode2, GitCompareArrows, RefreshCw, X } from "lucide-solid";
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { t } from "../i18n";
+import { askConfirm } from "./ConfirmDialog";
+import "./DiffReview.css";
 
 export type FileDiffItem = {
   uri: string;
@@ -13,6 +15,7 @@ export type FileDiffItem = {
 };
 
 type DiffLine = { kind: "context" | "added" | "removed"; text: string };
+type NumberedDiffLine = DiffLine & { oldLine?: number; newLine?: number };
 
 function splitLines(content: string): string[] {
   return content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
@@ -81,7 +84,7 @@ function displayPath(path: string, project: string) {
 export function DiffStats(props: { additions: number; deletions: number }) {
   return <span class="diff-stats">
     <span class="diff-additions" aria-label={t.diff.additions(props.additions)}>+{props.additions}</span>
-    <span aria-hidden="true">/</span>
+    <span class="diff-stats-sep" aria-hidden="true">/</span>
     <span class="diff-deletions" aria-label={t.diff.deletions(props.deletions)}>-{props.deletions}</span>
   </span>;
 }
@@ -92,15 +95,36 @@ export function DiffReview(props: {
   items: readonly FileDiffItem[];
   onItems: (items: FileDiffItem[]) => void;
   onClose: () => void;
+  embedded?: boolean;
 }) {
   const [selected, select] = createSignal("");
   const [busy, setBusy] = createSignal<"refresh" | "action">();
   const [error, setError] = createSignal("");
   const [applied, setApplied] = createSignal(false);
   const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
-  const lines = createMemo(() => {
+  const totals = createMemo(() =>
+    props.items.reduce(
+      (acc, item) => ({
+        additions: acc.additions + item.additions,
+        deletions: acc.deletions + item.deletions,
+      }),
+      { additions: 0, deletions: 0 },
+    ),
+  );
+  const lines = createMemo<NumberedDiffLine[]>(() => {
     const file = current();
-    return file ? unifiedLines(file.originalContent, file.modifiedContent) : [];
+    if (!file) return [];
+    let oldNum = 1;
+    let newNum = 1;
+    return unifiedLines(file.originalContent, file.modifiedContent).map((line) => {
+      if (line.kind === "removed") {
+        return { ...line, oldLine: oldNum++ };
+      }
+      if (line.kind === "added") {
+        return { ...line, newLine: newNum++ };
+      }
+      return { ...line, oldLine: oldNum++, newLine: newNum++ };
+    });
   });
 
   async function refreshItems() {
@@ -121,7 +145,14 @@ export function DiffReview(props: {
   }
 
   async function discard(uris: string[]) {
-    if (busy() || !uris.length || !window.confirm(t.diff.confirmDiscard(uris.length))) return;
+    if (busy() || !uris.length) return;
+    const confirmed = await askConfirm({
+      title: t.diff.discard,
+      message: t.diff.confirmDiscard(uris.length),
+      confirmLabel: t.diff.discard,
+      tone: "danger",
+    });
+    if (!confirmed || busy()) return;
     setBusy("action");
     setError("");
     setApplied(false);
@@ -144,37 +175,86 @@ export function DiffReview(props: {
   }
 
   return (
-    <aside class="diff-panel" aria-label={t.diff.title} aria-busy={!!busy()}>
-      <header class="diff-header">
-        <div><GitCompareArrows size={18} /><h2>{t.diff.title}</h2></div>
-        <div>
-          <button type="button" class="icon" title={t.diff.refresh} aria-label={t.diff.refresh}
-            disabled={!!busy()} onClick={() => void refresh()}><RefreshCw size={16} /></button>
-          <button type="button" class="icon" title={t.diff.close} aria-label={t.diff.close} onClick={props.onClose}><X size={18} /></button>
-        </div>
-      </header>
+    <aside
+      class="diff-panel"
+      classList={{ embedded: !!props.embedded }}
+      aria-label={t.diff.title}
+      aria-busy={!!busy()}
+    >
+      <Show
+        when={!props.embedded}
+        fallback={
+          <div class="diff-toolbar">
+            <div class="diff-toolbar-meta">
+              <span class="diff-count-badge">{t.diff.fileCount(props.items.length)}</span>
+              <Show when={props.items.length > 0}>
+                <DiffStats additions={totals().additions} deletions={totals().deletions} />
+              </Show>
+            </div>
+            <button
+              type="button"
+              class="icon"
+              title={t.diff.refresh}
+              aria-label={t.diff.refresh}
+              disabled={!!busy()}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw size={14} classList={{ spin: busy() === "refresh" }} />
+            </button>
+          </div>
+        }
+      >
+        <header class="diff-header">
+          <div><GitCompareArrows size={17} /><h2>{t.diff.title}</h2></div>
+          <div>
+            <button type="button" class="icon" title={t.diff.refresh} aria-label={t.diff.refresh}
+              disabled={!!busy()} onClick={() => void refresh()}><RefreshCw size={15} classList={{ spin: busy() === "refresh" }} /></button>
+            <button type="button" class="icon" title={t.diff.close} aria-label={t.diff.close} onClick={props.onClose}><X size={17} /></button>
+          </div>
+        </header>
+      </Show>
       <div class="diff-status" role="status">
         {busy() === "refresh" ? t.diff.refreshing : busy() === "action" ? t.diff.applying : applied() ? t.diff.applied : ""}
       </div>
       <Show when={error()}><div class="diff-error notice" role="alert">{error()}</div></Show>
-      <Show when={current()} fallback={<p class="diff-empty">{t.diff.empty}</p>}>
+      <Show
+        when={current()}
+        fallback={
+          <div class="diff-empty-state">
+            <div class="diff-empty-icon"><GitCompareArrows size={20} /></div>
+            <p class="diff-empty">{t.diff.empty}</p>
+          </div>
+        }
+      >
         {(file) => <>
           <div class="diff-file-list" role="group" aria-label={t.diff.files}>
             <For each={props.items}>{(item) => (
               <button class="diff-file" type="button" aria-pressed={file().uri === item.uri} title={item.path} onClick={() => select(item.uri)}>
-                <FileCode2 size={15} />
-                <span>{displayPath(item.path, props.project)}</span>
+                <FileCode2 size={14} />
+                <span class="diff-file-path">{displayPath(item.path, props.project)}</span>
                 <DiffStats additions={item.additions} deletions={item.deletions} />
               </button>
             )}</For>
           </div>
           <Actions label={t.diff.batchActions} uris={props.items.map((item) => item.uri)} />
-          <div class="diff-preview-title" title={file().path}><strong>{displayPath(file().path, props.project)}</strong><span>{t.diff.unified}</span></div>
+          <div class="diff-preview-title" title={file().path}>
+            <strong>{displayPath(file().path, props.project)}</strong>
+            <span>{t.diff.unified}</span>
+          </div>
           <div class="diff-lines" tabIndex={0} aria-label={t.diff.unified}>
-            <Show when={lines().some((line) => line.kind !== "context")} fallback={<p class="diff-empty">{t.diff.noLines}</p>}>
+            <Show
+              when={lines().some((line) => line.kind !== "context")}
+              fallback={
+                <div class="diff-empty-state compact">
+                  <p class="diff-empty">{t.diff.noLines}</p>
+                </div>
+              }
+            >
               <For each={lines()}>{(line) => (
-                <div class={`diff-line diff-line-${line.kind}`}>
-                  <span aria-hidden="true">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}</span>
+                <div class={`diff-line diff-line-numbered diff-line-${line.kind}`}>
+                  <span class="diff-line-num" aria-hidden="true">{line.oldLine ?? ""}</span>
+                  <span class="diff-line-num" aria-hidden="true">{line.newLine ?? ""}</span>
+                  <span class="diff-line-sign" aria-hidden="true">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}</span>
                   <code>{line.text.replace(/\r?\n$/, "")}</code>
                 </div>
               )}</For>

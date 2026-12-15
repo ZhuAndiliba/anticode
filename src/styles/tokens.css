@@ -1,0 +1,349 @@
+/* ==========================================================================
+   Antigravity Desktop Design Tokens
+   BaoCode-inspired clean, high-craft developer aesthetic (Light & Dark)
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #fcfcfd;
+  --bg-rail: #f4f5f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f6f7fb;
+  --bg-hover: #edf0f7;
+  --bg-active: #e6ebff;
+  --bg-input: #ffffff;
+  --bg-code: #f4f6fa;
+  --bg-overlay: rgba(20, 26, 44, 0.36);
+
+  /* Borders */
+  --border-subtle: #eef0f6;
+  --border-default: #e6e8ef;
+  --border-strong: #cfd5e4;
+  --border-focus: #6e83fa;
+
+  /* Typography colors */
+  --text-primary: #181b25;
+  --text-secondary: #4a5164;
+  --text-muted: #6e768a;
+  --text-faint: #969eb2;
+  --text-on-accent: #ffffff;
+
+  /* Brand Accent */
+  --accent: #4560f5;
+  --accent-hover: #3550e6;
+  --accent-soft: rgba(69, 96, 245, 0.10);
+  --accent-border: rgba(69, 96, 245, 0.28);
+  --accent-glow: rgba(69, 96, 245, 0.16);
+
+  /* Semantic Status */
+  --success: #1f9d63;
+  --success-soft: rgba(31, 157, 99, 0.11);
+  --success-border: rgba(31, 157, 99, 0.28);
+
+  --warn: #c77d17;
+  --warn-soft: rgba(199, 125, 23, 0.11);
+  --warn-border: rgba(199, 125, 23, 0.30);
+
+  --danger: #d6453a;
+  --danger-soft: rgba(214, 69, 58, 0.10);
+  --danger-border: rgba(214, 69, 58, 0.28);
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(18, 24, 42, 0.04);
+  --shadow-sm: 0 2px 6px rgba(18, 24, 42, 0.06), 0 1px 2px rgba(18, 24, 42, 0.03);
+  --shadow-md: 0 6px 20px rgba(18, 24, 42, 0.08), 0 2px 6px rgba(18, 24, 42, 0.04);
+  --shadow-lg: 0 12px 34px rgba(18, 24, 42, 0.12), 0 4px 12px rgba(18, 24, 42, 0.06);
+  --shadow-dialog: 0 24px 64px rgba(18, 24, 42, 0.20), 0 4px 16px rgba(18, 24, 42, 0.08);
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+
+  /* Typography Scale */
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+
+  /* Compatibility Aliases */
+  --line: var(--border-default);
+  --muted: var(--text-muted);
+  --panel: var(--bg-subtle);
+  --dim: var(--text-faint);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces (deep obsidian-slate) */
+  --bg-canvas: #0e1117;
+  --bg-rail: #131720;
+  --bg-surface: #161b26;
+  --bg-elevated: #1c2230;
+  --bg-subtle: #141923;
+  --bg-hover: #212838;
+  --bg-active: #242f4d;
+  --bg-input: #121620;
+  --bg-code: #0b0e14;
+  --bg-overlay: rgba(5, 8, 15, 0.68);
+
+  /* Borders */
+  --border-subtle: #222938;
+  --border-default: #2c3548;
+  --border-strong: #3b465e;
+  --border-focus: #6b83ff;
+
+  /* Typography colors */
+  --text-primary: #e9edf5;
+  --text-secondary: #b5bfd2;
+  --text-muted: #7e89a2;
+  --text-faint: #59647c;
+  --text-on-accent: #ffffff;
+
+  /* Brand Accent */
+  --accent: #6b83ff;
+  --accent-hover: #7f94ff;
+  --accent-soft: rgba(107, 131, 255, 0.14);
+  --accent-border: rgba(107, 131, 255, 0.34);
+  --accent-glow: rgba(107, 131, 255, 0.22);
+
+  /* Semantic Status */
+  --success: #3dd68c;
+  --success-soft: rgba(61, 214, 140, 0.14);
+  --success-border: rgba(61, 214, 140, 0.32);
+
+  --warn: #f0b24a;
+  --warn-soft: rgba(240, 178, 74, 0.14);
+  --warn-border: rgba(240, 178, 74, 0.34);
+
+  --danger: #f26d63;
+  --danger-soft: rgba(242, 109, 99, 0.14);
+  --danger-border: rgba(242, 109, 99, 0.34);
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.26);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.32);
+  --shadow-dialog: 0 28px 72px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+/* System-preference fallback before JS sets data-theme */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    --bg-canvas: #0e1117;
+    --bg-rail: #131720;
+    --bg-surface: #161b26;
+    --bg-elevated: #1c2230;
+    --bg-subtle: #141923;
+    --bg-hover: #212838;
+    --bg-active: #242f4d;
+    --bg-input: #121620;
+    --bg-code: #0b0e14;
+    --bg-overlay: rgba(5, 8, 15, 0.68);
+
+    --border-subtle: #222938;
+    --border-default: #2c3548;
+    --border-strong: #3b465e;
+    --border-focus: #6b83ff;
+
+    --text-primary: #e9edf5;
+    --text-secondary: #b5bfd2;
+    --text-muted: #7e89a2;
+    --text-faint: #59647c;
+    --text-on-accent: #ffffff;
+
+    --accent: #6b83ff;
+    --accent-hover: #7f94ff;
+    --accent-soft: rgba(107, 131, 255, 0.14);
+    --accent-border: rgba(107, 131, 255, 0.34);
+    --accent-glow: rgba(107, 131, 255, 0.22);
+
+    --success: #3dd68c;
+    --success-soft: rgba(61, 214, 140, 0.14);
+    --success-border: rgba(61, 214, 140, 0.32);
+
+    --warn: #f0b24a;
+    --warn-soft: rgba(240, 178, 74, 0.14);
+    --warn-border: rgba(240, 178, 74, 0.34);
+
+    --danger: #f26d63;
+    --danger-soft: rgba(242, 109, 99, 0.14);
+    --danger-border: rgba(242, 109, 99, 0.34);
+
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.26);
+    --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.32);
+    --shadow-dialog: 0 28px 72px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  }
+}
+
+/* ==========================================================================
+   Shared GPU-friendly Keyframes
+   ========================================================================== */
+
+@keyframes ag-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ag-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ag-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ag-slide-down {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ag-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.38;
+  }
+}
+
+@keyframes ag-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ag-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ag-dot-bounce {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0) scale(0.82);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-3.5px) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes ag-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* ==========================================================================
+   Reusable Progress Bar Primitive
+   ========================================================================== */
+
+.ag-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.ag-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width var(--dur-base) var(--ease-out);
+  will-change: width;
+}
+
+.ag-progress-fill.indeterminate {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 28%,
+    var(--accent-hover) 72%,
+    transparent 100%
+  );
+  animation: ag-shimmer 1.35s var(--ease-out) infinite;
+  will-change: transform;
+}
+
+/* ==========================================================================
+   Reduced Motion Preference
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,17 +1,19 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
-  ArrowDownLeft,
   ArrowRight,
-  ArrowUp,
-  ChevronDown,
+  ArrowUpRight,
+  Bug,
   ChevronRight,
   CircleHelp,
+  Code2,
+  Compass,
   Folder,
   FolderPlus,
   GitCompareArrows,
   History,
   LayoutGrid,
+  ListChecks,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
@@ -20,7 +22,6 @@ import {
   Search,
   Settings,
   Sparkles,
-  Square,
   Terminal,
   Trash2,
   Unplug,
@@ -32,15 +33,23 @@ import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
+import { ChatComposer } from "./components/ChatComposer";
+import { ChatMinimap, type MinimapItem } from "./components/ChatMinimap";
+import { ConfirmDialogHost, askConfirm } from "./components/ConfirmDialog";
 import { DiffReview, type FileDiffItem } from "./components/DiffReview";
 import { HostKeyModal, parseHostKeyError } from "./components/HostKeyModal";
+import { MarkdownMessage } from "./components/MarkdownMessage";
+import { ResizeHandle } from "./components/ResizeHandle";
 import { HostKindIcon, SettingsView } from "./components/SettingsView";
 import { SshHostModal } from "./components/SshHostModal";
 import { TerminalPanel } from "./components/TerminalPanel";
+import { ThemeToggle } from "./components/ThemeToggle";
+import { MessageCopyButton, ThinkingDots } from "./components/ThinkingDots";
 import { locale, t as reviewText, ui } from "./i18n";
 import { editorText, formatRelativeTime, messages as t, serverUpdate } from "./locales/zh-CN";
 import ProjectFiles from "./project-files";
 import { SwarmBoard } from "./SwarmBoard";
+import { initTheme } from "./theme";
 import {
   hostEndpointSummary,
   hostKindLabel,
@@ -100,6 +109,64 @@ type HostKeyQueueItem = {
 };
 
 const NEW_CHAT_KEY = "__new__";
+const STORAGE_WORKSPACE_MODE = "ag-workspace-mode";
+const STORAGE_RAIL_WIDTH = "ag-rail-width";
+const STORAGE_INSPECTOR_WIDTH = "ag-inspector-width";
+const STORAGE_IDE_CHAT_WIDTH = "ag-ide-chat-width";
+const DEFAULT_RAIL_WIDTH = 244;
+const DEFAULT_INSPECTOR_WIDTH = 460;
+const DEFAULT_IDE_CHAT_WIDTH = 420;
+
+const clampNumber = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(value)));
+
+function readStoredMode(): "agent" | "ide" {
+  try {
+    return localStorage.getItem(STORAGE_WORKSPACE_MODE) === "ide" ? "ide" : "agent";
+  } catch {
+    return "agent";
+  }
+}
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    return Number.isFinite(raw) && raw > 0 ? clampNumber(raw, min, max) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function isDialogBackdropClick(event: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
+  if (event.target !== event.currentTarget) return false;
+  const rect = event.currentTarget.getBoundingClientRect();
+  return (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  );
+}
+
+function StarterPromptIcon(props: { kind: "compass" | "code" | "bug" | "list" }) {
+  switch (props.kind) {
+    case "compass":
+      return <Compass size={15} />;
+    case "code":
+      return <Code2 size={15} />;
+    case "bug":
+      return <Bug size={15} />;
+    case "list":
+      return <ListChecks size={15} />;
+  }
+}
 const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 const normalizePath = (path: string) => {
   const trimmed = path.trim();
@@ -166,15 +233,30 @@ function App() {
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
-  const filesVisible = () => view() === "workspace" && inspector() && tab() === "Files";
+  const [workspaceMode, setWorkspaceMode] = createSignal<"agent" | "ide">(readStoredMode());
+  const [railWidth, setRailWidth] = createSignal<number>(
+    readStoredWidth(STORAGE_RAIL_WIDTH, DEFAULT_RAIL_WIDTH, 196, 340),
+  );
+  const [inspectorWidth, setInspectorWidth] = createSignal<number>(
+    readStoredWidth(STORAGE_INSPECTOR_WIDTH, DEFAULT_INSPECTOR_WIDTH, 300, 820),
+  );
+  const [ideChatWidth, setIdeChatWidth] = createSignal<number>(
+    readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 320, 680),
+  );
   const [query, setQuery] = createSignal("");
-  const [tab, setTab] = createSignal<"Files" | "Changes" | "Terminal" | "Swarm" | "Usage">("Changes");
+  const [tab, setTab] = createSignal<"Files" | "Changes" | "Terminal" | "Swarm" | "Usage">(
+    readStoredMode() === "ide" ? "Files" : "Changes",
+  );
   const [inspector, setInspector] = createSignal(window.innerWidth >= 1050);
   const [terminalCount, setTerminalCount] = createSignal(0);
+  const [messageListEl, setMessageListEl] = createSignal<HTMLDivElement | undefined>();
+
+  const panelOpen = () => workspaceMode() === "ide" || inspector();
+  const filesVisible = () => view() === "workspace" && panelOpen() && tab() === "Files";
 
   let dialogTrigger: HTMLElement | undefined;
   let openProjectButton: HTMLButtonElement | undefined;
-  let messageList: HTMLDivElement | undefined;
+  let composerInputRef: HTMLTextAreaElement | undefined;
   let loadSeq = 0;
   let didAutoConnect = false;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -199,7 +281,7 @@ function App() {
   );
 
   createEffect(() => {
-    if (!inspector() || tab() !== "Files" || !isConfiguredProject()) return;
+    if (!panelOpen() || tab() !== "Files" || !isConfiguredProject()) return;
     const host = selectedHost(),
       project = selectedPath();
     setWorkbenches((items) =>
@@ -305,6 +387,53 @@ function App() {
     setInspector(true);
   }
 
+  function switchWorkspaceMode(next: "agent" | "ide") {
+    setWorkspaceMode(next);
+    writeStorage(STORAGE_WORKSPACE_MODE, next);
+    if (next === "ide" && tab() === "Usage") {
+      setTab("Files");
+    }
+  }
+
+  function resizeRail(delta: number) {
+    setRailWidth((prev) => {
+      const next = clampNumber(prev + delta, 196, 340);
+      writeStorage(STORAGE_RAIL_WIDTH, String(next));
+      return next;
+    });
+  }
+
+  function resetRail() {
+    setRailWidth(DEFAULT_RAIL_WIDTH);
+    writeStorage(STORAGE_RAIL_WIDTH, String(DEFAULT_RAIL_WIDTH));
+  }
+
+  function resizeWorkspaceSplit(delta: number) {
+    if (workspaceMode() === "ide") {
+      setIdeChatWidth((prev) => {
+        const next = clampNumber(prev - delta, 320, 680);
+        writeStorage(STORAGE_IDE_CHAT_WIDTH, String(next));
+        return next;
+      });
+    } else {
+      setInspectorWidth((prev) => {
+        const next = clampNumber(prev - delta, 300, 820);
+        writeStorage(STORAGE_INSPECTOR_WIDTH, String(next));
+        return next;
+      });
+    }
+  }
+
+  function resetWorkspaceSplit() {
+    if (workspaceMode() === "ide") {
+      setIdeChatWidth(DEFAULT_IDE_CHAT_WIDTH);
+      writeStorage(STORAGE_IDE_CHAT_WIDTH, String(DEFAULT_IDE_CHAT_WIDTH));
+    } else {
+      setInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+      writeStorage(STORAGE_INSPECTOR_WIDTH, String(DEFAULT_INSPECTOR_WIDTH));
+    }
+  }
+
   function conversationsForProject(host: string, projectPath: string): ConversationSummary[] {
     const target = normalizePath(projectPath);
     const hostInfo = hosts().find((h) => h.alias === host);
@@ -388,6 +517,8 @@ function App() {
           setView("workspace");
           setTab("Terminal");
           setInspector(true);
+        } else if (workspaceMode() === "ide") {
+          setTab(tab() === "Terminal" ? "Files" : "Terminal");
         } else if (inspector() && tab() === "Terminal") {
           setInspector(false);
         } else {
@@ -573,7 +704,13 @@ function App() {
   async function deleteConversation(event: MouseEvent, host: string, conv: ConversationSummary) {
     event.stopPropagation();
     const label = conv.title || t.sidebar.untitledConversation;
-    if (!window.confirm(t.sidebar.confirmDeleteConversation(label))) return;
+    const confirmed = await askConfirm({
+      title: t.sidebar.deleteConversation,
+      message: t.sidebar.confirmDeleteConversation(label),
+      confirmLabel: t.sidebar.deleteConversation,
+      tone: "danger",
+    });
+    if (!confirmed) return;
     const epoch = epochs.get(host);
     try {
       await invoke("delete_conversation", { host, cascadeId: conv.cascadeId });
@@ -659,7 +796,14 @@ function App() {
     const currentVer = sessions[key]?.languageServerVersion;
     const next = sessions[key]?.languageServerUpdate;
     const label = hosts().find((h) => h.alias === host)?.label ?? host;
-    if (!currentVer || !next || sessions[key].upgrading || !window.confirm(serverUpdate.confirm(label, currentVer, next))) return;
+    if (!currentVer || !next || sessions[key].upgrading) return;
+    const confirmed = await askConfirm({
+      title: serverUpdate.confirmTitle,
+      message: serverUpdate.confirm(label, currentVer, next),
+      confirmLabel: serverUpdate.confirmAction,
+      tone: "default",
+    });
+    if (!confirmed || sessions[key]?.upgrading) return;
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
@@ -742,7 +886,27 @@ function App() {
   }
 
   function scroll() {
-    requestAnimationFrame(() => messageList?.scrollTo({ top: messageList.scrollHeight }));
+    requestAnimationFrame(() => {
+      const el = messageListEl();
+      if (el) el.scrollTo({ top: el.scrollHeight });
+    });
+  }
+
+  const minimapItems = createMemo<MinimapItem[]>(() => {
+    const msgs = chat()?.messages ?? [];
+    const items: MinimapItem[] = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m.text || m.cancelled) {
+        items.push({ index: i, role: m.role, text: m.text });
+      }
+    }
+    return items;
+  });
+
+  function jumpToMessage(index: number) {
+    const target = messageListEl()?.querySelector(`[data-msg-index="${index}"]`);
+    target?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
   async function send(override?: string): Promise<boolean> {
@@ -883,7 +1047,7 @@ function App() {
   }
 
   return (
-    <div class="shell">
+    <div class="shell" style={{ "--rail-width": `${railWidth()}px` }}>
       <aside class="rail">
         <div class="brand">
           <OrbitMark />
@@ -891,19 +1055,22 @@ function App() {
           <span class="studio-badge">{ui("studio")}</span>
         </div>
         <div class="rail-tools">
-          <button class="new-chat-btn" disabled={!ready()} onClick={() => startNewChat()}>
-            <Plus size={15} />
-            {t.sidebar.newChat}
-          </button>
-          <button
-            ref={openProjectButton}
-            class="open-project"
-            disabled={!current()}
-            onClick={() => showAdd(selectedHost())}
-          >
-            <FolderPlus size={15} />
-            {ui("openProject")}
-          </button>
+          <div class="rail-action-row">
+            <button class="new-chat-btn" disabled={!ready()} onClick={() => startNewChat()}>
+              <Plus size={15} />
+              <span>{t.sidebar.newChat}</span>
+            </button>
+            <button
+              ref={openProjectButton}
+              class="open-project-btn"
+              title={ui("openProject")}
+              aria-label={ui("openProject")}
+              disabled={!current()}
+              onClick={() => showAdd(selectedHost())}
+            >
+              <FolderPlus size={15} />
+            </button>
+          </div>
           <div class="search-box">
             <Search size={14} />
             <input
@@ -983,12 +1150,14 @@ function App() {
                           aria-expanded={!collapsed[hostKey(host.alias)]}
                           onClick={() => setCollapsed(hostKey(host.alias), !collapsed[hostKey(host.alias)])}
                         >
-                          <Show when={collapsed[hostKey(host.alias)]} fallback={<ChevronDown size={13} />}>
-                            <ChevronRight size={13} />
-                          </Show>
+                          <ChevronRight
+                            size={13}
+                            class="caret-icon"
+                            classList={{ open: !collapsed[hostKey(host.alias)] }}
+                          />
                         </button>
                         <button class="host-name" title={host.label} onClick={() => openInWorkspace(host.alias)}>
-                          <i class={sessions[hostKey(host.alias)]?.phase ?? "offline"} />
+                          <span class={"status-dot " + (sessions[hostKey(host.alias)]?.phase ?? "offline")} />
                           <span class={`host-kind-glyph kind-${host.kind}`}>
                             <HostKindIcon kind={host.kind} size={13} />
                           </span>
@@ -996,12 +1165,12 @@ function App() {
                           <span class={`kind-pill compact kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
                         </button>
                         <button
-                          class="icon"
+                          class="icon host-add-btn"
                           title={t.sidebar.addProjectFolder}
                           aria-label={t.sidebar.addProjectTo(host.label)}
                           onClick={() => showAdd(host.alias)}
                         >
-                          <Plus size={15} />
+                          <Plus size={14} />
                         </button>
                       </div>
                       <Show when={!collapsed[hostKey(host.alias)]}>
@@ -1070,7 +1239,7 @@ function App() {
                                             }}
                                           >
                                             <Show when={conv.status === "running"}>
-                                              <i class="connecting conv-dot" />
+                                              <span class="status-dot connecting conv-dot" />
                                             </Show>
                                             <span
                                               class="conv-title"
@@ -1078,17 +1247,19 @@ function App() {
                                             >
                                               {conv.title || t.sidebar.untitledConversation}
                                             </span>
-                                            <span class="conv-time">
-                                              {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
+                                            <span class="conv-trailing">
+                                              <span class="conv-time">
+                                                {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
+                                              </span>
+                                              <button
+                                                class="icon conv-delete"
+                                                title={t.sidebar.deleteConversation}
+                                                aria-label={t.sidebar.deleteConversation}
+                                                onClick={(e) => void deleteConversation(e, host.alias, conv)}
+                                              >
+                                                <Trash2 size={12} />
+                                              </button>
                                             </span>
-                                            <button
-                                              class="icon conv-delete"
-                                              title={t.sidebar.deleteConversation}
-                                              aria-label={t.sidebar.deleteConversation}
-                                              onClick={(e) => void deleteConversation(e, host.alias, conv)}
-                                            >
-                                              <Trash2 size={12} />
-                                            </button>
                                           </div>
                                         )}
                                       </For>
@@ -1129,22 +1300,24 @@ function App() {
                                       }}
                                     >
                                       <Show when={conv.status === "running"}>
-                                        <i class="connecting conv-dot" />
+                                        <span class="status-dot connecting conv-dot" />
                                       </Show>
                                       <span class="conv-title" title={conv.title || t.sidebar.untitledConversation}>
                                         {conv.title || t.sidebar.untitledConversation}
                                       </span>
-                                      <span class="conv-time">
-                                        {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
+                                      <span class="conv-trailing">
+                                        <span class="conv-time">
+                                          {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
+                                        </span>
+                                        <button
+                                          class="icon conv-delete"
+                                          title={t.sidebar.deleteConversation}
+                                          aria-label={t.sidebar.deleteConversation}
+                                          onClick={(e) => void deleteConversation(e, host.alias, conv)}
+                                        >
+                                          <Trash2 size={12} />
+                                        </button>
                                       </span>
-                                      <button
-                                        class="icon conv-delete"
-                                        title={t.sidebar.deleteConversation}
-                                        aria-label={t.sidebar.deleteConversation}
-                                        onClick={(e) => void deleteConversation(e, host.alias, conv)}
-                                      >
-                                        <Trash2 size={12} />
-                                      </button>
                                     </div>
                                   )}
                                 </For>
@@ -1199,6 +1372,14 @@ function App() {
           <span class="version">{t.brand.version}</span>
         </div>
       </aside>
+      <div class="rail-handle">
+        <ResizeHandle
+          direction="horizontal"
+          onResize={resizeRail}
+          onReset={resetRail}
+          ariaLabel={t.sidebar.resizeRail}
+        />
+      </div>
 
       <Show
         when={view() === "workspace"}
@@ -1224,112 +1405,151 @@ function App() {
           />
         }
       >
-        <div
-          class="workspace"
-          classList={{ "inspector-hidden": !inspector(), "files-active": inspector() && tab() === "Files" }}
-        >
-          <main>
-            <header class="topbar">
-              <div class="breadcrumbs">
-                <span>{current()?.label ?? t.topbar.workspace}</span>
-                <Show when={selectedPath()}>
-                  <span class="slash">/</span>
-                  <strong>{basename(selectedPath())}</strong>
-                </Show>
-              </div>
-              <div class="topbar-actions">
-                <Show
-                  when={session().upgrading}
-                  fallback={
-                    <Show when={session().languageServerUpdate}>
-                      {(version) => (
-                        <button class="secondary" onClick={() => void upgradeLanguageServer(selectedHost())}>
-                          {serverUpdate.upgrade(version())}
-                        </button>
-                      )}
-                    </Show>
+        <div class="workspace-shell">
+          <header class="topbar">
+            <div class="breadcrumbs">
+              <span>{current()?.label ?? t.topbar.workspace}</span>
+              <Show when={selectedPath()}>
+                <span class="slash">/</span>
+                <strong>{basename(selectedPath())}</strong>
+              </Show>
+            </div>
+            <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel}>
+              <button
+                type="button"
+                class="mode-btn"
+                classList={{ active: workspaceMode() === "agent" }}
+                aria-pressed={workspaceMode() === "agent"}
+                title={t.topbar.modeAgentTip}
+                onClick={() => switchWorkspaceMode("agent")}
+              >
+                <Sparkles size={13} />
+                <span>{t.topbar.modeAgent}</span>
+              </button>
+              <button
+                type="button"
+                class="mode-btn"
+                classList={{ active: workspaceMode() === "ide" }}
+                aria-pressed={workspaceMode() === "ide"}
+                title={t.topbar.modeIdeTip}
+                onClick={() => switchWorkspaceMode("ide")}
+              >
+                <Code2 size={13} />
+                <span>{t.topbar.modeIde}</span>
+              </button>
+            </div>
+            <div class="topbar-actions">
+              <Show
+                when={session().upgrading}
+                fallback={
+                  <Show when={session().languageServerUpdate}>
+                    {(version) => (
+                      <button class="secondary compact" onClick={() => void upgradeLanguageServer(selectedHost())}>
+                        {serverUpdate.upgrade(version())}
+                      </button>
+                    )}
+                  </Show>
+                }
+              >
+                <span role="status" class="connection">
+                  {serverUpdate.updating}
+                </span>
+              </Show>
+              <Show when={current()}>
+                <div
+                  class="connection"
+                  title={
+                    [
+                      session().languageServerVersion
+                        ? serverUpdate.installed(session().languageServerVersion!)
+                        : "",
+                      session().dataDirMode === "isolated"
+                        ? "隔离数据目录（antigravity-desktop）"
+                        : session().dataDirMode === "shared"
+                          ? "共享官方数据目录（antigravity）"
+                          : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" / ") || undefined
                   }
                 >
-                  <span role="status" class="connection">
-                    {serverUpdate.updating}
-                  </span>
-                </Show>
-                <Show when={current()}>
-                  <div
-                    class="connection"
-                    title={
-                      [
-                        session().languageServerVersion
-                          ? serverUpdate.installed(session().languageServerVersion!)
-                          : "",
-                        session().dataDirMode === "isolated"
-                          ? "隔离数据目录（antigravity-desktop）"
-                          : session().dataDirMode === "shared"
-                            ? "共享官方数据目录（antigravity）"
-                            : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" / ") || undefined
-                    }
-                  >
-                    <i class={session().phase} />
-                    {t.phase[session().phase]}
-                    <Show when={session().phase === "online" && session().dataDirMode === "isolated"}>
-                      <span class="mode-tag isolated">隔离</span>
-                    </Show>
-                    <Show when={session().phase !== "offline" && session().phase !== "connecting"}>
-                      <button
-                        class="icon"
-                        title={t.topbar.disconnectHost}
-                        aria-label={t.topbar.disconnectHost}
-                        onClick={() => void disconnect(selectedHost())}
-                      >
-                        <Unplug size={15} />
-                      </button>
-                    </Show>
-                  </div>
-                </Show>
+                  <span class={"status-dot " + session().phase} />
+                  <span>{t.phase[session().phase]}</span>
+                  <Show when={session().phase === "online" && session().dataDirMode === "isolated"}>
+                    <span class="mode-tag isolated">隔离</span>
+                  </Show>
+                  <Show when={session().phase !== "offline" && session().phase !== "connecting"}>
+                    <button
+                      class="icon"
+                      title={t.topbar.disconnectHost}
+                      aria-label={t.topbar.disconnectHost}
+                      onClick={() => void disconnect(selectedHost())}
+                    >
+                      <Unplug size={14} />
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+              <ThemeToggle variant="icon" />
+              <Show when={workspaceMode() === "agent"}>
+                <span class="topbar-divider" aria-hidden="true" />
                 <button
                   class="icon inspector-toggle"
+                  classList={{ active: inspector() }}
                   title={inspector() ? ui("hideDetails") : ui("showDetails")}
                   aria-label={inspector() ? ui("hideDetails") : ui("showDetails")}
                   aria-expanded={inspector()}
                   onClick={() => setInspector(!inspector())}
                 >
-                  {inspector() ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
+                  {inspector() ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
                 </button>
-              </div>
-            </header>
-            <Show when={session().runtimeConflict}>
-              {(conflict) => (
-                <div class="runtime-conflict-banner" role="alert">
-                  <AlertTriangle size={15} />
-                  <span>{conflict().reason}</span>
-                  <div class="runtime-conflict-actions">
-                    <button
-                      type="button"
-                      class="secondary compact"
-                      onClick={() => void disconnect(selectedHost())}
-                    >
-                      安全断开当前客户端
-                    </button>
-                    <button
-                      type="button"
-                      class="icon"
-                      title="忽略本次提醒"
-                      aria-label="忽略本次提醒"
-                      onClick={() => {
-                        const host = selectedHost();
-                        dismissedRuntimeConflict.set(host, epochs.get(host) ?? 0);
-                        setSessions(hostKey(host), "runtimeConflict", null);
-                      }}
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
+              </Show>
+            </div>
+          </header>
+          <Show when={session().runtimeConflict}>
+            {(conflict) => (
+              <div class="runtime-conflict-banner" role="alert">
+                <AlertTriangle size={15} />
+                <span>{conflict().reason}</span>
+                <div class="runtime-conflict-actions">
+                  <button
+                    type="button"
+                    class="secondary compact"
+                    onClick={() => void disconnect(selectedHost())}
+                  >
+                    安全断开当前客户端
+                  </button>
+                  <button
+                    type="button"
+                    class="icon"
+                    title="忽略本次提醒"
+                    aria-label="忽略本次提醒"
+                    onClick={() => {
+                      const host = selectedHost();
+                      dismissedRuntimeConflict.set(host, epochs.get(host) ?? 0);
+                      setSessions(hostKey(host), "runtimeConflict", null);
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
                 </div>
-              )}
-            </Show>
+              </div>
+            )}
+          </Show>
+          <div
+            class="workspace"
+            classList={{
+              "mode-agent": workspaceMode() === "agent",
+              "mode-ide": workspaceMode() === "ide",
+              "inspector-hidden": !panelOpen(),
+              "files-active": panelOpen() && tab() === "Files",
+            }}
+            style={{
+              "--inspector-width": `${inspectorWidth()}px`,
+              "--ide-chat-width": `${ideChatWidth()}px`,
+            }}
+          >
+            <main class="chat-pane">
             <div class="project-workspace">
               <Show
                 when={current()}
@@ -1466,321 +1686,346 @@ function App() {
                           </button>
                         </div>
                       </Show>
-                      <div class="conversation" ref={messageList}>
-                        <Show
-                          when={!chat()?.loading}
-                          fallback={
-                            <div class="chat-empty">
-                              <div class="progress">
-                                <i class="connecting" /> {t.chat.loadingConversation}
-                              </div>
-                            </div>
-                          }
-                        >
+                      <div class="conversation-stage">
+                        <div class="conversation" ref={setMessageListEl}>
                           <Show
-                            when={chat()?.messages.length}
+                            when={!chat()?.loading}
                             fallback={
                               <div class="chat-empty">
-                                <OrbitMark />
-                                <h2>{t.chat.emptyTitle}</h2>
-                                <p>
-                                  {t.chat.emptyDescriptionPrefix}
-                                  <strong>{basename(selectedPath())}</strong>
-                                  {t.chat.emptyDescriptionSuffix}
-                                </p>
-                                <div class="prompts">
-                                  <For each={t.chat.starterPrompts}>
-                                    {(prompt) => (
-                                      <button onClick={() => setDrafts(chatKey(), prompt)}>
-                                        <ArrowDownLeft size={14} />
-                                        {prompt}
-                                      </button>
-                                    )}
-                                  </For>
+                                <div class="progress">
+                                  <span class="status-dot connecting" /> {t.chat.loadingConversation}
                                 </div>
                               </div>
                             }
                           >
-                            <For each={chat()?.messages}>
-                              {(message, index) => (
-                                <Show
-                                  when={
-                                    message.text ||
-                                    message.cancelled ||
-                                    (chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1)
-                                  }
-                                >
-                                  <Show
-                                    when={message.role !== "error"}
-                                    fallback={<div class="notice error">{message.text}</div>}
-                                  >
-                                    <article class={"message " + message.role}>
-                                      <Show when={message.role === "assistant"}>
-                                        <div class="avatar assistant">
-                                          <OrbitMark />
-                                        </div>
-                                      </Show>
-                                      <div class="message-body">
-                                        <strong>
-                                          {message.role === "assistant" ? t.chat.roleAssistant : t.chat.roleYou}
-                                        </strong>
-                                        <Show when={message.cancelled}>
-                                          <span class="cancelled-badge">{reviewText.chat.cancelled}</span>
-                                        </Show>
-                                        <Show when={message.text || !message.cancelled}>
-                                          <p>{message.text || t.chat.thinking}</p>
-                                        </Show>
-                                      </div>
-                                    </article>
-                                  </Show>
-                                </Show>
-                              )}
-                            </For>
-                          </Show>
-                        </Show>
-                        <For each={chat()?.approvals?.map(approvalKey)}>
-                          {(key) => (
-                            <Show when={chat()?.approvals?.find((item) => approvalKey(item) === key)}>
-                              {(approval) => (
-                                <ApprovalCard
-                                  approval={approval()}
-                                  host={selectedHost()}
-                                  project={selectedPath()}
-                                />
-                              )}
-                            </Show>
-                          )}
-                        </For>
-                        <Show when={chat()?.error || session().error}>
-                          <div class="notice error">{chat()?.error ?? session().error}</div>
-                        </Show>
-                      </div>
-                      <div class="compose-wrap">
-                        <form
-                          class="composer"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            void send();
-                          }}
-                        >
-                          <textarea
-                            aria-label={t.chat.inputAriaLabel}
-                            placeholder={t.chat.inputPlaceholder}
-                            disabled={!isConfiguredProject()}
-                            value={drafts[chatKey()] ?? ""}
-                            onInput={(event) => setDrafts(chatKey(), event.currentTarget.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-                                event.preventDefault();
-                                void send();
-                              }
-                            }}
-                          />
-                          <div class="compose-bar">
-                            <label>
-                              <Sparkles size={14} />
-                              <select
-                                aria-label={t.chat.modelAriaLabel}
-                                value={session().model ?? ""}
-                                onChange={(event) =>
-                                  setSessions(hostKey(selectedHost()), "model", event.currentTarget.value)
-                                }
-                              >
-                                <Show when={!session().models?.length}>
-                                  <option value="">{t.chat.loadingModels}</option>
-                                </Show>
-                                <For each={session().models}>
-                                  {(model) => <option value={model.id}>{model.label}</option>}
-                                </For>
-                              </select>
-                            </label>
                             <Show
-                              when={chat()?.pending}
+                              when={chat()?.messages.length}
                               fallback={
-                                <button
-                                  class="send"
-                                  title={t.chat.sendMessage}
-                                  aria-label={t.chat.sendMessage}
-                                  disabled={!ready() || !drafts[chatKey()]?.trim()}
-                                >
-                                  <ArrowUp size={18} />
-                                </button>
+                                <div class="chat-empty">
+                                  <OrbitMark />
+                                  <h2>{t.chat.emptyTitle}</h2>
+                                  <p>
+                                    {t.chat.emptyDescriptionPrefix}
+                                    <strong>{basename(selectedPath())}</strong>
+                                    {t.chat.emptyDescriptionSuffix}
+                                  </p>
+                                  <div class="prompts">
+                                    <For each={t.chat.starterPromptCards}>
+                                      {(card) => (
+                                        <button
+                                          type="button"
+                                          class="prompt-card"
+                                          onClick={() => {
+                                            setDrafts(chatKey(), card.prompt);
+                                            queueMicrotask(() => composerInputRef?.focus());
+                                          }}
+                                        >
+                                          <span class="prompt-card-icon">
+                                            <StarterPromptIcon kind={card.icon} />
+                                          </span>
+                                          <span class="prompt-card-body">
+                                            <span class="prompt-card-title">{card.title}</span>
+                                            <span class="prompt-card-sub">{card.subtitle}</span>
+                                          </span>
+                                          <ArrowUpRight size={14} class="prompt-card-arrow" />
+                                        </button>
+                                      )}
+                                    </For>
+                                  </div>
+                                </div>
                               }
                             >
-                              <button
-                                type="button"
-                                class="chat-stop secondary"
-                                disabled={chat()?.stopping}
-                                onClick={() => void stopChat()}
-                              >
-                                <Square size={14} />
-                                {chat()?.stopping ? reviewText.chat.stopping : reviewText.chat.stop}
-                              </button>
+                              <For each={chat()?.messages}>
+                                {(message, index) => (
+                                  <Show
+                                    when={
+                                      message.text ||
+                                      message.cancelled ||
+                                      (chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1)
+                                    }
+                                  >
+                                    <Show
+                                      when={message.role !== "error"}
+                                      fallback={
+                                        <div class="notice error" data-msg-index={index()}>
+                                          {message.text}
+                                        </div>
+                                      }
+                                    >
+                                      <Show
+                                        when={message.role === "assistant"}
+                                        fallback={
+                                          <article class="message you" data-msg-index={index()}>
+                                            <div class="message-user-wrap">
+                                              <Show when={message.text}>
+                                                <div class="message-user-actions">
+                                                  <MessageCopyButton text={message.text} />
+                                                </div>
+                                              </Show>
+                                              <div class="message-body">
+                                                <p class="user-text">{message.text}</p>
+                                              </div>
+                                            </div>
+                                          </article>
+                                        }
+                                      >
+                                        <article class="message assistant" data-msg-index={index()}>
+                                          <div class="avatar assistant">
+                                            <OrbitMark />
+                                          </div>
+                                          <div class="message-body">
+                                            <div class="message-head">
+                                              <strong>{t.chat.roleAssistant}</strong>
+                                              <Show when={message.cancelled}>
+                                                <span class="cancelled-badge">{reviewText.chat.cancelled}</span>
+                                              </Show>
+                                              <Show when={message.text}>
+                                                <div class="message-head-actions">
+                                                  <MessageCopyButton text={message.text} />
+                                                </div>
+                                              </Show>
+                                            </div>
+                                            <Show
+                                              when={message.text}
+                                              fallback={
+                                                <Show when={!message.cancelled}>
+                                                  <ThinkingDots label={t.chat.thinking} />
+                                                </Show>
+                                              }
+                                            >
+                                              <MarkdownMessage
+                                                text={message.text}
+                                                streaming={Boolean(
+                                                  chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1,
+                                                )}
+                                              />
+                                            </Show>
+                                          </div>
+                                        </article>
+                                      </Show>
+                                    </Show>
+                                  </Show>
+                                )}
+                              </For>
                             </Show>
-                          </div>
-                        </form>
-                        <div class="compose-foot">
-                          {t.chat.connectionMode(current()?.kind)} <span /> {current()?.label} <span />{" "}
-                          {t.chat.enterToSend}
-                          <Show when={selectedCascade()}>
-                            <span />
-                            <MessageSquare size={11} />
-                            {t.chat.resumedBadge}
+                          </Show>
+                          <For each={chat()?.approvals?.map(approvalKey)}>
+                            {(key) => (
+                              <Show when={chat()?.approvals?.find((item) => approvalKey(item) === key)}>
+                                {(approval) => (
+                                  <ApprovalCard
+                                    approval={approval()}
+                                    host={selectedHost()}
+                                    project={selectedPath()}
+                                  />
+                                )}
+                              </Show>
+                            )}
+                          </For>
+                          <Show when={chat()?.error || session().error}>
+                            <div class="notice error">{chat()?.error ?? session().error}</div>
                           </Show>
                         </div>
+                        <ChatMinimap
+                          items={minimapItems()}
+                          scrollContainer={messageListEl}
+                          onJump={jumpToMessage}
+                        />
+                      </div>
+                      <div class="compose-wrap">
+                        <ChatComposer
+                          value={drafts[chatKey()] ?? ""}
+                          onInput={(val) => setDrafts(chatKey(), val)}
+                          onSend={() => void send()}
+                          onStop={() => void stopChat()}
+                          disabled={!isConfiguredProject()}
+                          canSend={ready() && !!drafts[chatKey()]?.trim()}
+                          pending={!!chat()?.pending}
+                          stopping={!!chat()?.stopping}
+                          models={session().models ?? []}
+                          selectedModel={session().model ?? ""}
+                          onSelectModel={(id) => setSessions(hostKey(selectedHost()), "model", id)}
+                          placeholder={t.chat.inputPlaceholder}
+                          inputAriaLabel={t.chat.inputAriaLabel}
+                          modelAriaLabel={t.chat.modelAriaLabel}
+                          loadingModelsLabel={t.chat.loadingModels}
+                          sendLabel={t.chat.sendMessage}
+                          stopLabel={reviewText.chat.stop}
+                          stoppingLabel={reviewText.chat.stopping}
+                          connectionModeLabel={t.chat.connectionMode(current()?.kind)}
+                          hostLabel={current()?.label}
+                          enterHintLabel={t.chat.enterToSend}
+                          resumedBadge={selectedCascade() ? t.chat.resumedBadge : undefined}
+                          inputRef={(el) => {
+                            composerInputRef = el;
+                          }}
+                        />
                       </div>
                     </div>
                   </div>
                 </Show>
               </Show>
             </div>
-          </main>
-          <aside class="inspector" hidden={!inspector()} aria-label={ui("panel")}>
-            <nav class="panel-tabs" aria-label={ui("workspaceViews")}>
-              <For
-                each={[
-                  { name: "Files" as const, icon: Folder },
-                  { name: "Changes" as const, icon: GitCompareArrows },
-                  { name: "Terminal" as const, icon: Terminal },
-                  { name: "Swarm" as const, icon: LayoutGrid },
-                  { name: "Usage" as const, icon: Sparkles },
-                ]}
-              >
-                {(item) => (
-                  <button
-                    classList={{ selected: tab() === item.name }}
-                    aria-current={tab() === item.name ? "page" : undefined}
-                    onClick={() => selectPanel(item.name)}
-                  >
-                    <item.icon size={13} />
-                    {ui(item.name)}
-                    <Show when={item.name === "Changes" && chat()?.diffs?.length}>
-                      <span class="count">{chat()?.diffs?.length}</span>
-                    </Show>
-                    <Show when={item.name === "Terminal" && terminalCount() > 0}>
-                      <span class="count">{terminalCount()}</span>
-                    </Show>
-                  </button>
-                )}
-              </For>
-              <button class="icon panel-close" aria-label={ui("hideDetails")} onClick={() => setInspector(false)}>
-                <X size={14} />
-              </button>
-            </nav>
-            <div class="panel-context">
-              <Folder size={13} />
-              <span title={selectedPath()}>{selectedPath() ? basename(selectedPath()) : ui("workspace")}</span>
-              <Show when={tab() === "Usage"}>
-                <span class="preview-badge">{ui("preview")}</span>
-              </Show>
-            </div>
-            <For each={workbenches()}>
-              {(item) => (
-                <ProjectFiles
-                  host={item.host}
-                  project={item.project}
-                  connected={
-                    projectPaths(item.host).includes(item.project) &&
-                    (sessions[hostKey(item.host)]?.phase === "online" || !!sessions[hostKey(item.host)]?.filesReady)
-                  }
-                  visible={
-                    inspector() &&
-                    tab() === "Files" &&
-                    isConfiguredProject() &&
-                    selectedHost() === item.host &&
-                    selectedPath() === item.project
-                  }
+            </main>
+            <Show when={panelOpen()}>
+              <div class="workspace-handle">
+                <ResizeHandle
+                  direction="horizontal"
+                  onResize={resizeWorkspaceSplit}
+                  onReset={resetWorkspaceSplit}
+                  ariaLabel={t.sidebar.resizeSplit}
                 />
-              )}
-            </For>
-            <Show
-              when={inspector() && tab() === "Swarm" && session().phase === "online" && isConfiguredProject() && chatKey()}
-              keyed
-            >
-              <SwarmBoard
-                host={selectedHost()}
-                project={selectedPath()}
-                ready={ready()}
-                busy={!!chat()?.pending}
-                onLaunch={(prompt) => send(`/swarm ${prompt}`)}
-                onClose={() => setInspector(false)}
-              />
-            </Show>
-
-            <Show
-              when={
-                inspector() && tab() === "Changes" && session().phase === "online" && isConfiguredProject() && chatKey()
-              }
-              keyed
-            >
-              {(key) => {
-                const [host, project] = JSON.parse(key) as [string, string, string];
-                const epoch = epochs.get(host);
-                return (
-                  <DiffReview
-                    host={host}
-                    project={project}
-                    items={chats[key]?.diffs ?? []}
-                    onItems={(items) => {
-                      if (epochs.get(host) === epoch) {
-                        setChats(key, (previous) => ({ ...previous, messages: previous?.messages ?? [], diffs: items }));
-                      }
-                    }}
-                    onClose={() => setInspector(false)}
-                  />
-                );
-              }}
-            </Show>
-            <TerminalPanel
-              visible={inspector() && tab() === "Terminal"}
-              host={selectedHost()}
-              hostLabel={current()?.label}
-              hostKind={current()?.kind}
-              cwd={selectedPath()}
-              onCountChange={setTerminalCount}
-              onHostKeyPrompt={promptHostKeyTrust}
-            />
-            <Show
-              when={
-                tab() === "Usage" ||
-                (tab() === "Files" && !isConfiguredProject()) ||
-                ((tab() === "Swarm" || tab() === "Changes") &&
-                  (!isConfiguredProject() || session().phase !== "online"))
-              }
-            >
-              <div class="feature-placeholder">
-                <div class="emblem">
-                  {tab() === "Files" ? (
-                    <Folder size={25} />
-                  ) : tab() === "Swarm" ? (
-                    <LayoutGrid size={25} />
-                  ) : tab() === "Changes" ? (
-                    <GitCompareArrows size={25} />
-                  ) : (
-                    <Sparkles size={25} />
-                  )}
-                </div>
-                <h1>
-                  {ui(
-                    tab() === "Files"
-                      ? "filesTitle"
-                      : tab() === "Swarm"
-                        ? "swarmTitle"
-                        : tab() === "Changes"
-                          ? "changesTitle"
-                          : "usageTitle",
-                  )}
-                </h1>
-                <p>{tab() === "Usage" ? ui("usageDescription") : ui("selectProject")}</p>
-                <Show when={tab() === "Usage"}>
-                  <span class="not-connected">
-                    <i />
-                    {ui("notConnected")}
-                  </span>
-                </Show>
               </div>
             </Show>
-          </aside>
+            <aside class="inspector" hidden={!panelOpen()} aria-label={ui("panel")}>
+              <nav class="panel-tabs" aria-label={ui("workspaceViews")}>
+                <For
+                  each={[
+                    { name: "Files" as const, icon: Folder },
+                    { name: "Changes" as const, icon: GitCompareArrows },
+                    { name: "Terminal" as const, icon: Terminal },
+                    { name: "Swarm" as const, icon: LayoutGrid },
+                    { name: "Usage" as const, icon: Sparkles },
+                  ]}
+                >
+                  {(item) => (
+                    <button
+                      classList={{ selected: tab() === item.name }}
+                      aria-current={tab() === item.name ? "page" : undefined}
+                      onClick={() => selectPanel(item.name)}
+                    >
+                      <item.icon size={13} />
+                      {ui(item.name)}
+                      <Show when={item.name === "Changes" && chat()?.diffs?.length}>
+                        <span class="count">{chat()?.diffs?.length}</span>
+                      </Show>
+                      <Show when={item.name === "Terminal" && terminalCount() > 0}>
+                        <span class="count">{terminalCount()}</span>
+                      </Show>
+                    </button>
+                  )}
+                </For>
+                <Show when={workspaceMode() === "agent"}>
+                  <button
+                    class="icon panel-close"
+                    title={ui("hideDetails")}
+                    aria-label={ui("hideDetails")}
+                    onClick={() => setInspector(false)}
+                  >
+                    <X size={14} />
+                  </button>
+                </Show>
+              </nav>
+              <For each={workbenches()}>
+                {(item) => (
+                  <ProjectFiles
+                    host={item.host}
+                    project={item.project}
+                    connected={
+                      projectPaths(item.host).includes(item.project) &&
+                      (sessions[hostKey(item.host)]?.phase === "online" || !!sessions[hostKey(item.host)]?.filesReady)
+                    }
+                    visible={
+                      panelOpen() &&
+                      tab() === "Files" &&
+                      isConfiguredProject() &&
+                      selectedHost() === item.host &&
+                      selectedPath() === item.project
+                    }
+                  />
+                )}
+              </For>
+              <Show
+                when={panelOpen() && tab() === "Swarm" && session().phase === "online" && isConfiguredProject() && chatKey()}
+                keyed
+              >
+                <SwarmBoard
+                  host={selectedHost()}
+                  project={selectedPath()}
+                  ready={ready()}
+                  busy={!!chat()?.pending}
+                  embedded={true}
+                  onLaunch={(prompt) => send(`/swarm ${prompt}`)}
+                  onClose={() => setInspector(false)}
+                />
+              </Show>
+
+              <Show
+                when={
+                  panelOpen() && tab() === "Changes" && session().phase === "online" && isConfiguredProject() && chatKey()
+                }
+                keyed
+              >
+                {(key) => {
+                  const [host, project] = JSON.parse(key) as [string, string, string];
+                  const epoch = epochs.get(host);
+                  return (
+                    <DiffReview
+                      host={host}
+                      project={project}
+                      items={chats[key]?.diffs ?? []}
+                      embedded={true}
+                      onItems={(items) => {
+                        if (epochs.get(host) === epoch) {
+                          setChats(key, (previous) => ({ ...previous, messages: previous?.messages ?? [], diffs: items }));
+                        }
+                      }}
+                      onClose={() => setInspector(false)}
+                    />
+                  );
+                }}
+              </Show>
+              <TerminalPanel
+                visible={panelOpen() && tab() === "Terminal"}
+                host={selectedHost()}
+                hostLabel={current()?.label}
+                hostKind={current()?.kind}
+                cwd={selectedPath()}
+                onCountChange={setTerminalCount}
+                onHostKeyPrompt={promptHostKeyTrust}
+              />
+              <Show
+                when={
+                  tab() === "Usage" ||
+                  (tab() === "Files" && !isConfiguredProject()) ||
+                  ((tab() === "Swarm" || tab() === "Changes") &&
+                    (!isConfiguredProject() || session().phase !== "online"))
+                }
+              >
+                <div class="feature-placeholder">
+                  <div class="emblem">
+                    {tab() === "Files" ? (
+                      <Folder size={25} />
+                    ) : tab() === "Swarm" ? (
+                      <LayoutGrid size={25} />
+                    ) : tab() === "Changes" ? (
+                      <GitCompareArrows size={25} />
+                    ) : (
+                      <Sparkles size={25} />
+                    )}
+                  </div>
+                  <h1>
+                    {ui(
+                      tab() === "Files"
+                        ? "filesTitle"
+                        : tab() === "Swarm"
+                          ? "swarmTitle"
+                          : tab() === "Changes"
+                            ? "changesTitle"
+                            : "usageTitle",
+                    )}
+                  </h1>
+                  <p>{tab() === "Usage" ? ui("usageDescription") : ui("selectProject")}</p>
+                  <Show when={tab() === "Usage"}>
+                    <span class="not-connected">
+                      <span class="status-dot offline" />
+                      {ui("notConnected")}
+                    </span>
+                  </Show>
+                </div>
+              </Show>
+            </aside>
+          </div>
         </div>
       </Show>
 
@@ -1794,6 +2039,11 @@ function App() {
           onCancel={(event) => {
             event.preventDefault();
             closeAdd();
+          }}
+          onClick={(event) => {
+            if (!addingBusy() && isDialogBackdropClick(event)) {
+              closeAdd();
+            }
           }}
         >
           <form onSubmit={addProject}>
@@ -1867,6 +2117,9 @@ function App() {
         onConfirm={confirmHostKey}
         onCancel={cancelHostKey}
       />
+
+      {/* Global Confirm Dialog Host */}
+      <ConfirmDialogHost />
     </div>
   );
 }
@@ -1898,7 +2151,7 @@ function SwitchPhase(props: {
       <Show when={props.phase === "connecting" || props.phase === "starting"}>
         <p>{t.empty.startingDescription(props.kind)}</p>
         <div class="progress">
-          <i class="connecting" /> {t.phase[props.phase]}…
+          <span class="status-dot connecting" /> {t.phase[props.phase]}…
         </div>
       </Show>
       <Show when={props.phase === "online"}>
@@ -1941,4 +2194,5 @@ function SwitchPhase(props: {
   );
 }
 
+initTheme();
 render(() => <App />, document.getElementById("root")!);

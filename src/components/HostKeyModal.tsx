@@ -2,6 +2,18 @@ import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
 import { Show } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
 
+function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
+  if (e.target !== e.currentTarget) return false;
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return true;
+  return (
+    e.clientX < rect.left ||
+    e.clientX > rect.right ||
+    e.clientY < rect.top ||
+    e.clientY > rect.bottom
+  );
+}
+
 function extractJsonObject(raw: string): string | null {
   const start = raw.indexOf("{");
   if (start < 0) return null;
@@ -94,6 +106,9 @@ export function HostKeyModal(props: {
             classList={{ danger: isChanged() }}
             ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
             aria-labelledby="host-key-title"
+            onClick={(e) => {
+              if (!props.busy && isBackdropClick(e)) props.onCancel();
+            }}
             onCancel={(event) => {
               event.preventDefault();
               if (!props.busy) props.onCancel();
@@ -148,7 +163,7 @@ export function HostKeyModal(props: {
             </div>
 
             <Show when={props.error}>
-              <div class="notice error">{props.error}</div>
+              <div class="notice error" role="alert">{props.error}</div>
             </Show>
 
             <div class="dialog-buttons">

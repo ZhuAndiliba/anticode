@@ -47,6 +47,9 @@ import {
   type TargetKind,
 } from "../types";
 import { AppUpdater } from "./AppUpdater";
+import { askConfirm } from "./ConfirmDialog";
+import { CustomSelect } from "./CustomSelect";
+import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 
 type SettingsTab = "clients" | "ssh" | "general";
@@ -178,6 +181,14 @@ export function SettingsView(props: {
     return props.hosts.filter((h) => h.kind === f);
   });
 
+  const defaultTargetOptions = createMemo(() =>
+    props.hosts.map((host) => ({
+      value: host.alias,
+      label: host.label,
+      badge: hostKindLabel(host.kind),
+    })),
+  );
+
   const selectedLsHost = createMemo(() => props.hosts.find((h) => h.alias === lsHostAlias()));
   const selectedLsStatus = createMemo(() => {
     const alias = lsHostAlias();
@@ -306,9 +317,12 @@ export function SettingsView(props: {
   }
 
   async function deleteSshHost(host: Host) {
-    const ok = window.confirm(
-      `确定删除 SSH 主机「${host.label}」吗？该主机下的连接、终端和项目列表记录也将一并移除。`,
-    );
+    const ok = await askConfirm({
+      title: "删除 SSH 主机",
+      message: `确定删除 SSH 主机「${host.label}」吗？该主机下的连接、终端和项目列表记录也将一并移除。`,
+      confirmLabel: "删除主机",
+      tone: "danger",
+    });
     if (!ok) return;
     setDeletingAlias(host.alias);
     try {
@@ -437,9 +451,13 @@ export function SettingsView(props: {
 
   async function uninstallLsVersion(alias: string, version: string) {
     const displayVer = formatLsVersion(version);
-    if (!window.confirm(`确定删除语言服务器版本 ${displayVer} 吗？删除后如需使用可重新下载或重新导入。`)) {
-      return;
-    }
+    const ok = await askConfirm({
+      title: "卸载语言服务器版本",
+      message: `确定删除语言服务器版本 ${displayVer} 吗？删除后如需使用可重新下载或重新导入。`,
+      confirmLabel: "确认删除",
+      tone: "danger",
+    });
+    if (!ok) return;
     const key = hostKey(alias);
     setLsError(key, undefined);
     setLsActionBusy(key, `uninstall:${version}`);
@@ -506,9 +524,13 @@ export function SettingsView(props: {
   }
 
   async function regenerateAppKey() {
-    const ok = window.confirm(
-      "确定重新生成软件专属 Ed25519 密钥吗？旧密钥将被永久覆盖，所有使用“软件专属密钥”的远端主机都需要重新写入新的公钥。",
-    );
+    const ok = await askConfirm({
+      title: "重新生成软件专属密钥",
+      message:
+        "确定重新生成软件专属 Ed25519 密钥吗？旧密钥将被永久覆盖，所有使用“软件专属密钥”的远端主机都需要重新写入新的公钥。",
+      confirmLabel: "重新生成",
+      tone: "danger",
+    });
     if (!ok) return;
     setRegenerating(true);
     setSshTabError("");
@@ -524,9 +546,13 @@ export function SettingsView(props: {
   }
 
   async function removeKnownHost(endpoint: string) {
-    if (!window.confirm(`确定移除已知主机「${endpoint}」的指纹记录吗？下次连接该主机时需要重新确认指纹。`)) {
-      return;
-    }
+    const ok = await askConfirm({
+      title: "移除已知主机指纹",
+      message: `确定移除已知主机「${endpoint}」的指纹记录吗？下次连接该主机时需要重新确认指纹。`,
+      confirmLabel: "移除记录",
+      tone: "danger",
+    });
+    if (!ok) return;
     setRemovingEndpoint(endpoint);
     setSshTabError("");
     try {
@@ -742,7 +768,7 @@ export function SettingsView(props: {
                               </div>
                             </div>
                             <div class="client-phase-badge">
-                              <i class={phase()} />
+                              <span class={"status-dot " + phase()} />
                               <span>{t.phase[phase()]}</span>
                             </div>
                           </div>
@@ -1460,7 +1486,7 @@ export function SettingsView(props: {
               <div class="settings-section-head">
                 <div>
                   <h2>通用设置</h2>
-                  <p>配置启动时的自动连接行为及桌面端软件更新。</p>
+                  <p>配置界面外观主题、启动自动连接行为、数据目录模式及桌面端软件更新。</p>
                 </div>
                 <Show when={settingsSavedHint()}>
                   <span class="saved-indicator">
@@ -1475,6 +1501,16 @@ export function SettingsView(props: {
               </Show>
 
               <div class="settings-card">
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>外观主题</strong>
+                    <p>默认跟随系统外观，自动联动界面、代码编辑器与终端配色。</p>
+                  </div>
+                  <ThemeToggle variant="segmented" />
+                </div>
+
+                <div class="general-divider" />
+
                 <div class="general-setting-row">
                   <div class="general-setting-info">
                     <strong>启动时自动连接默认客户端</strong>
@@ -1498,21 +1534,15 @@ export function SettingsView(props: {
                     <strong>默认启动客户端</strong>
                     <p>应用启动后默认打开与自动连接的目标客户端。</p>
                   </div>
-                  <select
+                  <CustomSelect
                     class="settings-select"
-                    aria-label="默认启动客户端"
+                    ariaLabel="默认启动客户端"
                     value={props.settings.defaultTarget}
+                    options={defaultTargetOptions()}
+                    placeholder="暂无可用客户端"
                     disabled={savingSettings() || props.hosts.length === 0}
-                    onChange={(e) => void updateSettings({ defaultTarget: e.currentTarget.value })}
-                  >
-                    <For each={props.hosts}>
-                      {(host) => (
-                        <option value={host.alias}>
-                          {host.label}（{hostKindLabel(host.kind)}）
-                        </option>
-                      )}
-                    </For>
-                  </select>
+                    onChange={(value) => void updateSettings({ defaultTarget: value })}
+                  />
                 </div>
 
                 <div class="general-divider" />

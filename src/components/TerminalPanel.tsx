@@ -1,6 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as XTerm } from "@xterm/xterm";
+import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import {
   Box,
@@ -12,9 +12,10 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { terminal as terminalText } from "../locales/zh-CN";
+import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
 import "./terminal.css";
@@ -56,23 +57,24 @@ type Props = {
   onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
 };
 
-const XTERM_THEME = {
-  background: "#161b26",
+const XTERM_THEME_DARK: ITheme = {
+  background: "#0f131b",
   foreground: "#e5eaf5",
-  cursor: "#6d84ff",
-  cursorAccent: "#161b26",
-  selectionBackground: "#324472",
-  black: "#1f2636",
+  cursor: "#6b83ff",
+  cursorAccent: "#0f131b",
+  selectionBackground: "#2c3f6e",
+  selectionForeground: "#f6f8fd",
+  black: "#1c2333",
   red: "#f28b82",
-  green: "#7ee0a8",
-  yellow: "#f3cb7a",
-  blue: "#80a8ff",
+  green: "#6ee2a0",
+  yellow: "#f4ca72",
+  blue: "#7aa2ff",
   magenta: "#cfa1f5",
-  cyan: "#76d7ea",
+  cyan: "#6ed7eb",
   white: "#dce3f0",
-  brightBlack: "#6d7891",
+  brightBlack: "#69758f",
   brightRed: "#f7a59e",
-  brightGreen: "#a2ecc2",
+  brightGreen: "#9aebbd",
   brightYellow: "#f8dc9d",
   brightBlue: "#a6c2ff",
   brightMagenta: "#e0bdf9",
@@ -80,8 +82,36 @@ const XTERM_THEME = {
   brightWhite: "#f6f8fd",
 };
 
+const XTERM_THEME_LIGHT: ITheme = {
+  background: "#f8f9fc",
+  foreground: "#1e2433",
+  cursor: "#4560f5",
+  cursorAccent: "#f8f9fc",
+  selectionBackground: "#d7e0ff",
+  selectionForeground: "#181b25",
+  black: "#1e2433",
+  red: "#c93b32",
+  green: "#197a4b",
+  yellow: "#9e6508",
+  blue: "#2f50e0",
+  magenta: "#8b3ec9",
+  cyan: "#0c7489",
+  white: "#5a6378",
+  brightBlack: "#6c758c",
+  brightRed: "#de4f45",
+  brightGreen: "#21945c",
+  brightYellow: "#b8790f",
+  brightBlue: "#4560f5",
+  brightMagenta: "#a152e0",
+  brightCyan: "#118ea6",
+  brightWhite: "#181b25",
+};
+
+const getXtermTheme = (theme: "dark" | "light"): ITheme =>
+  theme === "dark" ? XTERM_THEME_DARK : XTERM_THEME_LIGHT;
+
 function TargetIcon(props: { kind: TargetKind; size?: number }) {
-  const size = () => props.size ?? 11;
+  const size = () => props.size ?? 12;
   return (
     <Show
       when={props.kind === "local"}
@@ -110,6 +140,14 @@ export function TerminalPanel(props: Props) {
     props.onCountChange?.(
       tabs.filter((tab) => tab.status === "online" || tab.status === "connecting").length,
     );
+  });
+
+  // Keep every mounted xterm instance synchronized with the resolved light/dark theme
+  createEffect(() => {
+    const nextTheme = getXtermTheme(resolvedTheme());
+    for (const entry of mounted.values()) {
+      entry.term.options.theme = nextTheme;
+    }
   });
 
   // Auto-open the first terminal when the 终端 tab is shown and a client is selected
@@ -253,11 +291,11 @@ export function TerminalPanel(props: Props) {
     const term = new XTerm({
       cursorBlink: true,
       fontSize: 12.5,
-      lineHeight: 1.35,
+      lineHeight: 1.38,
       fontFamily:
         'ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, monospace',
       scrollback: 5000,
-      theme: XTERM_THEME,
+      theme: getXtermTheme(untrack(resolvedTheme)),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -374,6 +412,9 @@ export function TerminalPanel(props: Props) {
     return terminalText.exited;
   };
 
+  const dotStatus = (status: TabStatus) =>
+    status === "online" ? "online" : status === "connecting" ? "connecting" : "offline";
+
   return (
     <section class="term-panel" hidden={!props.visible} aria-label={terminalText.title}>
       <div class="term-header">
@@ -395,15 +436,7 @@ export function TerminalPanel(props: Props) {
                   }
                 }}
               >
-                <i
-                  class={
-                    tab.status === "online"
-                      ? "online"
-                      : tab.status === "connecting"
-                        ? "connecting"
-                        : "offline"
-                  }
-                />
+                <span class={"status-dot " + dotStatus(tab.status)} />
                 <span class="term-tab-name">
                   {terminalText.tabLabel(tab.index)} · {tab.hostLabel}
                 </span>
@@ -422,7 +455,7 @@ export function TerminalPanel(props: Props) {
           <Show when={props.host}>
             <button
               type="button"
-              class="icon"
+              class="icon term-add-btn"
               title={terminalText.newTab}
               aria-label={terminalText.newTab}
               onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
@@ -463,22 +496,14 @@ export function TerminalPanel(props: Props) {
               class="term-subbar-path"
               title={`${tab().hostLabel}${tab().cwd ? ` · ${tab().cwd}` : ""}`}
             >
-              <TargetIcon kind={tab().hostKind} size={11} />
-              <span>
-                {terminalText.emptyTitle(tab().hostKind)} · {tab().hostLabel}
-                {tab().cwd ? `:${tab().cwd}` : ""}
-              </span>
+              <TargetIcon kind={tab().hostKind} size={12} />
+              <span class="term-subbar-host">{terminalText.emptyTitle(tab().hostKind)} · {tab().hostLabel}</span>
+              <Show when={tab().cwd}>
+                <span class="term-path-badge">{tab().cwd}</span>
+              </Show>
             </div>
             <div class="term-subbar-status">
-              <i
-                class={
-                  tab().status === "online"
-                    ? "online"
-                    : tab().status === "connecting"
-                      ? "connecting"
-                      : "offline"
-                }
-              />
+              <span class={"status-dot " + dotStatus(tab().status)} />
               <span>{statusText(tab().status)}</span>
             </div>
           </div>
@@ -527,6 +552,7 @@ export function TerminalPanel(props: Props) {
             <div
               class="term-banner"
               classList={{ error: activeTab()?.status === "error" }}
+              role={activeTab()?.status === "error" ? "alert" : "status"}
             >
               <span>
                 {activeTab()?.error ?? activeTab()?.exitInfo ?? terminalText.disconnected}

@@ -3,6 +3,18 @@ import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 
+function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
+  if (e.target !== e.currentTarget) return false;
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return true;
+  return (
+    e.clientX < rect.left ||
+    e.clientX > rect.right ||
+    e.clientY < rect.top ||
+    e.clientY > rect.bottom
+  );
+}
+
 export function SshHostModal(props: {
   open: boolean;
   editingHost?: Host | null;
@@ -131,6 +143,9 @@ export function SshHostModal(props: {
         class="dialog ssh-host-dialog"
         ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
         aria-labelledby="ssh-host-modal-title"
+        onClick={(e) => {
+          if (!saving() && isBackdropClick(e)) props.onClose();
+        }}
         onCancel={(event) => {
           event.preventDefault();
           if (!saving()) props.onClose();
@@ -307,7 +322,7 @@ export function SshHostModal(props: {
           </div>
 
           <Show when={error()}>
-            <div class="notice error">{error()}</div>
+            <div class="notice error" role="alert">{error()}</div>
           </Show>
 
           <div class="dialog-buttons">

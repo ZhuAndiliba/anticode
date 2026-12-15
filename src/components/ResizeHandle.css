@@ -1,0 +1,108 @@
+.ag-resize-handle {
+  position: relative;
+  flex: none;
+  user-select: none;
+  touch-action: none;
+  z-index: 8;
+  overflow: visible;
+  outline: none;
+}
+
+.ag-resize-handle.horizontal {
+  width: 0;
+  min-width: 0;
+  align-self: stretch;
+  justify-self: center;
+  cursor: col-resize;
+}
+
+.ag-resize-handle.vertical {
+  width: 100%;
+  height: 0;
+  min-height: 0;
+  align-self: stretch;
+  cursor: row-resize;
+}
+
+/* Wide 8px invisible hit zone centered on the divider seam */
+.ag-resize-handle::before {
+  content: "";
+  position: absolute;
+}
+
+.ag-resize-handle.horizontal::before {
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+}
+
+.ag-resize-handle.vertical::before {
+  left: 0;
+  right: 0;
+  top: -4px;
+  height: 8px;
+  cursor: row-resize;
+}
+
+/* Crisp 1px-to-2px accent bar on hover / drag / keyboard focus */
+.ag-resize-handle::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  background: transparent;
+  border-radius: 1px;
+  opacity: 0;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    width var(--dur-fast) var(--ease-out),
+    height var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.ag-resize-handle.horizontal::after {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  transform: translateX(-50%);
+}
+
+.ag-resize-handle.vertical::after {
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 1px;
+  transform: translateY(-50%);
+}
+
+.ag-resize-handle:hover::after {
+  background: var(--accent);
+  opacity: 0.72;
+}
+
+.ag-resize-handle.horizontal:hover::after {
+  width: 2px;
+}
+
+.ag-resize-handle.vertical:hover::after {
+  height: 2px;
+}
+
+.ag-resize-handle.dragging::after,
+.ag-resize-handle:focus-visible::after {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 8px var(--accent-glow);
+}
+
+.ag-resize-handle.horizontal.dragging::after,
+.ag-resize-handle.horizontal:focus-visible::after {
+  width: 2px;
+}
+
+.ag-resize-handle.vertical.dragging::after,
+.ag-resize-handle.vertical:focus-visible::after {
+  height: 2px;
+}

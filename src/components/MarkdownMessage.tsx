@@ -1,0 +1,1266 @@
+import { Check, Copy } from "lucide-solid";
+import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import "./MarkdownMessage.css";
+
+// ---------------------------------------------------------------------------
+// Clipboard helper (safe fallback when navigator.clipboard is unavailable)
+// ---------------------------------------------------------------------------
+async function copyPlainText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Safe URL validation (strictly http:, https:, mailto:)
+// ---------------------------------------------------------------------------
+function sanitizeHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Reject control characters or whitespace-smuggled protocols
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Regex Syntax Highlighter (zero-dependency, linear time)
+// ---------------------------------------------------------------------------
+type TokKind = "plain" | "comment" | "string" | "keyword" | "number" | "type" | "fn" | "op";
+type CodeToken = { kind: TokKind; text: string };
+
+const PLAIN_LANGS = new Set(["", "text", "txt", "plain", "plaintext", "log", "output"]);
+
+const HASH_COMMENT_LANGS = new Set([
+  "py",
+  "python",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "shell",
+  "yaml",
+  "yml",
+  "toml",
+  "rb",
+  "ruby",
+  "perl",
+  "r",
+  "dockerfile",
+  "docker",
+  "makefile",
+  "make",
+  "ini",
+  "conf",
+  "env",
+  "powershell",
+  "ps1",
+  "nix",
+]);
+
+const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell", "hs"]);
+
+const KEYWORDS = new Set([
+  // JS / TS
+  "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+  "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
+  "for", "from", "function", "get", "if", "implements", "import", "in", "instanceof",
+  "interface", "let", "new", "null", "of", "package", "private", "protected", "public",
+  "readonly", "return", "set", "static", "super", "switch", "this", "throw", "true",
+  "try", "type", "typeof", "undefined", "var", "void", "while", "with", "yield", "as",
+  "keyof", "infer", "satisfies", "declare", "namespace", "abstract", "override",
+  // Rust
+  "fn", "pub", "mod", "use", "struct", "trait", "impl", "match", "mut", "ref", "move",
+  "where", "loop", "crate", "self", "Self", "unsafe", "extern", "dyn", "Some", "None",
+  "Ok", "Err",
+  // Python
+  "def", "lambda", "elif", "except", "pass", "raise", "and", "or", "not", "is",
+  "True", "False", "None", "global", "nonlocal", "assert", "del", "print",
+  // Go / C / Java
+  "func", "go", "chan", "defer", "select", "range", "map", "var", "struct", "fallthrough",
+  "goto", "include", "define", "sizeof", "typedef", "union", "volatile", "final",
+  // Shell
+  "echo", "cd", "export", "local", "then", "fi", "done", "esac", "elif", "exit", "source",
+  // SQL
+  "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+  "CREATE", "TABLE", "ALTER", "DROP", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON",
+  "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "AND", "OR", "NOT", "AS", "DISTINCT",
+  "NULL", "PRIMARY", "KEY", "INDEX", "VALUES", "UNION", "HAVING",
+]);
+
+const BUILTIN_TYPES = new Set([
+  "string", "number", "boolean", "unknown", "never", "any", "object", "symbol", "bigint",
+  "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+  "f32", "f64", "bool", "char", "str", "int", "float", "double", "long", "short", "byte",
+  "void", "auto", "error", "rune",
+]);
+
+function normalizeLang(raw: string): string {
+  const clean = raw.trim().toLowerCase().replace(/[^a-z0-9_+#.-]/g, "");
+  return clean || "text";
+}
+
+function tokenizeCode(code: string, lang: string): CodeToken[] {
+  const norm = normalizeLang(lang);
+  if (PLAIN_LANGS.has(norm)) {
+    return [{ kind: "plain", text: code }];
+  }
+
+  // Diff language gets clean line-based highlighting
+  if (norm === "diff" || norm === "patch") {
+    const tokens: CodeToken[] = [];
+    const lines = code.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const suffix = i < lines.length - 1 ? "\n" : "";
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        tokens.push({ kind: "type", text: line + suffix });
+      } else if (line.startsWith("@@")) {
+        tokens.push({ kind: "keyword", text: line + suffix });
+      } else if (line.startsWith("+")) {
+        tokens.push({ kind: "string", text: line + suffix });
+      } else if (line.startsWith("-")) {
+        tokens.push({ kind: "number", text: line + suffix });
+      } else {
+        tokens.push({ kind: "plain", text: line + suffix });
+      }
+    }
+    return tokens;
+  }
+
+  const isHashComment = HASH_COMMENT_LANGS.has(norm);
+  const isDashComment = DASH_COMMENT_LANGS.has(norm);
+  const isMarkup = norm === "html" || norm === "xml" || norm === "svg" || norm === "vue" || norm === "svelte";
+  const isJson = norm === "json" || norm === "jsonc";
+  const isCss = norm === "css" || norm === "scss" || norm === "less";
+
+  const tokens: CodeToken[] = [];
+  const push = (kind: TokKind, text: string) => {
+    if (!text) return;
+    const prev = tokens[tokens.length - 1];
+    if (prev && prev.kind === kind) {
+      prev.text += text;
+    } else {
+      tokens.push({ kind, text });
+    }
+  };
+
+  let i = 0;
+  const len = code.length;
+
+  while (i < len) {
+    const ch = code[i];
+    const next = code[i + 1] ?? "";
+
+    // Whitespace
+    if (ch === " " || ch === "\t" || ch === "\n") {
+      let j = i + 1;
+      while (j < len && (code[j] === " " || code[j] === "\t" || code[j] === "\n")) j++;
+      push("plain", code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // HTML/XML comment <!-- ... -->
+    if (isMarkup && code.startsWith("<!--", i)) {
+      const end = code.indexOf("-->", i + 4);
+      const stop = end >= 0 ? end + 3 : len;
+      push("comment", code.slice(i, stop));
+      i = stop;
+      continue;
+    }
+
+    // Block comment /* ... */
+    if (ch === "/" && next === "*") {
+      const end = code.indexOf("*/", i + 2);
+      const stop = end >= 0 ? end + 2 : len;
+      push("comment", code.slice(i, stop));
+      i = stop;
+      continue;
+    }
+
+    // Line comment // ...
+    if (ch === "/" && next === "/") {
+      const end = code.indexOf("\n", i + 2);
+      const stop = end >= 0 ? end : len;
+      push("comment", code.slice(i, stop));
+      i = stop;
+      continue;
+    }
+
+    // Hash line comment # ...
+    if (isHashComment && ch === "#") {
+      const end = code.indexOf("\n", i + 1);
+      const stop = end >= 0 ? end : len;
+      push("comment", code.slice(i, stop));
+      i = stop;
+      continue;
+    }
+
+    // SQL/Lua line comment -- ...
+    if (isDashComment && ch === "-" && next === "-") {
+      const end = code.indexOf("\n", i + 2);
+      const stop = end >= 0 ? end : len;
+      push("comment", code.slice(i, stop));
+      i = stop;
+      continue;
+    }
+
+    // CSS custom property --foo-bar
+    if (isCss && ch === "-" && next === "-") {
+      let j = i + 2;
+      while (j < len && /[a-zA-Z0-9_-]/.test(code[j])) j++;
+      push("type", code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Strings: "...", '...', `...`
+    if (ch === '"' || ch === "'" || ch === "`") {
+      // Avoid treating Rust lifetime 'a as string
+      if (ch === "'" && (norm === "rust" || norm === "rs") && /[a-zA-Z_]/.test(next) && code[i + 2] !== "'") {
+        let j = i + 2;
+        while (j < len && /[a-zA-Z0-9_]/.test(code[j])) j++;
+        push("type", code.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (code[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (code[j] === quote) {
+          j++;
+          break;
+        }
+        if (quote !== "`" && code[j] === "\n") {
+          break;
+        }
+        j++;
+      }
+      const rawStr = code.slice(i, j);
+      // In JSON, keys followed by ':' look better as type/fn accent
+      if (isJson) {
+        let k = j;
+        while (k < len && (code[k] === " " || code[k] === "\t")) k++;
+        push(code[k] === ":" ? "type" : "string", rawStr);
+      } else {
+        push("string", rawStr);
+      }
+      i = j;
+      continue;
+    }
+
+    // Decorators / CSS at-rules (@media, @Component)
+    if (ch === "@" && /[a-zA-Z_]/.test(next)) {
+      let j = i + 2;
+      while (j < len && /[a-zA-Z0-9_-]/.test(code[j])) j++;
+      push(isCss ? "keyword" : "type", code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Hex colors in CSS (#4560f5)
+    if (isCss && ch === "#" && /[0-9a-fA-F]/.test(next)) {
+      let j = i + 2;
+      while (j < len && /[0-9a-fA-F]/.test(code[j])) j++;
+      push("number", code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Numbers (hex, bin, oct, float, CSS units)
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(next))) {
+      const rest = code.slice(i);
+      const m = rest.match(/^(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?:px|rem|em|vh|vw|ms|s|deg|%|fr)?/);
+      if (m) {
+        push("number", m[0]);
+        i += m[0].length;
+        continue;
+      }
+    }
+
+    // Identifiers, keywords, types, function calls
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && (isCss ? /[a-zA-Z0-9_-]/ : /[a-zA-Z0-9_$]/).test(code[j])) j++;
+      const ident = code.slice(i, j);
+
+      // Rust macro invocation like println!
+      if ((norm === "rust" || norm === "rs") && code[j] === "!") {
+        push("fn", ident + "!");
+        i = j + 1;
+        continue;
+      }
+
+      // Peek for function call '('
+      let k = j;
+      while (k < len && code[k] === " ") k++;
+      const isCall = code[k] === "(";
+
+      if (isCss && code[k] === ":") {
+        push("fn", ident);
+      } else if (KEYWORDS.has(ident)) {
+        push("keyword", ident);
+      } else if (BUILTIN_TYPES.has(ident) || /^[A-Z][a-zA-Z0-9_]*$/.test(ident)) {
+        push("type", ident);
+      } else if (isCall) {
+        push("fn", ident);
+      } else {
+        push("plain", ident);
+      }
+      i = j;
+      continue;
+    }
+
+    // Multi-char & single-char operators / punctuation
+    const opMatch = code.slice(i).match(/^(?:===|!==|=>|->|::|\.\.\.|&&|\|\||\?\?|<=|>=|==|!=|\+=|-=|\*=|\/=|<<|>>|[=+\-*/%&|^~!<>?:;,.()[\]{}])/);
+    if (opMatch) {
+      push("op", opMatch[0]);
+      i += opMatch[0].length;
+      continue;
+    }
+
+    // Fallback: advance by 1 character (guaranteed progress)
+    push("plain", ch);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markdown AST & Parser
+// ---------------------------------------------------------------------------
+type InlineNode =
+  | { type: "text"; value: string }
+  | { type: "code"; value: string }
+  | { type: "strong"; children: InlineNode[] }
+  | { type: "em"; children: InlineNode[] }
+  | { type: "del"; children: InlineNode[] }
+  | { type: "link"; href: string; children: InlineNode[] }
+  | { type: "br" };
+
+function parseInline(input: string, depth = 0): InlineNode[] {
+  if (!input) return [];
+  if (depth > 8) return [{ type: "text", value: input }];
+
+  const nodes: InlineNode[] = [];
+  const pushText = (value: string) => {
+    if (!value) return;
+    const prev = nodes[nodes.length - 1];
+    if (prev && prev.type === "text") {
+      prev.value += value;
+    } else {
+      nodes.push({ type: "text", value });
+    }
+  };
+
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // Hard/soft newline inside paragraph
+    if (ch === "\n") {
+      nodes.push({ type: "br" });
+      i += 1;
+      continue;
+    }
+
+    // Backslash escape
+    if (ch === "\\" && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|>]/.test(input[i + 1])) {
+      pushText(input[i + 1]);
+      i += 2;
+      continue;
+    }
+
+    // Inline code (`...` or ``...``)
+    if (ch === "`") {
+      let tickCount = 1;
+      while (i + tickCount < len && input[i + tickCount] === "`") tickCount++;
+      const delim = "`".repeat(tickCount);
+      const closeIdx = input.indexOf(delim, i + tickCount);
+      if (closeIdx >= 0) {
+        let content = input.slice(i + tickCount, closeIdx);
+        // Strip single space padding when code starts/ends with backtick
+        if (content.length >= 2 && content.startsWith(" ") && content.endsWith(" ") && content.trim().length > 0) {
+          content = content.slice(1, -1);
+        }
+        nodes.push({ type: "code", value: content });
+        i = closeIdx + tickCount;
+        continue;
+      }
+      // Unclosed backtick while streaming: emit literally
+      pushText(delim);
+      i += tickCount;
+      continue;
+    }
+
+    // Markdown link: [label](url)
+    if (ch === "[") {
+      const parsedLink = tryParseLink(input, i, depth);
+      if (parsedLink) {
+        nodes.push(parsedLink.node);
+        i = parsedLink.nextIndex;
+        continue;
+      }
+    }
+
+    // Bold + italic: ***text***
+    if (input.startsWith("***", i)) {
+      const closeIdx = findClosingDelimiter(input, "***", i + 3);
+      if (closeIdx > i + 3) {
+        nodes.push({
+          type: "strong",
+          children: [{ type: "em", children: parseInline(input.slice(i + 3, closeIdx), depth + 1) }],
+        });
+        i = closeIdx + 3;
+        continue;
+      }
+    }
+
+    // Bold: **text**
+    if (input.startsWith("**", i)) {
+      const closeIdx = findClosingDelimiter(input, "**", i + 2);
+      if (closeIdx > i + 2) {
+        nodes.push({ type: "strong", children: parseInline(input.slice(i + 2, closeIdx), depth + 1) });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Bold: __text__ (word-boundary safe so snake_case isn't affected)
+    if (input.startsWith("__", i) && !isWordChar(input[i - 1])) {
+      const closeIdx = findClosingDelimiter(input, "__", i + 2, true);
+      if (closeIdx > i + 2) {
+        nodes.push({ type: "strong", children: parseInline(input.slice(i + 2, closeIdx), depth + 1) });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Strikethrough: ~~text~~
+    if (input.startsWith("~~", i)) {
+      const closeIdx = findClosingDelimiter(input, "~~", i + 2);
+      if (closeIdx > i + 2) {
+        nodes.push({ type: "del", children: parseInline(input.slice(i + 2, closeIdx), depth + 1) });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Italic: *text* (must not be followed by space)
+    if (ch === "*" && input[i + 1] !== "*" && input[i + 1] !== " " && input[i + 1] !== "\n") {
+      const closeIdx = findSingleClosing(input, "*", i + 1, false);
+      if (closeIdx > i + 1) {
+        nodes.push({ type: "em", children: parseInline(input.slice(i + 1, closeIdx), depth + 1) });
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // Italic: _text_ (word-boundary safe)
+    if (ch === "_" && input[i + 1] !== "_" && input[i + 1] !== " " && input[i + 1] !== "\n" && !isWordChar(input[i - 1])) {
+      const closeIdx = findSingleClosing(input, "_", i + 1, true);
+      if (closeIdx > i + 1) {
+        nodes.push({ type: "em", children: parseInline(input.slice(i + 1, closeIdx), depth + 1) });
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // Bare autolink: https://... or http://...
+    if ((ch === "h" && (input.startsWith("https://", i) || input.startsWith("http://", i))) && !isWordChar(input[i - 1])) {
+      const m = input.slice(i).match(/^https?:\/\/[^\s<>()]+/);
+      if (m) {
+        let rawUrl = m[0];
+        while (rawUrl.length > 0 && /[.,;:!?'"\]]$/.test(rawUrl)) {
+          rawUrl = rawUrl.slice(0, -1);
+        }
+        const safe = sanitizeHref(rawUrl);
+        if (safe) {
+          nodes.push({ type: "link", href: safe, children: [{ type: "text", value: rawUrl }] });
+          i += rawUrl.length;
+          continue;
+        }
+      }
+    }
+
+    pushText(ch);
+    i += 1;
+  }
+
+  return nodes;
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[a-zA-Z0-9_]/.test(ch));
+}
+
+function findClosingDelimiter(input: string, delim: string, start: number, wordSafe = false): number {
+  let idx = start;
+  while (idx < input.length) {
+    const found = input.indexOf(delim, idx);
+    if (found < 0) return -1;
+    if (input[found - 1] === "\\") {
+      idx = found + delim.length;
+      continue;
+    }
+    if (wordSafe && isWordChar(input[found + delim.length])) {
+      idx = found + delim.length;
+      continue;
+    }
+    // Reject empty or whitespace-only wraps
+    const inner = input.slice(start, found);
+    if (inner.trim().length > 0) return found;
+    idx = found + delim.length;
+  }
+  return -1;
+}
+
+function findSingleClosing(input: string, delim: string, start: number, wordSafe: boolean): number {
+  let idx = start;
+  while (idx < input.length) {
+    const ch = input[idx];
+    if (ch === "\\") {
+      idx += 2;
+      continue;
+    }
+    if (ch === "`") {
+      const endTick = input.indexOf("`", idx + 1);
+      if (endTick >= 0) {
+        idx = endTick + 1;
+        continue;
+      }
+    }
+    if (ch === delim && input[idx + 1] !== delim && input[idx - 1] !== " " && input[idx - 1] !== "\n") {
+      if (!wordSafe || !isWordChar(input[idx + 1])) {
+        return idx;
+      }
+    }
+    idx += 1;
+  }
+  return -1;
+}
+
+function tryParseLink(
+  input: string,
+  start: number,
+  depth: number,
+): { node: InlineNode; nextIndex: number } | null {
+  // Find matching ']' allowing nested brackets and inline code
+  let bracketDepth = 0;
+  let closeBracket = -1;
+  for (let j = start; j < input.length; j++) {
+    if (input[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (input[j] === "[") bracketDepth++;
+    else if (input[j] === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) {
+        closeBracket = j;
+        break;
+      }
+    }
+  }
+  if (closeBracket < 0 || input[closeBracket + 1] !== "(") return null;
+
+  // Find matching ')' allowing balanced parens inside URLs like Wikipedia links
+  let parenDepth = 0;
+  let closeParen = -1;
+  for (let j = closeBracket + 1; j < input.length; j++) {
+    if (input[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (input[j] === "\n") return null;
+    if (input[j] === "(") parenDepth++;
+    else if (input[j] === ")") {
+      parenDepth--;
+      if (parenDepth === 0) {
+        closeParen = j;
+        break;
+      }
+    }
+  }
+  if (closeParen < 0) return null;
+
+  const label = input.slice(start + 1, closeBracket);
+  let urlRaw = input.slice(closeBracket + 2, closeParen).trim();
+  // Strip optional title e.g. (https://example.com "title")
+  const spaceIdx = urlRaw.search(/\s/);
+  if (spaceIdx > 0) {
+    urlRaw = urlRaw.slice(0, spaceIdx);
+  }
+  if (urlRaw.startsWith("<") && urlRaw.endsWith(">")) {
+    urlRaw = urlRaw.slice(1, -1);
+  }
+
+  const safeHref = sanitizeHref(urlRaw);
+  if (!safeHref) {
+    // Render label safely as plain text rather than broken or unsafe link
+    return {
+      node: { type: "text", value: label || urlRaw },
+      nextIndex: closeParen + 1,
+    };
+  }
+
+  return {
+    node: {
+      type: "link",
+      href: safeHref,
+      children: label ? parseInline(label, depth + 1) : [{ type: "text", value: safeHref }],
+    },
+    nextIndex: closeParen + 1,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Block Markdown AST & Parser
+// ---------------------------------------------------------------------------
+type TableAlign = "left" | "center" | "right";
+
+type ListItemNode = {
+  checked: boolean | null; // null = normal item, boolean = task item
+  content: string;
+  children: BlockNode[];
+};
+
+type BlockNode =
+  | { type: "heading"; level: 1 | 2 | 3 | 4; content: string }
+  | { type: "paragraph"; content: string }
+  | { type: "code"; lang: string; code: string; unclosed: boolean }
+  | { type: "blockquote"; blocks: BlockNode[] }
+  | { type: "hr" }
+  | { type: "list"; ordered: boolean; start: number; items: ListItemNode[] }
+  | { type: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] };
+
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/;
+const HR_RE = /^ {0,3}(?:---+|\*\*\*+|___+)\s*$/;
+const BLOCKQUOTE_RE = /^ {0,3}>\s?(.*)$/;
+const UL_ITEM_RE = /^(\s*)[-*+]\s+(.*)$/;
+const OL_ITEM_RE = /^(\s*)(\d+)\.\s+(.*)$/;
+const TASK_PREFIX_RE = /^\[([ xX])\]\s*(.*)$/;
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("-")) return false;
+  if (!trimmed.includes("|")) return false;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()));
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAligns(sepLine: string, count: number): TableAlign[] {
+  const cells = splitTableRow(sepLine);
+  const aligns: TableAlign[] = [];
+  for (let i = 0; i < count; i++) {
+    const c = (cells[i] ?? "").trim();
+    const left = c.startsWith(":");
+    const right = c.endsWith(":");
+    if (left && right) aligns.push("center");
+    else if (right) aligns.push("right");
+    else aligns.push("left");
+  }
+  return aligns;
+}
+
+function isBlockStart(lines: string[], idx: number): boolean {
+  const line = lines[idx];
+  if (line.trim() === "") return true;
+  if (FENCE_OPEN_RE.test(line)) return true;
+  if (HEADING_RE.test(line)) return true;
+  if (HR_RE.test(line)) return true;
+  if (BLOCKQUOTE_RE.test(line)) return true;
+  if (UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line)) return true;
+  if (idx + 1 < lines.length && line.includes("|") && isTableSeparatorLine(lines[idx + 1])) return true;
+  return false;
+}
+
+function parseMarkdown(source: string): BlockNode[] {
+  const normalized = source.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  return parseBlocks(lines, 0);
+}
+
+function parseBlocks(lines: string[], depth: number): BlockNode[] {
+  const blocks: BlockNode[] = [];
+  let i = 0;
+  const total = lines.length;
+
+  while (i < total) {
+    const line = lines[i];
+
+    // Skip blank lines
+    if (line.trim() === "") {
+      i++;
+      continue;
+    }
+
+    // 1. Fenced code block (gracefully handles unclosed fence while streaming)
+    const fenceOpen = line.match(FENCE_OPEN_RE);
+    if (fenceOpen && !(fenceOpen[1][0] === "`" && fenceOpen[2].includes("`"))) {
+      const fenceSeq = fenceOpen[1];
+      const fenceChar = fenceSeq[0];
+      const fenceLen = fenceSeq.length;
+      const rawLang = fenceOpen[2].trim().split(/\s+/)[0] ?? "";
+      const codeLines: string[] = [];
+      let closed = false;
+      i++;
+      while (i < total) {
+        const closeLine = lines[i].trim();
+        if (
+          closeLine.length >= fenceLen &&
+          closeLine[0] === fenceChar &&
+          new RegExp(`^\\${fenceChar}{${fenceLen},}$`).test(closeLine)
+        ) {
+          closed = true;
+          i++;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i++;
+      }
+      blocks.push({
+        type: "code",
+        lang: normalizeLang(rawLang),
+        code: codeLines.join("\n"),
+        unclosed: !closed,
+      });
+      continue;
+    }
+
+    // 2. Horizontal rule (check before unordered list so `---` or `***` isn't mistaken)
+    if (HR_RE.test(line)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
+    // 3. Heading (# to ####, clamping h5/h6 to h4)
+    const headingMatch = line.match(HEADING_RE);
+    if (headingMatch) {
+      const rawLevel = headingMatch[1].length;
+      const level = (rawLevel > 4 ? 4 : rawLevel) as 1 | 2 | 3 | 4;
+      blocks.push({ type: "heading", level, content: headingMatch[2].trim() });
+      i++;
+      continue;
+    }
+
+    // 4. Blockquote
+    if (BLOCKQUOTE_RE.test(line) && depth < 6) {
+      const quoteLines: string[] = [];
+      while (i < total) {
+        const m = lines[i].match(BLOCKQUOTE_RE);
+        if (m) {
+          quoteLines.push(m[1]);
+          i++;
+        } else if (lines[i].trim() !== "" && !isBlockStart(lines, i)) {
+          // Lazy continuation line inside blockquote
+          quoteLines.push(lines[i]);
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({
+        type: "blockquote",
+        blocks: parseBlocks(quoteLines, depth + 1),
+      });
+      continue;
+    }
+
+    // 5. GFM Table
+    if (i + 1 < total && line.includes("|") && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = parseTableAligns(lines[i + 1], headers.length);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < total && lines[i].trim() !== "" && lines[i].includes("|")) {
+        if (FENCE_OPEN_RE.test(lines[i])) break;
+        const cells = splitTableRow(lines[i]);
+        // Normalize column count to header length
+        const normalizedRow: string[] = [];
+        for (let c = 0; c < headers.length; c++) {
+          normalizedRow.push(cells[c] ?? "");
+        }
+        rows.push(normalizedRow);
+        i++;
+      }
+      blocks.push({ type: "table", headers, aligns, rows });
+      continue;
+    }
+
+    // 6. Ordered or Unordered (including Task) List
+    const ulMatch = line.match(UL_ITEM_RE);
+    const olMatch = !ulMatch ? line.match(OL_ITEM_RE) : null;
+    if ((ulMatch || olMatch) && depth < 6) {
+      const ordered = Boolean(olMatch);
+      const baseIndent = (ulMatch ? ulMatch[1] : olMatch![1]).replace(/\t/g, "  ").length;
+      const startNum = ordered ? Math.max(1, Number.parseInt(olMatch![2], 10) || 1) : 1;
+      const items: ListItemNode[] = [];
+
+      while (i < total) {
+        const curLine = lines[i];
+        if (curLine.trim() === "") {
+          // Peek ahead: if the next non-blank line continues this list at baseIndent, keep going
+          let peek = i + 1;
+          while (peek < total && lines[peek].trim() === "") peek++;
+          if (peek < total) {
+            const nextM = ordered ? lines[peek].match(OL_ITEM_RE) : lines[peek].match(UL_ITEM_RE);
+            if (nextM && nextM[1].replace(/\t/g, "  ").length === baseIndent) {
+              i = peek;
+              continue;
+            }
+          }
+          break;
+        }
+
+        const curUl = curLine.match(UL_ITEM_RE);
+        const curOl = !curUl ? curLine.match(OL_ITEM_RE) : null;
+        const curMatch = ordered ? curOl : curUl;
+
+        if (curMatch) {
+          const itemIndent = curMatch[1].replace(/\t/g, "  ").length;
+          if (itemIndent === baseIndent) {
+            let text = ordered ? curMatch[3] : curMatch[2];
+            let checked: boolean | null = null;
+            if (!ordered) {
+              const taskMatch = text.match(TASK_PREFIX_RE);
+              if (taskMatch) {
+                checked = taskMatch[1].toLowerCase() === "x";
+                text = taskMatch[2];
+              }
+            }
+            const subLines: string[] = [];
+            i++;
+
+            // Collect indented nested blocks / continuation lines belonging to this list item
+            while (i < total) {
+              const sub = lines[i];
+              if (sub.trim() === "") {
+                // Keep blank line only if followed by a deeper indented line
+                let peek = i + 1;
+                while (peek < total && lines[peek].trim() === "") peek++;
+                if (peek < total) {
+                  const peekIndent = (lines[peek].match(/^(\s*)/)?.[1] ?? "").replace(/\t/g, "  ").length;
+                  if (peekIndent > baseIndent) {
+                    subLines.push("");
+                    i++;
+                    continue;
+                  }
+                }
+                break;
+              }
+
+              const subIndent = (sub.match(/^(\s*)/)?.[1] ?? "").replace(/\t/g, "  ").length;
+              if (subIndent > baseIndent) {
+                subLines.push(sub.replace(/^\t/, "  ").slice(Math.min(subIndent, baseIndent + 2)));
+                i++;
+                continue;
+              }
+              // Check if another list item at same or shallower indent or another block starts
+              if (isBlockStart(lines, i)) break;
+              // Soft continuation of current item text
+              text += "\n" + sub.trim();
+              i++;
+            }
+
+            items.push({
+              checked,
+              content: text,
+              children: subLines.length > 0 ? parseBlocks(subLines, depth + 1) : [],
+            });
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (items.length > 0) {
+        blocks.push({ type: "list", ordered, start: startNum, items });
+        continue;
+      }
+    }
+
+    // 7. Paragraph
+    const paraLines: string[] = [line];
+    i++;
+    while (i < total && !isBlockStart(lines, i)) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    blocks.push({ type: "paragraph", content: paraLines.join("\n") });
+  }
+
+  return blocks;
+}
+
+// ---------------------------------------------------------------------------
+// JSX Renderers
+// ---------------------------------------------------------------------------
+function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
+  return (
+    <For each={nodes}>
+      {(node) => (
+        <Switch>
+          <Match when={node.type === "text" && node}>
+            {(n) => <>{n().value}</>}
+          </Match>
+          <Match when={node.type === "br"}>
+            <br />
+          </Match>
+          <Match when={node.type === "code" && node}>
+            {(n) => <code class="md-inline-code">{n().value}</code>}
+          </Match>
+          <Match when={node.type === "strong" && node}>
+            {(n) => <strong>{renderInlineNodes(n().children)}</strong>}
+          </Match>
+          <Match when={node.type === "em" && node}>
+            {(n) => <em>{renderInlineNodes(n().children)}</em>}
+          </Match>
+          <Match when={node.type === "del" && node}>
+            {(n) => <del>{renderInlineNodes(n().children)}</del>}
+          </Match>
+          <Match when={node.type === "link" && node}>
+            {(n) => (
+              <a class="md-link" href={n().href} target="_blank" rel="noopener noreferrer">
+                {renderInlineNodes(n().children)}
+              </a>
+            )}
+          </Match>
+        </Switch>
+      )}
+    </For>
+  );
+}
+
+function StreamCursor(): JSX.Element {
+  return <span class="md-stream-cursor" aria-hidden="true" />;
+}
+
+function CodeBlockCard(props: { lang: string; code: string; streamingCursor: boolean }): JSX.Element {
+  const [copied, setCopied] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  onCleanup(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+
+  const tokens = createMemo(() => tokenizeCode(props.code, props.lang));
+
+  async function handleCopy() {
+    const ok = await copyPlainText(props.code);
+    if (!ok) return;
+    setCopied(true);
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => setCopied(false), 1800);
+  }
+
+  return (
+    <div class="md-code-card">
+      <div class="md-code-header">
+        <span class="md-code-lang">{props.lang || "text"}</span>
+        <button
+          type="button"
+          class="md-code-copy"
+          classList={{ copied: copied() }}
+          onClick={() => void handleCopy()}
+          aria-label={copied() ? "已复制代码" : "复制代码"}
+          title={copied() ? "已复制" : "复制"}
+        >
+          <Show when={copied()} fallback={<Copy size={13} />}>
+            <Check size={13} />
+          </Show>
+          <span>{copied() ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre class="md-code-pre">
+        <code class="md-code-content">
+          <For each={tokens()}>
+            {(tok) =>
+              tok.kind === "plain" ? (
+                <>{tok.text}</>
+              ) : (
+                <span class={`tok-${tok.kind}`}>{tok.text}</span>
+              )
+            }
+          </For>
+          <Show when={props.streamingCursor}>
+            <StreamCursor />
+          </Show>
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+function asBlock<T extends BlockNode["type"]>(
+  block: BlockNode,
+  type: T,
+): Extract<BlockNode, { type: T }> | undefined {
+  return block.type === type ? (block as Extract<BlockNode, { type: T }>) : undefined;
+}
+
+function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean }): JSX.Element {
+  return (
+    <Index each={props.blocks}>
+      {(block, index) => {
+        const isLast = () => Boolean(props.showTrailingCursor) && index === props.blocks.length - 1;
+        return (
+          <Switch>
+            <Match when={asBlock(block(), "heading")}>
+              {(b) => {
+                const inline = () => renderInlineNodes(parseInline(b().content));
+                return (
+                  <Switch>
+                    <Match when={b().level === 1}>
+                      <h1 class="md-h1">
+                        {inline()}
+                        <Show when={isLast()}><StreamCursor /></Show>
+                      </h1>
+                    </Match>
+                    <Match when={b().level === 2}>
+                      <h2 class="md-h2">
+                        {inline()}
+                        <Show when={isLast()}><StreamCursor /></Show>
+                      </h2>
+                    </Match>
+                    <Match when={b().level === 3}>
+                      <h3 class="md-h3">
+                        {inline()}
+                        <Show when={isLast()}><StreamCursor /></Show>
+                      </h3>
+                    </Match>
+                    <Match when={b().level === 4}>
+                      <h4 class="md-h4">
+                        {inline()}
+                        <Show when={isLast()}><StreamCursor /></Show>
+                      </h4>
+                    </Match>
+                  </Switch>
+                );
+              }}
+            </Match>
+
+            <Match when={asBlock(block(), "paragraph")}>
+              {(b) => (
+                <p class="md-p">
+                  {renderInlineNodes(parseInline(b().content))}
+                  <Show when={isLast()}><StreamCursor /></Show>
+                </p>
+              )}
+            </Match>
+
+            <Match when={asBlock(block(), "code")}>
+              {(b) => (
+                <CodeBlockCard
+                  lang={b().lang}
+                  code={b().code}
+                  streamingCursor={isLast()}
+                />
+              )}
+            </Match>
+
+            <Match when={asBlock(block(), "blockquote")}>
+              {(b) => (
+                <blockquote class="md-blockquote">
+                  <BlockList blocks={b().blocks} showTrailingCursor={isLast()} />
+                </blockquote>
+              )}
+            </Match>
+
+            <Match when={block().type === "hr"}>
+              <>
+                <hr class="md-hr" />
+                <Show when={isLast()}><StreamCursor /></Show>
+              </>
+            </Match>
+
+            <Match when={asBlock(block(), "list")}>
+              {(b) => {
+                const renderItems = () => (
+                  <Index each={b().items}>
+                    {(item, itemIdx) => {
+                      const isLastItem = () => isLast() && itemIdx === b().items.length - 1;
+                      const hasChildren = () => item().children.length > 0;
+                      return (
+                        <li class="md-li" classList={{ "is-task": item().checked !== null }}>
+                          <Show when={item().checked !== null}>
+                            <span
+                              class="md-task-box"
+                              classList={{ checked: Boolean(item().checked) }}
+                              aria-label={item().checked ? "已完成" : "未完成"}
+                            >
+                              <Show when={item().checked}>
+                                <Check size={10} strokeWidth={2.75} />
+                              </Show>
+                            </span>
+                          </Show>
+                          <div class="md-li-body">
+                            <span class="md-li-text" classList={{ "is-done": item().checked === true }}>
+                              {renderInlineNodes(parseInline(item().content))}
+                              <Show when={isLastItem() && !hasChildren()}><StreamCursor /></Show>
+                            </span>
+                            <Show when={hasChildren()}>
+                              <BlockList blocks={item().children} showTrailingCursor={isLastItem()} />
+                            </Show>
+                          </div>
+                        </li>
+                      );
+                    }}
+                  </Index>
+                );
+
+                return (
+                  <Show
+                    when={b().ordered}
+                    fallback={
+                      <ul
+                        class="md-ul"
+                        classList={{ "has-tasks": b().items.some((it) => it.checked !== null) }}
+                      >
+                        {renderItems()}
+                      </ul>
+                    }
+                  >
+                    <ol class="md-ol" start={b().start !== 1 ? b().start : undefined}>
+                      {renderItems()}
+                    </ol>
+                  </Show>
+                );
+              }}
+            </Match>
+
+            <Match when={asBlock(block(), "table")}>
+              {(b) => (
+                <>
+                  <div class="md-table-wrap">
+                    <table class="md-table">
+                      <thead>
+                        <tr>
+                          <Index each={b().headers}>
+                            {(cell, colIdx) => (
+                              <th style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
+                                {renderInlineNodes(parseInline(cell()))}
+                              </th>
+                            )}
+                          </Index>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <Index each={b().rows}>
+                          {(row) => (
+                            <tr>
+                              <Index each={row()}>
+                                {(cell, colIdx) => (
+                                  <td style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
+                                    {renderInlineNodes(parseInline(cell()))}
+                                  </td>
+                                )}
+                              </Index>
+                            </tr>
+                          )}
+                        </Index>
+                      </tbody>
+                    </table>
+                  </div>
+                  <Show when={isLast()}><StreamCursor /></Show>
+                </>
+              )}
+            </Match>
+          </Switch>
+        );
+      }}
+    </Index>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Public Component
+// ---------------------------------------------------------------------------
+export function MarkdownMessage(props: { text: string; streaming?: boolean }): JSX.Element {
+  const blocks = createMemo(() => parseMarkdown(props.text ?? ""));
+
+  return (
+    <div class="md-message" classList={{ "is-streaming": Boolean(props.streaming) }}>
+      <Show
+        when={blocks().length > 0}
+        fallback={
+          <Show when={props.streaming}>
+            <StreamCursor />
+          </Show>
+        }
+      >
+        <BlockList blocks={blocks()} showTrailingCursor={Boolean(props.streaming)} />
+      </Show>
+    </div>
+  );
+}

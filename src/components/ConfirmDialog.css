@@ -1,0 +1,189 @@
+.ag-confirm-dialog {
+  width: min(420px, calc(100vw - 32px));
+  padding: 0;
+  margin: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  animation: ag-dialog-in var(--dur-base) var(--ease-spring);
+}
+
+.ag-confirm-dialog.is-danger {
+  border-color: var(--danger-border);
+}
+
+.ag-confirm-dialog.is-warn {
+  border-color: var(--warn-border);
+}
+
+.ag-confirm-dialog::backdrop {
+  background: var(--bg-overlay);
+  backdrop-filter: blur(4px);
+  animation: ag-fade-in var(--dur-fast) var(--ease-out);
+}
+
+.ag-confirm-surface {
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ag-confirm-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.ag-confirm-emblem {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-lg);
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  flex: none;
+}
+
+.ag-confirm-emblem.tone-default {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.ag-confirm-emblem.tone-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.ag-confirm-emblem.tone-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.ag-confirm-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.ag-confirm-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ag-confirm-close:active {
+  transform: scale(0.94);
+}
+
+.ag-confirm-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.ag-confirm-message {
+  margin: 8px 0 0;
+  font-size: var(--text-base);
+  line-height: 1.65;
+  color: var(--text-secondary);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.ag-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.ag-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.ag-confirm-btn:active {
+  transform: scale(0.98);
+}
+
+.ag-confirm-cancel {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+
+.ag-confirm-cancel:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ag-confirm-submit.tone-default {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.ag-confirm-submit.tone-default:hover {
+  background: var(--accent-hover);
+}
+
+.ag-confirm-submit.tone-warn {
+  background: var(--warn);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.ag-confirm-submit.tone-warn:hover {
+  filter: brightness(0.94);
+}
+
+.ag-confirm-submit.tone-danger {
+  background: var(--danger);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.ag-confirm-submit.tone-danger:hover {
+  filter: brightness(0.94);
+}
+
+.ag-confirm-btn:focus-visible,
+.ag-confirm-close:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}

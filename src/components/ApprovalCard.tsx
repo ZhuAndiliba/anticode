@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ShieldAlert } from "lucide-solid";
-import { For, Show, createSignal } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { t } from "../i18n";
+import { CustomSelect } from "./CustomSelect";
 
 export type PendingApproval = {
   trajectoryId: string;
@@ -16,6 +17,10 @@ export type PendingApproval = {
 
 type Scope = keyof typeof t.approval.scopes;
 const scopes = Object.keys(t.approval.scopes) as Scope[];
+const scopeOptions = scopes.map((value) => ({
+  value,
+  label: t.approval.scopes[value],
+}));
 
 export const approvalKey = (approval: PendingApproval) =>
   JSON.stringify([approval.trajectoryId, approval.stepIndex, approval.variant]);
@@ -58,35 +63,56 @@ export function ApprovalCard(props: { host: string; project: string; approval: P
       <div class="approval-heading">
         <ShieldAlert size={17} />
         <strong>{t.approval.titles[props.approval.title] ?? t.approval.title}</strong>
-        <span>{t.approval.pending}</span>
+        <span class="approval-badge">{t.approval.pending}</span>
       </div>
       <Show when={props.approval.detail ?? props.approval.pathUri}>
         {(detail) => <div class="approval-detail">{detail()}</div>}
       </Show>
       <Show when={props.approval.variant === "runCommand"}>
-        <label>{t.approval.command}
-          <input value={command()} disabled={state() !== "idle"} spellcheck={false}
-            onInput={(event) => setDraft(event.currentTarget.value)} />
+        <label class="approval-field">
+          <span>{t.approval.command}</span>
+          <input
+            value={command()}
+            disabled={state() !== "idle"}
+            spellcheck={false}
+            onInput={(event) => setDraft(event.currentTarget.value)}
+          />
         </label>
       </Show>
       <Show when={props.approval.supportsScope}>
-        <label>{t.approval.scope}
-          <select value={scope()} disabled={state() !== "idle"}
-            onChange={(event) => setScope(event.currentTarget.value as Scope)}>
-            <For each={scopes}>{(value) => <option value={value}>{t.approval.scopes[value]}</option>}</For>
-          </select>
+        <label class="approval-field">
+          <span>{t.approval.scope}</span>
+          <CustomSelect
+            value={scope()}
+            options={scopeOptions}
+            disabled={state() !== "idle"}
+            ariaLabel={t.approval.scope}
+            onChange={(value) => setScope(value as Scope)}
+          />
         </label>
       </Show>
-      <Show when={structured()}><p>{t.approval.needsDetails}</p></Show>
-      <Show when={error()}><div class="notice" role="alert">{error()}</div></Show>
+      <Show when={structured()}><p class="approval-note">{t.approval.needsDetails}</p></Show>
+      <Show when={error()}><div class="notice error" role="alert">{error()}</div></Show>
       <div class="approval-actions">
-        <span role="status">
+        <span class="approval-status" role="status" aria-live="polite">
           {state() === "submitting" ? t.approval.submitting : state() === "submitted" ? t.approval.submitted : ""}
         </span>
-        <button type="button" class="secondary" disabled={state() !== "idle"} onClick={() => void respond(false)}>{t.approval.deny}</button>
-        <button type="button" class="primary"
+        <button
+          type="button"
+          class="secondary"
+          disabled={state() !== "idle"}
+          onClick={() => void respond(false)}
+        >
+          {t.approval.deny}
+        </button>
+        <button
+          type="button"
+          class="primary"
           disabled={state() !== "idle" || structured() || (props.approval.variant === "runCommand" && !command().trim())}
-          onClick={() => void respond(true)}>{t.approval.allow}</button>
+          onClick={() => void respond(true)}
+        >
+          {t.approval.allow}
+        </button>
       </div>
     </section>
   );

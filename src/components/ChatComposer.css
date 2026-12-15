@@ -1,0 +1,237 @@
+/* ==========================================================================
+   ChatComposer — BaoCode-inspired elevated floating composer card
+   Uses semantic tokens from src/styles/tokens.css
+   ========================================================================== */
+
+.chat-composer-shell {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-composer-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sm);
+  padding: 10px 12px 9px 14px;
+  transition: border-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    background var(--dur-base) var(--ease-out);
+}
+
+.chat-composer-card:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+}
+
+.chat-composer-card:focus-within:not(.is-disabled) {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--accent-glow), var(--shadow-md);
+}
+
+.chat-composer-card.is-disabled {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  box-shadow: none;
+}
+
+/* Auto-growing textarea */
+.chat-composer-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 200px;
+  padding: 2px 2px 6px;
+  margin: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: 1.55;
+  resize: none;
+  overflow-y: hidden;
+  box-sizing: border-box;
+}
+
+.chat-composer-input::placeholder {
+  color: var(--text-faint);
+}
+
+.chat-composer-input:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+/* Bottom control bar */
+.chat-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.chat-composer-left {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.chat-composer-model-select {
+  max-width: min(300px, 100%);
+}
+
+.chat-composer-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* Send button */
+.chat-composer-send {
+  appearance: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+  transition: background var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-spring),
+    box-shadow var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.chat-composer-send:hover:not(:disabled) {
+  background: var(--accent-hover);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.chat-composer-send:active:not(:disabled) {
+  transform: translateY(0) scale(0.94);
+  box-shadow: none;
+}
+
+.chat-composer-send:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.chat-composer-send:disabled {
+  background: var(--bg-hover);
+  color: var(--text-faint);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+/* Stop button (refined danger-soft pill) */
+.chat-composer-stop {
+  appearance: none;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.chat-composer-stop:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--text-on-accent);
+}
+
+.chat-composer-stop:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.chat-composer-stop:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.chat-composer-stop:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+/* Clean footer row below card */
+.chat-composer-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 6px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.chat-composer-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.chat-composer-host {
+  color: var(--text-muted);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-composer-hint {
+  color: var(--text-faint);
+}
+
+.chat-composer-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--border-default);
+  flex-shrink: 0;
+}
+
+.chat-composer-resumed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-weight: 500;
+}

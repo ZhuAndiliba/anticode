@@ -17,6 +17,8 @@ export const appUpdate = {
 export const serverUpdate = {
   installed: (version: string) => `语言服务器 ${version}`,
   upgrade: (version: string) => `更新 LS 至 ${version}`,
+  confirmTitle: "更新语言服务器",
+  confirmAction: "确认更新",
   confirm: (host: string, current: string, next: string) =>
     `将 ${host} 的语言服务器从 ${current} 更新至 ${next}？更新会重启该客户端上的语言服务器，并保留已有登录状态。`,
   updating: "正在更新语言服务器…",
@@ -146,11 +148,18 @@ export const messages = {
     deleteConversation: "删除对话",
     confirmDeleteConversation: (title: string) => `确定要删除对话「${title}」吗？此操作无法撤销。`,
     newChatInProject: "在此项目中新建对话",
+    resizeRail: "拖动调整侧栏宽度（双击重置）",
+    resizeSplit: "拖动调整面板宽度（双击重置）",
   },
   topbar: {
     workspace: "工作区",
     disconnectHost: "断开当前客户端",
     openSettings: "打开设置",
+    modeSwitchLabel: "工作区模式",
+    modeAgent: "Agent",
+    modeIde: "IDE",
+    modeAgentTip: "Agent 模式：聚焦对话，按需展开右侧面板",
+    modeIdeTip: "IDE 模式：文件/变更/终端居中，右侧停靠对话",
   },
   empty: {
     noHostTitle: "工作区",
@@ -204,6 +213,32 @@ export const messages = {
     emptyDescriptionPrefix: "可以询问关于 ",
     emptyDescriptionSuffix: " 的任何问题，或从下方示例开始。",
     starterPrompts: ["总结这个项目的结构", "解释核心代码是如何组织的"],
+    starterPromptCards: [
+      {
+        icon: "compass" as const,
+        title: "了解项目架构",
+        subtitle: "梳理目录结构与核心模块职责",
+        prompt: "总结这个项目的结构",
+      },
+      {
+        icon: "code" as const,
+        title: "解读核心代码",
+        subtitle: "追踪关键流程与数据流转方式",
+        prompt: "解释核心代码是如何组织的",
+      },
+      {
+        icon: "bug" as const,
+        title: "排查潜在问题",
+        subtitle: "审视边界条件、异常处理与优化点",
+        prompt: "检查这个项目中的潜在问题与改进建议",
+      },
+      {
+        icon: "list" as const,
+        title: "规划下一步开发",
+        subtitle: "结合当前代码整理可落地的推进清单",
+        prompt: "基于当前代码库，帮我梳理接下来可以优先推进的任务",
+      },
+    ],
     roleAssistant: "Antigravity",
     roleYou: "你",
     roleError: "错误",
