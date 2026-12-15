@@ -1,12 +1,17 @@
-use antigravity_desktop::remote::Remote;
+use antigravity_desktop::{ls::LsManager, remote::Remote, ssh::SshStore};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let alias = std::env::args()
         .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("Usage: ssh_smoke <ssh-alias>"))?;
-    let remote = Remote::connect(&alias).await?;
+        .unwrap_or_else(|| "local".to_owned());
+    let config_dir = SshStore::default_app_config_dir()?;
+    let store = SshStore::new(config_dir.clone());
+    let ls = LsManager::new(config_dir);
+    let target = store.resolve_target(&alias).await?;
+    let custom_path = ls.custom_path(&alias).await?;
+    let remote = Remote::connect_target(target, &ls, custom_path.as_deref()).await?;
     for _ in 0..40 {
         if let Some(url) = remote.oauth_url() {
             println!("OAuth: {url}");

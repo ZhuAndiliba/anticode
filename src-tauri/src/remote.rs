@@ -1,63 +1,67 @@
-use crate::ssh;
+use crate::{
+    ls::{self, LsManager},
+    ssh::{self, ResolvedTarget, TargetTransport, hidden_command},
+};
 use anyhow::{Context, Result, bail};
 use reqwest::{Certificate, Client, Response};
 use russh::{ChannelMsg, ChannelWriteHalf, client};
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use serde_json::Value;
+#[cfg(windows)]
+use std::path::Path;
 use std::{
+    net::IpAddr,
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
-    sync::{OnceCell, oneshot},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdin},
+    sync::{Mutex as AsyncMutex, OnceCell, oneshot},
     task::JoinHandle,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 use url::Url;
 use uuid::Uuid;
 
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
-const RELEASES: &[(&str, &str, &str)] = &[
-    (
-        "2.40.0",
-        "5902526466359296",
-        "00dfc9f2f7f4573eb7fc4c8f3f4d8e4117e135495e697985fd749a0e3fec3ece",
-    ),
-    (
-        "2.40.1",
-        "4785096906113024",
-        "e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630",
-    ),
-];
 
 pub fn latest_version() -> &'static str {
-    RELEASES.last().unwrap().0
+    ls::latest_verified_version()
 }
 
-fn setup_command(action: &str, version: &str, csrf: &str) -> String {
-    let mut command = [
-        "sh",
-        "-c",
-        include_str!("install.sh"),
-        "antigravity-desktop",
-        include_str!("supervise.py"),
-        csrf,
-        action,
-        version,
-        latest_version(),
-    ]
-    .map(String::from)
-    .to_vec();
-    for &(version, build, checksum) in RELEASES {
+fn setup_args(action: &str, version: &str, csrf: &str, custom_path: &str) -> Vec<String> {
+    let mut command = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        include_str!("install.sh").to_owned(),
+        "antigravity-desktop".to_owned(),
+        include_str!("supervise.py").to_owned(),
+        csrf.to_owned(),
+        action.to_owned(),
+        version.to_owned(),
+        latest_version().to_owned(),
+        custom_path.to_owned(),
+    ];
+    for &(ver, build, checksum, _) in ls::VERIFIED_RELEASES {
         command.extend([
-            version.into(),
-            format!(
-                "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{build}/unsigned/language_server-linux-x64"
-            ),
-            checksum.into(),
+            ver.to_owned(),
+            ls::linux_download_url(ver, build),
+            checksum.to_owned(),
         ]);
     }
-    shell_words::join(command)
+    command
+}
+
+fn setup_command(action: &str, version: &str, csrf: &str, custom_path: &str) -> String {
+    shell_words::join(setup_args(action, version, csrf, custom_path))
 }
 
 #[derive(Default)]
@@ -65,6 +69,7 @@ struct LaunchState {
     oauth_url: Option<String>,
     callback_sent: bool,
     error: Option<String>,
+    last_stderr: Option<String>,
     closed: bool,
 }
 
@@ -74,30 +79,96 @@ impl LaunchState {
     }
 }
 
+enum RemoteTransport {
+    Local {
+        child: Arc<AsyncMutex<Option<Child>>>,
+    },
+    Wsl {
+        distro: String,
+        child: Arc<AsyncMutex<Option<Child>>>,
+    },
+    Ssh {
+        ssh: Arc<client::Handle<ssh::VerifyHost>>,
+        forward: JoinHandle<()>,
+    },
+}
+
+enum RemoteStdin {
+    Child(Arc<AsyncMutex<Option<ChildStdin>>>),
+    Ssh(ChannelWriteHalf<client::Msg>),
+}
+
+impl RemoteStdin {
+    async fn send_bytes(&self, bytes: Vec<u8>) -> Result<()> {
+        match self {
+            RemoteStdin::Child(stdin) => {
+                let mut guard = stdin.lock().await;
+                let writer = guard
+                    .as_mut()
+                    .context("Language server stdin is already closed.")?;
+                writer.write_all(&bytes).await?;
+                writer.flush().await?;
+                Ok(())
+            }
+            RemoteStdin::Ssh(writer) => writer
+                .data_bytes(bytes)
+                .await
+                .map_err(anyhow::Error::from),
+        }
+    }
+
+    async fn eof(&self) -> Result<()> {
+        match self {
+            RemoteStdin::Child(stdin) => {
+                stdin.lock().await.take();
+                Ok(())
+            }
+            RemoteStdin::Ssh(writer) => writer.eof().await.map_err(anyhow::Error::from),
+        }
+    }
+}
+
 pub struct Remote {
-    ssh: Arc<client::Handle<ssh::VerifyHost>>,
-    stdin: ChannelWriteHalf<client::Msg>,
+    transport: RemoteTransport,
+    stdin: RemoteStdin,
     state: Arc<Mutex<LaunchState>>,
-    forward: JoinHandle<()>,
     reader: JoinHandle<()>,
     http: OnceCell<Client>,
     base: String,
     csrf: String,
     remote_port: u16,
-    version: &'static str,
+    version: String,
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        self.forward.abort();
         self.reader.abort();
-        let ssh = self.ssh.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
-            });
+        match &self.transport {
+            RemoteTransport::Local { child } | RemoteTransport::Wsl { child, .. } => {
+                if let Ok(mut guard) = child.try_lock()
+                    && let Some(mut proc) = guard.take()
+                {
+                    let _ = proc.start_kill();
+                } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let child = child.clone();
+                    runtime.spawn(async move {
+                        if let Some(mut proc) = child.lock().await.take() {
+                            let _ = proc.kill().await;
+                        }
+                    });
+                }
+            }
+            RemoteTransport::Ssh { ssh, forward } => {
+                forward.abort();
+                let ssh = ssh.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _ = ssh
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                    });
+                }
+            }
         }
     }
 }
@@ -113,7 +184,7 @@ fn https_port(line: &str) -> Option<u16> {
 
 enum LaunchLine {
     Port(u16),
-    Version(&'static str),
+    Version(String),
     OAuth(String),
     Error(String),
 }
@@ -126,19 +197,19 @@ fn launch_line(line: &str) -> Option<LaunchLine> {
         return Some(LaunchLine::Error(error.to_owned()));
     }
     if let Some(version) = line.strip_prefix("AGD_VERSION: ") {
-        return RELEASES
-            .iter()
-            .find(|release| release.0 == version)
-            .map(|release| LaunchLine::Version(release.0));
+        let trimmed = version.trim();
+        if !trimmed.is_empty() {
+            return Some(LaunchLine::Version(trimmed.to_owned()));
+        }
     }
     if let Some(start) = line.find("https://accounts.google.com/") {
         let end = line[start..]
             .find(|c: char| c.is_whitespace() || c.is_control())
             .unwrap_or(line.len() - start);
-        if let Ok(url) = Url::parse(&line[start..start + end]) {
-            if url.host_str() == Some("accounts.google.com") {
-                return Some(LaunchLine::OAuth(url.into()));
-            }
+        if let Ok(url) = Url::parse(&line[start..start + end])
+            && url.host_str() == Some("accounts.google.com")
+        {
+            return Some(LaunchLine::OAuth(url.into()));
         }
     }
     None
@@ -171,20 +242,7 @@ fn validate_callback(oauth: &str, callback: &str) -> Result<()> {
     Ok(())
 }
 
-async fn read_certificate(ssh: &client::Handle<ssh::VerifyHost>, port: u16) -> Result<Certificate> {
-    let mut channel = ssh.channel_open_session().await?;
-    channel.exec(true, format!("timeout 4s openssl s_client -connect 127.0.0.1:{port} -showcerts </dev/null 2>/dev/null")).await?;
-    let mut bytes = Vec::new();
-    while let Some(event) = channel.wait().await {
-        match event {
-            ChannelMsg::Data { data } if bytes.len() + data.len() < 64 * 1024 => {
-                bytes.extend_from_slice(&data)
-            }
-            ChannelMsg::Eof | ChannelMsg::Close => break,
-            _ => {}
-        }
-    }
-    let text = String::from_utf8_lossy(&bytes);
+fn parse_pem_certificate(text: &str) -> Result<Certificate> {
     let start = text
         .find("-----BEGIN CERTIFICATE-----")
         .context("Cannot read the language server TLS certificate")?;
@@ -196,16 +254,430 @@ async fn read_certificate(ssh: &client::Handle<ssh::VerifyHost>, port: u16) -> R
     )?)
 }
 
+async fn read_certificate_ssh(
+    ssh: &client::Handle<ssh::VerifyHost>,
+    port: u16,
+) -> Result<Certificate> {
+    let mut channel = ssh.channel_open_session().await?;
+    channel
+        .exec(
+            true,
+            format!(
+                "timeout 4s openssl s_client -connect 127.0.0.1:{port} -showcerts </dev/null 2>/dev/null"
+            ),
+        )
+        .await?;
+    let mut bytes = Vec::new();
+    while let Some(event) = channel.wait().await {
+        match event {
+            ChannelMsg::Data { data } if bytes.len() + data.len() < 64 * 1024 => {
+                bytes.extend_from_slice(&data)
+            }
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    parse_pem_certificate(&String::from_utf8_lossy(&bytes))
+}
+
+#[derive(Debug)]
+struct CaptureCertVerifier {
+    captured: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl ServerCertVerifier for CaptureCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        *self.captured.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        // Stop handshake immediately once leaf cert DER is captured.
+        Err(rustls::Error::General("certificate captured".into()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("unreachable".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("unreachable".into()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn read_certificate_local_tls(port: u16) -> Result<Certificate> {
+    let captured = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(CaptureCertVerifier {
+        captured: captured.clone(),
+    });
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+    .with_safe_default_protocol_versions()
+    .context("Configuring TLS probe")?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("Connecting to local language server port {port}"))?;
+    let server_name = ServerName::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into());
+    let _ = connector.connect(server_name, tcp).await;
+    let der = captured
+        .lock()
+        .unwrap()
+        .take()
+        .context("Cannot read the local language server TLS certificate")?;
+    Certificate::from_der(&der).context("Parsing local language server TLS certificate")
+}
+
+#[cfg(unix)]
+async fn read_certificate_local_openssl(port: u16) -> Result<Certificate> {
+    let output = hidden_command("sh")
+        .args([
+            "-c",
+            &format!(
+                "timeout 4s openssl s_client -connect 127.0.0.1:{port} -showcerts </dev/null 2>/dev/null"
+            ),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    parse_pem_certificate(&String::from_utf8_lossy(&output.stdout))
+}
+
+async fn read_certificate_wsl(distro: &str, port: u16) -> Result<Certificate> {
+    if let Ok(output) = hidden_command("wsl.exe")
+        .args([
+            "-d",
+            distro,
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "timeout 4s openssl s_client -connect 127.0.0.1:{port} -showcerts </dev/null 2>/dev/null"
+            ),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        && let Ok(cert) = parse_pem_certificate(&String::from_utf8_lossy(&output.stdout))
+    {
+        return Ok(cert);
+    }
+    read_certificate_local_tls(port).await
+}
+
+async fn read_certificate_local(port: u16) -> Result<Certificate> {
+    #[cfg(unix)]
+    {
+        if let Ok(cert) = read_certificate_local_openssl(port).await {
+            return Ok(cert);
+        }
+    }
+    read_certificate_local_tls(port).await
+}
+
+fn process_line(
+    line: &str,
+    is_stderr: bool,
+    port: &mut Option<u16>,
+    version: &mut Option<String>,
+    monitor: &Arc<Mutex<LaunchState>>,
+    port_tx: &mut Option<oneshot::Sender<(u16, String)>>,
+) {
+    let trimmed = line.trim();
+    if is_stderr && !trimmed.is_empty() {
+        monitor.lock().unwrap().last_stderr = Some(trimmed.to_owned());
+    }
+    match launch_line(trimmed) {
+        Some(LaunchLine::Port(value)) => *port = Some(value),
+        Some(LaunchLine::Version(value)) => *version = Some(value),
+        Some(LaunchLine::OAuth(url)) => {
+            let mut state = monitor.lock().unwrap();
+            if state.oauth_url.as_ref() != Some(&url) {
+                state.oauth_url = Some(url);
+                state.callback_sent = false;
+            }
+        }
+        Some(LaunchLine::Error(error)) => monitor.lock().unwrap().error = Some(error),
+        None => {}
+    }
+    if let (Some(p), Some(v)) = (*port, version.as_ref())
+        && let Some(tx) = port_tx.take()
+    {
+        let _ = tx.send((p, v.clone()));
+    }
+}
+
+fn spawn_child_monitor(
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    known_version: Option<String>,
+    monitor: Arc<Mutex<LaunchState>>,
+    port_tx: oneshot::Sender<(u16, String)>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut port_tx = Some(port_tx);
+        let mut port = None;
+        let mut version = known_version;
+        let mut out_lines = BufReader::new(stdout).lines();
+        let mut err_lines = BufReader::new(stderr).lines();
+        let mut out_done = false;
+        let mut err_done = false;
+
+        while !out_done || !err_done {
+            tokio::select! {
+                line = out_lines.next_line(), if !out_done => {
+                    match line {
+                        Ok(Some(text)) => process_line(&text, false, &mut port, &mut version, &monitor, &mut port_tx),
+                        _ => out_done = true,
+                    }
+                }
+                line = err_lines.next_line(), if !err_done => {
+                    match line {
+                        Ok(Some(text)) => process_line(&text, true, &mut port, &mut version, &monitor, &mut port_tx),
+                        _ => err_done = true,
+                    }
+                }
+            }
+        }
+        monitor.lock().unwrap().closed = true;
+    })
+}
+
+#[cfg(windows)]
+fn rename_local_windows(source: &str, target: &str, directory: bool) -> u32 {
+    let src = Path::new(source);
+    let dst = Path::new(target);
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return 3;
+    };
+    if meta.file_type().is_symlink() || meta.is_dir() != directory {
+        return 3;
+    }
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return 4;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => 0,
+        Err(_) => {
+            if std::fs::symlink_metadata(dst).is_ok() {
+                4
+            } else {
+                1
+            }
+        }
+    }
+}
+
 impl Remote {
-    pub async fn connect(alias: &str) -> Result<Self> {
-        Self::connect_host(ssh::configured_host(alias).await?).await
+    pub async fn connect_target(
+        target: ResolvedTarget,
+        ls_manager: &LsManager,
+        custom_path: Option<&str>,
+    ) -> Result<Self> {
+        Self::connect_target_version(target, ls_manager, "", custom_path).await
     }
 
-    pub async fn connect_host(settings: ssh::Settings) -> Result<Self> {
-        Self::connect_host_version(settings, "").await
+    pub async fn connect_target_version(
+        target: ResolvedTarget,
+        ls_manager: &LsManager,
+        version: &str,
+        custom_path: Option<&str>,
+    ) -> Result<Self> {
+        match target.transport {
+            TargetTransport::Local => {
+                Self::connect_local(ls_manager, version, custom_path).await
+            }
+            TargetTransport::Wsl { distro } => {
+                Self::connect_wsl(distro, version, custom_path).await
+            }
+            TargetTransport::Ssh(settings) => {
+                Self::connect_ssh_version(settings, version, custom_path).await
+            }
+        }
     }
 
-    pub async fn connect_host_version(settings: ssh::Settings, version: &str) -> Result<Self> {
+    async fn connect_local(
+        ls_manager: &LsManager,
+        version: &str,
+        custom_path: Option<&str>,
+    ) -> Result<Self> {
+        let requested = (!version.trim().is_empty()).then_some(version.trim());
+        let (binary_path, resolved_version) = ls_manager
+            .resolve_local_launch_binary(requested, custom_path)
+            .await?;
+
+        let csrf = Uuid::new_v4().to_string();
+        let override_version = if resolved_version == "custom" {
+            latest_version()
+        } else {
+            resolved_version.as_str()
+        };
+
+        let mut cmd = hidden_command(&binary_path.to_string_lossy());
+        cmd.args([
+            "--standalone",
+            "--https_server_port=0",
+            &format!("--csrf_token={csrf}"),
+            "--app_data_dir=antigravity-desktop",
+            "--disable_telemetry",
+            "--override_ide_name=antigravity",
+            "--subclient_type=hub",
+            &format!("--override_ide_version={override_version}"),
+            "--override_user_agent_name=antigravity",
+            "--api_server_url=https://generativelanguage.googleapis.com",
+            "--cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Launching local language server {}",
+                binary_path.display()
+            )
+        })?;
+        let stdin = child.stdin.take().context("Missing local LS stdin")?;
+        let stdout = child.stdout.take().context("Missing local LS stdout")?;
+        let stderr = child.stderr.take().context("Missing local LS stderr")?;
+
+        let state = Arc::new(Mutex::new(LaunchState::default()));
+        let (port_tx, port_rx) = oneshot::channel();
+        let reader = spawn_child_monitor(
+            stdout,
+            stderr,
+            Some(resolved_version),
+            state.clone(),
+            port_tx,
+        );
+
+        let stdin = RemoteStdin::Child(Arc::new(AsyncMutex::new(Some(stdin))));
+        let (remote_port, version) = match timeout(Duration::from_secs(90), port_rx).await {
+            Ok(Ok(launch)) => launch,
+            result => {
+                reader.abort();
+                let _ = stdin.eof().await;
+                let _ = child.kill().await;
+                if result.is_err() {
+                    bail!("Timed out starting the local language server.");
+                }
+                let guard = state.lock().unwrap();
+                let message = guard
+                    .error
+                    .as_deref()
+                    .or(guard.last_stderr.as_deref())
+                    .unwrap_or("The local language server exited before opening its HTTPS listener.");
+                bail!("{message}");
+            }
+        };
+
+        Ok(Self {
+            transport: RemoteTransport::Local {
+                child: Arc::new(AsyncMutex::new(Some(child))),
+            },
+            stdin,
+            state,
+            reader,
+            http: OnceCell::new(),
+            base: format!("https://127.0.0.1:{remote_port}"),
+            csrf,
+            remote_port,
+            version,
+        })
+    }
+
+    async fn connect_wsl(
+        distro: String,
+        version: &str,
+        custom_path: Option<&str>,
+    ) -> Result<Self> {
+        let csrf = Uuid::new_v4().to_string();
+        let args = setup_args("launch", version, &csrf, custom_path.unwrap_or(""));
+        let mut cmd = hidden_command("wsl.exe");
+        cmd.args(["-d", &distro, "--"])
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Launching language server in WSL '{distro}'"))?;
+        let stdin = child.stdin.take().context("Missing WSL LS stdin")?;
+        let stdout = child.stdout.take().context("Missing WSL LS stdout")?;
+        let stderr = child.stderr.take().context("Missing WSL LS stderr")?;
+
+        let state = Arc::new(Mutex::new(LaunchState::default()));
+        let (port_tx, port_rx) = oneshot::channel();
+        let reader = spawn_child_monitor(stdout, stderr, None, state.clone(), port_tx);
+
+        let stdin = RemoteStdin::Child(Arc::new(AsyncMutex::new(Some(stdin))));
+        let (remote_port, version) = match timeout(Duration::from_secs(380), port_rx).await {
+            Ok(Ok(launch)) => launch,
+            result => {
+                reader.abort();
+                let _ = stdin.eof().await;
+                let _ = child.kill().await;
+                if result.is_err() {
+                    bail!("Timed out installing or starting the WSL language server.");
+                }
+                let guard = state.lock().unwrap();
+                let message = guard
+                    .error
+                    .as_deref()
+                    .or(guard.last_stderr.as_deref())
+                    .unwrap_or("The WSL language server exited before opening its HTTPS listener.");
+                bail!("{message}");
+            }
+        };
+
+        Ok(Self {
+            transport: RemoteTransport::Wsl {
+                distro,
+                child: Arc::new(AsyncMutex::new(Some(child))),
+            },
+            stdin,
+            state,
+            reader,
+            http: OnceCell::new(),
+            base: format!("https://127.0.0.1:{remote_port}"),
+            csrf,
+            remote_port,
+            version,
+        })
+    }
+
+    async fn connect_ssh_version(
+        settings: ssh::SshSettings,
+        version: &str,
+        custom_path: Option<&str>,
+    ) -> Result<Self> {
         let ssh = Arc::new(
             timeout(Duration::from_secs(25), ssh::connect(settings))
                 .await
@@ -214,7 +686,10 @@ impl Remote {
         let channel = ssh.channel_open_session().await?;
         let csrf = Uuid::new_v4().to_string();
         channel
-            .exec(true, setup_command("launch", version, &csrf))
+            .exec(
+                true,
+                setup_command("launch", version, &csrf, custom_path.unwrap_or("")),
+            )
             .await?;
         let (mut output, stdin) = channel.split();
         let state = Arc::new(Mutex::new(LaunchState::default()));
@@ -235,26 +710,14 @@ impl Remote {
                 for &byte in &data[..] {
                     if byte == b'\n' {
                         let line = String::from_utf8_lossy(&buffers[index]);
-                        match launch_line(line.trim()) {
-                            Some(LaunchLine::Port(value)) => port = Some(value),
-                            Some(LaunchLine::Version(value)) => version = Some(value),
-                            Some(LaunchLine::OAuth(url)) => {
-                                let mut state = monitor.lock().unwrap();
-                                if state.oauth_url.as_ref() != Some(&url) {
-                                    state.oauth_url = Some(url);
-                                    state.callback_sent = false;
-                                }
-                            }
-                            Some(LaunchLine::Error(error)) => {
-                                monitor.lock().unwrap().error = Some(error)
-                            }
-                            None => {}
-                        }
-                        if let (Some(port), Some(version)) = (port, version)
-                            && let Some(tx) = port_tx.take()
-                        {
-                            let _ = tx.send((port, version));
-                        }
+                        process_line(
+                            &line,
+                            index == 1,
+                            &mut port,
+                            &mut version,
+                            &monitor,
+                            &mut port_tx,
+                        );
                         buffers[index].clear();
                     } else if buffers[index].len() < 65_536 {
                         buffers[index].push(byte);
@@ -263,6 +726,8 @@ impl Remote {
             }
             monitor.lock().unwrap().closed = true;
         });
+
+        let stdin = RemoteStdin::Ssh(stdin);
         let (remote_port, version) = match timeout(Duration::from_secs(380), port_rx).await {
             Ok(Ok(launch)) => launch,
             result => {
@@ -271,13 +736,13 @@ impl Remote {
                 if result.is_err() {
                     bail!("Timed out installing or starting the language server.");
                 }
-                let message = state.lock().unwrap().error.clone();
-                bail!(
-                    "{}",
-                    message
-                        .as_deref()
-                        .unwrap_or("The language server exited before opening its HTTPS listener.")
-                );
+                let guard = state.lock().unwrap();
+                let message = guard
+                    .error
+                    .as_deref()
+                    .or(guard.last_stderr.as_deref())
+                    .unwrap_or("The language server exited before opening its HTTPS listener.");
+                bail!("{message}");
             }
         };
 
@@ -313,10 +778,9 @@ impl Remote {
         });
 
         Ok(Self {
-            ssh,
+            transport: RemoteTransport::Ssh { ssh, forward },
             stdin,
             state,
-            forward,
             reader,
             http: OnceCell::new(),
             base,
@@ -326,94 +790,210 @@ impl Remote {
         })
     }
 
-    pub fn version(&self) -> &'static str {
-        self.version
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
-        timeout(Duration::from_secs(380), async {
-            let mut channel = self.ssh.channel_open_session().await?;
-            channel
-                .exec(true, setup_command(action, version, ""))
-                .await?;
-            let mut errors = Vec::new();
-            while let Some(event) = channel.wait().await {
-                match event {
-                    ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
-                    ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure | ChannelMsg::Close => {
-                        break;
+        match &self.transport {
+            RemoteTransport::Ssh { ssh, .. } => timeout(Duration::from_secs(380), async {
+                let mut channel = ssh.channel_open_session().await?;
+                channel
+                    .exec(true, setup_command(action, version, "", ""))
+                    .await?;
+                let mut errors = Vec::new();
+                while let Some(event) = channel.wait().await {
+                    match event {
+                        ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
+                        ChannelMsg::ExitStatus { .. }
+                        | ChannelMsg::Failure
+                        | ChannelMsg::Close => break,
+                        ChannelMsg::ExtendedData { data, .. } if errors.len() < 4096 => {
+                            errors
+                                .extend_from_slice(&data[..data.len().min(4096 - errors.len())]);
+                        }
+                        _ => {}
                     }
-                    ChannelMsg::ExtendedData { data, .. } if errors.len() < 4096 => {
-                        errors.extend_from_slice(&data[..data.len().min(4096 - errors.len())]);
-                    }
-                    _ => {}
                 }
+                let output = String::from_utf8_lossy(&errors);
+                bail!(
+                    "{}",
+                    output
+                        .lines()
+                        .find_map(|line| line.strip_prefix("AGD_ERROR: "))
+                        .unwrap_or("Could not prepare the language server upgrade.")
+                )
+            })
+            .await
+            .context("Timed out preparing the language server upgrade")?,
+            RemoteTransport::Wsl { distro, .. } => {
+                let args = setup_args(action, version, "", "");
+                let output = timeout(
+                    Duration::from_secs(380),
+                    hidden_command("wsl.exe")
+                        .args(["-d", distro, "--"])
+                        .args(&args)
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .context("Timed out preparing WSL language server upgrade")??;
+                if output.status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "{}",
+                    stderr
+                        .lines()
+                        .find_map(|line| line.strip_prefix("AGD_ERROR: "))
+                        .unwrap_or("Could not prepare the WSL language server upgrade.")
+                )
             }
-            let output = String::from_utf8_lossy(&errors);
-            bail!(
-                "{}",
-                output
-                    .lines()
-                    .find_map(|line| line.strip_prefix("AGD_ERROR: "))
-                    .unwrap_or("Could not prepare the language server upgrade.")
-            )
-        })
-        .await
-        .context("Timed out preparing the language server upgrade")?
+            RemoteTransport::Local { .. } => {
+                // Local staging/activation is handled via LsManager directly.
+                Ok(())
+            }
+        }
     }
 
-    pub async fn stage_upgrade(&self) -> Result<()> {
-        self.setup("stage", latest_version()).await
+    pub async fn stage_upgrade(&self, ls_manager: &LsManager) -> Result<()> {
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                ls_manager
+                    .resolve_local_launch_binary(Some(latest_version()), None)
+                    .await?;
+                Ok(())
+            }
+            _ => self.setup("stage", latest_version()).await,
+        }
     }
 
-    pub async fn activate_version(&self) -> Result<()> {
-        self.setup("activate", self.version()).await
+    pub async fn activate_version(&self, ls_manager: &LsManager, target: &ResolvedTarget) -> Result<()> {
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                ls_manager.write_active_marker(target, self.version()).await
+            }
+            _ => self.setup("activate", self.version()).await,
+        }
     }
 
     pub async fn stop_for_upgrade(&self) -> Result<()> {
-        self.stdin.eof().await?;
-        timeout(Duration::from_secs(15), async {
-            while !self.closed() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = self.stdin.eof().await;
+        match &self.transport {
+            RemoteTransport::Local { child } => {
+                if let Some(mut proc) = child.lock().await.take() {
+                    let _ = proc.kill().await;
+                    let _ = proc.wait().await;
+                }
+                self.state.lock().unwrap().closed = true;
+                self.reader.abort();
+                Ok(())
             }
-        })
-        .await
-        .context("Timed out stopping the previous language server")?;
-        self.close().await
+            RemoteTransport::Wsl { .. } | RemoteTransport::Ssh { .. } => {
+                let _ = timeout(Duration::from_secs(15), async {
+                    while !self.closed() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await;
+                self.close().await
+            }
+        }
     }
 
     pub fn closed(&self) -> bool {
-        self.ssh.is_closed() || self.state.lock().unwrap().closed
+        let ssh_closed = matches!(&self.transport, RemoteTransport::Ssh { ssh, .. } if ssh.is_closed());
+        ssh_closed || self.state.lock().unwrap().closed
     }
 
-    pub(crate) async fn rename_entry(&self, command: String) -> Result<u32> {
-        timeout(Duration::from_secs(30), async {
-            let mut channel = self.ssh.channel_open_session().await?;
-            channel.exec(true, command).await?;
-            while let Some(event) = channel.wait().await {
-                match event {
-                    ChannelMsg::ExitStatus { exit_status } => return Ok(exit_status),
-                    ChannelMsg::Failure | ChannelMsg::Close => break,
-                    _ => (),
+    pub(crate) async fn rename_entry(
+        &self,
+        source: &str,
+        target: &str,
+        directory: bool,
+        shell_command: String,
+    ) -> Result<u32> {
+        match &self.transport {
+            RemoteTransport::Ssh { ssh, .. } => timeout(Duration::from_secs(30), async {
+                let mut channel = ssh.channel_open_session().await?;
+                channel.exec(true, shell_command).await?;
+                while let Some(event) = channel.wait().await {
+                    match event {
+                        ChannelMsg::ExitStatus { exit_status } => return Ok(exit_status),
+                        ChannelMsg::Failure | ChannelMsg::Close => break,
+                        _ => (),
+                    }
+                }
+                bail!("renameFailed")
+            })
+            .await
+            .context("renameFailed")?,
+            RemoteTransport::Wsl { distro, .. } => {
+                let output = timeout(
+                    Duration::from_secs(30),
+                    hidden_command("wsl.exe")
+                        .args(["-d", distro, "--", "sh", "-c", &shell_command])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .context("renameFailed")?
+                .context("renameFailed")?;
+                Ok(output.status.code().unwrap_or(1) as u32)
+            }
+            RemoteTransport::Local { .. } => {
+                #[cfg(unix)]
+                {
+                    let _ = (source, target, directory);
+                    let output = timeout(
+                        Duration::from_secs(30),
+                        hidden_command("sh")
+                            .args(["-c", &shell_command])
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await
+                    .context("renameFailed")?
+                    .context("renameFailed")?;
+                    Ok(output.status.code().unwrap_or(1) as u32)
+                }
+                #[cfg(windows)]
+                {
+                    let _ = shell_command;
+                    let src = source.to_owned();
+                    let dst = target.to_owned();
+                    let code = tokio::task::spawn_blocking(move || {
+                        rename_local_windows(&src, &dst, directory)
+                    })
+                    .await
+                    .context("renameFailed")?;
+                    Ok(code)
                 }
             }
-            bail!("renameFailed")
-        })
-        .await
-        .context("renameFailed")?
-    }
-
-    pub fn ssh(&self) -> Arc<client::Handle<ssh::VerifyHost>> {
-        self.ssh.clone()
+        }
     }
 
     pub async fn close(&self) -> Result<()> {
-        self.forward.abort();
+        self.reader.abort();
         let _ = self.stdin.eof().await;
-        self.ssh
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await?;
-        Ok(())
+        self.state.lock().unwrap().closed = true;
+        match &self.transport {
+            RemoteTransport::Local { child } | RemoteTransport::Wsl { child, .. } => {
+                if let Some(mut proc) = child.lock().await.take() {
+                    let _ = proc.kill().await;
+                    let _ = proc.wait().await;
+                }
+                Ok(())
+            }
+            RemoteTransport::Ssh { ssh, forward } => {
+                forward.abort();
+                let _ = ssh
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+                Ok(())
+            }
+        }
     }
 
     pub fn oauth_url(&self) -> Option<String> {
@@ -438,9 +1018,9 @@ impl Remote {
             .context("This host has not requested sign-in.")?;
         validate_callback(&oauth, callback)?;
         self.stdin
-            .data_bytes(format!("{callback}\n").into_bytes())
+            .send_bytes(format!("{callback}\n").into_bytes())
             .await
-            .context("Could not send the callback to the remote language server")?;
+            .context("Could not send the callback to the language server")?;
         let mut state = self.state.lock().unwrap();
         if state.oauth_url.as_ref() == Some(&oauth) {
             state.callback_sent = true;
@@ -448,19 +1028,26 @@ impl Remote {
         Ok(())
     }
 
+    async fn read_certificate(&self) -> Result<Certificate> {
+        match &self.transport {
+            RemoteTransport::Local { .. } => read_certificate_local(self.remote_port).await,
+            RemoteTransport::Wsl { distro, .. } => {
+                read_certificate_wsl(distro, self.remote_port).await
+            }
+            RemoteTransport::Ssh { ssh, .. } => read_certificate_ssh(ssh, self.remote_port).await,
+        }
+    }
+
     async fn request(&self, method: &str) -> Result<reqwest::RequestBuilder> {
         if self.waiting_for_callback() {
-            bail!("The remote language server starts serving HTTPS after sign-in.");
+            bail!("The language server starts serving HTTPS after sign-in.");
         }
         let http = self
             .http
             .get_or_try_init(|| async {
-                let cert = timeout(
-                    Duration::from_secs(5),
-                    read_certificate(&self.ssh, self.remote_port),
-                )
-                .await
-                .context("Timed out reading the language server TLS certificate")??;
+                let cert = timeout(Duration::from_secs(5), self.read_certificate())
+                    .await
+                    .context("Timed out reading the language server TLS certificate")??;
                 Client::builder()
                     .tls_built_in_root_certs(false)
                     .add_root_certificate(cert)
@@ -531,7 +1118,7 @@ mod tests {
         std::fs::write(&artifact, "bad").unwrap();
         let url = Url::from_file_path(&artifact).unwrap();
         let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let run = |action: &str, version: &str| {
+        let run = |action: &str, version: &str, custom_path: &str| {
             std::process::Command::new("sh")
                 .args([
                     "-c",
@@ -542,6 +1129,7 @@ mod tests {
                     action,
                     version,
                     "2.40.1",
+                    custom_path,
                     "2.40.0",
                     url.as_str(),
                     sha,
@@ -553,22 +1141,44 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let initial = run("launch", "");
+        let initial = run("launch", "", "");
         assert!(initial.status.success());
         assert!(String::from_utf8_lossy(&initial.stdout).contains("AGD_VERSION: 2.40.0"));
-        assert!(!run("stage", "2.40.1").status.success());
+        assert!(!run("stage", "2.40.1", "").status.success());
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "2.40.0\n");
         std::fs::write(&artifact, "abc").unwrap();
-        assert!(run("stage", "2.40.1").status.success());
+        assert!(run("stage", "2.40.1", "").status.success());
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "2.40.0\n");
-        assert!(run("activate", "2.40.1").status.success());
-        let upgraded = run("launch", "");
+        assert!(run("activate", "2.40.1", "").status.success());
+        let upgraded = run("launch", "", "");
         assert!(upgraded.status.success());
         let args = String::from_utf8(upgraded.stdout).unwrap();
         assert!(args.contains("AGD_VERSION: 2.40.1"));
         assert!(args.contains("--override_ide_version=2.40.1"));
         assert!(args.contains("--app_data_dir=antigravity-desktop"));
         assert_eq!(std::fs::read(legacy).unwrap(), b"abc");
+
+        // Also supports launching a pre-installed experimental version
+        let exp_dir = base.join("versions/2.42.0");
+        std::fs::create_dir_all(&exp_dir).unwrap();
+        std::fs::write(exp_dir.join("language_server"), "exp-bin").unwrap();
+        assert!(run("activate", "2.42.0", "").status.success());
+        let exp_out = run("launch", "", "");
+        assert!(exp_out.status.success());
+        assert!(String::from_utf8_lossy(&exp_out.stdout).contains("AGD_VERSION: 2.42.0"));
+
+        // Also supports custom_path override
+        let custom = home.join("custom_ls");
+        std::fs::write(&custom, "custom").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let custom_out = run("launch", "", &custom.to_string_lossy());
+        assert!(custom_out.status.success());
+        assert!(String::from_utf8_lossy(&custom_out.stdout).contains("AGD_VERSION: custom"));
+
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -584,6 +1194,18 @@ mod tests {
             https_port("Language server listening on random port at 40001 for HTTP"),
             None
         );
+    }
+
+    #[test]
+    fn launch_line_accepts_experimental_and_custom_versions() {
+        match launch_line("AGD_VERSION: 2.42.0") {
+            Some(LaunchLine::Version(v)) => assert_eq!(v, "2.42.0"),
+            _ => panic!("expected Version"),
+        }
+        match launch_line("AGD_VERSION: custom") {
+            Some(LaunchLine::Version(v)) => assert_eq!(v, "custom"),
+            _ => panic!("expected Version"),
+        }
     }
 
     #[test]

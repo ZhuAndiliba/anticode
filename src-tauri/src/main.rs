@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, files,
+    chat, files, ls,
     remote::{Remote, latest_version},
     ssh, swarm, terminal,
 };
@@ -52,8 +52,9 @@ enum ConnectionPhase {
     Open(Arc<HostSession>),
 }
 
-#[derive(Default)]
 struct AppState {
+    ssh: ssh::SshStore,
+    ls: ls::LsManager,
     hosts: Mutex<HashMap<String, Connection>>,
     projects: Mutex<Projects>,
     terminals: terminal::TerminalManager,
@@ -64,6 +65,7 @@ struct Sidebar {
     hosts: Vec<ssh::Host>,
     projects: Projects,
     invalidated: Vec<String>,
+    settings: ssh::AppSettings,
 }
 
 #[derive(Serialize)]
@@ -80,17 +82,18 @@ enum HostStatus {
 struct HostReadiness {
     phase: HostStatus,
     files_ready: bool,
-    language_server_version: &'static str,
+    language_server_version: String,
     language_server_update: Option<&'static str>,
 }
 
 impl HostReadiness {
     fn new(phase: HostStatus, files_ready: bool, remote: &Remote) -> Self {
+        let version = remote.version().to_owned();
+        let update = (matches!(phase, HostStatus::Online) && ls::is_older_than_latest(&version))
+            .then(latest_version);
         Self {
-            language_server_version: remote.version(),
-            language_server_update: (matches!(phase, HostStatus::Online)
-                && remote.version() != latest_version())
-                .then(latest_version),
+            language_server_version: version,
+            language_server_update: update,
             phase,
             files_ready,
         }
@@ -98,6 +101,9 @@ impl HostReadiness {
 }
 
 fn error(err: anyhow::Error) -> String {
+    if let Some(raw) = ssh::extract_host_key_error(&err) {
+        return raw;
+    }
     format!("{err:#}")
 }
 
@@ -107,7 +113,7 @@ async fn projects_file(app: &AppHandle) -> Result<PathBuf> {
     Ok(dir.join("projects.json"))
 }
 
-async fn save(path: &Path, projects: &Projects) -> Result<()> {
+async fn save_projects(path: &Path, projects: &Projects) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     fs::write(&tmp, serde_json::to_vec_pretty(projects)?).await?;
     if let Err(err) = fs::rename(&tmp, path).await {
@@ -117,11 +123,35 @@ async fn save(path: &Path, projects: &Projects) -> Result<()> {
     Ok(())
 }
 
+async fn disconnect_host_internal(state: &AppState, host: &str, close_terminals: bool) -> Result<()> {
+    let session = {
+        let mut hosts = state.hosts.lock().await;
+        if matches!(
+            hosts.get(host).map(|connection| &connection.phase),
+            Some(ConnectionPhase::Connecting)
+        ) {
+            bail!("Wait for host startup to finish before disconnecting.");
+        }
+        hosts.remove(host)
+    };
+    if close_terminals {
+        state.terminals.close_host(host).await;
+    }
+    if let Some(Connection {
+        phase: ConnectionPhase::Open(session),
+        ..
+    }) = session
+    {
+        session.remote.close().await?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
     let (hosts, invalidated) = {
         let mut connections = state.hosts.lock().await;
-        let hosts = ssh::hosts().await.map_err(error)?;
+        let hosts = state.ssh.list_targets().await.map_err(error)?;
         let invalidated = stale_hosts(&connections, &hosts);
         for alias in &invalidated {
             if let Some(Connection {
@@ -139,10 +169,12 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
     for alias in &invalidated {
         state.terminals.close_host(alias).await;
     }
+    let settings = state.ssh.get_settings().await.map_err(error)?;
     Ok(Sidebar {
         hosts,
         projects: state.projects.lock().await.clone(),
         invalidated,
+        settings,
     })
 }
 
@@ -155,6 +187,438 @@ fn stale_hosts(connections: &HashMap<String, Connection>, hosts: &[ssh::Host]) -
 }
 
 #[tauri::command]
+async fn get_app_settings(state: State<'_, AppState>) -> CommandResult<ssh::AppSettings> {
+    state.ssh.get_settings().await.map_err(error)
+}
+
+#[tauri::command]
+async fn save_app_settings(
+    state: State<'_, AppState>,
+    settings: ssh::AppSettings,
+) -> CommandResult<ssh::AppSettings> {
+    state.ssh.save_settings(settings).await.map_err(error)
+}
+
+#[tauri::command]
+async fn scan_local_targets(state: State<'_, AppState>) -> CommandResult<Vec<ssh::Host>> {
+    Ok(state.ssh.scan_local_targets().await)
+}
+
+#[tauri::command]
+async fn save_ssh_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: ssh::SshHostInput,
+) -> CommandResult<ssh::Host> {
+    async {
+        let previous_alias = input
+            .previous_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let saved = state.ssh.save_ssh_host(input).await?;
+
+        if let Some(prev) = previous_alias.as_deref()
+            && prev != saved.alias
+        {
+            // Migrate projects.json key when SSH alias is renamed
+            let mut projects = state.projects.lock().await;
+            let mut next = projects.clone();
+            if let Some(old_paths) = next.remove(prev) {
+                let target_paths = next.entry(saved.alias.clone()).or_default();
+                for path in old_paths {
+                    if !target_paths.contains(&path) {
+                        target_paths.push(path);
+                    }
+                }
+                save_projects(&projects_file(&app).await?, &next).await?;
+                *projects = next;
+            }
+            drop(projects);
+
+            let _ = state.ls.rename_host(prev, &saved.alias).await;
+            let _ = state
+                .ssh
+                .update_default_target_if_matches(prev, &saved.alias)
+                .await;
+            let _ = disconnect_host_internal(&state, prev, true).await;
+        } else {
+            // If edited host was open with stale connection details, drop old session cleanly
+            let should_disconnect = {
+                let hosts = state.hosts.lock().await;
+                hosts.contains_key(&saved.alias)
+            };
+            if should_disconnect {
+                let _ = disconnect_host_internal(&state, &saved.alias, false).await;
+            }
+        }
+
+        Ok(saved)
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn delete_ssh_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    alias: String,
+) -> CommandResult<()> {
+    async {
+        let alias = alias.trim().to_owned();
+        if alias.eq_ignore_ascii_case(ssh::LOCAL_ALIAS)
+            || alias.to_ascii_lowercase().starts_with(ssh::WSL_PREFIX)
+        {
+            bail!("Built-in local and WSL targets cannot be deleted.");
+        }
+        disconnect_host_internal(&state, &alias, true).await?;
+        state.ssh.delete_ssh_host(&alias).await?;
+
+        let mut projects = state.projects.lock().await;
+        if projects.contains_key(&alias) {
+            let mut next = projects.clone();
+            next.remove(&alias);
+            save_projects(&projects_file(&app).await?, &next).await?;
+            *projects = next;
+        }
+        drop(projects);
+
+        let _ = state.ls.remove_host(&alias).await;
+        let _ = state
+            .ssh
+            .update_default_target_if_matches(&alias, ssh::LOCAL_ALIAS)
+            .await;
+        Ok(())
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn test_ssh_host(state: State<'_, AppState>, alias: String) -> CommandResult<String> {
+    state.ssh.test_ssh_host(&alias).await.map_err(error)
+}
+
+#[tauri::command]
+async fn app_ssh_public_key(state: State<'_, AppState>) -> CommandResult<String> {
+    state.ssh.app_public_key().await.map_err(error)
+}
+
+#[tauri::command]
+async fn regenerate_app_ssh_key(state: State<'_, AppState>) -> CommandResult<String> {
+    state.ssh.regenerate_app_key().await.map_err(error)
+}
+
+#[tauri::command]
+async fn list_known_hosts(state: State<'_, AppState>) -> CommandResult<Vec<ssh::KnownHostRecord>> {
+    state.ssh.list_known_hosts().await.map_err(error)
+}
+
+#[tauri::command]
+async fn trust_ssh_host_key(
+    state: State<'_, AppState>,
+    hostname: String,
+    port: u16,
+    public_key: String,
+) -> CommandResult<()> {
+    state
+        .ssh
+        .trust_host_key(&hostname, port, &public_key)
+        .await
+        .map(|_| ())
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remove_known_host(state: State<'_, AppState>, endpoint: String) -> CommandResult<()> {
+    state.ssh.remove_known_host(&endpoint).await.map_err(error)
+}
+
+#[tauri::command]
+async fn ls_status(state: State<'_, AppState>, host: String) -> CommandResult<ls::LsStatus> {
+    async {
+        let target = state.ssh.resolve_target(&host).await?;
+        state.ls.status(&target).await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn ls_fetch_official_releases() -> CommandResult<Vec<ls::LsReleaseItem>> {
+    ls::fetch_official_releases().await.map_err(error)
+}
+
+#[tauri::command]
+async fn ls_install(
+    state: State<'_, AppState>,
+    host: String,
+    version: String,
+    execution_id: Option<String>,
+    on_progress: Channel<ls::LsInstallProgress>,
+) -> CommandResult<ls::LsStatus> {
+    async {
+        let target = state.ssh.resolve_target(&host).await?;
+        state
+            .ls
+            .install(&target, &version, execution_id.as_deref(), move |progress| {
+                let _ = on_progress.send(progress);
+            })
+            .await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn ls_import_official(
+    state: State<'_, AppState>,
+    host: String,
+    candidate_path: String,
+    version: Option<String>,
+) -> CommandResult<ls::LsStatus> {
+    async {
+        let target = state.ssh.resolve_target(&host).await?;
+        state
+            .ls
+            .import_official(&target, &candidate_path, version.as_deref())
+            .await
+    }
+    .await
+    .map_err(error)
+}
+
+async fn switch_connected_version(
+    state: &AppState,
+    host: &str,
+    target: ssh::ResolvedTarget,
+    target_version: &str,
+    stage_latest_first: bool,
+) -> Result<()> {
+    let (endpoint, previous, was_authorized) = {
+        let mut hosts = state.hosts.lock().await;
+        let connection = hosts
+            .get_mut(host)
+            .context("Connect to the host first.")?;
+        let ConnectionPhase::Open(previous) = &connection.phase else {
+            bail!("Wait for host startup to finish.");
+        };
+        if target.host != *connection.endpoint || previous.remote.closed() {
+            bail!("Reconnect to the host before switching the language server version.");
+        }
+        let authorized = *previous
+            .authorized
+            .try_lock()
+            .context("Sign-in is still pending.")?;
+        if stage_latest_first && !authorized {
+            bail!("Sign in before updating the language server.");
+        }
+        if previous
+            .active_cascades
+            .try_lock()?
+            .values()
+            .any(|lock| lock.try_lock().is_err())
+            || previous.file_mutations.try_lock().is_err()
+        {
+            bail!("Wait for the current chat or file operation to finish before switching.");
+        }
+        let previous = previous.clone();
+        let endpoint = Arc::new(target.host.clone());
+        connection.endpoint = endpoint.clone();
+        connection.phase = ConnectionPhase::Connecting;
+        (endpoint, previous, authorized)
+    };
+
+    let prev_version = previous.remote.version().to_owned();
+    let prev_custom_path = state.ls.custom_path(host).await.ok().flatten();
+    let mut stopping = false;
+
+    let result = async {
+        if stage_latest_first {
+            previous.remote.stage_upgrade(&state.ls).await?;
+        }
+        stopping = true;
+        previous.remote.stop_for_upgrade().await?;
+
+        let remote = Remote::connect_target_version(
+            target.clone(),
+            &state.ls,
+            target_version,
+            None,
+        )
+        .await?;
+
+        let health = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if remote.closed() {
+                    bail!("The switched language server exited during health check.");
+                }
+                if was_authorized {
+                    if remote.waiting_for_callback() {
+                        bail!("The switched language server did not resume the existing sign-in.");
+                    }
+                    if let Ok(status) = remote.unary("GetUserStatus", json!({})).await
+                        && chat::catalog_ready(&status)
+                    {
+                        return Ok(());
+                    }
+                } else if remote.waiting_for_callback()
+                    || remote.unary("GetStatus", json!({})).await.is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .context("Timed out checking the switched language server health");
+
+        match health {
+            Ok(Ok(())) => {
+                remote.activate_version(&state.ls, &target).await?;
+                Ok(remote)
+            }
+            Ok(Err(err)) => {
+                let _ = remote.close().await;
+                Err(err)
+            }
+            Err(err) => {
+                let _ = remote.close().await;
+                Err(err)
+            }
+        }
+    }
+    .await;
+
+    match result {
+        Ok(remote) => {
+            let mut hosts = state.hosts.lock().await;
+            let connection = hosts
+                .get_mut(host)
+                .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
+                .context("Host settings changed during the language server switch.")?;
+            connection.phase =
+                ConnectionPhase::Open(Arc::new(HostSession::new(remote, was_authorized)));
+            Ok(())
+        }
+        Err(err) => {
+            let rollback_remote = if stopping {
+                let rollback_ver = if prev_version == "custom" {
+                    ""
+                } else {
+                    prev_version.as_str()
+                };
+                Remote::connect_target_version(
+                    target,
+                    &state.ls,
+                    rollback_ver,
+                    prev_custom_path.as_deref(),
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let mut hosts = state.hosts.lock().await;
+            if let Some(connection) = hosts
+                .get_mut(host)
+                .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
+            {
+                if let Some(restored) = rollback_remote {
+                    connection.phase = ConnectionPhase::Open(Arc::new(HostSession::new(
+                        restored,
+                        was_authorized,
+                    )));
+                } else if stopping {
+                    hosts.remove(host);
+                } else {
+                    connection.phase = ConnectionPhase::Open(previous);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+async fn ls_activate(
+    state: State<'_, AppState>,
+    host: String,
+    version: String,
+) -> CommandResult<ls::LsStatus> {
+    async {
+        let version = ls::validate_version(&version)?;
+        let target = state.ssh.resolve_target(&host).await?;
+        state.ls.verify_version_installed(&target, &version).await?;
+
+        let is_connected = {
+            let hosts = state.hosts.lock().await;
+            match hosts.get(&host).map(|c| &c.phase) {
+                Some(ConnectionPhase::Connecting) => {
+                    bail!("Wait for host startup to finish before switching versions.");
+                }
+                Some(ConnectionPhase::Open(session)) if !session.remote.closed() => {
+                    Some(session.remote.version().to_owned())
+                }
+                _ => None,
+            }
+        };
+
+        if let Some(current_ver) = is_connected {
+            let has_custom = state.ls.custom_path(&host).await?.is_some();
+            if current_ver != version || has_custom {
+                switch_connected_version(&state, &host, target.clone(), &version, false).await?;
+            }
+        }
+        state.ls.activate_marker_only(&target, &version).await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn ls_uninstall(
+    state: State<'_, AppState>,
+    host: String,
+    version: String,
+) -> CommandResult<ls::LsStatus> {
+    async {
+        let running_version = {
+            let hosts = state.hosts.lock().await;
+            hosts.get(&host).and_then(|connection| match &connection.phase {
+                ConnectionPhase::Open(session) if !session.remote.closed() => {
+                    Some(session.remote.version().to_owned())
+                }
+                _ => None,
+            })
+        };
+        let target = state.ssh.resolve_target(&host).await?;
+        state
+            .ls
+            .uninstall(&target, &version, running_version.as_deref())
+            .await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn ls_set_custom_path(
+    state: State<'_, AppState>,
+    host: String,
+    path: Option<String>,
+) -> CommandResult<ls::LsStatus> {
+    async {
+        let target = state.ssh.resolve_target(&host).await?;
+        state.ls.set_custom_path(&target, path.as_deref()).await
+    }
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn add_project(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -164,15 +628,21 @@ async fn add_project(
     async {
         let path = path.trim().to_owned();
         chat::workspace_uri(&path)?;
-        if !ssh::hosts().await?.iter().any(|entry| entry.alias == host) {
-            bail!("This host is not listed in ~/.ssh/config.");
+        if !state
+            .ssh
+            .list_targets()
+            .await?
+            .iter()
+            .any(|entry| entry.alias == host)
+        {
+            bail!("This target client is not configured.");
         }
         let mut projects = state.projects.lock().await;
         let mut next = projects.clone();
         let paths = next.entry(host).or_default();
         if !paths.contains(&path) {
             paths.push(path);
-            save(&projects_file(&app).await?, &next).await?;
+            save_projects(&projects_file(&app).await?, &next).await?;
             *projects = next;
         }
         Ok(())
@@ -184,15 +654,15 @@ async fn add_project(
 #[tauri::command]
 async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
     async {
-        let (settings, endpoint) = {
+        let (target, endpoint) = {
             let mut hosts = state.hosts.lock().await;
             match hosts.get(&host).map(|connection| &connection.phase) {
                 Some(ConnectionPhase::Connecting) => bail!("This host is already connecting."),
                 Some(ConnectionPhase::Open(session)) if !session.remote.closed() => return Ok(()),
                 _ => {}
             }
-            let settings = ssh::configured_host(&host).await?;
-            let endpoint = Arc::new(settings.host.clone());
+            let target = state.ssh.resolve_target(&host).await?;
+            let endpoint = Arc::new(target.host.clone());
             hosts.insert(
                 host.clone(),
                 Connection {
@@ -200,15 +670,16 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                     phase: ConnectionPhase::Connecting,
                 },
             );
-            (settings, endpoint)
+            (target, endpoint)
         };
-        let result = Remote::connect_host(settings).await;
+        let custom_path = state.ls.custom_path(&host).await.ok().flatten();
+        let result = Remote::connect_target(target, &state.ls, custom_path.as_deref()).await;
         let mut hosts = state.hosts.lock().await;
         if !hosts
             .get(&host)
             .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
         {
-            bail!("SSH settings changed during connection. Reconnect to start a new session.");
+            bail!("Host settings changed during connection. Reconnect to start a new session.");
         }
         match result {
             Ok(remote) => {
@@ -258,25 +729,9 @@ async fn require_cascade(
 
 #[tauri::command]
 async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
-    let session = {
-        let mut hosts = state.hosts.lock().await;
-        if matches!(
-            hosts.get(&host).map(|connection| &connection.phase),
-            Some(ConnectionPhase::Connecting)
-        ) {
-            return Err("Wait for SSH startup to finish before disconnecting.".into());
-        }
-        hosts.remove(&host)
-    };
-    state.terminals.close_host(&host).await;
-    if let Some(Connection {
-        phase: ConnectionPhase::Open(session),
-        ..
-    }) = session
-    {
-        session.remote.close().await.map_err(error)?;
-    }
-    Ok(())
+    disconnect_host_internal(&state, &host, true)
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -299,7 +754,7 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
             return Ok(HostReadiness::new(HostStatus::Online, true, &session.remote));
         }
         if session.remote.closed() {
-            bail!("The remote language server stopped. Reconnect to start it again.");
+            bail!("The language server stopped. Reconnect to start it again.");
         }
         let phase = if session.remote.waiting_for_callback() {
             HostStatus::SignIn
@@ -317,88 +772,21 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
 #[tauri::command]
 async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> CommandResult<()> {
     async {
-        let settings = ssh::configured_host(&host).await?;
-        let (endpoint, previous) = {
-            let mut hosts = state.hosts.lock().await;
-            let connection = hosts
-                .get_mut(&host)
-                .context("Connect to the SSH host first.")?;
-            let ConnectionPhase::Open(previous) = &connection.phase else {
-                bail!("Wait for SSH startup to finish.");
-            };
-            if settings.host != *connection.endpoint || previous.remote.closed() {
-                bail!("Reconnect to the current SSH host before updating.");
-            }
-            if previous.remote.version() == latest_version() {
+        let target = state.ssh.resolve_target(&host).await?;
+        {
+            let hosts = state.hosts.lock().await;
+            if let Some(Connection {
+                phase: ConnectionPhase::Open(previous),
+                ..
+            }) = hosts.get(&host)
+                && previous.remote.version() == latest_version()
+            {
                 return Ok(());
             }
-            if !*previous
-                .authorized
-                .try_lock()
-                .context("SSH sign-in is still pending.")?
-            {
-                bail!("Sign in before updating the language server.");
-            }
-            if previous
-                .active_cascades
-                .try_lock()?
-                .values()
-                .any(|lock| lock.try_lock().is_err())
-                || previous.file_mutations.try_lock().is_err()
-            {
-                bail!("Wait for the current chat or file operation to finish before updating.");
-            }
-            let previous = previous.clone();
-            let endpoint = Arc::new(settings.host.clone());
-            connection.endpoint = endpoint.clone();
-            connection.phase = ConnectionPhase::Connecting;
-            (endpoint, previous)
-        };
-        let mut stopping = false;
-        let result = async {
-            previous.remote.stage_upgrade().await?;
-            stopping = true;
-            state.terminals.close_host(&host).await;
-            previous.remote.stop_for_upgrade().await?;
-            let remote = Remote::connect_host_version(settings, latest_version()).await?;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if remote.waiting_for_callback() || remote.closed() {
-                        bail!("The upgraded language server did not resume the existing sign-in.");
-                    }
-                    if let Ok(status) = remote.unary("GetUserStatus", json!({})).await
-                        && chat::catalog_ready(&status)
-                    {
-                        return Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            })
-            .await
-            .context("Timed out checking the upgraded language server sign-in")??;
-            remote.activate_version().await?;
-            Ok::<_, anyhow::Error>(remote)
         }
-        .await;
-        let mut hosts = state.hosts.lock().await;
-        let connection = hosts
-            .get_mut(&host)
-            .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
-            .context("SSH settings changed during the language server upgrade.")?;
-        match result {
-            Ok(remote) => {
-                connection.phase = ConnectionPhase::Open(Arc::new(HostSession::new(remote, true)));
-                Ok(())
-            }
-            Err(err) => {
-                if stopping {
-                    hosts.remove(&host);
-                } else {
-                    connection.phase = ConnectionPhase::Open(previous);
-                }
-                Err(err)
-            }
-        }
+        switch_connected_version(&state, &host, target.clone(), latest_version(), true).await?;
+        let _ = state.ls.activate_marker_only(&target, latest_version()).await;
+        Ok(())
     }
     .await
     .map_err(error)
@@ -832,19 +1220,11 @@ async fn terminal_open(
     on_event: Channel<terminal::TerminalEvent>,
 ) -> CommandResult<String> {
     async {
-        let existing = {
-            let hosts = state.hosts.lock().await;
-            hosts.get(&host).and_then(|connection| match &connection.phase {
-                ConnectionPhase::Open(session) if !session.remote.closed() => {
-                    Some(session.remote.ssh())
-                }
-                _ => None,
-            })
-        };
-
+        // Independent terminal: resolves target directly and NEVER reuses Remote's SSH handle.
+        let target = state.ssh.resolve_target(&host).await?;
         state
             .terminals
-            .open(host, existing, cwd.as_deref(), cols, rows, move |event| {
+            .open(target, cwd.as_deref(), cols, rows, move |event| {
                 let _ = on_event.send(event);
             })
             .await
@@ -891,8 +1271,10 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let config_dir = app.path().app_config_dir()?;
             let projects = tauri::async_runtime::block_on(async {
-                let path = projects_file(app.handle()).await?;
+                fs::create_dir_all(&config_dir).await?;
+                let path = config_dir.join("projects.json");
                 match fs::read(path).await {
                     Ok(json) => Ok(serde_json::from_slice::<Projects>(&json)
                         .context("Invalid projects.json")?),
@@ -903,13 +1285,34 @@ fn main() {
                 }
             })?;
             app.manage(AppState {
+                ssh: ssh::SshStore::new(config_dir.clone()),
+                ls: ls::LsManager::new(config_dir),
+                hosts: Mutex::new(HashMap::new()),
                 projects: Mutex::new(projects),
-                ..Default::default()
+                terminals: terminal::TerminalManager::default(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             sidebar,
+            get_app_settings,
+            save_app_settings,
+            scan_local_targets,
+            save_ssh_host,
+            delete_ssh_host,
+            test_ssh_host,
+            app_ssh_public_key,
+            regenerate_app_ssh_key,
+            list_known_hosts,
+            trust_ssh_host_key,
+            remove_known_host,
+            ls_status,
+            ls_fetch_official_releases,
+            ls_install,
+            ls_import_official,
+            ls_activate,
+            ls_uninstall,
+            ls_set_custom_path,
             add_project,
             connect,
             disconnect,
@@ -952,10 +1355,16 @@ mod tests {
     fn refresh_invalidates_only_changed_or_removed_endpoints() {
         let host = ssh::Host {
             alias: "dev".into(),
+            label: "dev".into(),
+            kind: ssh::TargetKind::Ssh,
             hostname: "example".into(),
             user: "me".into(),
             port: 22,
-            identities: vec!["key".into()],
+            wsl_distro: None,
+            auth_method: Some(ssh::AuthMethod::AppKey),
+            private_key_path: None,
+            has_password: false,
+            has_passphrase: false,
         };
         let connections = HashMap::from([(
             host.alias.clone(),
@@ -979,7 +1388,8 @@ mod tests {
                 ..host.clone()
             },
             ssh::Host {
-                identities: vec!["new".into()],
+                auth_method: Some(ssh::AuthMethod::Password),
+                has_password: true,
                 ..host
             },
         ] {

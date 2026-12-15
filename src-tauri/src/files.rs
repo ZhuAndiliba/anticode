@@ -288,7 +288,12 @@ pub async fn rename(
         return Ok(());
     }
     match remote
-        .rename_entry(rename_command(&source, &target, directory))
+        .rename_entry(
+            &source,
+            &target,
+            directory,
+            rename_command(&source, &target, directory),
+        )
         .await?
     {
         0 => Ok(()),

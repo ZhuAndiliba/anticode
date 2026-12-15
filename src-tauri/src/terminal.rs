@@ -1,9 +1,12 @@
-use crate::ssh;
+use crate::ssh::{self, ResolvedTarget, TargetTransport};
 use anyhow::{Context, Result, bail};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use russh::{ChannelMsg, ChannelWriteHalf, client};
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    io::{Read, Write},
+    path::Path,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -84,48 +87,156 @@ fn cwd_shell_command(cwd: &str) -> String {
     )
 }
 
+enum SessionBackend {
+    Pty {
+        master: Arc<StdMutex<Option<Box<dyn MasterPty + Send>>>>,
+        writer: Arc<StdMutex<Option<Box<dyn Write + Send>>>>,
+        killer: Arc<StdMutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
+    },
+    Ssh {
+        writer: ChannelWriteHalf<client::Msg>,
+        owned_ssh: Arc<client::Handle<ssh::VerifyHost>>,
+        reader: StdMutex<Option<JoinHandle<()>>>,
+    },
+}
+
 pub struct TerminalSession {
     host: String,
-    writer: ChannelWriteHalf<client::Msg>,
-    owned_ssh: Option<Arc<client::Handle<ssh::VerifyHost>>>,
-    reader: StdMutex<Option<JoinHandle<()>>>,
+    backend: SessionBackend,
 }
 
 impl TerminalSession {
-    pub async fn open(
+    fn open_pty(
         host: String,
-        ssh: Arc<client::Handle<ssh::VerifyHost>>,
-        owns_ssh: bool,
-        cwd: Option<&str>,
+        cmd: CommandBuilder,
         cols: u32,
         rows: u32,
         on_event: impl Fn(TerminalEvent) + Send + 'static,
         on_done: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
         let (cols, rows) = clamp_size(cols, rows);
-        let channel = ssh
-            .channel_open_session()
-            .await
-            .context("Opening SSH terminal channel")?;
-        channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
-            .await
-            .context("Allocating remote PTY")?;
-        if let Some(dir) = cwd.map(str::trim).filter(|dir| !dir.is_empty()) {
-            channel
-                .exec(true, cwd_shell_command(dir))
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("Opening native PTY")?;
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .context("Spawning terminal shell in PTY")?;
+        drop(pair.slave);
+
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("Cloning PTY reader")?;
+        let writer = pair.master.take_writer().context("Taking PTY writer")?;
+
+        let master = Arc::new(StdMutex::new(Some(pair.master)));
+        let writer = Arc::new(StdMutex::new(Some(writer)));
+        let killer = Arc::new(StdMutex::new(Some(killer)));
+
+        std::thread::Builder::new()
+            .name(format!("pty-reader-{host}"))
+            .spawn(move || {
+                let mut decoder = Utf8StreamDecoder::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = decoder.push(&buf[..n]);
+                            if !text.is_empty() {
+                                on_event(TerminalEvent::Output { data: text });
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let tail = decoder.flush();
+                if !tail.is_empty() {
+                    on_event(TerminalEvent::Output { data: tail });
+                }
+                let (code, reason) = match child.wait() {
+                    Ok(status) => (
+                        Some(status.exit_code()),
+                        status.signal().map(|sig| format!("signal {sig}")),
+                    ),
+                    Err(_) => (None, None),
+                };
+                on_event(TerminalEvent::Exit { code, reason });
+                on_done();
+            })
+            .context("Spawning PTY reader thread")?;
+
+        Ok(Self {
+            host,
+            backend: SessionBackend::Pty {
+                master,
+                writer,
+                killer,
+            },
+        })
+    }
+
+    async fn open_dedicated_ssh(
+        host: String,
+        settings: ssh::SshSettings,
+        cwd: Option<&str>,
+        cols: u32,
+        rows: u32,
+        on_event: impl Fn(TerminalEvent) + Send + 'static,
+        on_done: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
+        // Always open a brand-new dedicated SSH connection for every SSH terminal.
+        let ssh = Arc::new(
+            timeout(Duration::from_secs(25), ssh::connect(settings))
                 .await
-                .context("Starting remote shell in project directory")?;
-        } else {
-            channel
-                .request_shell(true)
+                .context("Timed out connecting to SSH host")??,
+        );
+        let setup_res = async {
+            let (cols, rows) = clamp_size(cols, rows);
+            let channel = ssh
+                .channel_open_session()
                 .await
-                .context("Starting remote shell")?;
+                .context("Opening SSH terminal channel")?;
+            channel
+                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+                .await
+                .context("Allocating remote PTY")?;
+            if let Some(dir) = cwd.map(str::trim).filter(|dir| !dir.is_empty()) {
+                channel
+                    .exec(true, cwd_shell_command(dir))
+                    .await
+                    .context("Starting remote shell in project directory")?;
+            } else {
+                channel
+                    .request_shell(true)
+                    .await
+                    .context("Starting remote shell")?;
+            }
+            Ok::<_, anyhow::Error>(channel)
         }
+        .await;
+
+        let channel = match setup_res {
+            Ok(channel) => channel,
+            Err(err) => {
+                let _ = ssh
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+                return Err(err);
+            }
+        };
 
         let (mut reader_half, writer) = channel.split();
-        let owned_ssh = owns_ssh.then_some(ssh);
-        let reader_ssh = owned_ssh.clone();
+        let reader_ssh = ssh.clone();
         let reader = tokio::spawn(async move {
             let mut decoder = Utf8StreamDecoder::new();
             let mut exit_code: Option<u32> = None;
@@ -157,18 +268,18 @@ impl TerminalSession {
                 reason,
             });
             on_done();
-            if let Some(ssh) = reader_ssh {
-                let _ = ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
-            }
+            let _ = reader_ssh
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
         });
 
         Ok(Self {
             host,
-            writer,
-            owned_ssh,
-            reader: StdMutex::new(Some(reader)),
+            backend: SessionBackend::Ssh {
+                writer,
+                owned_ssh: ssh,
+                reader: StdMutex::new(Some(reader)),
+            },
         })
     }
 
@@ -176,50 +287,159 @@ impl TerminalSession {
         if data.is_empty() {
             return Ok(());
         }
-        self.writer
-            .data_bytes(data.to_vec())
-            .await
-            .context("Writing to SSH terminal")
+        match &self.backend {
+            SessionBackend::Pty { writer, .. } => {
+                let writer = writer.clone();
+                let payload = data.to_vec();
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = writer.lock().unwrap();
+                    let stream = guard.as_mut().context("Terminal session is closed.")?;
+                    stream.write_all(&payload).context("Writing to local PTY")?;
+                    stream.flush().context("Flushing local PTY")?;
+                    Ok(())
+                })
+                .await
+                .context("Terminal write task failed")?
+            }
+            SessionBackend::Ssh { writer, .. } => writer
+                .data_bytes(data.to_vec())
+                .await
+                .context("Writing to SSH terminal"),
+        }
     }
 
     pub async fn resize(&self, cols: u32, rows: u32) -> Result<()> {
         let (cols, rows) = clamp_size(cols, rows);
-        self.writer
-            .window_change(cols, rows, 0, 0)
-            .await
-            .context("Resizing SSH terminal")
+        match &self.backend {
+            SessionBackend::Pty { master, .. } => {
+                let master = master.clone();
+                tokio::task::spawn_blocking(move || {
+                    let guard = master.lock().unwrap();
+                    let pty = guard.as_ref().context("Terminal session is closed.")?;
+                    pty.resize(PtySize {
+                        rows: rows as u16,
+                        cols: cols as u16,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .context("Resizing local PTY")
+                })
+                .await
+                .context("Terminal resize task failed")?
+            }
+            SessionBackend::Ssh { writer, .. } => writer
+                .window_change(cols, rows, 0, 0)
+                .await
+                .context("Resizing SSH terminal"),
+        }
     }
 
     pub async fn close(&self) -> Result<()> {
-        if let Some(handle) = self.reader.lock().unwrap().take() {
-            handle.abort();
+        match &self.backend {
+            SessionBackend::Pty {
+                master,
+                writer,
+                killer,
+            } => {
+                if let Some(mut killer) = killer.lock().unwrap().take() {
+                    let _ = killer.kill();
+                }
+                writer.lock().unwrap().take();
+                master.lock().unwrap().take();
+                Ok(())
+            }
+            SessionBackend::Ssh {
+                writer,
+                owned_ssh,
+                reader,
+            } => {
+                if let Some(handle) = reader.lock().unwrap().take() {
+                    handle.abort();
+                }
+                let _ = writer.eof().await;
+                let _ = writer.close().await;
+                let _ = owned_ssh
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+                Ok(())
+            }
         }
-        let _ = self.writer.eof().await;
-        let _ = self.writer.close().await;
-        if let Some(ssh) = &self.owned_ssh {
-            let _ = ssh
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-        }
-        Ok(())
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if let Some(handle) = self.reader.lock().unwrap().take() {
-            handle.abort();
-        }
-        if let Some(ssh) = self.owned_ssh.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(async move {
-                let _ = ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
-            });
+        match &mut self.backend {
+            SessionBackend::Pty {
+                master,
+                writer,
+                killer,
+            } => {
+                if let Some(mut killer) = killer.lock().unwrap().take() {
+                    let _ = killer.kill();
+                }
+                writer.lock().unwrap().take();
+                master.lock().unwrap().take();
+            }
+            SessionBackend::Ssh {
+                owned_ssh, reader, ..
+            } => {
+                if let Some(handle) = reader.lock().unwrap().take() {
+                    handle.abort();
+                }
+                let ssh = owned_ssh.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _ = ssh
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                    });
+                }
+            }
         }
     }
+}
+
+fn build_local_shell_command(cwd: Option<&str>) -> CommandBuilder {
+    #[cfg(unix)]
+    let mut cmd = {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let mut builder = CommandBuilder::new(&shell);
+        if shell.ends_with("bash") || shell.ends_with("zsh") || shell.ends_with("fish") {
+            builder.arg("-l");
+        }
+        builder.env("TERM", "xterm-256color");
+        builder
+    };
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut builder = CommandBuilder::new_default_prog();
+        builder.env("TERM", "xterm-256color");
+        builder
+    };
+
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty())
+        && Path::new(dir).is_dir()
+    {
+        cmd.cwd(dir);
+    }
+    cmd
+}
+
+fn build_wsl_shell_command(distro: &str, cwd: Option<&str>) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("wsl.exe");
+    cmd.args(["-d", distro, "--", "sh", "-c"]);
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        cmd.arg(cwd_shell_command(dir));
+    } else {
+        cmd.arg("exec \"${SHELL:-/bin/sh}\" -l");
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd
 }
 
 #[derive(Default)]
@@ -228,11 +448,9 @@ pub struct TerminalManager {
 }
 
 impl TerminalManager {
-    pub async fn open_with_ssh(
+    pub async fn open(
         &self,
-        host: String,
-        ssh: Arc<client::Handle<ssh::VerifyHost>>,
-        owns_ssh: bool,
+        target: ResolvedTarget,
         cwd: Option<&str>,
         cols: u32,
         rows: u32,
@@ -241,50 +459,47 @@ impl TerminalManager {
         let id = Uuid::new_v4().to_string();
         let cleanup_sessions = self.sessions.clone();
         let cleanup_id = id.clone();
-        let session = Arc::new(
-            TerminalSession::open(host, ssh, owns_ssh, cwd, cols, rows, on_event, move || {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        cleanup_sessions.lock().await.remove(&cleanup_id);
-                    });
-                }
-            })
-            .await?,
-        );
-        self.sessions.lock().await.insert(id.clone(), session);
-        Ok(id)
-    }
-
-    pub async fn open(
-        &self,
-        host: String,
-        shared_ssh: Option<Arc<client::Handle<ssh::VerifyHost>>>,
-        cwd: Option<&str>,
-        cols: u32,
-        rows: u32,
-        on_event: impl Fn(TerminalEvent) + Send + 'static,
-    ) -> Result<String> {
-        let (ssh, owns_ssh) = match shared_ssh {
-            Some(handle) if !handle.is_closed() => (handle, false),
-            _ => {
-                let settings = ssh::configured_host(&host).await?;
-                let handle = Arc::new(
-                    timeout(Duration::from_secs(25), ssh::connect(settings))
-                        .await
-                        .context("Timed out connecting to SSH host")??,
-                );
-                (handle, true)
+        let host = target.host.alias.clone();
+        let on_done = move || {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    cleanup_sessions.lock().await.remove(&cleanup_id);
+                });
             }
         };
-        let result = self
-            .open_with_ssh(host, ssh.clone(), owns_ssh, cwd, cols, rows, on_event)
-            .await;
-        if result.is_err() && owns_ssh {
-            let _ = ssh
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-        }
-        result
+
+        let session = match target.transport {
+            TargetTransport::Local => {
+                let cmd = build_local_shell_command(cwd);
+                let host_clone = host.clone();
+                tokio::task::spawn_blocking(move || {
+                    TerminalSession::open_pty(host_clone, cmd, cols, rows, on_event, on_done)
+                })
+                .await
+                .context("Opening local terminal task failed")??
+            }
+            TargetTransport::Wsl { distro } => {
+                let cmd = build_wsl_shell_command(&distro, cwd);
+                let host_clone = host.clone();
+                tokio::task::spawn_blocking(move || {
+                    TerminalSession::open_pty(host_clone, cmd, cols, rows, on_event, on_done)
+                })
+                .await
+                .context("Opening WSL terminal task failed")??
+            }
+            TargetTransport::Ssh(settings) => {
+                TerminalSession::open_dedicated_ssh(
+                    host, settings, cwd, cols, rows, on_event, on_done,
+                )
+                .await?
+            }
+        };
+
+        self.sessions
+            .lock()
+            .await
+            .insert(id.clone(), Arc::new(session));
+        Ok(id)
     }
 
     pub async fn write(&self, id: &str, data: &[u8]) -> Result<()> {
@@ -352,7 +567,6 @@ mod tests {
         let mut decoder = Utf8StreamDecoder::new();
         let text = "你好，SSH 终端！";
         let bytes = text.as_bytes();
-        // Feed 1 byte at a time to stress-test multi-byte boundaries
         let mut reconstructed = String::new();
         for chunk in bytes.chunks(1) {
             reconstructed.push_str(&decoder.push(chunk));
@@ -382,5 +596,46 @@ mod tests {
         assert_eq!(clamp_size(0, 0), (2, 1));
         assert_eq!(clamp_size(80, 24), (80, 24));
         assert_eq!(clamp_size(9999, 9999), (1000, 500));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_pty_terminal_runs_command_and_closes_cleanly() {
+        let manager = TerminalManager::default();
+        let target = ResolvedTarget {
+            host: ssh::local_host(),
+            transport: TargetTransport::Local,
+        };
+        let output = Arc::new(StdMutex::new(String::new()));
+        let output_cb = output.clone();
+        let id = manager
+            .open(target, Some("/tmp"), 80, 24, move |event| {
+                if let TerminalEvent::Output { data } = event {
+                    output_cb.lock().unwrap().push_str(&data);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(manager.count().await, 1);
+
+        manager.resize(&id, 100, 30).await.unwrap();
+        manager
+            .write(&id, b"echo AGD_PTY_OK\nexit\n")
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if output.lock().unwrap().contains("AGD_PTY_OK") && manager.count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            output.lock().unwrap().contains("AGD_PTY_OK"),
+            "PTY output was: {}",
+            output.lock().unwrap()
+        );
+        let _ = manager.close(&id).await;
     }
 }
