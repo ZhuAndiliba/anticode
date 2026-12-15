@@ -48,6 +48,56 @@ pub struct LoadedConversation {
     pub messages: Vec<HistoryMessage>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConversationInput {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub starred: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelQuotaItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuotaSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_credits_remaining: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_credits_monthly: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_credits_remaining: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_credits_monthly: Option<i64>,
+    pub models: Vec<ModelQuotaItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_quota_summary: Option<Value>,
+}
+
 const MODEL_CONFIG: &str = "/userStatus/cascadeModelConfigData";
 
 pub fn catalog_ready(status: &Value) -> bool {
@@ -421,88 +471,91 @@ fn normalize_product_run_state(raw: Option<&str>) -> String {
     }
 }
 
+pub fn parse_single_product_conversation(entry: &Value) -> Option<ConversationSummary> {
+    let cascade_id = entry["id"]
+        .as_str()
+        .and_then(|id| validate_cascade_id(id).ok())?;
+    if entry
+        .pointer("/metadata/parentConversationId")
+        .and_then(Value::as_str)
+        .is_some_and(|parent| !parent.is_empty())
+    {
+        return None;
+    }
+    let mut workspace_uris = Vec::new();
+    for uri in entry
+        .pointer("/metadata/workspaceUris")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !uri.is_empty() {
+            let normalized = normalize_uri_key(uri);
+            if !workspace_uris.contains(&normalized) {
+                workspace_uris.push(normalized);
+            }
+        }
+    }
+    let workspace_paths = workspace_uris
+        .iter()
+        .filter_map(|uri| workspace_path_from_uri(uri))
+        .collect();
+    let title = entry
+        .pointer("/annotations/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            entry
+                .pointer("/state/summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let created_at = entry
+        .pointer("/metadata/createTime")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let updated_at = entry
+        .pointer("/state/updateTime")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| created_at.clone());
+    Some(ConversationSummary {
+        cascade_id: cascade_id.to_owned(),
+        title,
+        step_count: 0,
+        status: normalize_product_run_state(
+            entry.pointer("/state/runState").and_then(Value::as_str),
+        ),
+        created_at,
+        updated_at,
+        workspace_uris,
+        workspace_paths,
+        archived: entry
+            .pointer("/annotations/archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        pinned: entry
+            .pointer("/annotations/pinned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 pub fn parse_product_conversations(response: &Value) -> Vec<ConversationSummary> {
     let Some(list) = response["conversations"].as_array() else {
         return Vec::new();
     };
-    let mut items = Vec::with_capacity(list.len());
-    for entry in list {
-        let Some(cascade_id) = entry["id"]
-            .as_str()
-            .and_then(|id| validate_cascade_id(id).ok())
-        else {
-            continue;
-        };
-        if entry
-            .pointer("/metadata/parentConversationId")
-            .and_then(Value::as_str)
-            .is_some_and(|parent| !parent.is_empty())
-        {
-            continue;
-        }
-        let mut workspace_uris = Vec::new();
-        for uri in entry
-            .pointer("/metadata/workspaceUris")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if !uri.is_empty() {
-                let normalized = normalize_uri_key(uri);
-                if !workspace_uris.contains(&normalized) {
-                    workspace_uris.push(normalized);
-                }
-            }
-        }
-        let workspace_paths = workspace_uris
-            .iter()
-            .filter_map(|uri| workspace_path_from_uri(uri))
-            .collect();
-        let title = entry
-            .pointer("/annotations/title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                entry
-                    .pointer("/state/summary")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_default()
-            .to_owned();
-        let created_at = entry
-            .pointer("/metadata/createTime")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let updated_at = entry
-            .pointer("/state/updateTime")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| created_at.clone());
-        items.push(ConversationSummary {
-            cascade_id: cascade_id.to_owned(),
-            title,
-            step_count: 0,
-            status: normalize_product_run_state(entry.pointer("/state/runState").and_then(Value::as_str)),
-            created_at,
-            updated_at,
-            workspace_uris,
-            workspace_paths,
-            archived: entry
-                .pointer("/annotations/archived")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            pinned: entry
-                .pointer("/annotations/pinned")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        });
-    }
+    let mut items: Vec<ConversationSummary> = list
+        .iter()
+        .filter_map(parse_single_product_conversation)
+        .collect();
     items.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
@@ -805,6 +858,212 @@ pub async fn delete_conversation(remote: &Remote, cascade_id: &str) -> Result<()
         .unary("DeleteCascadeTrajectory", json!({"cascadeId": cascade_id}))
         .await?;
     Ok(())
+}
+
+pub fn build_annotation_patch(input: &UpdateConversationInput) -> Result<serde_json::Map<String, Value>> {
+    let mut annotations = serde_json::Map::new();
+    if let Some(ref title) = input.title {
+        let trimmed = title.trim();
+        if trimmed.len() > 200 || trimmed.chars().any(char::is_control) {
+            bail!("Conversation title must be at most 200 printable characters.");
+        }
+        annotations.insert("title".into(), json!(trimmed));
+    }
+    if let Some(pinned) = input.pinned {
+        annotations.insert("pinned".into(), json!(pinned));
+    }
+    if let Some(archived) = input.archived {
+        annotations.insert("archived".into(), json!(archived));
+    }
+    if let Some(starred) = input.starred {
+        annotations.insert("starred".into(), json!(starred));
+    }
+    if annotations.is_empty() {
+        bail!("No conversation fields were provided to update.");
+    }
+    Ok(annotations)
+}
+
+pub async fn update_conversation(
+    remote: &Remote,
+    cascade_id: &str,
+    input: &UpdateConversationInput,
+) -> Result<Option<ConversationSummary>> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    let annotations = build_annotation_patch(input)?;
+    let product_body = json!({
+        "conversationId": cascade_id,
+        "annotations": Value::Object(annotations.clone()),
+    });
+    match remote
+        .unary_service(
+            "product.v1.ConversationService",
+            "UpdateConversation",
+            product_body,
+        )
+        .await
+    {
+        Ok(resp) => Ok(parse_single_product_conversation(&resp)),
+        Err(product_err) => {
+            crate::logging::info(&format!(
+                "ConversationService/UpdateConversation fallback for {cascade_id}: {product_err:#}"
+            ));
+            remote
+                .unary(
+                    "UpdateConversationAnnotations",
+                    json!({
+                        "cascadeId": cascade_id,
+                        "annotations": Value::Object(annotations),
+                    }),
+                )
+                .await?;
+            Ok(None)
+        }
+    }
+}
+
+pub fn parse_search_conversations(response: &Value) -> Vec<ConversationSummary> {
+    let from_traj = parse_conversations(response, None);
+    let from_product = parse_product_conversations(response);
+    let mut extra = Vec::new();
+    if let Some(results) = response["results"].as_array() {
+        for item in results {
+            if let Some(parsed) = parse_single_product_conversation(item) {
+                extra.push(parsed);
+            } else if let Some(conv) = item.get("conversation")
+                && let Some(parsed) = parse_single_product_conversation(conv)
+            {
+                extra.push(parsed);
+            }
+        }
+    }
+    let merged = merge_conversation_summaries(from_traj, &from_product);
+    merge_conversation_summaries(merged, &extra)
+}
+
+pub async fn search_conversations(remote: &Remote, query: &str) -> Result<Vec<ConversationSummary>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resp = timeout(
+        Duration::from_secs(8),
+        remote.unary("SearchConversations", json!({"query": trimmed})),
+    )
+    .await
+    .context("Timed out searching conversations")??;
+    Ok(parse_search_conversations(&resp))
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn json_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn non_empty_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn parse_user_quota(user_status: &Value, quota_summary: Option<&Value>) -> UserQuotaSummary {
+    let status = user_status.get("userStatus").unwrap_or(user_status);
+    let account_name = non_empty_str(&status["name"]);
+    let email = non_empty_str(&status["email"]);
+    let plan_name = status
+        .pointer("/planStatus/planInfo/planName")
+        .and_then(non_empty_str)
+        .or_else(|| {
+            status
+                .pointer("/planStatus/planInfo/teamsTier")
+                .and_then(non_empty_str)
+        });
+    let tier_name = status
+        .pointer("/userTier/name")
+        .and_then(non_empty_str)
+        .or_else(|| status.pointer("/userTier/id").and_then(non_empty_str));
+    let prompt_credits_remaining = status
+        .pointer("/planStatus/availablePromptCredits")
+        .and_then(json_i64);
+    let prompt_credits_monthly = status
+        .pointer("/planStatus/planInfo/monthlyPromptCredits")
+        .and_then(json_i64);
+    let flow_credits_remaining = status
+        .pointer("/planStatus/availableFlowCredits")
+        .and_then(json_i64);
+    let flow_credits_monthly = status
+        .pointer("/planStatus/planInfo/monthlyFlowCredits")
+        .and_then(json_i64);
+
+    let mut models = Vec::new();
+    for config in status
+        .pointer("/cascadeModelConfigData/clientModelConfigs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = config
+            .pointer("/modelOrAlias/model")
+            .and_then(Value::as_str)
+            .filter(|id| id.starts_with("MODEL_"))
+        else {
+            continue;
+        };
+        if models.iter().any(|item: &ModelQuotaItem| item.id == id) {
+            continue;
+        }
+        let label = config["label"].as_str().unwrap_or(id).to_owned();
+        let remaining_fraction = config
+            .pointer("/quotaInfo/remainingFraction")
+            .and_then(json_f64);
+        let reset_time = config
+            .pointer("/quotaInfo/resetTime")
+            .and_then(non_empty_str);
+        let disabled = config["disabled"].as_bool().unwrap_or(false);
+        models.push(ModelQuotaItem {
+            id: id.to_owned(),
+            label,
+            remaining_fraction,
+            reset_time,
+            disabled,
+        });
+    }
+
+    UserQuotaSummary {
+        account_name,
+        email,
+        plan_name,
+        tier_name,
+        prompt_credits_remaining,
+        prompt_credits_monthly,
+        flow_credits_remaining,
+        flow_credits_monthly,
+        models,
+        raw_quota_summary: quota_summary.cloned(),
+    }
+}
+
+pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
+    let user_status = remote.unary("GetUserStatus", json!({})).await?;
+    let quota_summary = timeout(
+        Duration::from_secs(5),
+        remote.unary("GetUserQuotaSummary", json!({})),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    Ok(parse_user_quota(&user_status, quota_summary.as_ref()))
 }
 
 pub async fn start(remote: &Remote, path: &str) -> Result<String> {
@@ -2056,5 +2315,63 @@ mod tests {
         assert_eq!(conv2.title, "Review New Project");
         assert_eq!(conv2.step_count, 12);
         assert_eq!(conv2.workspace_paths, ["D:/code/antigravity-desktop"]);
+    }
+
+    #[test]
+    fn builds_annotation_patch_and_parses_user_quota() {
+        assert!(build_annotation_patch(&UpdateConversationInput::default()).is_err());
+        let patch = build_annotation_patch(&UpdateConversationInput {
+            title: Some("  Refactor auth  ".into()),
+            pinned: Some(true),
+            archived: None,
+            starred: Some(false),
+        })
+        .unwrap();
+        assert_eq!(patch.get("title"), Some(&json!("Refactor auth")));
+        assert_eq!(patch.get("pinned"), Some(&json!(true)));
+        assert_eq!(patch.get("starred"), Some(&json!(false)));
+        assert!(!patch.contains_key("archived"));
+
+        let user_status = json!({
+            "userStatus": {
+                "name": "Dev User",
+                "email": "dev@example.com",
+                "userTier": {"id": "pro", "name": "Pro"},
+                "planStatus": {
+                    "availablePromptCredits": 420,
+                    "availableFlowCredits": 800,
+                    "planInfo": {
+                        "planName": "Google AI Pro",
+                        "monthlyPromptCredits": 500,
+                        "monthlyFlowCredits": 1000
+                    }
+                },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Neon (High)",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M1"},
+                            "quotaInfo": {
+                                "remainingFraction": 0.75,
+                                "resetTime": "2026-12-16T00:00:00Z"
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let quota = parse_user_quota(&user_status, Some(&json!({"ok": true})));
+        assert_eq!(quota.account_name.as_deref(), Some("Dev User"));
+        assert_eq!(quota.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(quota.plan_name.as_deref(), Some("Google AI Pro"));
+        assert_eq!(quota.tier_name.as_deref(), Some("Pro"));
+        assert_eq!(quota.prompt_credits_remaining, Some(420));
+        assert_eq!(quota.prompt_credits_monthly, Some(500));
+        assert_eq!(quota.models.len(), 1);
+        assert_eq!(quota.models[0].remaining_fraction, Some(0.75));
+        assert_eq!(
+            quota.models[0].reset_time.as_deref(),
+            Some("2026-12-16T00:00:00Z")
+        );
     }
 }
