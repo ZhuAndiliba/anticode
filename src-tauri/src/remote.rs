@@ -2720,6 +2720,8 @@ impl Remote {
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(5))
+                    .pool_max_idle_per_host(8)
+                    .pool_idle_timeout(Duration::from_secs(30))
                     .build()
                     .map_err(anyhow::Error::from)
             })
