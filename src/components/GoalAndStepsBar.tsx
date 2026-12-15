@@ -14,6 +14,7 @@ import {
 } from "lucide-solid";
 import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from "solid-js";
 import "./GoalAndStepsBar.css";
+import { goalAndStepsBarText as zh } from "../locales/zh-CN";
 
 export type PlanStepStatus =
   | "done"
@@ -58,15 +59,15 @@ function normalizeStatus(raw: string): "done" | "in_progress" | "failed" | "skip
 function statusLabel(status: "done" | "in_progress" | "failed" | "skipped" | "pending"): string {
   switch (status) {
     case "done":
-      return "已完成";
+      return zh.statusLabel;
     case "in_progress":
-      return "进行中";
+      return zh.statusLabel2;
     case "failed":
-      return "失败";
+      return zh.statusLabel3;
     case "skipped":
-      return "已跳过";
+      return zh.statusLabel4;
     case "pending":
-      return "待执行";
+      return zh.statusLabel5;
   }
 }
 
@@ -146,8 +147,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
               class="goal-check-btn"
               classList={{ "is-checked": isGoalCompleted() }}
               aria-pressed={isGoalCompleted()}
-              aria-label={isGoalCompleted() ? "标记目标未完成" : "标记目标已完成"}
-              title={isGoalCompleted() ? "取消完成标记" : "标记目标已完成"}
+              aria-label={isGoalCompleted() ? zh.goalCheckBtn : zh.goalCheckBtn2}
+              title={isGoalCompleted() ? zh.goalCheckBtn3 : zh.goalCheckBtn2}
               disabled={!props.onToggleGoalCompleted}
               onClick={() => props.onToggleGoalCompleted?.(!isGoalCompleted())}
             >
@@ -158,7 +159,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
 
             <span class="goal-tag">
               <Target size={11} />
-              <span>目标</span>
+              <span>{zh.span}</span>
             </span>
 
             <Show
@@ -169,7 +170,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                     type="text"
                     class="goal-edit-input"
                     value={goalDraft()}
-                    aria-label="编辑当前目标"
+                    aria-label={zh.ariaLabel}
                     onInput={(e) => setGoalDraft(e.currentTarget.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
@@ -185,8 +186,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                   <button
                     type="button"
                     class="goal-icon-btn is-confirm"
-                    title="保存目标"
-                    aria-label="保存目标"
+                    title={zh.title}
+                    aria-label={zh.title}
                     onClick={saveGoal}
                   >
                     <Check size={13} />
@@ -194,8 +195,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                   <button
                     type="button"
                     class="goal-icon-btn"
-                    title="取消编辑"
-                    aria-label="取消编辑"
+                    title={zh.title2}
+                    aria-label={zh.title2}
                     onClick={cancelEditGoal}
                   >
                     <X size={13} />
@@ -205,7 +206,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
             >
               <span
                 class="goal-text"
-                title={props.onUpdateGoal ? "双击编辑目标" : goalText()}
+                title={props.onUpdateGoal ? zh.goalText : goalText()}
                 onDblClick={startEditGoal}
               >
                 {goalText()}
@@ -216,8 +217,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                   <button
                     type="button"
                     class="goal-icon-btn"
-                    title="编辑目标"
-                    aria-label="编辑目标"
+                    title={zh.title3}
+                    aria-label={zh.title3}
                     onClick={startEditGoal}
                   >
                     <Pencil size={12} />
@@ -227,8 +228,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                   <button
                     type="button"
                     class="goal-icon-btn is-danger"
-                    title="清除目标"
-                    aria-label="清除目标"
+                    title={zh.title4}
+                    aria-label={zh.title4}
                     onClick={() => props.onClearGoal?.()}
                   >
                     <X size={13} />
@@ -266,8 +267,8 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                     when={stepStats().activeStep}
                     fallback={
                       stepStats().done === stepStats().total
-                        ? "全部计划步骤已完成"
-                        : "执行步骤清单"
+                        ? zh.stepsStripSummary
+                        : zh.stepsStripSummary2
                     }
                   >
                     {(active) => active().title}
@@ -287,7 +288,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                   />
                 </span>
                 <span class="steps-count-badge">
-                  {stepStats().done}/{stepStats().total} 步骤
+                  {stepStats().done}/{stepStats().total}{zh.stepsCountBadge}
                 </span>
                 <span class="steps-chevron" aria-hidden="true">
                   <Show when={stepsExpanded()} fallback={<ChevronDown size={13} />}>

@@ -1,6 +1,7 @@
 import { AlertTriangle, Info, ShieldAlert, X } from "lucide-solid";
 import { createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import "./ConfirmDialog.css";
+import { confirmDialogText as zh } from "../locales/zh-CN";
 
 export type ConfirmOptions = {
   title: string;
@@ -66,8 +67,8 @@ export function ConfirmDialogHost(): JSX.Element {
     <Show when={activeConfirm()} keyed>
       {(item) => {
         const tone = item.options.tone ?? "default";
-        const confirmLabel = item.options.confirmLabel ?? "确认";
-        const cancelLabel = item.options.cancelLabel ?? "取消";
+        const confirmLabel = item.options.confirmLabel ?? zh.confirmLabel;
+        const cancelLabel = item.options.cancelLabel ?? zh.cancelLabel;
         const titleId = `ag-confirm-title-${item.id}`;
         const descId = `ag-confirm-desc-${item.id}`;
 
@@ -123,8 +124,8 @@ export function ConfirmDialogHost(): JSX.Element {
                 <button
                   type="button"
                   class="ag-confirm-close"
-                  title="关闭"
-                  aria-label="关闭"
+                  title={zh.title}
+                  aria-label={zh.title}
                   onClick={() => settle(false)}
                 >
                   <X size={16} />

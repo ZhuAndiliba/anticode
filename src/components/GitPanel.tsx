@@ -25,6 +25,7 @@ import { askConfirm } from "./ConfirmDialog";
 import { unifiedLines } from "./DiffReview";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./GitPanel.css";
+import { gitPanelText as zh } from "../locales/zh-CN";
 
 export type GitFileEntry = {
   path: string;
@@ -238,7 +239,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       if (token !== statusSeq) return;
 
       if (statusRes.status === "rejected") {
-        setError(`读取 Git 状态失败：${String(statusRes.reason)}`);
+        setError(zh.refreshStatus(String(statusRes.reason)));
         return;
       }
 
@@ -542,7 +543,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     } catch (err) {
       setCommitFilesError((prev) => ({
         ...prev,
-        [hash]: `读取提交文件失败：${String(err)}`,
+        [hash]: zh.toggleCommitExpandHash(String(err)),
       }));
     } finally {
       setLoadingCommitFiles((prev) => ({ ...prev, [hash]: false }));
@@ -569,11 +570,11 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         setInlineDiff({
           ...diff,
           staged: false,
-          tagLabel: `提交 ${commit.shortHash}`,
+          tagLabel: zh.openCommitFileDiffTagLabel(commit.shortHash),
         });
       }
     } catch (err) {
-      if (token === diffSeq) setError(`无法加载提交文件差异：${String(err)}`);
+      if (token === diffSeq) setError(zh.openCommitFileDiff(String(err)));
     } finally {
       if (token === diffSeq) setLoadingDiff(false);
     }
@@ -589,10 +590,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         project: props.project,
         index: entry.index,
       });
-      flashNotice(`已应用 ${entry.index}`);
+      flashNotice(zh.applyStash(entry.index));
       await refreshStatus(true);
     } catch (err) {
-      setError(`应用暂存失败：${String(err)}`);
+      setError(zh.applyStash2(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -601,9 +602,9 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   async function dropStash(entry: GitStashEntry) {
     if (busyOp()) return;
     const confirmed = await askConfirm({
-      title: "删除暂存记录",
-      message: `确定永久删除暂存记录「${entry.index}」(${entry.message}) 吗？此操作无法恢复。`,
-      confirmLabel: "确认删除",
+      title: zh.confirmedTitle,
+      message: zh.confirmedMessage(entry.index, entry.message),
+      confirmLabel: zh.confirmedConfirmLabel,
       tone: "danger",
     });
     if (!confirmed) return;
@@ -616,10 +617,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         project: props.project,
         index: entry.index,
       });
-      flashNotice(`已删除 ${entry.index}`);
+      flashNotice(zh.dropStash(entry.index));
       await refreshStatus(true);
     } catch (err) {
-      setError(`删除暂存失败：${String(err)}`);
+      setError(zh.dropStash2(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -938,18 +939,18 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                       <Check size={12} />
                     </span>
                     <span class="git-clean-text">
-                      工作区干净，当前分支 <strong>{summary().branch || "HEAD"}</strong>
+                      {zh.gitCleanText}<strong>{summary().branch || "HEAD"}</strong>
                     </span>
                   </div>
                   <button
                     type="button"
                     class="git-clean-commit-toggle"
                     aria-expanded={commitBoxOpen()}
-                    title={commitBoxOpen() ? "收起提交输入框" : "展开提交输入框"}
+                    title={commitBoxOpen() ? zh.gitCleanCommitToggle : zh.gitCleanCommitToggle2}
                     onClick={() => setCommitBoxOpen((prev) => !prev)}
                   >
                     <GitCommitHorizontal size={12} />
-                    <span>{commitBoxOpen() ? "收起" : copy.commit}</span>
+                    <span>{commitBoxOpen() ? zh.span : copy.commit}</span>
                   </button>
                 </div>
               </Show>
@@ -959,8 +960,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   <textarea
                     class="git-commit-input"
                     rows={3}
-                    placeholder="输入提交说明（Ctrl+Enter 快速提交）"
-                    aria-label="提交说明"
+                    placeholder={zh.placeholder}
+                    aria-label={zh.ariaLabel}
                     value={commitMessage()}
                     disabled={busyOp() === "commit"}
                     onInput={(e) => setCommitMessage(e.currentTarget.value)}
@@ -975,22 +976,22 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                     <button
                       type="button"
                       class="git-draft-btn"
-                      title="根据当前变更生成提交说明"
+                      title={zh.title}
                       disabled={drafting() || totalChangedCount() === 0}
                       onClick={() => void draftCommit()}
                     >
                       <Sparkles size={13} classList={{ spin: drafting() }} />
-                      <span>{drafting() ? "生成中…" : "AI 生成提交说明"}</span>
+                      <span>{drafting() ? zh.span2 : zh.span3}</span>
                     </button>
                     <button
                       type="button"
                       class="primary git-commit-btn"
                       disabled={!commitMessage().trim() || summary().staged.length === 0 || !!busyOp()}
-                      title={summary().staged.length === 0 ? "请先暂存至少一个文件" : "提交暂存更改"}
+                      title={summary().staged.length === 0 ? zh.primary : zh.primary2}
                       onClick={() => void submitCommit()}
                     >
                       <GitCommitHorizontal size={14} />
-                      <span>{busyOp() === "commit" ? "提交中…" : "提交"}</span>
+                      <span>{busyOp() === "commit" ? zh.span4 : zh.span5}</span>
                     </button>
                   </div>
                 </div>
@@ -1116,7 +1117,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                       >
                         {collapsed().stashes ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <Archive size={12} />
-                        <span>暂存栈</span>
+                        <span>{zh.span6}</span>
                         <span class="git-section-count">{stashes().length}</span>
                       </button>
                     </div>
@@ -1142,22 +1143,22 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                                 <button
                                   type="button"
                                   class="git-stash-btn apply"
-                                  title={`应用 ${stash.index}`}
+                                  title={zh.title2(stash.index)}
                                   disabled={!!busyOp()}
                                   onClick={() => void applyStash(stash)}
                                 >
                                   <RotateCcw size={11} />
-                                  <span>应用</span>
+                                  <span>{zh.span7}</span>
                                 </button>
                                 <button
                                   type="button"
                                   class="git-stash-btn danger"
-                                  title={`删除 ${stash.index}`}
+                                  title={zh.title3(stash.index)}
                                   disabled={!!busyOp()}
                                   onClick={() => void dropStash(stash)}
                                 >
                                   <Trash2 size={11} />
-                                  <span>删除</span>
+                                  <span>{zh.span8}</span>
                                 </button>
                               </div>
                             </div>
@@ -1179,7 +1180,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                     >
                       {collapsed().commits ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <History size={12} />
-                      <span>最近提交</span>
+                      <span>{zh.span9}</span>
                       <span class="git-section-count">{commits().length}</span>
                     </button>
                   </div>
@@ -1187,15 +1188,15 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                     <div class="git-commits-list">
                       <Show
                         when={!loadingCommits() || commits().length > 0}
-                        fallback={<div class="git-commits-empty">正在读取提交记录…</div>}
+                        fallback={<div class="git-commits-empty">{zh.gitCommitsEmpty}</div>}
                       >
                         <Show
                           when={commits().length > 0}
                           fallback={
                             <div class="git-commits-empty">
                               {historyUnavailable()
-                                ? "当前后端暂不支持提交历史查询"
-                                : "暂无提交记录"}
+                                ? zh.gitCommitsEmpty2
+                                : zh.gitCommitsEmpty3}
                             </div>
                           }
                         >
@@ -1245,7 +1246,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                                         </Show>
                                       </div>
                                       <div class="git-commit-summary" title={commit.summary}>
-                                        {commit.summary || "(无提交说明)"}
+                                        {commit.summary || zh.gitCommitSummary}
                                       </div>
                                       <div class="git-commit-meta">
                                         <span class="git-commit-author" title={commit.author}>
@@ -1260,7 +1261,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                                     <div class="git-commit-files">
                                       <Show
                                         when={!isLoadingFiles()}
-                                        fallback={<div class="git-commit-files-state">正在读取变更文件…</div>}
+                                        fallback={<div class="git-commit-files-state">{zh.gitCommitFilesState}</div>}
                                       >
                                         <Show
                                           when={!filesErr()}
@@ -1268,7 +1269,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                                         >
                                           <Show
                                             when={files().length > 0}
-                                            fallback={<div class="git-commit-files-state">此提交无文件变更</div>}
+                                            fallback={<div class="git-commit-files-state">{zh.gitCommitFilesState2}</div>}
                                           >
                                             <For each={files()}>
                                               {(file) => {

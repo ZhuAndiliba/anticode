@@ -32,6 +32,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import "./ProjectSidebarTree.css";
+import { projectSidebarTreeText as zh } from "../locales/zh-CN";
 
 export type ConversationStatusBadge =
   | "idle"
@@ -113,7 +114,7 @@ type MenuTarget =
   | { kind: "archived"; conv: ConversationSummary };
 
 const DEFAULT_OVERFLOW_LIMIT = 6;
-const UNTITLED_LABEL = "未命名对话";
+const UNTITLED_LABEL = zh.untitledLabel;
 
 function pathBasename(rawPath: string): string {
   const cleaned = rawPath.replace(/[\\/]+$/, "");
@@ -140,14 +141,14 @@ function formatRelativeTime(iso?: string | null): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 45) return "刚刚";
+  if (diffSec < 45) return zh.formatRelativeTime;
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}分钟`;
+  if (diffMin < 60) return zh.formatRelativeTime2(diffMin);
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}小时`;
+  if (diffHour < 24) return zh.formatRelativeTime3(diffHour);
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay === 1) return "昨天";
-  if (diffDay < 30) return `${diffDay}天`;
+  if (diffDay === 1) return zh.formatRelativeTime4;
+  if (diffDay < 30) return zh.formatRelativeTime5(diffDay);
   const date = new Date(ms);
   const mm = String(date.getMonth() + 1).padStart(2, "0");
   const dd = String(date.getDate()).padStart(2, "0");
@@ -434,27 +435,27 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       return [
         {
           id: "project-new-chat",
-          label: "新建对话",
+          label: zh.contextMenuItemsLabel,
           icon: <Plus size={13} />,
           disabled: !props.hostOnline,
           onSelect: () => props.onNewChatInProject?.(project.path),
         },
         {
           id: "project-pin",
-          label: isPinned ? "取消置顶项目" : "置顶项目",
+          label: isPinned ? zh.contextMenuItems : zh.contextMenuItems2,
           icon: isPinned ? <PinOff size={13} /> : <Pin size={13} />,
           onSelect: () => props.onTogglePinProject?.(project.path, !isPinned),
         },
         {
           id: "project-rename-alias",
-          label: "重命名别名",
+          label: zh.contextMenuItemsLabel2,
           icon: <Pencil size={13} />,
           onSelect: () => startProjectAliasRename(project),
         },
         { type: "divider", id: "div-project-1" },
         {
           id: "project-copy-path",
-          label: "复制路径",
+          label: zh.contextMenuItemsLabel3,
           icon: <Copy size={13} />,
           onSelect: () => {
             if (props.onCopyProjectPath) {
@@ -466,20 +467,20 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         },
         {
           id: "project-reveal",
-          label: "在资源管理器中显示",
+          label: zh.contextMenuItemsLabel4,
           icon: <FolderOpen size={13} />,
           onSelect: () => void props.onRevealProjectInExplorer?.(project.path),
         },
         {
           id: "project-external-editor",
-          label: "在外部编辑器中打开",
+          label: zh.contextMenuItemsLabel5,
           icon: <Code2 size={13} />,
           onSelect: () => void props.onOpenProjectInExternalEditor?.(project.path),
         },
         { type: "divider", id: "div-project-2" },
         {
           id: "project-archive-all",
-          label: `归档项目下全部会话 (${activeConvs.length})`,
+          label: zh.contextMenuItemsLabel6(activeConvs.length),
           icon: <Archive size={13} />,
           disabled: activeConvs.length === 0,
           onSelect: () =>
@@ -490,14 +491,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         },
         {
           id: "project-batch-mode",
-          label: "批量选择会话",
+          label: zh.contextMenuItemsLabel7,
           icon: <CheckSquare size={13} />,
           disabled: activeConvs.length === 0,
           onSelect: () => enterMultiSelectWith(),
         },
         {
           id: "project-hide",
-          label: "从列表隐藏项目",
+          label: zh.contextMenuItemsLabel8,
           icon: <EyeOff size={13} />,
           tone: "danger",
           onSelect: () => void props.onHideProject?.(project.path),
@@ -510,14 +511,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       return [
         {
           id: "arch-unarchive",
-          label: "取消归档",
+          label: zh.contextMenuItemsLabel9,
           icon: <ArchiveRestore size={13} />,
           onSelect: () => void props.onArchiveConversation?.(conv, false),
         },
         { type: "divider", id: "div-arch-1" },
         {
           id: "arch-copy-id",
-          label: "复制会话 ID",
+          label: zh.contextMenuItemsLabel10,
           icon: <Copy size={13} />,
           onSelect: () => {
             if (props.onCopySessionId) {
@@ -529,14 +530,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         },
         {
           id: "arch-copy-md",
-          label: "复制完整 Markdown",
+          label: zh.contextMenuItemsLabel11,
           icon: <FileText size={13} />,
           onSelect: () => void props.onCopyFullMarkdown?.(conv),
         },
         { type: "divider", id: "div-arch-2" },
         {
           id: "arch-delete",
-          label: "删除会话",
+          label: zh.contextMenuItemsLabel12,
           icon: <Trash2 size={13} />,
           tone: "danger",
           onSelect: () => void props.onDeleteConversation?.(conv),
@@ -562,34 +563,34 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     return [
       {
         id: "conv-pin",
-        label: conv.pinned ? "取消置顶" : "置顶会话",
+        label: conv.pinned ? zh.contextMenuItems3 : zh.contextMenuItems4,
         icon: conv.pinned ? <PinOff size={13} /> : <Pin size={13} />,
         onSelect: () => void props.onTogglePinConversation?.(conv, !conv.pinned),
       },
       {
         id: "conv-rename",
-        label: "重命名",
+        label: zh.contextMenuItemsLabel13,
         icon: <Pencil size={13} />,
         disabled: !props.hostOnline,
         onSelect: () => startConversationRename(conv),
       },
       {
         id: "conv-archive",
-        label: conv.archived ? "取消归档" : "归档会话",
+        label: conv.archived ? zh.contextMenuItemsLabel9 : zh.contextMenuItems5,
         icon: conv.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />,
         onSelect: () => void props.onArchiveConversation?.(conv, !conv.archived),
       },
       { type: "divider", id: "div-conv-1" },
       {
         id: "conv-fork",
-        label: "分叉为新会话",
+        label: zh.contextMenuItemsLabel14,
         icon: <GitFork size={13} />,
         disabled: !props.hostOnline,
         onSelect: () => void props.onForkConversation?.(conv),
       },
       {
         id: "conv-move",
-        label: "移动到项目",
+        label: zh.contextMenuItemsLabel15,
         icon: <FolderInput size={13} />,
         disabled: moveTargets.length === 0,
         children: moveTargets,
@@ -597,7 +598,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       { type: "divider", id: "div-conv-2" },
       {
         id: "conv-copy-id",
-        label: "复制会话 ID",
+        label: zh.contextMenuItemsLabel10,
         icon: <Copy size={13} />,
         onSelect: () => {
           if (props.onCopySessionId) {
@@ -609,13 +610,13 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       },
       {
         id: "conv-copy-md",
-        label: "复制完整 Markdown",
+        label: zh.contextMenuItemsLabel11,
         icon: <FileText size={13} />,
         onSelect: () => void props.onCopyFullMarkdown?.(conv),
       },
       {
         id: "conv-multi-select",
-        label: multiSelectActive() ? "退出多选模式" : "多选批量操作",
+        label: multiSelectActive() ? zh.contextMenuItems6 : zh.contextMenuItems7,
         icon: <CheckSquare size={13} />,
         onSelect: () => {
           if (multiSelectActive()) {
@@ -628,7 +629,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       { type: "divider", id: "div-conv-3" },
       {
         id: "conv-delete",
-        label: "删除会话",
+        label: zh.contextMenuItemsLabel12,
         icon: <Trash2 size={13} />,
         tone: "danger",
         onSelect: () => void props.onDeleteConversation?.(conv),
@@ -666,8 +667,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         }}
         title={
           props.hostOnline
-            ? `${displayTitle()}（可拖入输入框引用）`
-            : `${displayTitle()}（离线缓存，点击后连接查看）`
+            ? zh.agTreeConvRow(displayTitle())
+            : zh.agTreeConvRow2(displayTitle())
         }
         draggable={!isEditing()}
         onDragStart={(e) => {
@@ -679,7 +680,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
           });
           e.dataTransfer.effectAllowed = "copy";
           e.dataTransfer.setData("application/x-antigravity-conversation", payload);
-          e.dataTransfer.setData("text/plain", `@会话「${displayTitle()}」(${conv.cascadeId}) `);
+          e.dataTransfer.setData("text/plain", zh.renderConversationRow(displayTitle(), conv.cascadeId));
         }}
         role="button"
         tabIndex={0}
@@ -698,7 +699,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             type="button"
             class="ag-tree-checkbox"
             classList={{ "is-checked": isChecked() }}
-            aria-label={isChecked() ? "取消勾选会话" : "勾选会话"}
+            aria-label={isChecked() ? zh.agTreeCheckbox : zh.agTreeCheckbox2}
             aria-pressed={isChecked()}
             onClick={(e) => {
               e.stopPropagation();
@@ -712,7 +713,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         </Show>
 
         <Show when={conv.pinned}>
-          <Pin size={10} class="ag-tree-pin-icon" aria-label="已置顶" />
+          <Pin size={10} class="ag-tree-pin-icon" aria-label={zh.renderConversationRowAriaLabel} />
         </Show>
 
         <Show when={badge() !== "idle"}>
@@ -726,12 +727,12 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             }}
             title={
               badge() === "awaitingApproval"
-                ? "等待审批"
+                ? zh.agTreeStatusDot
                 : badge() === "running"
-                  ? "运行中"
+                  ? zh.agTreeStatusDot2
                   : badge() === "unread"
-                    ? "未读回复"
-                    : "运行异常"
+                    ? zh.agTreeStatusDot3
+                    : zh.agTreeStatusDot4
             }
           />
         </Show>
@@ -743,7 +744,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
           <input
             type="text"
             class="ag-tree-inline-input"
-            aria-label="重命名会话"
+            aria-label={zh.renderConversationRowAriaLabel2}
             value={editingConvDraft()}
             ref={(el) => {
               queueMicrotask(() => {
@@ -778,8 +779,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 type="button"
                 class="ag-tree-icon-btn"
                 classList={{ "is-pinned": conv.pinned }}
-                title={conv.pinned ? "取消置顶" : "置顶会话"}
-                aria-label={conv.pinned ? "取消置顶" : "置顶会话"}
+                title={conv.pinned ? zh.contextMenuItems3 : zh.contextMenuItems4}
+                aria-label={conv.pinned ? zh.contextMenuItems3 : zh.contextMenuItems4}
                 onClick={(e) => {
                   e.stopPropagation();
                   void props.onTogglePinConversation?.(conv, !conv.pinned);
@@ -790,8 +791,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               <button
                 type="button"
                 class="ag-tree-icon-btn"
-                title="归档会话"
-                aria-label="归档会话"
+                title={zh.contextMenuItems5}
+                aria-label={zh.contextMenuItems5}
                 onClick={(e) => {
                   e.stopPropagation();
                   void props.onArchiveConversation?.(conv, true);
@@ -802,8 +803,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               <button
                 type="button"
                 class="ag-tree-icon-btn"
-                title="更多操作"
-                aria-label="更多操作"
+                title={zh.renderConversationRowTitle}
+                aria-label={zh.renderConversationRowTitle}
                 onClick={(e) =>
                   openMenuFromButton(e, { kind: "conversation", projectPath, conv })
                 }
@@ -820,7 +821,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
   return (
     <div class="ag-project-tree" data-host={props.hostAlias}>
       <Show when={multiSelectActive()}>
-        <div class="ag-tree-batch-bar" role="toolbar" aria-label="批量操作栏">
+        <div class="ag-tree-batch-bar" role="toolbar" aria-label={zh.ariaLabel}>
           <div class="ag-tree-batch-top">
             <button
               type="button"
@@ -828,19 +829,19 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               onClick={toggleSelectAll}
               title={
                 selectedCount() >= allSelectableIds().length && allSelectableIds().length > 0
-                  ? "取消全选"
-                  : "全选当前主机下的会话"
+                  ? zh.agTreeBatchSelectall
+                  : zh.agTreeBatchSelectall2
               }
             >
               <Check size={12} />
-              <span>已选 {selectedCount()} 项</span>
+              <span>{zh.span}{selectedCount()}{zh.span2}</span>
             </button>
             <button
               type="button"
               class="ag-tree-batch-cancel"
               onClick={() => setMultiSelect(false)}
             >
-              取消
+              {zh.agTreeBatchCancel}
             </button>
           </div>
           <div class="ag-tree-batch-actions">
@@ -856,7 +857,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               }}
             >
               <Archive size={12} />
-              <span>批量归档</span>
+              <span>{zh.span3}</span>
             </button>
             <button
               type="button"
@@ -870,7 +871,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               }}
             >
               <Trash2 size={12} />
-              <span>批量删除</span>
+              <span>{zh.span4}</span>
             </button>
           </div>
         </div>
@@ -915,7 +916,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                   <button
                     type="button"
                     class="ag-tree-caret"
-                    aria-label={collapsed() ? "展开项目" : "折叠项目"}
+                    aria-label={collapsed() ? zh.agTreeCaret : zh.agTreeCaret2}
                     aria-expanded={!collapsed()}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -943,7 +944,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                         <Folder size={14} class="ag-tree-folder-icon" />
                         <span class="ag-tree-project-name">{displayLabel()}</span>
                         <Show when={project.pinned}>
-                          <Pin size={10} class="ag-tree-project-pin" aria-label="已置顶项目" />
+                          <Pin size={10} class="ag-tree-project-pin" aria-label={zh.ariaLabel2} />
                         </Show>
                         <Show when={convs().length > 0}>
                           <span class="ag-tree-conv-count">{convs().length}</span>
@@ -956,7 +957,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                       <input
                         type="text"
                         class="ag-tree-inline-input"
-                        aria-label="项目别名"
+                        aria-label={zh.ariaLabel3}
                         placeholder={pathBasename(project.path)}
                         value={editingProjectDraft()}
                         ref={(el) => {
@@ -989,8 +990,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                         <button
                           type="button"
                           class="ag-tree-icon-btn"
-                          title="在此项目中新建对话"
-                          aria-label="在此项目中新建对话"
+                          title={zh.title}
+                          aria-label={zh.title}
                           onClick={(e) => {
                             e.stopPropagation();
                             props.onNewChatInProject?.(project.path);
@@ -1002,8 +1003,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                       <button
                         type="button"
                         class="ag-tree-icon-btn"
-                        title="项目操作菜单"
-                        aria-label="项目操作菜单"
+                        title={zh.title2}
+                        aria-label={zh.title2}
                         onClick={(e) => openMenuFromButton(e, { kind: "project", project })}
                       >
                         <MoreHorizontal size={13} />
@@ -1027,14 +1028,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                           when={showAll()}
                           fallback={
                             <>
-                              <span>展开其余 {hiddenCount()} 条</span>
+                              <span>{zh.span5}{hiddenCount()}{zh.span6}</span>
                               <Show when={hasActiveInHidden()}>
                                 <span class="ag-tree-overflow-active-dot" aria-hidden="true" />
                               </Show>
                             </>
                           }
                         >
-                          <span>收起</span>
+                          <span>{zh.span7}</span>
                         </Show>
                       </button>
                     </Show>
@@ -1070,7 +1071,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                     <ChevronRight size={12} />
                   </Show>
                   <History size={12} />
-                  <span>其他会话</span>
+                  <span>{zh.span8}</span>
                   <span class="ag-tree-conv-count">{unmappedActive().length}</span>
                 </button>
                 <Show when={!unmappedCollapsed()}>
@@ -1086,7 +1087,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                         class="ag-tree-overflow-toggle"
                         onClick={() => toggleOverflowExpanded(unmappedKey)}
                       >
-                        {showAllUnmapped() ? "收起" : `展开其余 ${hiddenUnmapped()} 条`}
+                        {showAllUnmapped() ? zh.span7 : zh.agTreeOverflowToggle(hiddenUnmapped())}
                       </button>
                     </Show>
                   </div>
@@ -1109,7 +1110,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               <ChevronDown size={13} />
             </Show>
             <Archive size={13} class="ag-tree-archived-icon" />
-            <span class="ag-tree-archived-label">已归档 ({archivedList().length})</span>
+            <span class="ag-tree-archived-label">{zh.agTreeArchivedLabel}{archivedList().length})</span>
           </button>
 
           <Show when={archivedOpen()}>
@@ -1119,8 +1120,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 <input
                   type="text"
                   class="ag-tree-archived-input"
-                  placeholder="筛选已归档会话..."
-                  aria-label="筛选已归档会话"
+                  placeholder={zh.placeholder}
+                  aria-label={zh.ariaLabel4}
                   value={archivedFilter()}
                   onInput={(e) => setArchivedFilter(e.currentTarget.value)}
                 />
@@ -1128,8 +1129,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                   <button
                     type="button"
                     class="ag-tree-icon-btn"
-                    title="清空筛选"
-                    aria-label="清空筛选"
+                    title={zh.title3}
+                    aria-label={zh.title3}
                     onClick={() => setArchivedFilter("")}
                   >
                     <X size={11} />
@@ -1146,7 +1147,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                   }
                 >
                   <ArchiveRestore size={11} />
-                  <span>全部取消归档</span>
+                  <span>{zh.span9}</span>
                 </button>
                 <button
                   type="button"
@@ -1156,14 +1157,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                   }
                 >
                   <Trash2 size={11} />
-                  <span>清空已归档</span>
+                  <span>{zh.span10}</span>
                 </button>
               </div>
 
               <div class="ag-tree-archived-list">
                 <Show
                   when={filteredArchived().length > 0}
-                  fallback={<div class="ag-tree-archived-empty">没有匹配的已归档会话</div>}
+                  fallback={<div class="ag-tree-archived-empty">{zh.agTreeArchivedEmpty}</div>}
                 >
                   <For each={filteredArchived()}>
                     {(conv) => (
@@ -1193,8 +1194,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                           <button
                             type="button"
                             class="ag-tree-icon-btn"
-                            title="取消归档"
-                            aria-label="取消归档"
+                            title={zh.contextMenuItemsLabel9}
+                            aria-label={zh.contextMenuItemsLabel9}
                             onClick={(e) => {
                               e.stopPropagation();
                               void props.onArchiveConversation?.(conv, false);
@@ -1205,8 +1206,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                           <button
                             type="button"
                             class="ag-tree-icon-btn is-danger"
-                            title="删除会话"
-                            aria-label="删除会话"
+                            title={zh.contextMenuItemsLabel12}
+                            aria-label={zh.contextMenuItemsLabel12}
                             onClick={(e) => {
                               e.stopPropagation();
                               void props.onDeleteConversation?.(conv);

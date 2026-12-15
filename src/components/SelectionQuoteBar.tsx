@@ -2,6 +2,7 @@ import { CornerDownRight, Quote } from "lucide-solid";
 import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./SelectionQuoteBar.css";
+import { selectionQuoteBarText as zh } from "../locales/zh-CN";
 
 export type SelectionQuoteBarProps = {
   container: () => HTMLElement | undefined;
@@ -131,7 +132,7 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
           <div
             class="selection-quote-bar"
             role="toolbar"
-            aria-label="引用选中文本"
+            aria-label={zh.ariaLabel}
             style={{
               left: `${pos().left}px`,
               top: `${pos().top}px`,
@@ -144,21 +145,21 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
             <button
               type="button"
               class="selection-quote-btn"
-              title="引用选中内容到主输入框"
+              title={zh.title}
               onClick={() => handleAction("quote")}
             >
               <Quote size={12} />
-              <span>引用</span>
+              <span>{zh.span}</span>
             </button>
             <span class="selection-quote-sep" aria-hidden="true" />
             <button
               type="button"
               class="selection-quote-btn is-accent"
-              title="带着选中内容发起 /btw 旁路追问"
+              title={zh.title2}
               onClick={() => handleAction("btw")}
             >
               <CornerDownRight size={12} />
-              <span>/btw 旁路问</span>
+              <span>{zh.span2}</span>
             </button>
           </div>
         </Portal>

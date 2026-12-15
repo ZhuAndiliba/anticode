@@ -158,6 +158,7 @@ const WorkspaceSearchPanel = lazy(() =>
 const ProjectFiles = lazy(() => import("./project-files"));
 const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
 import "./style.css";
+import { mainViewText as zh } from "./locales/zh-CN";
 
 type Model = { id: string; label: string };
 type HistoryActivityItem = { kind: string; text: string };
@@ -284,13 +285,13 @@ const WORKBENCH_TABS: readonly {
   label: string;
   icon: typeof Folder;
 }[] = [
-  { name: "Files", label: "文件", icon: Folder },
-  { name: "Search", label: "搜索", icon: Search },
+  { name: "Files", label: zh.workbenchTabsLabel, icon: Folder },
+  { name: "Search", label: zh.workbenchTabsLabel2, icon: Search },
   { name: "Git", label: "Git", icon: GitBranch },
-  { name: "Changes", label: "变更", icon: GitCompareArrows },
-  { name: "Terminal", label: "终端", icon: Terminal },
-  { name: "Usage", label: "用量", icon: Sparkles },
-  { name: "Diagnostics", label: "诊断", icon: Stethoscope },
+  { name: "Changes", label: zh.workbenchTabsLabel3, icon: GitCompareArrows },
+  { name: "Terminal", label: zh.workbenchTabsLabel4, icon: Terminal },
+  { name: "Usage", label: zh.workbenchTabsLabel5, icon: Sparkles },
+  { name: "Diagnostics", label: zh.workbenchTabsLabel6, icon: Stethoscope },
   { name: "Swarm", label: "Swarm", icon: LayoutGrid },
 ];
 
@@ -465,14 +466,14 @@ function formatQuotaResetShort(raw?: string | null): string | null {
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) return raw;
   const diffSec = Math.round((ms - Date.now()) / 1000);
-  if (diffSec <= 0) return "即将重置";
+  if (diffSec <= 0) return zh.formatQuotaResetShort;
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins} 分钟后重置`;
+  if (mins < 60) return zh.formatQuotaResetShort2(mins);
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  if (hours < 24) return remMins > 0 ? `${hours} 小时 ${remMins} 分后` : `${hours} 小时后`;
+  if (hours < 24) return remMins > 0 ? zh.formatQuotaResetShort3(hours, remMins) : zh.formatQuotaResetShort4(hours);
   const days = Math.floor(hours / 24);
-  return `${days} 天后重置`;
+  return zh.formatQuotaResetShort5(days);
 }
 
 function resolveQuotaBucket(
@@ -489,7 +490,7 @@ function resolveQuotaBucket(
   if (isLiveReset) {
     return {
       pct: 100,
-      resetLabel: "周期已重置",
+      resetLabel: zh.resolveQuotaBucketResetLabel,
     };
   }
   if (typeof bucket.remainingFraction !== "number" || !Number.isFinite(bucket.remainingFraction)) {
@@ -551,7 +552,7 @@ function buildComposerQuotaSummary(
           resetLabel: b5.resetLabel,
         });
         breakdown.push({
-          label: `${poolName} (周)`,
+          label: zh.buildComposerQuotaSummaryLabel(poolName),
           remainingPct: bw.pct,
           resetLabel: bw.resetLabel,
         });
@@ -563,7 +564,7 @@ function buildComposerQuotaSummary(
         });
       } else if (bw) {
         breakdown.push({
-          label: `${poolName} (周)`,
+          label: zh.buildComposerQuotaSummaryLabel(poolName),
           remainingPct: bw.pct,
           resetLabel: bw.resetLabel,
         });
@@ -644,7 +645,7 @@ function rustBtwThreadsToManaged(list: readonly BtwSideThread[]): ManagedBtwThre
         } else {
           turns.push({
             id: msg.id || makeUid("btw-turn"),
-            question: thread.title || "旁路追问",
+            question: thread.title || zh.rustBtwThreadsToManaged,
             answer: "",
             error: msg.text,
             createdAt,
@@ -658,7 +659,7 @@ function rustBtwThreadsToManaged(list: readonly BtwSideThread[]): ManagedBtwThre
         } else {
           turns.push({
             id: msg.id || makeUid("btw-turn"),
-            question: thread.title || "旁路追问",
+            question: thread.title || zh.rustBtwThreadsToManaged,
             answer: msg.text,
             createdAt,
           });
@@ -712,7 +713,7 @@ function managedBtwThreadsToRust(list: readonly ManagedBtwThread[]): BtwSideThre
       id: thread.id,
       parentCascadeId: thread.parentCascadeId,
       sideCascadeId: thread.sideCascadeId ?? null,
-      title: thread.title?.trim() || thread.turns[0]?.question?.slice(0, 60) || "侧边追问",
+      title: thread.title?.trim() || thread.turns[0]?.question?.slice(0, 60) || zh.managedBtwThreadsToRust,
       collapsed: Boolean(thread.collapsed),
       messages,
       createdAt: thread.createdAtIso || nowIso,
@@ -1122,7 +1123,7 @@ function App() {
       setSettings(normalized);
       return normalized;
     } catch (err) {
-      showToast(`保存设置失败：${String(err)}`, "error");
+      showToast(zh.patchAppSettings(String(err)), "error");
       return optimistic;
     }
   }
@@ -1157,7 +1158,7 @@ function App() {
       currentItem.resolve(true);
       advanceHostKeyQueue();
     } catch (err) {
-      setHostKeyError(`保存主机指纹失败：${String(err)}`);
+      setHostKeyError(zh.confirmHostKey(String(err)));
       setHostKeyBusy(false);
     }
   }
@@ -1178,7 +1179,7 @@ function App() {
         if (!parsed) throw err;
         const trusted = await promptHostKeyTrust(parsed);
         if (!trusted) {
-          throw new Error("已取消 SSH 主机指纹验证");
+          throw new Error(zh.runWithHostKeyRetry);
         }
       }
     }
@@ -1457,7 +1458,7 @@ function App() {
           projectName,
           title,
           status: "awaitingApproval",
-          summary: `${c.approvals!.length} 项操作等待确认`,
+          summary: zh.priorityItemsSummary(c.approvals!.length),
           updatedAt: conv?.updatedAt ?? new Date().toISOString(),
         });
       } else if (c.pending) {
@@ -1470,7 +1471,7 @@ function App() {
           projectName,
           title,
           status: "running",
-          summary: lastAct?.label || "正在生成回复",
+          summary: lastAct?.label || zh.priorityItems,
           updatedAt: conv?.updatedAt ?? new Date().toISOString(),
         });
       }
@@ -2348,9 +2349,9 @@ function App() {
   async function hideProject(host: string, projectPath: string) {
     const label = projectAliasFor(host, projectPath) || basename(projectPath);
     const confirmed = await askConfirm({
-      title: "移除并隐藏项目",
-      message: `确定从侧栏移除并隐藏项目「${label}」吗？\n\n仅隐藏入口，不会删除磁盘文件；随时可在「设置 > 通用 > 已隐藏项目」中恢复显示。`,
-      confirmLabel: "隐藏项目",
+      title: zh.confirmedTitle,
+      message: zh.confirmedMessage(label),
+      confirmLabel: zh.confirmedConfirmLabel,
       tone: "warn",
     });
     if (!confirmed) return;
@@ -2366,9 +2367,9 @@ function App() {
         const remaining = projectPaths(host)[0] ?? "";
         open(host, remaining, "");
       }
-      showToast(`已隐藏项目「${label}」`, "success");
+      showToast(zh.hideProject(label), "success");
     } catch (error) {
-      showToast(`隐藏项目失败：${String(error)}`, "error");
+      showToast(zh.hideProject2(String(error)), "error");
     }
   }
 
@@ -2377,9 +2378,9 @@ function App() {
       const saved = await invoke<AppSettings>("unhide_project", { host, path: projectPath });
       setSettings(normalizeAppSettings(saved));
       await refresh();
-      showToast(`已恢复显示项目「${basename(projectPath)}」`, "success");
+      showToast(zh.unhideProject(basename(projectPath)), "success");
     } catch (error) {
-      showToast(`恢复项目失败：${String(error)}`, "error");
+      showToast(zh.unhideProject2(String(error)), "error");
     }
   }
 
@@ -2387,7 +2388,7 @@ function App() {
     try {
       await invoke("reveal_in_explorer", { host, path });
     } catch (error) {
-      showToast(`无法在文件管理器中显示：${String(error)}`, "error");
+      showToast(zh.revealInExplorer(String(error)), "error");
     }
   }
 
@@ -2401,7 +2402,7 @@ function App() {
         editor: settings().externalEditor || "auto",
       });
     } catch (error) {
-      showToast(`无法在外部编辑器中打开：${String(error)}`, "error");
+      showToast(zh.openInExternalEditor(String(error)), "error");
     }
   }
 
@@ -2454,7 +2455,7 @@ function App() {
       );
       setHistory(hostKey(host), "items", sortConversations(nextItems));
     } catch (error) {
-      showToast(`重命名会话失败：${String(error)}`, "error");
+      showToast(zh.renameConversationDirect(String(error)), "error");
     }
   }
 
@@ -2477,9 +2478,9 @@ function App() {
           : item,
       );
       setHistory(hostKey(host), "items", sortConversations(nextItems));
-      showToast(nextArchived ? "已归档会话" : "已恢复会话", "success");
+      showToast(nextArchived ? zh.setConversationArchived : zh.setConversationArchived2, "success");
     } catch (error) {
-      showToast(`${nextArchived ? "归档" : "恢复"}会话失败：${String(error)}`, "error");
+      showToast(zh.setConversationArchived5(nextArchived ? zh.setConversationArchived3 : zh.setConversationArchived4, String(error)), "error");
     }
   }
 
@@ -2502,7 +2503,7 @@ function App() {
         idSet.has(item.cascadeId) ? { ...item, archived: nextArchived } : item,
       );
       setHistory(hostKey(host), "items", sortConversations(nextItems));
-      showToast(nextArchived ? `已归档 ${succeeded} 个会话` : `已恢复 ${succeeded} 个会话`, "success");
+      showToast(nextArchived ? zh.batchArchiveConversations(succeeded) : zh.batchArchiveConversations2(succeeded), "success");
     }
   }
 
@@ -2528,7 +2529,7 @@ function App() {
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         selectCascade("");
       }
-      showToast("已删除会话", "success");
+      showToast(zh.deleteConversationDirect, "success");
     } catch (error) {
       if (epochs.get(host) === epoch) {
         setHistory(hostKey(host), "error", String(error));
@@ -2539,9 +2540,9 @@ function App() {
   async function batchDeleteConversations(host: string, cascadeIds: string[]) {
     if (cascadeIds.length === 0) return;
     const confirmed = await askConfirm({
-      title: "批量删除会话",
-      message: `确定要永久删除选中的 ${cascadeIds.length} 个会话吗？此操作无法撤销。`,
-      confirmLabel: `删除 ${cascadeIds.length} 个会话`,
+      title: zh.confirmedTitle2,
+      message: zh.confirmedMessage2(cascadeIds.length),
+      confirmLabel: zh.confirmedConfirmLabel2(cascadeIds.length),
       tone: "danger",
     });
     if (!confirmed) return;
@@ -2566,7 +2567,7 @@ function App() {
       if (selectedHost() === host && deleted.has(selectedCascade())) {
         selectCascade("");
       }
-      showToast(`已删除 ${deleted.size} 个会话`, "success");
+      showToast(zh.batchDeleteConversations(deleted.size), "success");
     }
   }
 
@@ -2583,7 +2584,7 @@ function App() {
       const found = hostHistory(host).items.find((it) => it.cascadeId === result.cascadeId);
       const conv: ConversationSummary = found ?? {
         cascadeId: result.cascadeId,
-        title: `分支会话 (${result.cascadeId.slice(0, 8)})`,
+        title: zh.convTitle(result.cascadeId.slice(0, 8)),
         stepCount: 0,
         status: "idle",
         workspaceUris: [],
@@ -2591,10 +2592,10 @@ function App() {
         archived: false,
         pinned: false,
       };
-      showToast("已创建分支对话", "success");
+      showToast(zh.forkConversation, "success");
       await resumeConversation(host, targetProject || conv.workspacePaths[0] || "", conv);
     } catch (error) {
-      showToast(`分支对话失败：${String(error)}`, "error");
+      showToast(zh.forkConversation2(String(error)), "error");
     }
   }
 
@@ -2620,10 +2621,10 @@ function App() {
         }
         selectPath(targetProjectPath);
       }
-      showToast(`已移动至「${projectAliasFor(host, targetProjectPath) || basename(targetProjectPath)}」`, "success");
+      showToast(zh.moveConversationProject(projectAliasFor(host, targetProjectPath) || basename(targetProjectPath)), "success");
       void loadHistory(host, epoch);
     } catch (error) {
-      showToast(`移动会话项目失败：${String(error)}`, "error");
+      showToast(zh.moveConversationProject2(String(error)), "error");
     }
   }
 
@@ -2636,9 +2637,9 @@ function App() {
         includeTools: true,
       });
       const ok = await copyText(md);
-      showToast(ok ? "已复制完整 Markdown 对话记录" : "无法写入系统剪贴板", ok ? "success" : "error");
+      showToast(ok ? zh.copyConversationMarkdown : zh.copyConversationMarkdown2, ok ? "success" : "error");
     } catch (error) {
-      showToast(`导出 Markdown 失败：${String(error)}`, "error");
+      showToast(zh.copyConversationMarkdown3(String(error)), "error");
     }
   }
 
@@ -2647,7 +2648,7 @@ function App() {
     const existing = hostHistory(host).items.find((it) => it.cascadeId === cascadeId);
     const conv: ConversationSummary = existing ?? {
       cascadeId,
-      title: `恢复会话 ${cascadeId.slice(0, 8)}`,
+      title: zh.convTitle2(cascadeId.slice(0, 8)),
       stepCount: 0,
       status: "idle",
       workspaceUris: [],
@@ -2665,7 +2666,7 @@ function App() {
     await poll(host, epoch);
     void refreshHostLsMemory(host);
     void refreshHostQuota(host);
-    showToast("语言服务器已完成平滑重启", "success");
+    showToast(zh.handleLsRestarted, "success");
   }
 
   // ---------------------------------------------------------------------------
@@ -2751,9 +2752,9 @@ function App() {
     if (!conflict.canStopProcess || !conflict.pid) return;
     const hostLabel = hosts().find((h) => h.alias === host)?.label ?? host;
     const confirmed = await askConfirm({
-      title: "停止官方后台语言服务器",
-      message: `确定要停止 ${hostLabel} 上的官方后台语言服务器（${conflict.process}，PID ${conflict.pid}）并重试共享模式连接吗？\n\n仅会向该后台语言服务器进程发送终止信号，不会关闭你的其他应用窗口。`,
-      confirmLabel: "停止并连接",
+      title: zh.confirmedTitle3,
+      message: zh.confirmedMessage3(hostLabel, conflict.process, conflict.pid),
+      confirmLabel: zh.confirmedConfirmLabel3,
       tone: "warn",
     });
     if (!confirmed) return;
@@ -2764,7 +2765,7 @@ function App() {
       setSessions(hostKey(host), "conflict", null);
       await connect(host);
     } catch (error) {
-      setSessions(hostKey(host), "error", `停止官方后台 LS 失败：${String(error)}`);
+      setSessions(hostKey(host), "error", zh.stopOfficialConflictAndConnect(String(error)));
     } finally {
       setStoppingConflictHost((prev) => (prev === host ? "" : prev));
     }
@@ -2894,7 +2895,7 @@ function App() {
     }
     if (!host || !project || !isConfiguredProject()) {
       void copyText(info.path);
-      showToast("未打开所属项目，已复制文件路径");
+      showToast(zh.openFileAtLine);
       return;
     }
     setWorkbenches((items) =>
@@ -2949,21 +2950,21 @@ function App() {
     return [
       {
         id: "open-monaco",
-        label: "在内置编辑器中打开",
+        label: zh.fileMenuItemsLabel,
         icon: <Code2 size={14} />,
         disabled: !isConfiguredProject(),
         onSelect: () => openFileAtLine(info),
       },
       {
         id: "open-external",
-        label: "在外部编辑器中打开",
+        label: zh.fileMenuItemsLabel2,
         icon: <ExternalLink size={14} />,
         disabled: !host,
         onSelect: () => void openInExternalEditor(host, fullPath, info.startLine),
       },
       {
         id: "reveal-explorer",
-        label: "在文件管理器中显示",
+        label: zh.fileMenuItemsLabel3,
         icon: <FolderOpen size={14} />,
         disabled: !host,
         onSelect: () => void revealInExplorer(host, fullPath),
@@ -2971,17 +2972,17 @@ function App() {
       { type: "divider", id: "div-1" },
       {
         id: "copy-path",
-        label: "复制文件路径",
+        label: zh.fileMenuItemsLabel4,
         icon: <Copy size={14} />,
         onSelect: () => {
           void copyText(fullPath).then((ok) => {
-            if (ok) showToast("已复制文件路径", "success");
+            if (ok) showToast(zh.fileMenuItems, "success");
           });
         },
       },
       {
         id: "cite-composer",
-        label: "引用到输入框",
+        label: zh.fileMenuItemsLabel5,
         icon: <MessageSquare size={14} />,
         onSelect: () => appendCitationToDraft(citation),
       },
@@ -3010,11 +3011,11 @@ function App() {
   }
 
   function draftCommitMessageInComposer(diffSummary: string): string {
-    const prompt = `请根据以下 Git 更改生成一条简洁准确的中文提交说明（遵循 Conventional Commits，例如 feat/fix/refactor/chore），直接给出可直接提交的文本：\n\n${diffSummary}`;
+    const prompt = zh.prompt(diffSummary);
     setDrafts(chatKey(), prompt);
     setView("workspace");
     queueMicrotask(() => composerInputRef?.focus());
-    showToast("已将提交说明草稿提示填入输入框", "info");
+    showToast(zh.draftCommitMessageInComposer, "info");
     return "";
   }
 
@@ -3137,7 +3138,7 @@ function App() {
     const nowIso = new Date(now).toISOString();
     const created: ManagedBtwThread = {
       id: makeUid("btw-thread"),
-      title: trimmedQuote ? trimmedQuote.replace(/\s+/g, " ").slice(0, 48) : "旁路提问",
+      title: trimmedQuote ? trimmedQuote.replace(/\s+/g, " ").slice(0, 48) : zh.created,
       turns: [],
       createdAt: now,
       parentCascadeId,
@@ -3169,7 +3170,7 @@ function App() {
       question: trimmed,
       answer: "",
       streaming: Boolean(model && session().phase === "online"),
-      error: !model || session().phase !== "online" ? "当前客户端未连接，无法发起旁路提问。" : undefined,
+      error: !model || session().phase !== "online" ? zh.newTurn : undefined,
       createdAt: now,
     };
 
@@ -3197,7 +3198,7 @@ function App() {
       currentList[targetIdx] = {
         ...existing,
         title:
-          existing.turns.length === 0 && (!existing.title || existing.title === "旁路提问")
+          existing.turns.length === 0 && (!existing.title || existing.title === zh.created)
             ? trimmed.slice(0, 60)
             : existing.title,
         collapsed: false,
@@ -3259,7 +3260,7 @@ function App() {
       } else if (event.type === "reply") {
         updateTurn({ answer: event.text, streaming: true });
       } else if (event.type === "cancelled") {
-        updateTurn({ streaming: false, error: "已取消旁路提问" });
+        updateTurn({ streaming: false, error: zh.askBtwQuestionError });
       }
     };
 
@@ -3410,8 +3411,8 @@ function App() {
     } catch {
       setChats(activeKey, "lastErrorDiagnosis", {
         category: "runtime",
-        title: "发送或流式输出时发生异常",
-        suggestion: "请稍后重试，或在右侧「诊断」面板查看最近运行日志。",
+        title: zh.diagnoseAndStoreErrorTitle,
+        suggestion: zh.diagnoseAndStoreErrorSuggestion,
         raw: rawError,
         occurredAt: new Date().toISOString(),
       });
@@ -3462,14 +3463,14 @@ function App() {
     if (settings().notificationsEnabled !== false && !isFocusedOnChat) {
       if (kind === "approval") {
         void sendDesktopNotification(
-          "Antigravity 等待审批",
-          `${title} 有操作等待你的确认`,
+          zh.notifyIfNeeded,
+          zh.notifyIfNeeded2(title),
           () => focusConversationFromNotification(host, projectPath, cascadeId),
         );
       } else {
-        const preview = summary ? summary.replace(/\s+/g, " ").slice(0, 80) : "已完成回复";
+        const preview = summary ? summary.replace(/\s+/g, " ").slice(0, 80) : zh.preview;
         void sendDesktopNotification(
-          "Antigravity 回复完成",
+          zh.notifyIfNeeded3,
           `${title}：${preview}`,
           () => focusConversationFromNotification(host, projectPath, cascadeId),
         );
@@ -3516,12 +3517,12 @@ function App() {
       setComposerImages(key, []);
       setComposerQuotes(key, []);
       setComposerPastes(key, []);
-      if (!arg || arg.toLowerCase() === "clear" || arg === "清除") {
+      if (!arg || arg.toLowerCase() === "clear" || arg === zh.handleComposerPayload) {
         updateCurrentGoal(null);
-        showToast("已清除当前对话目标", "info");
+        showToast(zh.handleComposerPayload2, "info");
       } else {
         updateCurrentGoal({ text: arg, completed: false, updatedAt: Date.now() });
-        showToast("已置顶当前对话目标", "success");
+        showToast(zh.handleComposerPayload3, "success");
       }
       return true;
     }
@@ -3542,7 +3543,7 @@ function App() {
         const list = [...(btwThreads[key] ?? [])];
         list.push({
           id: makeUid("btw-thread"),
-          title: "临时旁路提问",
+          title: zh.handleComposerPayloadTitle,
           turns: [],
           createdAt: Date.now(),
           parentCascadeId,
@@ -3552,7 +3553,7 @@ function App() {
           updatedAtIso: nowIso,
         });
         setBtwThreads(key, list);
-        showToast("已展开 /btw 旁路提问卡片", "info");
+        showToast(zh.handleComposerPayload4, "info");
         scroll(true);
         return true;
       }
@@ -4079,7 +4080,7 @@ function App() {
     ].join("\n");
     return {
       elapsedSeconds,
-      message: `已等待超过 ${thresholdMin} 分钟仍无新输出，可检查连接或查看诊断日志`,
+      message: zh.activeStallHintMessage(thresholdMin),
       diagnosticsText,
     };
   });
@@ -4262,7 +4263,7 @@ function App() {
                               onRenameProjectAlias={(path, nextAlias) => void renameProjectAlias(host.alias, path, nextAlias)}
                               onCopyProjectPath={(path) =>
                                 void copyText(path).then((ok) => {
-                                  if (ok) showToast("已复制项目路径", "success");
+                                  if (ok) showToast(zh.text, "success");
                                 })
                               }
                               onRevealProjectInExplorer={(path) => void revealInExplorer(host.alias, path)}
@@ -4291,7 +4292,7 @@ function App() {
                               }
                               onCopySessionId={(conv) =>
                                 void copyText(conv.cascadeId).then((ok) => {
-                                  if (ok) showToast("已复制会话 ID", "success");
+                                  if (ok) showToast(zh.text2, "success");
                                 })
                               }
                               onCopyFullMarkdown={(conv) => void copyConversationMarkdown(host.alias, conv)}
@@ -4465,12 +4466,12 @@ function App() {
                 <button
                   type="button"
                   class="topbar-search-btn"
-                  title="全局搜索会话 (Ctrl+Alt+F)"
-                  aria-label="全局搜索会话"
+                  title={zh.title}
+                  aria-label={zh.ariaLabel}
                   onClick={() => setGlobalSearchOpen(true)}
                 >
                   <Search size={13} />
-                  <span class="topbar-search-label">搜索</span>
+                  <span class="topbar-search-label">{zh.workbenchTabsLabel2}</span>
                   <kbd class="topbar-kbd">Ctrl+Alt+F</kbd>
                 </button>
                 <Show
@@ -4498,9 +4499,9 @@ function App() {
                           ? serverUpdate.installed(session().languageServerVersion!)
                           : "",
                         session().dataDirMode === "isolated"
-                          ? "隔离数据目录（antigravity-desktop）"
+                          ? zh.text3
                           : session().dataDirMode === "shared"
-                            ? "共享官方数据目录（antigravity）"
+                            ? zh.text4
                             : "",
                       ]
                         .filter(Boolean)
@@ -4510,7 +4511,7 @@ function App() {
                     <span class={"status-dot " + session().phase} />
                     <span>{t.phase[session().phase]}</span>
                     <Show when={session().phase === "online" && session().dataDirMode === "isolated"}>
-                      <span class="mode-tag isolated">隔离</span>
+                      <span class="mode-tag isolated">{zh.modeTag}</span>
                     </Show>
                     <Show when={session().phase !== "offline" && session().phase !== "connecting"}>
                       <button
@@ -4560,13 +4561,13 @@ function App() {
                       class="secondary compact"
                       onClick={() => void disconnect(selectedHost())}
                     >
-                      安全断开当前客户端
+                      {zh.secondary}
                     </button>
                     <button
                       type="button"
                       class="icon"
-                      title="忽略本次提醒"
-                      aria-label="忽略本次提醒"
+                      title={zh.title2}
+                      aria-label={zh.title2}
                       onClick={() => {
                         const host = selectedHost();
                         dismissedRuntimeConflict.set(host, epochs.get(host) ?? 0);
@@ -4663,7 +4664,7 @@ function App() {
                                   <div class="conflict-card-head">
                                     <AlertTriangle size={16} />
                                     <strong>
-                                      检测到官方 Antigravity 正在运行（{conflict().process}
+                                      {zh.strong}{conflict().process}
                                       {conflict().pid ? ` / PID ${conflict().pid}` : ""}）
                                     </strong>
                                   </div>
@@ -4682,7 +4683,7 @@ function App() {
                                       disabled={stoppingConflictHost() === selectedHost()}
                                       onClick={() => void connect(selectedHost())}
                                     >
-                                      已关闭官方，重试共享连接
+                                      {zh.primary}
                                     </button>
                                     <Show when={conflict().canStopProcess && conflict().pid}>
                                       <button
@@ -4692,8 +4693,8 @@ function App() {
                                         onClick={() => void stopOfficialConflictAndConnect(selectedHost(), conflict())}
                                       >
                                         {stoppingConflictHost() === selectedHost()
-                                          ? "正在停止后台 LS…"
-                                          : `停止后台 LS (PID ${conflict().pid}) 并连接`}
+                                          ? zh.secondary2
+                                          : zh.secondary3(conflict().pid)}
                                       </button>
                                     </Show>
                                     <button
@@ -4702,7 +4703,7 @@ function App() {
                                       disabled={stoppingConflictHost() === selectedHost()}
                                       onClick={() => void setHostDataDirMode(selectedHost(), "isolated", true)}
                                     >
-                                      将该客户端长期设为隔离模式
+                                      {zh.secondary4}
                                     </button>
                                     <button
                                       type="button"
@@ -4710,7 +4711,7 @@ function App() {
                                       disabled={stoppingConflictHost() === selectedHost()}
                                       onClick={() => void connect(selectedHost(), { isolated: true })}
                                     >
-                                      仅本次临时隔离
+                                      {zh.secondary5}
                                     </button>
                                   </div>
                                 </div>
@@ -4733,8 +4734,8 @@ function App() {
                                 type="button"
                                 class="icon"
                                 classList={{ active: chatFindOpen() }}
-                                title="在当前对话中查找 (Ctrl+F)"
-                                aria-label="在当前对话中查找"
+                                title={zh.title3}
+                                aria-label={zh.ariaLabel2}
                                 onClick={() => setChatFindOpen((prev) => !prev)}
                               >
                                 <Search size={13} />
@@ -5082,8 +5083,8 @@ function App() {
                                       <button
                                         type="button"
                                         class="icon chat-diagnosis-close"
-                                        title="关闭诊断提示"
-                                        aria-label="关闭诊断提示"
+                                        title={zh.title4}
+                                        aria-label={zh.title4}
                                         onClick={() => setChats(chatKey(), "lastErrorDiagnosis", null)}
                                       >
                                         <X size={13} />
@@ -5096,14 +5097,14 @@ function App() {
                                         class="secondary compact"
                                         onClick={() => selectPanel("Usage")}
                                       >
-                                        在用量面板查看详情
+                                        {zh.secondary6}
                                       </button>
                                       <button
                                         type="button"
                                         class="secondary compact"
                                         onClick={() => selectPanel("Diagnostics")}
                                       >
-                                        打开运行诊断
+                                        {zh.secondary7}
                                       </button>
                                     </div>
                                   </div>
@@ -5120,7 +5121,7 @@ function App() {
                               >
                                 <div class="chat-bg-wakeup-bar" role="status">
                                   <RefreshCw size={13} class="spin" />
-                                  <span>实时流正在重连语言服务，恢复后自动同步最新消息…</span>
+                                  <span>{zh.span}</span>
                                 </div>
                               </Show>
                               <SelectionQuoteBar
@@ -5141,7 +5142,7 @@ function App() {
                                         : summaryMd;
                                       setDrafts(key, joined);
                                       queueMicrotask(() => composerInputRef?.focus());
-                                      showToast("已将旁路总结填入主输入框", "success");
+                                      showToast(zh.text5, "success");
                                     }}
                                     onDeleteThread={(threadId) => deleteBtwThread(threadId)}
                                     onDeleteTurn={(turnId, threadId) => deleteBtwTurn(turnId, threadId)}
@@ -5218,7 +5219,7 @@ function App() {
                               stallHint={activeStallHint()}
                               onCopyStallDiagnostics={(text) => {
                                 void copyText(text).then((ok) => {
-                                  if (ok) showToast("已复制卡顿诊断信息", "success");
+                                  if (ok) showToast(zh.text6, "success");
                                 });
                               }}
                               replySuggestions={(() => {
@@ -5262,7 +5263,7 @@ function App() {
                               hostLabel={current()?.label}
                               enterHintLabel={
                                 settings().sendShortcut === "ctrl_enter"
-                                  ? "Ctrl+Enter 发送"
+                                  ? zh.composeWrap
                                   : t.chat.enterToSend
                               }
                               resumedBadge={selectedCascade() ? t.chat.resumedBadge : undefined}
@@ -5516,9 +5517,9 @@ function App() {
                       {tab() === "Files"
                         ? ui("filesTitle")
                         : tab() === "Search"
-                          ? "全文搜索与替换"
+                          ? zh.h1
                           : tab() === "Git"
-                            ? "Git 版本控制"
+                            ? zh.h12
                             : tab() === "Swarm"
                               ? ui("swarmTitle")
                               : ui("changesTitle")}
@@ -5675,7 +5676,7 @@ function App() {
           anchor={fileMenuState()?.anchor ?? null}
           items={fileMenuItems()}
           onClose={() => setFileMenuState(null)}
-          ariaLabel="文件链接操作菜单"
+          ariaLabel={zh.ariaLabel3}
         />
 
         {/* Global Confirm Dialog Host */}
@@ -5699,12 +5700,12 @@ function AssistantActivityTrace(props: { activities: HistoryActivityItem[]; tool
   const summary = () => {
     const commentaryCount = props.activities.filter((a) => a.kind === "commentary").length;
     if (props.toolCount > 0 && commentaryCount > 0) {
-      return `已执行 ${props.toolCount} 次操作，含 ${commentaryCount} 条过程播报`;
+      return zh.summary(props.toolCount, commentaryCount);
     }
     if (props.toolCount > 0) {
-      return `已执行 ${props.toolCount} 步工具操作`;
+      return zh.summary2(props.toolCount);
     }
-    return `查看 ${props.activities.length} 条过程记录`;
+    return zh.summary3(props.activities.length);
   };
 
   return (

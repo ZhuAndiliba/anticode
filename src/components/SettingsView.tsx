@@ -66,6 +66,7 @@ import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
+import { settingsViewText as zh } from "../locales/zh-CN";
 
 export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
@@ -82,70 +83,70 @@ type SettingsSearchItem = {
 };
 
 const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
-  { id: "clients", tab: "clients", title: "客户端与 LS 版本管理", keywords: "本机 wsl ssh language server ls 版本 安装 导入 目录" },
-  { id: "ssh", tab: "ssh", title: "SSH 密钥与主机指纹", keywords: "ssh 公钥 私钥 known_hosts 指纹 认证" },
-  { id: "workflow-chat", tab: "workflow", title: "对话与工作流偏好", keywords: "发送 enter ctrl 模型 推理 力度 建议 胶囊 审批 粘贴 折叠" },
-  { id: "workflow-theme", tab: "workflow", title: "外观主题与插件插槽", keywords: "浅色 暗色 跟随系统 主题 theme 壁纸" },
-  { id: "workflow-startup", tab: "workflow", title: "启动连接与数据目录", keywords: "自动连接 默认客户端 共享目录 独立隔离" },
-  { id: "workflow-editor", tab: "workflow", title: "外部编辑器与系统托盘", keywords: "cursor vscode zed windsurf 托盘 关闭" },
-  { id: "workflow-cache", tab: "workflow", title: "上下文与缓存保护", keywords: "cache keepalive 自动压缩 compact 配额 预警 卡顿" },
-  { id: "workflow-hidden", tab: "workflow", title: "已隐藏项目与更新", keywords: "隐藏 项目 恢复 版本 更新" },
-  { id: "ext-mcp", tab: "extensions", title: "MCP 服务器启停与探测", keywords: "mcp 服务器 连通 测试 mcp_config.json json" },
-  { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: "规则 rule skill workflow plugin gemini.md 扩展 自定义" },
-  { id: "shortcuts", tab: "shortcuts_data", title: "全局快捷键对照与录制", keywords: "快捷键 shortcut keybinding ctrl+k ctrl+p btw" },
-  { id: "data-export", tab: "shortcuts_data", title: "配置导出导入与缓存清理", keywords: "导出 导入 备份 日志 缓存 清理 storage" },
+  { id: "clients", tab: "clients", title: zh.settingsSearchIndexTitle, keywords: zh.settingsSearchIndexKeywords },
+  { id: "ssh", tab: "ssh", title: zh.settingsSearchIndexTitle2, keywords: zh.settingsSearchIndexKeywords2 },
+  { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
+  { id: "workflow-theme", tab: "workflow", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
+  { id: "workflow-startup", tab: "workflow", title: zh.settingsSearchIndexTitle5, keywords: zh.settingsSearchIndexKeywords5 },
+  { id: "workflow-editor", tab: "workflow", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
+  { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
+  { id: "workflow-hidden", tab: "workflow", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
+  { id: "ext-mcp", tab: "extensions", title: zh.settingsSearchIndexTitle9, keywords: zh.settingsSearchIndexKeywords9 },
+  { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: zh.settingsSearchIndexKeywords10 },
+  { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
+  { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
 ];
 
 const SEND_SHORTCUT_OPTIONS = [
-  { value: "enter", label: "Enter 发送（Shift+Enter 换行）", description: "默认聊天输入习惯" },
-  { value: "ctrl_enter", label: "Ctrl+Enter 发送（Enter 换行）", description: "适合频繁多行输入代码与长提示词" },
+  { value: "enter", label: zh.sendShortcutOptionsLabel, description: zh.sendShortcutOptionsDescription },
+  { value: "ctrl_enter", label: zh.sendShortcutOptionsLabel2, description: zh.sendShortcutOptionsDescription2 },
 ] as const;
 
 const DEFAULT_EFFORT_OPTIONS = [
-  { value: "", label: "自动（沿用模型默认）" },
-  { value: "low", label: "低（快速响应）" },
-  { value: "medium", label: "中（均衡）" },
-  { value: "high", label: "高（深度推理）" },
-  { value: "xhigh", label: "极高（复杂任务）" },
+  { value: "", label: zh.defaultEffortOptionsLabel },
+  { value: "low", label: zh.defaultEffortOptionsLabel2 },
+  { value: "medium", label: zh.defaultEffortOptionsLabel3 },
+  { value: "high", label: zh.defaultEffortOptionsLabel4 },
+  { value: "xhigh", label: zh.defaultEffortOptionsLabel5 },
 ] as const;
 
 const APPROVAL_POLICY_OPTIONS = [
-  { value: "ask", label: "逐次询问确认（推荐）", description: "所有写文件与命令审批均弹窗确认" },
-  { value: "auto_safe", label: "仅高危命令询问", description: "标记为自动放行的常规操作自动通过" },
-  { value: "auto_all", label: "全自动放行（谨慎）", description: "仅在受信任的隔离开发环境使用" },
+  { value: "ask", label: zh.approvalPolicyOptionsLabel, description: zh.approvalPolicyOptionsDescription },
+  { value: "auto_safe", label: zh.approvalPolicyOptionsLabel2, description: zh.approvalPolicyOptionsDescription2 },
+  { value: "auto_all", label: zh.approvalPolicyOptionsLabel3, description: zh.approvalPolicyOptionsDescription3 },
 ] as const;
 
 const PASTE_COLLAPSE_PRESETS = [
-  { label: "关闭", value: 0 },
-  { label: "600 字", value: 600 },
-  { label: "1200 字", value: 1200 },
-  { label: "2000 字", value: 2000 },
+  { label: zh.pasteCollapsePresetsLabel, value: 0 },
+  { label: zh.pasteCollapsePresetsLabel2, value: 600 },
+  { label: zh.pasteCollapsePresetsLabel3, value: 1200 },
+  { label: zh.pasteCollapsePresetsLabel4, value: 2000 },
 ] as const;
 
 const EXTERNAL_EDITOR_OPTIONS = [
   {
     value: "auto",
-    label: "自动检测（推荐）",
-    description: "按 Cursor / VS Code / Zed / Windsurf 顺序自动识别已安装编辑器",
+    label: zh.externalEditorOptionsLabel,
+    description: zh.externalEditorOptionsDescription,
   },
-  { value: "cursor", label: "Cursor", description: "使用 cursor --goto 打开文件并定位行列" },
-  { value: "vscode", label: "VS Code", description: "使用 code --goto 打开文件并定位行列" },
-  { value: "zed", label: "Zed", description: "使用 zed 打开文件并定位行列" },
-  { value: "windsurf", label: "Windsurf", description: "使用 windsurf --goto 打开文件并定位行列" },
+  { value: "cursor", label: "Cursor", description: zh.externalEditorOptionsDescription2 },
+  { value: "vscode", label: "VS Code", description: zh.externalEditorOptionsDescription3 },
+  { value: "zed", label: "Zed", description: zh.externalEditorOptionsDescription4 },
+  { value: "windsurf", label: "Windsurf", description: zh.externalEditorOptionsDescription5 },
 ] as const;
 
 const AUTO_COMPACT_PRESETS = [
-  { label: "关闭", value: 0 },
+  { label: zh.pasteCollapsePresetsLabel, value: 0 },
   { label: "80K", value: 80_000 },
   { label: "120K", value: 120_000 },
   { label: "160K", value: 160_000 },
 ] as const;
 
 const STALL_HINT_PRESETS = [
-  { label: "关闭", value: 0 },
-  { label: "3 分钟", value: 3 },
-  { label: "5 分钟", value: 5 },
-  { label: "10 分钟", value: 10 },
+  { label: zh.pasteCollapsePresetsLabel, value: 0 },
+  { label: zh.stallHintPresetsLabel, value: 3 },
+  { label: zh.stallHintPresetsLabel2, value: 5 },
+  { label: zh.stallHintPresetsLabel3, value: 10 },
 ] as const;
 
 type TestState = {
@@ -159,33 +160,33 @@ const hostKey = (alias: string) => JSON.stringify(alias);
 const stageLabel = (stage: LsInstallProgress["stage"]): string => {
   switch (stage) {
     case "probing":
-      return "正在探测目标环境";
+      return zh.stageLabel;
     case "downloading":
-      return "正在下载语言服务器";
+      return zh.stageLabel2;
     case "extracting":
-      return "正在解压文件";
+      return zh.stageLabel3;
     case "verifying":
-      return "正在校验 SHA-256";
+      return zh.stageLabel4;
     case "activating":
-      return "正在设为启用版本";
+      return zh.stageLabel5;
     case "done":
-      return "安装完成";
+      return zh.stageLabel6;
   }
 };
 
 const formatLsVersion = (version: string): string => {
-  if (version === "custom") return "自定义路径";
+  if (version === "custom") return zh.formatLsVersion;
   return /^\d/.test(version) ? `v${version}` : version;
 };
 
 const sourceLabel = (source: InstalledLsVersion["source"]): string => {
   switch (source) {
     case "managed":
-      return "软件托管";
+      return zh.sourceLabel;
     case "imported":
-      return "导入自官方";
+      return zh.sourceLabel2;
     case "custom":
-      return "自定义";
+      return zh.sourceLabel3;
   }
 };
 
@@ -244,7 +245,7 @@ export function SettingsView(props: SettingsViewProps) {
   });
 
   const defaultModelOptions = createMemo(() => {
-    const base = [{ value: "", label: "自动（沿用语言服务默认）" }];
+    const base = [{ value: "", label: zh.baseLabel }];
     const seen = new Set<string>();
     for (const m of props.availableModels ?? []) {
       if (!m.id || seen.has(m.id)) continue;
@@ -253,7 +254,7 @@ export function SettingsView(props: SettingsViewProps) {
     }
     const saved = props.settings.defaultModel?.trim();
     if (saved && !seen.has(saved)) {
-      base.push({ value: saved, label: `${saved}（已保存）` });
+      base.push({ value: saved, label: zh.defaultModelOptionsLabel(saved) });
     }
     return base;
   });
@@ -351,15 +352,15 @@ export function SettingsView(props: SettingsViewProps) {
   const hostDataDirModeOptions = createMemo(() => [
     {
       value: "default",
-      label: `跟随全局（当前：${props.settings.dataDirMode === "shared" ? "共享官方" : "独立隔离"}）`,
+      label: zh.hostDataDirModeOptionsLabel3(props.settings.dataDirMode === "shared" ? zh.hostDataDirModeOptions : zh.hostDataDirModeOptions2),
     },
     {
       value: "shared",
-      label: "共享官方目录（antigravity）",
+      label: zh.hostDataDirModeOptionsLabel,
     },
     {
       value: "isolated",
-      label: "独立隔离目录（antigravity-desktop）",
+      label: zh.hostDataDirModeOptionsLabel2,
     },
   ]);
 
@@ -439,11 +440,11 @@ export function SettingsView(props: SettingsViewProps) {
       showNotice(
         "success",
         wslCount > 0
-          ? `扫描完成：检测到本机与 ${wslCount} 个 WSL 发行版。`
-          : "扫描完成：已同步本机目标（当前系统未检测到 WSL 发行版）。",
+          ? zh.scanLocalTargets(wslCount)
+          : zh.scanLocalTargets2,
       );
     } catch (err) {
-      showNotice("error", `扫描本机 / WSL 失败：${String(err)}`);
+      showNotice("error", zh.scanLocalTargets3(String(err)));
     } finally {
       setScanning(false);
     }
@@ -459,11 +460,11 @@ export function SettingsView(props: SettingsViewProps) {
       showNotice(
         "success",
         expCount > 0
-          ? `已拉取官方 LS 版本目录，共 ${releases.length} 个版本（含 ${expCount} 个官方新版）。`
-          : `已同步官方 LS 版本目录，共 ${releases.length} 个已验证版本。`,
+          ? zh.fetchOfficialReleases(releases.length, expCount)
+          : zh.fetchOfficialReleases2(releases.length),
       );
     } catch (err) {
-      showNotice("error", `检查官方 LS 版本失败：${String(err)}`);
+      showNotice("error", zh.fetchOfficialReleases3(String(err)));
     } finally {
       setFetchingReleases(false);
     }
@@ -471,7 +472,7 @@ export function SettingsView(props: SettingsViewProps) {
 
   async function testSshHost(host: Host) {
     const key = hostKey(host.alias);
-    setTestStates(key, { busy: true, ok: undefined, message: "正在测试 SSH 连通性…" });
+    setTestStates(key, { busy: true, ok: undefined, message: zh.testSshHostMessage });
     try {
       const output = await props.runWithHostKeyRetry(() =>
         invoke<string>("test_ssh_host", { alias: host.alias }),
@@ -479,22 +480,22 @@ export function SettingsView(props: SettingsViewProps) {
       setTestStates(key, {
         busy: false,
         ok: true,
-        message: output ? `连接成功：${output.trim()}` : "SSH 连接成功",
+        message: output ? zh.testSshHost(output.trim()) : zh.testSshHost2,
       });
     } catch (err) {
       setTestStates(key, {
         busy: false,
         ok: false,
-        message: `测试失败：${String(err)}`,
+        message: zh.testSshHostMessage2(String(err)),
       });
     }
   }
 
   async function deleteSshHost(host: Host) {
     const ok = await askConfirm({
-      title: "删除 SSH 主机",
-      message: `确定删除 SSH 主机「${host.label}」吗？该主机下的连接、终端和项目列表记录也将一并移除。`,
-      confirmLabel: "删除主机",
+      title: zh.okTitle,
+      message: zh.okMessage(host.label),
+      confirmLabel: zh.okConfirmLabel,
       tone: "danger",
     });
     if (!ok) return;
@@ -503,9 +504,9 @@ export function SettingsView(props: SettingsViewProps) {
       await invoke("delete_ssh_host", { alias: host.alias });
       if (lsHostAlias() === host.alias) setLsHostAlias("");
       await props.onDeletedHost(host.alias);
-      showNotice("success", `已删除 SSH 主机「${host.label}」。`);
+      showNotice("success", zh.deleteSshHost(host.label));
     } catch (err) {
-      showNotice("error", `删除 SSH 主机失败：${String(err)}`);
+      showNotice("error", zh.deleteSshHost2(String(err)));
     } finally {
       setDeletingAlias(null);
     }
@@ -549,7 +550,7 @@ export function SettingsView(props: SettingsViewProps) {
       downloadedBytes: 0,
       totalBytes: null,
       percent: null,
-      message: "正在准备下载环境…",
+      message: zh.installLsReleaseMessage,
     });
     try {
       const updated = await props.runWithHostKeyRetry(async () => {
@@ -565,9 +566,9 @@ export function SettingsView(props: SettingsViewProps) {
         });
       });
       setLsStatuses(key, updated);
-      showNotice("success", `已为「${selectedLsHost()?.label ?? alias}」安装语言服务器 v${release.version}。`);
+      showNotice("success", zh.installLsRelease(selectedLsHost()?.label ?? alias, release.version));
     } catch (err) {
-      setLsError(key, `安装失败：${String(err)}`);
+      setLsError(key, zh.installLsRelease2(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
       setTimeout(() => {
@@ -591,9 +592,9 @@ export function SettingsView(props: SettingsViewProps) {
         }),
       );
       setLsStatuses(key, updated);
-      showNotice("success", "已免下载导入官方语言服务器到软件托管目录。");
+      showNotice("success", zh.importOfficialLs);
     } catch (err) {
-      setLsError(key, `导入失败：${String(err)}`);
+      setLsError(key, zh.importOfficialLs2(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
     }
@@ -613,11 +614,11 @@ export function SettingsView(props: SettingsViewProps) {
       showNotice(
         "success",
         isOnline
-          ? `已将启用版本切换为 ${displayVer}（重新连接该客户端后生效）。`
-          : `已将启用版本切换为 ${displayVer}。`,
+          ? zh.activateLsVersion(displayVer)
+          : zh.activateLsVersion2(displayVer),
       );
     } catch (err) {
-      setLsError(key, `切换启用版本失败：${String(err)}`);
+      setLsError(key, zh.activateLsVersion3(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
     }
@@ -626,9 +627,9 @@ export function SettingsView(props: SettingsViewProps) {
   async function uninstallLsVersion(alias: string, version: string) {
     const displayVer = formatLsVersion(version);
     const ok = await askConfirm({
-      title: "卸载语言服务器版本",
-      message: `确定删除语言服务器版本 ${displayVer} 吗？删除后如需使用可重新下载或重新导入。`,
-      confirmLabel: "确认删除",
+      title: zh.okTitle2,
+      message: zh.okMessage2(displayVer),
+      confirmLabel: zh.okConfirmLabel2,
       tone: "danger",
     });
     if (!ok) return;
@@ -640,9 +641,9 @@ export function SettingsView(props: SettingsViewProps) {
         invoke<LsStatus>("ls_uninstall", { host: alias, version }),
       );
       setLsStatuses(key, updated);
-      showNotice("success", `已卸载语言服务器 ${displayVer}。`);
+      showNotice("success", zh.uninstallLsVersion(displayVer));
     } catch (err) {
-      setLsError(key, `卸载失败：${String(err)}`);
+      setLsError(key, zh.uninstallLsVersion2(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
     }
@@ -658,9 +659,9 @@ export function SettingsView(props: SettingsViewProps) {
       );
       setLsStatuses(key, updated);
       setCustomPathDraft(updated.customPath ?? "");
-      showNotice("success", pathValue ? "已保存自定义 LS 路径。" : "已清除自定义 LS 路径。");
+      showNotice("success", pathValue ? zh.saveCustomLsPath : zh.saveCustomLsPath2);
     } catch (err) {
-      setLsError(key, `更新自定义路径失败：${String(err)}`);
+      setLsError(key, zh.saveCustomLsPath3(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
     }
@@ -678,7 +679,7 @@ export function SettingsView(props: SettingsViewProps) {
       setPublicKey(key.trim());
       setKnownHosts(records);
     } catch (err) {
-      setSshTabError(`加载 SSH 安全数据失败：${String(err)}`);
+      setSshTabError(zh.loadSshSecurityData(String(err)));
     } finally {
       setKeyLoading(false);
       setKnownLoading(false);
@@ -693,16 +694,16 @@ export function SettingsView(props: SettingsViewProps) {
       setKeyCopied(true);
       setTimeout(() => setKeyCopied(false), 1800);
     } catch {
-      setSshTabError("无法写入剪贴板，请手动选中复制。");
+      setSshTabError(zh.copyAppPublicKey);
     }
   }
 
   async function regenerateAppKey() {
     const ok = await askConfirm({
-      title: "重新生成软件专属密钥",
+      title: zh.okTitle3,
       message:
-        "确定重新生成软件专属 Ed25519 密钥吗？旧密钥将被永久覆盖，所有使用“软件专属密钥”的远端主机都需要重新写入新的公钥。",
-      confirmLabel: "重新生成",
+        zh.okMessage3,
+      confirmLabel: zh.okConfirmLabel3,
       tone: "danger",
     });
     if (!ok) return;
@@ -713,7 +714,7 @@ export function SettingsView(props: SettingsViewProps) {
       setPublicKey(nextKey.trim());
       setKeyCopied(false);
     } catch (err) {
-      setSshTabError(`重新生成密钥失败：${String(err)}`);
+      setSshTabError(zh.regenerateAppKey(String(err)));
     } finally {
       setRegenerating(false);
     }
@@ -721,9 +722,9 @@ export function SettingsView(props: SettingsViewProps) {
 
   async function removeKnownHost(endpoint: string) {
     const ok = await askConfirm({
-      title: "移除已知主机指纹",
-      message: `确定移除已知主机「${endpoint}」的指纹记录吗？下次连接该主机时需要重新确认指纹。`,
-      confirmLabel: "移除记录",
+      title: zh.okTitle4,
+      message: zh.okMessage4(endpoint),
+      confirmLabel: zh.okConfirmLabel4,
       tone: "danger",
     });
     if (!ok) return;
@@ -733,7 +734,7 @@ export function SettingsView(props: SettingsViewProps) {
       await invoke("remove_known_host", { endpoint });
       setKnownHosts((prev) => prev.filter((item) => item.endpoint !== endpoint));
     } catch (err) {
-      setSshTabError(`移除已知主机失败：${String(err)}`);
+      setSshTabError(zh.removeKnownHost(String(err)));
     } finally {
       setRemovingEndpoint(null);
     }
@@ -747,10 +748,10 @@ export function SettingsView(props: SettingsViewProps) {
     try {
       const saved = await invoke<ExtendedAppSettings>("save_app_settings", { settings: next });
       props.onSettingsSaved(saved);
-      setSettingsSavedHint("已保存");
+      setSettingsSavedHint(zh.updateSettings);
       setTimeout(() => setSettingsSavedHint(""), 1800);
     } catch (err) {
-      setSettingsError(`保存设置失败：${String(err)}`);
+      setSettingsError(zh.updateSettings2(String(err)));
     } finally {
       setSavingSettings(false);
     }
@@ -808,14 +809,14 @@ export function SettingsView(props: SettingsViewProps) {
   function lsSummaryBadge(host: Host): { text: string; tone: "ok" | "warn" | "muted" } {
     const cached = lsStatuses[hostKey(host.alias)];
     if (cached) {
-      if (cached.customPath) return { text: "自定义 LS", tone: "ok" };
+      if (cached.customPath) return { text: zh.lsSummaryBadgeText, tone: "ok" };
       if (cached.activeVersion) return { text: `LS ${formatLsVersion(cached.activeVersion)}`, tone: "ok" };
-      if (!cached.supported) return { text: "需导入/配置 LS", tone: "warn" };
-      return { text: "LS 未安装", tone: "muted" };
+      if (!cached.supported) return { text: zh.lsSummaryBadgeText2, tone: "warn" };
+      return { text: zh.lsSummaryBadgeText3, tone: "muted" };
     }
     const liveVer = props.sessions[hostKey(host.alias)]?.languageServerVersion;
     if (liveVer) return { text: `LS ${formatLsVersion(liveVer)}`, tone: "ok" };
-    return { text: "管理 LS", tone: "muted" };
+    return { text: zh.lsSummaryBadgeText4, tone: "muted" };
   }
 
   return (
@@ -824,11 +825,11 @@ export function SettingsView(props: SettingsViewProps) {
         <div class="settings-topbar-left">
           <button type="button" class="secondary compact settings-back-btn" onClick={props.onBack}>
             <ArrowLeft size={14} />
-            返回工作区
+            {zh.secondary}
           </button>
           <div class="settings-title-group">
-            <h1>配置中心</h1>
-            <span>客户端与 LS、工作流偏好、自定义扩展与快捷键数据管理</span>
+            <h1>{zh.h1}</h1>
+            <span>{zh.span}</span>
           </div>
         </div>
         <div class="settings-search-wrap">
@@ -836,8 +837,8 @@ export function SettingsView(props: SettingsViewProps) {
           <input
             type="search"
             class="settings-search-input"
-            placeholder="搜索设置项、MCP、工作流、快捷键..."
-            aria-label="搜索配置项"
+            placeholder={zh.placeholder}
+            aria-label={zh.ariaLabel}
             value={settingsSearch()}
             onInput={(e) => setSettingsSearch(e.currentTarget.value)}
           />
@@ -845,7 +846,7 @@ export function SettingsView(props: SettingsViewProps) {
             <button
               type="button"
               class="settings-search-clear"
-              aria-label="清空搜索"
+              aria-label={zh.ariaLabel2}
               onClick={() => setSettingsSearch("")}
             >
               <X size={12} />
@@ -858,9 +859,9 @@ export function SettingsView(props: SettingsViewProps) {
         <div class="settings-search-bar-results">
           <Show
             when={searchMatches().length > 0}
-            fallback={<span class="settings-search-empty">未找到与「{settingsSearch()}」匹配的设置项</span>}
+            fallback={<span class="settings-search-empty">{zh.settingsSearchEmpty}{settingsSearch()}{zh.settingsSearchEmpty2}</span>}
           >
-            <span class="settings-search-label">快速跳转：</span>
+            <span class="settings-search-label">{zh.settingsSearchLabel}</span>
             <For each={searchMatches()}>
               {(hit) => (
                 <button
@@ -878,7 +879,7 @@ export function SettingsView(props: SettingsViewProps) {
       </Show>
 
       <div class="settings-layout">
-        <nav class="settings-nav" aria-label="设置导航">
+        <nav class="settings-nav" aria-label={zh.ariaLabel3}>
           <button
             type="button"
             class="settings-nav-item"
@@ -887,7 +888,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("clients")}
           >
             <Cpu size={15} />
-            <span>客户端与 LS</span>
+            <span>{zh.span2}</span>
             <span class="settings-nav-count">{props.hosts.length}</span>
           </button>
           <button
@@ -898,7 +899,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("ssh")}
           >
             <KeyRound size={15} />
-            <span>SSH 密钥与指纹</span>
+            <span>{zh.span3}</span>
           </button>
           <button
             type="button"
@@ -908,7 +909,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("workflow")}
           >
             <Sliders size={15} />
-            <span>对话与工作流</span>
+            <span>{zh.span4}</span>
           </button>
           <button
             type="button"
@@ -918,7 +919,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("extensions")}
           >
             <Plug size={15} />
-            <span>自定义扩展</span>
+            <span>{zh.span5}</span>
           </button>
           <button
             type="button"
@@ -928,7 +929,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("shortcuts_data")}
           >
             <Keyboard size={15} />
-            <span>快捷键与数据</span>
+            <span>{zh.span6}</span>
           </button>
         </nav>
 
@@ -938,8 +939,8 @@ export function SettingsView(props: SettingsViewProps) {
             <section class="settings-section">
               <div class="settings-section-head">
                 <div>
-                  <h2>客户端管理</h2>
-                  <p>支持零配置直连本机与 WSL，以及完全独立的软件内置 SSH 主机管理。</p>
+                  <h2>{zh.h2}</h2>
+                  <p>{zh.p}</p>
                 </div>
                 <div class="settings-head-actions">
                   <button
@@ -949,7 +950,7 @@ export function SettingsView(props: SettingsViewProps) {
                     onClick={() => void scanLocalTargets()}
                   >
                     <RefreshCw size={13} classList={{ spin: scanning() }} />
-                    扫描本机 / WSL
+                    {zh.secondary2}
                   </button>
                   <button
                     type="button"
@@ -958,11 +959,11 @@ export function SettingsView(props: SettingsViewProps) {
                     onClick={() => void fetchOfficialReleases()}
                   >
                     <Download size={13} classList={{ spin: fetchingReleases() }} />
-                    检查官方 LS 版本
+                    {zh.secondary3}
                   </button>
                   <button type="button" class="primary" onClick={props.onAddSshHost}>
                     <Plus size={14} />
-                    添加 SSH 主机
+                    {zh.primary}
                   </button>
                 </div>
               </div>
@@ -971,18 +972,18 @@ export function SettingsView(props: SettingsViewProps) {
                 {(item) => (
                   <div class={`settings-banner ${item().kind}`}>
                     <span>{item().text}</span>
-                    <button type="button" class="icon" aria-label="关闭提示" onClick={() => setBanner(null)}>
+                    <button type="button" class="icon" aria-label={zh.ariaLabel4} onClick={() => setBanner(null)}>
                       <X size={13} />
                     </button>
                   </div>
                 )}
               </Show>
 
-              <div class="filter-bar" role="tablist" aria-label="筛选客户端类型">
+              <div class="filter-bar" role="tablist" aria-label={zh.ariaLabel5}>
                 {(
                   [
-                    { id: "all", label: "全部", count: hostCounts().all },
-                    { id: "local", label: "本机", count: hostCounts().local },
+                    { id: "all", label: zh.label, count: hostCounts().all },
+                    { id: "local", label: zh.label2, count: hostCounts().local },
                     { id: "wsl", label: "WSL", count: hostCounts().wsl },
                     { id: "ssh", label: "SSH", count: hostCounts().ssh },
                   ] as const
@@ -1006,11 +1007,11 @@ export function SettingsView(props: SettingsViewProps) {
                 fallback={
                   <div class="settings-empty-card">
                     <Server size={22} />
-                    <p>当前筛选下暂无客户端。</p>
+                    <p>{zh.p2}</p>
                     <Show when={filter() === "ssh"}>
                       <button type="button" class="primary" onClick={props.onAddSshHost}>
                         <Plus size={14} />
-                        添加 SSH 主机
+                        {zh.primary}
                       </button>
                     </Show>
                   </div>
@@ -1043,7 +1044,7 @@ export function SettingsView(props: SettingsViewProps) {
                                 <strong>{host.label}</strong>
                                 <span class={`kind-pill kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
                                 <Show when={isDefault()}>
-                                  <span class="default-pill">默认启动</span>
+                                  <span class="default-pill">{zh.defaultPill}</span>
                                 </Show>
                               </div>
                               <div class="client-meta-row">
@@ -1084,7 +1085,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     disabled={isStoppingConflict()}
                                     onClick={() => void props.onConnect(host.alias)}
                                   >
-                                    已关闭官方，重试共享
+                                    {zh.primary2}
                                   </button>
                                   <Show when={conflict().canStopProcess && conflict().pid}>
                                     <button
@@ -1093,7 +1094,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       disabled={isStoppingConflict()}
                                       onClick={() => void props.onStopConflict(host.alias, conflict())}
                                     >
-                                      {isStoppingConflict() ? "正在停止…" : `停止后台 LS (PID ${conflict().pid})`}
+                                      {isStoppingConflict() ? zh.secondary4 : zh.secondary5(conflict().pid)}
                                     </button>
                                   </Show>
                                   <button
@@ -1102,7 +1103,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     disabled={isStoppingConflict()}
                                     onClick={() => void props.onSetHostMode(host.alias, "isolated", true)}
                                   >
-                                    长期设为隔离
+                                    {zh.secondary6}
                                   </button>
                                   <button
                                     type="button"
@@ -1110,7 +1111,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     disabled={isStoppingConflict()}
                                     onClick={() => void props.onConnect(host.alias, { isolated: true })}
                                   >
-                                    仅本次隔离
+                                    {zh.secondary7}
                                   </button>
                                 </div>
                               </div>
@@ -1127,7 +1128,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     class="secondary compact"
                                     onClick={() => void props.onDisconnect(host.alias)}
                                   >
-                                    安全断开
+                                    {zh.secondary8}
                                   </button>
                                 </div>
                               </div>
@@ -1151,11 +1152,11 @@ export function SettingsView(props: SettingsViewProps) {
                           </Show>
 
                           <div class="client-mode-row">
-                            <span class="client-mode-label">数据目录</span>
+                            <span class="client-mode-label">{zh.clientModeLabel}</span>
                             <CustomSelect
                               class="client-mode-select"
                               compact
-                              ariaLabel={`${host.label} 数据目录模式`}
+                              ariaLabel={zh.ariaLabel6(host.label)}
                               value={overrideMode() ?? "default"}
                               options={hostDataDirModeOptions()}
                               onChange={(value) =>
@@ -1170,7 +1171,7 @@ export function SettingsView(props: SettingsViewProps) {
                               class="client-mode-pill"
                               classList={{ isolated: activeMode() === "isolated" }}
                             >
-                              {activeMode() === "shared" ? "共享" : "隔离"}
+                              {activeMode() === "shared" ? zh.clientModePill : zh.clientModePill2}
                             </span>
                           </div>
 
@@ -1181,7 +1182,7 @@ export function SettingsView(props: SettingsViewProps) {
                               onClick={() => props.onOpenWorkspace(host.alias)}
                             >
                               <ExternalLink size={12} />
-                              打开工作区
+                              {zh.secondary9}
                             </button>
 
                             <Show
@@ -1194,7 +1195,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   onClick={() => void props.onDisconnect(host.alias)}
                                 >
                                   <Unplug size={12} />
-                                  断开
+                                  {zh.secondary10}
                                 </button>
                               }
                             >
@@ -1205,7 +1206,7 @@ export function SettingsView(props: SettingsViewProps) {
                                 onClick={() => void props.onConnect(host.alias)}
                               >
                                 <Plug size={12} />
-                                连接
+                                {zh.primary3}
                               </button>
                             </Show>
 
@@ -1217,7 +1218,7 @@ export function SettingsView(props: SettingsViewProps) {
                                 onClick={() => void testSshHost(host)}
                               >
                                 <RefreshCw size={12} classList={{ spin: !!testState()?.busy }} />
-                                测试连接
+                                {zh.secondary11}
                               </button>
                             </Show>
 
@@ -1228,7 +1229,7 @@ export function SettingsView(props: SettingsViewProps) {
                               onClick={() => void openLsManager(host.alias)}
                             >
                               <Wrench size={12} />
-                              管理 LS
+                              {zh.lsSummaryBadgeText4}
                             </button>
 
                             <Show when={host.kind === "ssh"}>
@@ -1236,8 +1237,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 <button
                                   type="button"
                                   class="icon"
-                                  title="编辑 SSH 主机"
-                                  aria-label="编辑 SSH 主机"
+                                  title={zh.title}
+                                  aria-label={zh.title}
                                   onClick={() => props.onEditSshHost(host)}
                                 >
                                   <Pencil size={13} />
@@ -1245,8 +1246,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 <button
                                   type="button"
                                   class="icon danger-icon"
-                                  title="删除 SSH 主机"
-                                  aria-label="删除 SSH 主机"
+                                  title={zh.okTitle}
+                                  aria-label={zh.okTitle}
                                   disabled={deletingAlias() === host.alias}
                                   onClick={() => void deleteSshHost(host)}
                                 >
@@ -1282,8 +1283,8 @@ export function SettingsView(props: SettingsViewProps) {
                             <HostKindIcon kind={host().kind} size={14} />
                           </div>
                           <div>
-                            <h3>{host().label} · 语言服务器（LS）版本管理</h3>
-                            <span>按目标客户端独立下载、导入、切换或卸载语言服务器二进制</span>
+                            <h3>{host().label}{zh.h3}</h3>
+                            <span>{zh.span7}</span>
                           </div>
                         </div>
                         <div class="ls-panel-head-actions">
@@ -1294,13 +1295,13 @@ export function SettingsView(props: SettingsViewProps) {
                             onClick={() => void loadLsStatus(alias())}
                           >
                             <RefreshCw size={12} classList={{ spin: loading() }} />
-                            刷新状态
+                            {zh.secondary12}
                           </button>
                           <button
                             type="button"
                             class="icon"
-                            title="收起面板"
-                            aria-label="收起面板"
+                            title={zh.title2}
+                            aria-label={zh.title2}
                             onClick={() => setLsHostAlias("")}
                           >
                             <X size={15} />
@@ -1316,9 +1317,9 @@ export function SettingsView(props: SettingsViewProps) {
                         when={status()}
                         fallback={
                           <div class="ls-loading-state">
-                            <Show when={loading()} fallback={<span>尚未获取到该客户端的 LS 状态，请点击刷新。</span>}>
+                            <Show when={loading()} fallback={<span>{zh.span8}</span>}>
                               <span class="spinner" />
-                              <span>正在检测 {host().label} 上的语言服务器环境…</span>
+                              <span>{zh.span9}{host().label}{zh.span10}</span>
                             </Show>
                           </div>
                         }
@@ -1327,16 +1328,16 @@ export function SettingsView(props: SettingsViewProps) {
                           <div class="ls-panel-body">
                             <div class="ls-overview-grid">
                               <div class="ls-stat-box">
-                                <span class="ls-stat-label">目标平台</span>
-                                <code>{st().platform || "未知"}</code>
+                                <span class="ls-stat-label">{zh.lsStatLabel}</span>
+                                <code>{st().platform || zh.code}</code>
                               </div>
                               <div class="ls-stat-box">
-                                <span class="ls-stat-label">当前启用版本</span>
-                                <strong>{st().activeVersion ? formatLsVersion(st().activeVersion!) : "未启用"}</strong>
+                                <span class="ls-stat-label">{zh.lsStatLabel2}</span>
+                                <strong>{st().activeVersion ? formatLsVersion(st().activeVersion!) : zh.strong}</strong>
                               </div>
                               <div class="ls-stat-box">
-                                <span class="ls-stat-label">自定义路径</span>
-                                <code title={st().customPath ?? undefined}>{st().customPath || "未配置"}</code>
+                                <span class="ls-stat-label">{zh.formatLsVersion}</span>
+                                <code title={st().customPath ?? undefined}>{st().customPath || zh.code2}</code>
                               </div>
                             </div>
 
@@ -1349,14 +1350,14 @@ export function SettingsView(props: SettingsViewProps) {
                                 <div>
                                   <strong>
                                     {st().installed.length > 0 || st().customPath
-                                      ? "当前平台暂不支持在线直连下载裸二进制"
-                                      : "当前平台暂不支持在线直连下载语言服务器"}
+                                      ? zh.strong2
+                                      : zh.strong3}
                                   </strong>
                                   <p>
                                     {st().installed.length > 0 || st().customPath
-                                      ? "当前客户端已配置可用语言服务器；如需更新版本，可在下方重新免下载导入官方新版或调整自定义路径。"
+                                      ? zh.p3
                                       : st().unsupportedReason ||
-                                        "官方语言服务器裸二进制当前未覆盖此操作系统或架构，可导入本机官方 Antigravity 或配置自定义 LS 路径。"}
+                                        zh.p4}
                                   </p>
                                 </div>
                               </div>
@@ -1407,9 +1408,9 @@ export function SettingsView(props: SettingsViewProps) {
                                 <div class="ls-import-head">
                                   <FolderInput size={16} />
                                   <div>
-                                    <h4>检测到官方已安装的语言服务器（可免下载导入）</h4>
+                                    <h4>{zh.h4}</h4>
                                     <p>
-                                      直接复制到软件托管的 <code>versions/</code> 目录，无需重新从网络下载。
+                                      {zh.p5}<code>versions/</code>{zh.p6}
                                     </p>
                                   </div>
                                 </div>
@@ -1421,10 +1422,10 @@ export function SettingsView(props: SettingsViewProps) {
                                             <div class="ls-candidate-title">
                                               <strong>{cand.label}</strong>
                                               <Show when={cand.matchedVersion}>
-                                                {(ver) => <span class="pill-verified">匹配 {formatLsVersion(ver())}</span>}
+                                                {(ver) => <span class="pill-verified">{zh.pillVerified}{formatLsVersion(ver())}</span>}
                                               </Show>
                                               <Show when={cand.alreadyImported}>
-                                                <span class="pill-installed">已导入</span>
+                                                <span class="pill-installed">{zh.pillInstalled}</span>
                                               </Show>
                                               <span class="ls-size-text">{formatBytes(cand.sizeBytes)}</span>
                                             </div>
@@ -1442,10 +1443,10 @@ export function SettingsView(props: SettingsViewProps) {
                                           >
                                             <FolderInput size={12} />
                                             {busy() === `import:${cand.path}`
-                                              ? "正在导入…"
+                                              ? zh.button
                                               : cand.alreadyImported
-                                                ? "重新导入"
-                                                : "免下载导入"}
+                                                ? zh.button2
+                                                : zh.button3}
                                           </button>
                                       </div>
                                     )}
@@ -1457,12 +1458,12 @@ export function SettingsView(props: SettingsViewProps) {
                             {/* Installed Versions */}
                             <div class="ls-subblock">
                               <div class="ls-subblock-head">
-                                <h4>已安装版本</h4>
-                                <span class="count">{st().installed.length} 个版本</span>
+                                <h4>{zh.h42}</h4>
+                                <span class="count">{st().installed.length}{zh.count}</span>
                               </div>
                               <Show
                                 when={st().installed.length > 0}
-                                fallback={<p class="ls-muted-empty">该客户端暂未安装任何托管版本，可从下方目录下载安装。</p>}
+                                fallback={<p class="ls-muted-empty">{zh.lsMutedEmpty}</p>}
                               >
                                 <div class="ls-version-list">
                                   <For each={st().installed}>
@@ -1477,7 +1478,7 @@ export function SettingsView(props: SettingsViewProps) {
                                             <Show when={item.active}>
                                               <span class="active-pill">
                                                 <CheckCircle2 size={11} />
-                                                当前启用
+                                                {zh.activePill}
                                               </span>
                                             </Show>
                                             <span class="ls-size-text">{formatBytes(item.sizeBytes)}</span>
@@ -1494,7 +1495,7 @@ export function SettingsView(props: SettingsViewProps) {
                                               disabled={!!busy()}
                                               onClick={() => void activateLsVersion(alias(), item.version)}
                                             >
-                                              {busy() === `activate:${item.version}` ? "切换中…" : "设为启用"}
+                                              {busy() === `activate:${item.version}` ? zh.secondary13 : zh.secondary14}
                                             </button>
                                           </Show>
                                           <button
@@ -1503,13 +1504,13 @@ export function SettingsView(props: SettingsViewProps) {
                                             disabled={item.active || !!busy()}
                                             title={
                                               item.active
-                                                ? "当前启用中的版本不能删除，请先切换至其他版本"
-                                                : `删除 ${formatLsVersion(item.version)}`
+                                                ? zh.secondary15
+                                                : zh.secondary16(formatLsVersion(item.version))
                                             }
                                             onClick={() => void uninstallLsVersion(alias(), item.version)}
                                           >
                                             <Trash2 size={12} />
-                                            {busy() === `uninstall:${item.version}` ? "删除中…" : "删除"}
+                                            {busy() === `uninstall:${item.version}` ? zh.secondary17 : zh.secondary18}
                                           </button>
                                         </div>
                                       </div>
@@ -1524,10 +1525,10 @@ export function SettingsView(props: SettingsViewProps) {
                               <div class="ls-subblock-head">
                                 <h4>
                                   {st().supported
-                                    ? "可用版本目录 · 已验证稳定版"
-                                    : "可用版本目录 · 已验证稳定版（仅支持 Linux x86_64 在线下载）"}
+                                    ? zh.h43
+                                    : zh.h44}
                                 </h4>
-                                <span class="count">{mergedReleases().verified.length} 个版本</span>
+                                <span class="count">{mergedReleases().verified.length}{zh.count}</span>
                               </div>
                               <div class="ls-release-list">
                                 <For each={mergedReleases().verified}>
@@ -1539,11 +1540,11 @@ export function SettingsView(props: SettingsViewProps) {
                                           <div class="ls-release-title">
                                             <strong>v{rel.version}</strong>
                                             <Show when={rel.recommended}>
-                                              <span class="pill-recommended">推荐</span>
+                                              <span class="pill-recommended">{zh.pillRecommended}</span>
                                             </Show>
-                                            <span class="pill-verified">SHA-256 校验</span>
+                                            <span class="pill-verified">{zh.pillVerified2}</span>
                                             <Show when={alreadyInstalled()}>
-                                              <span class="pill-installed">已安装</span>
+                                              <span class="pill-installed">{zh.pillInstalled2}</span>
                                             </Show>
                                           </div>
                                           <code class="ls-exec-id">Build {rel.executionId}</code>
@@ -1556,10 +1557,10 @@ export function SettingsView(props: SettingsViewProps) {
                                         >
                                           <Download size={12} />
                                           {busy() === `install:${rel.version}`
-                                            ? "安装中…"
+                                            ? zh.button4
                                             : alreadyInstalled()
-                                              ? "重新下载"
-                                              : "下载安装"}
+                                              ? zh.button5
+                                              : zh.button6}
                                         </button>
                                       </div>
                                     );
@@ -1571,11 +1572,11 @@ export function SettingsView(props: SettingsViewProps) {
                             <div class="ls-subblock">
                               <div class="ls-subblock-head">
                                 <div>
-                                  <h4>官方新版（实验）</h4>
+                                  <h4>{zh.h45}</h4>
                                   <span class="ls-subblock-note">
                                     {st().supported
-                                      ? "未内置 SHA-256 白名单校验，仅供尝鲜测试"
-                                      : "在线直连下载仅适用于 Linux x86_64 目标（如 WSL / SSH）"}
+                                      ? zh.lsSubblockNote
+                                      : zh.lsSubblockNote2}
                                   </span>
                                 </div>
                                 <button
@@ -1585,7 +1586,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   onClick={() => void fetchOfficialReleases()}
                                 >
                                   <RefreshCw size={12} classList={{ spin: fetchingReleases() }} />
-                                  拉取官方新版
+                                  {zh.secondary19}
                                 </button>
                               </div>
                               <Show
@@ -1593,8 +1594,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 fallback={
                                   <p class="ls-muted-empty">
                                     {st().supported
-                                      ? "暂无额外官方实验版本，可点击右上角“拉取官方新版”在线检查。"
-                                      : "当前平台暂不支持在线拉取裸二进制，请使用上方「免下载导入」或切换至 WSL / SSH 目标。"}
+                                      ? zh.lsMutedEmpty2
+                                      : zh.lsMutedEmpty3}
                                   </p>
                                 }
                               >
@@ -1607,9 +1608,9 @@ export function SettingsView(props: SettingsViewProps) {
                                           <div class="ls-release-info">
                                             <div class="ls-release-title">
                                               <strong>v{rel.version}</strong>
-                                              <span class="pill-experimental">实验版</span>
+                                              <span class="pill-experimental">{zh.pillExperimental}</span>
                                               <Show when={alreadyInstalled()}>
-                                                <span class="pill-installed">已安装</span>
+                                                <span class="pill-installed">{zh.pillInstalled2}</span>
                                               </Show>
                                             </div>
                                             <code class="ls-exec-id">Build {rel.executionId}</code>
@@ -1622,10 +1623,10 @@ export function SettingsView(props: SettingsViewProps) {
                                           >
                                             <Download size={12} />
                                             {busy() === `install:${rel.version}`
-                                              ? "安装中…"
+                                              ? zh.button4
                                               : alreadyInstalled()
-                                                ? "重新下载"
-                                                : "下载安装"}
+                                                ? zh.button5
+                                                : zh.button6}
                                           </button>
                                         </div>
                                       );
@@ -1646,15 +1647,15 @@ export function SettingsView(props: SettingsViewProps) {
                                 <Show when={customPathOpen()} fallback={<ChevronRight size={14} />}>
                                   <ChevronDown size={14} />
                                 </Show>
-                                <span>高级：自定义 LS 路径</span>
+                                <span>{zh.span11}</span>
                                 <Show when={st().customPath}>
-                                  <span class="pill-installed">已配置</span>
+                                  <span class="pill-installed">{zh.pillInstalled3}</span>
                                 </Show>
                               </button>
                               <Show when={customPathOpen()}>
                                 <div class="ls-custom-body">
                                   <p>
-                                    指定该客户端上的 <code>language_server</code> 可执行文件绝对路径。留空或点击清除后恢复使用软件托管版本。
+                                    {zh.p7}<code>language_server</code>{zh.p8}
                                   </p>
                                   <div class="ls-custom-row">
                                     <input
@@ -1670,7 +1671,7 @@ export function SettingsView(props: SettingsViewProps) {
                                         void saveCustomLsPath(alias(), customPathDraft().trim() || null)
                                       }
                                     >
-                                      保存
+                                      {zh.primary4}
                                     </button>
                                     <button
                                       type="button"
@@ -1678,7 +1679,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       disabled={busy() === "customPath" || !st().customPath}
                                       onClick={() => void saveCustomLsPath(alias(), null)}
                                     >
-                                      清除
+                                      {zh.secondary20}
                                     </button>
                                   </div>
                                 </div>
@@ -1699,8 +1700,8 @@ export function SettingsView(props: SettingsViewProps) {
             <section class="settings-section">
               <div class="settings-section-head">
                 <div>
-                  <h2>SSH 密钥与指纹</h2>
-                  <p>Antigravity 独立保管软件专属 Ed25519 密钥与已知主机指纹，完全不读取或修改本机 ~/.ssh。</p>
+                  <h2>{zh.span3}</h2>
+                  <p>{zh.p9}</p>
                 </div>
                 <button
                   type="button"
@@ -1709,7 +1710,7 @@ export function SettingsView(props: SettingsViewProps) {
                   onClick={() => void loadSshSecurityData()}
                 >
                   <RefreshCw size={13} classList={{ spin: keyLoading() || knownLoading() }} />
-                  刷新
+                  {zh.secondary21}
                 </button>
               </div>
 
@@ -1722,8 +1723,8 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <KeyRound size={16} />
                     <div>
-                      <h3>软件专属 Ed25519 公钥</h3>
-                      <p>将此公钥添加到远端主机的 <code>~/.ssh/authorized_keys</code> 即可使用“软件专属密钥”认证。</p>
+                      <h3>{zh.h32}</h3>
+                      <p>{zh.p10}<code>~/.ssh/authorized_keys</code>{zh.p11}</p>
                     </div>
                   </div>
                   <div class="settings-card-actions">
@@ -1733,8 +1734,8 @@ export function SettingsView(props: SettingsViewProps) {
                       disabled={!publicKey()}
                       onClick={() => void copyAppPublicKey()}
                     >
-                      <Show when={keyCopied()} fallback={<><Copy size={12} /> 复制公钥</>}>
-                        <Check size={12} /> 已复制
+                      <Show when={keyCopied()} fallback={<><Copy size={12} />{zh.secondary22}</>}>
+                        <Check size={12} />{zh.secondary23}
                       </Show>
                     </button>
                     <button
@@ -1744,16 +1745,16 @@ export function SettingsView(props: SettingsViewProps) {
                       onClick={() => void regenerateAppKey()}
                     >
                       <RotateCcw size={12} classList={{ spin: regenerating() }} />
-                      {regenerating() ? "正在生成…" : "重新生成密钥"}
+                      {regenerating() ? zh.secondary24 : zh.secondary25}
                     </button>
                   </div>
                 </div>
                 <pre class="pubkey-code large">
-                  {keyLoading() ? "正在读取软件专属公钥…" : publicKey() || "尚未生成公钥"}
+                  {keyLoading() ? zh.pubkeyCode : publicKey() || zh.pubkeyCode2}
                 </pre>
                 <div class="settings-card-footnote">
                   <ShieldCheck size={13} />
-                  <span>私钥仅保存在应用配置目录中（0600 权限），与系统 ~/.ssh 密钥完全隔离。</span>
+                  <span>{zh.span12}</span>
                 </div>
               </div>
 
@@ -1762,18 +1763,18 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <ShieldCheck size={16} />
                     <div>
-                      <h3>已知主机指纹（应用独立 known_hosts）</h3>
-                      <p>已信任的 SSH 服务器公钥指纹列表；如服务器重装导致指纹变更，可在此移除旧记录。</p>
+                      <h3>{zh.h33}</h3>
+                      <p>{zh.p12}</p>
                     </div>
                   </div>
-                  <span class="count">{knownHosts().length} 条记录</span>
+                  <span class="count">{knownHosts().length}{zh.count2}</span>
                 </div>
 
                 <Show
                   when={knownHosts().length > 0}
                   fallback={
                     <p class="ls-muted-empty">
-                      {knownLoading() ? "正在加载已知主机记录…" : "暂无已信任的 SSH 主机指纹记录。"}
+                      {knownLoading() ? zh.lsMutedEmpty4 : zh.lsMutedEmpty5}
                     </p>
                   }
                 >
@@ -1781,10 +1782,10 @@ export function SettingsView(props: SettingsViewProps) {
                     <table class="known-hosts-table">
                       <thead>
                         <tr>
-                          <th>主机端点</th>
-                          <th>算法</th>
-                          <th>SHA-256 指纹</th>
-                          <th class="col-action">操作</th>
+                          <th>{zh.th}</th>
+                          <th>{zh.th2}</th>
+                          <th>{zh.th3}</th>
+                          <th class="col-action">{zh.colAction}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1810,7 +1811,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   onClick={() => void removeKnownHost(record.endpoint)}
                                 >
                                   <Trash2 size={12} />
-                                  移除
+                                  {zh.secondary26}
                                 </button>
                               </td>
                             </tr>
@@ -1829,8 +1830,8 @@ export function SettingsView(props: SettingsViewProps) {
             <section class="settings-section">
               <div class="settings-section-head">
                 <div>
-                  <h2>对话与工作流</h2>
-                  <p>集中配置发送键、默认模型与推理力度、建议胶囊、审批策略、外观与缓存保护。</p>
+                  <h2>{zh.span4}</h2>
+                  <p>{zh.p13}</p>
                 </div>
                 <Show when={settingsSavedHint()}>
                   <span class="saved-indicator">
@@ -1850,20 +1851,20 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <MessageSquare size={16} />
                     <div>
-                      <h3>对话输入与默认行为</h3>
-                      <p>立即同步到主输入框与新建会话流程，跨重启自动保存。</p>
+                      <h3>{zh.h34}</h3>
+                      <p>{zh.p14}</p>
                     </div>
                   </div>
                 </div>
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>消息发送快捷键</strong>
-                    <p>切换输入框中 Enter 与 Ctrl+Enter 的发送/换行行为。</p>
+                    <strong>{zh.strong4}</strong>
+                    <p>{zh.p15}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="消息发送快捷键"
+                    ariaLabel={zh.strong4}
                     value={props.settings.sendShortcut || "enter"}
                     options={SEND_SHORTCUT_OPTIONS}
                     disabled={savingSettings()}
@@ -1875,12 +1876,12 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>新对话默认模型</strong>
-                    <p>连接目标主机后优先选中的模型（该主机无此模型时自动回退默认模型）。</p>
+                    <strong>{zh.strong5}</strong>
+                    <p>{zh.p16}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="新对话默认模型"
+                    ariaLabel={zh.strong5}
                     value={props.settings.defaultModel || ""}
                     options={defaultModelOptions()}
                     disabled={savingSettings()}
@@ -1892,12 +1893,12 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>默认推理力度</strong>
-                    <p>启动应用后默认应用的思考深度档位（仍可在输入框随时切换）。</p>
+                    <strong>{zh.strong6}</strong>
+                    <p>{zh.p17}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="默认推理力度"
+                    ariaLabel={zh.strong6}
                     value={props.settings.defaultEffort || ""}
                     options={DEFAULT_EFFORT_OPTIONS}
                     disabled={savingSettings()}
@@ -1909,10 +1910,10 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>显示回复建议胶囊</strong>
-                    <p>在输入框上方展示助手给出的快捷下一步按钮，点击即可发送或填入。</p>
+                    <strong>{zh.strong7}</strong>
+                    <p>{zh.p18}</p>
                   </div>
-                  <label class="switch" aria-label="显示回复建议胶囊">
+                  <label class="switch" aria-label={zh.strong7}>
                     <input
                       type="checkbox"
                       checked={props.settings.showReplySuggestions ?? true}
@@ -1929,12 +1930,12 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>工具审批策略</strong>
-                    <p>控制助手请求执行终端命令或敏感改动时的确认方式。</p>
+                    <strong>{zh.strong8}</strong>
+                    <p>{zh.p19}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="工具审批策略"
+                    ariaLabel={zh.strong8}
                     value={props.settings.approvalPolicy || "ask"}
                     options={APPROVAL_POLICY_OPTIONS}
                     disabled={savingSettings()}
@@ -1947,10 +1948,10 @@ export function SettingsView(props: SettingsViewProps) {
                 <div class="general-setting-block">
                   <div class="general-setting-row">
                     <div class="general-setting-info">
-                      <strong>长粘贴文本自动折叠阈值</strong>
-                      <p>粘贴超过指定字数时自动收成紧凑文本胶囊，设为关闭则始终直接展开粘贴。</p>
+                      <strong>{zh.strong9}</strong>
+                      <p>{zh.p20}</p>
                     </div>
-                    <div class="general-preset-group" role="group" aria-label="长粘贴折叠阈值">
+                    <div class="general-preset-group" role="group" aria-label={zh.ariaLabel7}>
                       <For each={PASTE_COLLAPSE_PRESETS}>
                         {(preset) => (
                           <button
@@ -1979,16 +1980,16 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <Palette size={16} />
                     <div>
-                      <h3>外观与插件扩展</h3>
-                      <p>支持浅色、暗色与跟随系统三种内置模式，并已为后续插件体系预留主题扩展口子。</p>
+                      <h3>{zh.h35}</h3>
+                      <p>{zh.p21}</p>
                     </div>
                   </div>
                 </div>
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>外观主题</strong>
-                    <p>默认跟随系统外观，自动联动界面、代码编辑器与终端配色。</p>
+                    <strong>{zh.strong10}</strong>
+                    <p>{zh.p22}</p>
                   </div>
                   <ThemeToggle variant="segmented" />
                 </div>
@@ -1997,17 +1998,17 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="general-reserved-head">
                     <div class="general-reserved-title">
                       <Sparkles size={14} />
-                      <strong>主题与插件扩展口子已预留</strong>
+                      <strong>{zh.strong11}</strong>
                     </div>
                     <div class="general-reserved-pills">
-                      <span class="general-reserved-pill accent">Phase 4 预留</span>
+                      <span class="general-reserved-pill accent">{zh.generalReservedPill}</span>
                       <span class="general-reserved-pill">
-                        当前预设：{props.settings.themePreset || "default"}
+                        {zh.generalReservedPill2}{props.settings.themePreset || "default"}
                       </span>
                     </div>
                   </div>
                   <p>
-                    当前版本专注于稳定内置的浅色、暗色与跟随系统主题；自定义视觉 Token（<code>--surface-alpha</code>、<code>--backdrop-blur</code>、<code>--user-bubble-bg</code>、<code>--ambient-gradient</code>、<code>--composer-beam</code>）与壁纸槽位 <code>.ag-wallpaper-slot</code> 及 <code>applyCustomThemeTokens()</code> 接口均已就绪，后续将随插件宿主统一接入。
+                    {zh.p23}<code>--surface-alpha</code>、<code>--backdrop-blur</code>、<code>--user-bubble-bg</code>、<code>--ambient-gradient</code>、<code>--composer-beam</code>{zh.p24}<code>.ag-wallpaper-slot</code>{zh.p25}<code>applyCustomThemeTokens()</code>{zh.p26}
                   </p>
                 </div>
               </div>
@@ -2016,10 +2017,10 @@ export function SettingsView(props: SettingsViewProps) {
               <div class="settings-card">
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>启动时自动连接默认客户端</strong>
-                    <p>打开应用时自动选中并连接下方的默认客户端（默认优先本机直连）。</p>
+                    <strong>{zh.strong12}</strong>
+                    <p>{zh.p27}</p>
                   </div>
-                  <label class="switch" aria-label="启动时自动连接默认客户端">
+                  <label class="switch" aria-label={zh.strong12}>
                     <input
                       type="checkbox"
                       checked={props.settings.autoConnect}
@@ -2034,15 +2035,15 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>默认启动客户端</strong>
-                    <p>应用启动后默认打开与自动连接的目标客户端。</p>
+                    <strong>{zh.strong13}</strong>
+                    <p>{zh.p28}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="默认启动客户端"
+                    ariaLabel={zh.strong13}
                     value={props.settings.defaultTarget}
                     options={defaultTargetOptions()}
-                    placeholder="暂无可用客户端"
+                    placeholder={zh.placeholder2}
                     disabled={savingSettings() || props.hosts.length === 0}
                     onChange={(value) => void updateSettings({ defaultTarget: value })}
                   />
@@ -2052,12 +2053,12 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-block">
                   <div class="general-setting-info">
-                    <strong>默认历史记录与数据目录模式</strong>
+                    <strong>{zh.strong14}</strong>
                     <p>
-                      控制启动语言服务器时默认使用的 <code>--app_data_dir</code>。可在「客户端管理」里为单个客户端（如 WSL）单独覆盖，重连后生效。
+                      {zh.p29}<code>--app_data_dir</code>{zh.p30}
                     </p>
                   </div>
-                  <div class="data-dir-options" role="radiogroup" aria-label="历史记录与数据目录模式">
+                  <div class="data-dir-options" role="radiogroup" aria-label={zh.ariaLabel8}>
                     <button
                       type="button"
                       role="radio"
@@ -2068,11 +2069,11 @@ export function SettingsView(props: SettingsViewProps) {
                       onClick={() => void updateSettings({ dataDirMode: "shared" })}
                     >
                       <div class="data-dir-option-head">
-                        <strong>共享官方目录（推荐）</strong>
+                        <strong>{zh.strong15}</strong>
                         <code>antigravity</code>
                       </div>
                       <span>
-                        与官方 Antigravity 共用历史对话、brain 与规则；连接前自动检测官方进程并在冲突时温和拦截，不影响 WSL / SSH。
+                        {zh.span13}
                       </span>
                     </button>
                     <button
@@ -2085,10 +2086,10 @@ export function SettingsView(props: SettingsViewProps) {
                       onClick={() => void updateSettings({ dataDirMode: "isolated" })}
                     >
                       <div class="data-dir-option-head">
-                        <strong>独立隔离目录</strong>
+                        <strong>{zh.strong16}</strong>
                         <code>antigravity-desktop</code>
                       </div>
-                      <span>数据完全独立存储，可与官方 Antigravity 同时双开且零并发锁冲突。</span>
+                      <span>{zh.span14}</span>
                     </button>
                   </div>
                 </div>
@@ -2100,20 +2101,20 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <Code2 size={16} />
                     <div>
-                      <h3>外部编辑器与桌面交互</h3>
-                      <p>配置跳转打开代码的默认编辑器、后台任务桌面通知与系统托盘驻留行为。</p>
+                      <h3>{zh.h36}</h3>
+                      <p>{zh.p31}</p>
                     </div>
                   </div>
                 </div>
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>外部编辑器选择</strong>
-                    <p>点击文件路径或在工作区菜单中选择「在外部编辑器打开」时优先调用的 IDE。</p>
+                    <strong>{zh.strong17}</strong>
+                    <p>{zh.p32}</p>
                   </div>
                   <CustomSelect
                     class="settings-select"
-                    ariaLabel="外部编辑器选择"
+                    ariaLabel={zh.strong17}
                     value={props.settings.externalEditor || "auto"}
                     options={EXTERNAL_EDITOR_OPTIONS}
                     disabled={savingSettings()}
@@ -2125,10 +2126,10 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>关闭窗口时最小化到系统托盘</strong>
-                    <p>关闭主窗口时不立即退出进程，保持语言服务器在线以便后台任务持续执行。</p>
+                    <strong>{zh.strong18}</strong>
+                    <p>{zh.p33}</p>
                   </div>
-                  <label class="switch" aria-label="关闭窗口时最小化到系统托盘">
+                  <label class="switch" aria-label={zh.strong18}>
                     <input
                       type="checkbox"
                       checked={props.settings.minimizeToTray ?? false}
@@ -2148,18 +2149,18 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <Flame size={16} />
                     <div>
-                      <h3>上下文与缓存保护</h3>
-                      <p>优化长会话上下文体积与 Prompt 缓存命中率，并在配额偏低或卡顿时及时预警。</p>
+                      <h3>{zh.settingsSearchIndexTitle7}</h3>
+                      <p>{zh.p34}</p>
                     </div>
                   </div>
                 </div>
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>Prompt 缓存保活 (Cache Keepalive)</strong>
-                    <p>对话短暂停顿期间按需发送轻量保活，减少 5 分钟缓存冷却后的重复上下文开销。</p>
+                    <strong>{zh.strong19}</strong>
+                    <p>{zh.p35}</p>
                   </div>
-                  <label class="switch" aria-label="启用 Prompt 缓存保活">
+                  <label class="switch" aria-label={zh.ariaLabel9}>
                     <input
                       type="checkbox"
                       checked={props.settings.cacheKeepaliveEnabled ?? false}
@@ -2177,8 +2178,8 @@ export function SettingsView(props: SettingsViewProps) {
                 <div class="general-setting-block">
                   <div class="general-setting-row">
                     <div class="general-setting-info">
-                      <strong>自动压缩阈值 (Auto-Compact)</strong>
-                      <p>上下文 Token 达到该阈值时提示或自动触发精简压缩，设为 0 表示关闭。</p>
+                      <strong>{zh.strong20}</strong>
+                      <p>{zh.p36}</p>
                     </div>
                     <div class="general-number-field">
                       <input
@@ -2186,7 +2187,7 @@ export function SettingsView(props: SettingsViewProps) {
                         min="0"
                         max="2000"
                         step="10"
-                        aria-label="自动压缩阈值（千 Token）"
+                        aria-label={zh.ariaLabel10}
                         value={compactDraftK()}
                         disabled={savingSettings()}
                         onInput={(e) => setCompactDraftK(e.currentTarget.value)}
@@ -2198,7 +2199,7 @@ export function SettingsView(props: SettingsViewProps) {
                       <span class="general-number-unit">K tokens</span>
                     </div>
                   </div>
-                  <div class="general-preset-row" role="group" aria-label="自动压缩快捷预设">
+                  <div class="general-preset-row" role="group" aria-label={zh.ariaLabel11}>
                     <For each={AUTO_COMPACT_PRESETS}>
                       {(preset) => (
                         <button
@@ -2219,8 +2220,8 @@ export function SettingsView(props: SettingsViewProps) {
 
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>低配额预警阈值</strong>
-                    <p>任意活跃模型池剩余配额不高于此比例时，在额度面板与状态栏展示低配额预警。</p>
+                    <strong>{zh.strong21}</strong>
+                    <p>{zh.p37}</p>
                   </div>
                   <div class="general-range-control">
                     <input
@@ -2228,7 +2229,7 @@ export function SettingsView(props: SettingsViewProps) {
                       min="5"
                       max="50"
                       step="5"
-                      aria-label="低配额预警百分比"
+                      aria-label={zh.ariaLabel12}
                       value={props.settings.lowQuotaAlertPercent ?? 15}
                       disabled={savingSettings()}
                       onChange={(e) =>
@@ -2248,8 +2249,8 @@ export function SettingsView(props: SettingsViewProps) {
                 <div class="general-setting-block">
                   <div class="general-setting-row">
                     <div class="general-setting-info">
-                      <strong>长时无响应卡顿提示</strong>
-                      <p>流式输出超过设定分钟数没有任何新事件时展示排查与复制诊断提示，0 表示关闭。</p>
+                      <strong>{zh.strong22}</strong>
+                      <p>{zh.p38}</p>
                     </div>
                     <div class="general-number-field">
                       <input
@@ -2257,7 +2258,7 @@ export function SettingsView(props: SettingsViewProps) {
                         min="0"
                         max="60"
                         step="1"
-                        aria-label="长时无响应提示分钟数"
+                        aria-label={zh.ariaLabel13}
                         value={stallDraftMin()}
                         disabled={savingSettings()}
                         onInput={(e) => setStallDraftMin(e.currentTarget.value)}
@@ -2266,10 +2267,10 @@ export function SettingsView(props: SettingsViewProps) {
                           if (e.key === "Enter") commitStallDraft();
                         }}
                       />
-                      <span class="general-number-unit">分钟</span>
+                      <span class="general-number-unit">{zh.generalNumberUnit}</span>
                     </div>
                   </div>
-                  <div class="general-preset-row" role="group" aria-label="卡顿提示快捷预设">
+                  <div class="general-preset-row" role="group" aria-label={zh.ariaLabel14}>
                     <For each={STALL_HINT_PRESETS}>
                       {(preset) => (
                         <button
@@ -2293,18 +2294,18 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <EyeOff size={16} />
                     <div>
-                      <h3>已隐藏项目管理</h3>
-                      <p>管理在左侧工作区列表中手动隐藏的项目目录，随时可一键恢复显示。</p>
+                      <h3>{zh.h37}</h3>
+                      <p>{zh.p39}</p>
                     </div>
                   </div>
-                  <span class="count">{totalHiddenProjects()} 个已隐藏</span>
+                  <span class="count">{totalHiddenProjects()}{zh.count3}</span>
                 </div>
 
                 <Show
                   when={hiddenProjectGroups().length > 0}
                   fallback={
                     <p class="ls-muted-empty">
-                      暂无已隐藏项目。在左侧边栏项目右键菜单中点击「隐藏项目」后，可随时在此恢复显示。
+                      {zh.lsMutedEmpty6}
                     </p>
                   }
                 >
@@ -2321,7 +2322,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   {hostKindLabel(group.kind)}
                                 </span>
                               </Show>
-                              <span class="count">{group.paths.length} 项</span>
+                              <span class="count">{group.paths.length}{zh.count4}</span>
                             </div>
                             <Show when={group.paths.length > 1}>
                               <button
@@ -2331,7 +2332,7 @@ export function SettingsView(props: SettingsViewProps) {
                                 onClick={() => void restoreAllHiddenProjectsForHost(group.alias)}
                               >
                                 <Eye size={12} />
-                                恢复该主机全部
+                                {zh.secondary27}
                               </button>
                             </Show>
                           </div>
@@ -2349,7 +2350,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     onClick={() => void restoreHiddenProject(group.alias, projectPath)}
                                   >
                                     <Eye size={12} />
-                                    恢复显示
+                                    {zh.secondary28}
                                   </button>
                                 </div>
                               )}
@@ -2367,8 +2368,8 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class="settings-card-title">
                     <Download size={16} />
                     <div>
-                      <h3>应用版本与更新</h3>
-                      <p>检查 Antigravity 桌面端的新版本发布。</p>
+                      <h3>{zh.h38}</h3>
+                      <p>{zh.p40}</p>
                     </div>
                   </div>
                 </div>

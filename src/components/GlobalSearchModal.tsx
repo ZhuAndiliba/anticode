@@ -22,6 +22,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./GlobalSearchModal.css";
+import { globalSearchModalText as zh } from "../locales/zh-CN";
 
 export type SearchableConversationItem = {
   cascadeId: string;
@@ -68,7 +69,7 @@ export type GlobalSearchModalProps = {
 };
 
 const DEFAULT_DEBOUNCE_MS = 220;
-const UNTITLED_LABEL = "未命名对话";
+const UNTITLED_LABEL = zh.untitledLabel;
 const MAX_EMPTY_RECENT = 8;
 
 function pathBasename(rawPath: string): string {
@@ -248,7 +249,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
         })
         .catch((err: unknown) => {
           if (currentSeq !== requestSeq || controller.signal.aborted) return;
-          const message = err instanceof Error ? err.message : String(err ?? "搜索失败");
+          const message = err instanceof Error ? err.message : String(err ?? zh.message);
           setSearchError(message);
           setSearching(false);
         });
@@ -372,7 +373,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
             class="ag-gsearch-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="全局搜索会话与消息"
+            aria-label={zh.ariaLabel}
             onKeyDown={handleKeyDown}
           >
             <div class="ag-gsearch-header">
@@ -383,8 +384,8 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 }}
                 type="text"
                 class="ag-gsearch-input"
-                placeholder={props.placeholder ?? "搜索全部主机和项目的对话标题、消息内容或代码..."}
-                aria-label="全局搜索关键词"
+                placeholder={props.placeholder ?? zh.agGsearchInput}
+                aria-label={zh.ariaLabel2}
                 value={query()}
                 onInput={(e) => {
                   setQuery(e.currentTarget.value);
@@ -392,14 +393,14 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 }}
               />
               <Show when={searching()}>
-                <Loader2 size={14} class="ag-gsearch-spinner" aria-label="正在搜索" />
+                <Loader2 size={14} class="ag-gsearch-spinner" aria-label={zh.ariaLabel3} />
               </Show>
               <Show when={query().length > 0}>
                 <button
                   type="button"
                   class="ag-gsearch-clear"
-                  title="清空输入"
-                  aria-label="清空输入"
+                  title={zh.title}
+                  aria-label={zh.title}
                   onClick={() => {
                     setQuery("");
                     setRemoteResults([]);
@@ -423,7 +424,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
               }}
               class="ag-gsearch-results"
               role="listbox"
-              aria-label="搜索结果"
+              aria-label={zh.ariaLabel4}
             >
               <Show
                 when={combinedResults().length > 0}
@@ -431,9 +432,9 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                   <div class="ag-gsearch-empty">
                     <Show
                       when={query().trim().length > 0}
-                      fallback={<span>输入关键词搜索对话标题、历史消息或代码片段</span>}
+                      fallback={<span>{zh.span}</span>}
                     >
-                      <span>{searching() ? "正在检索历史对话..." : "未找到匹配的对话或片段"}</span>
+                      <span>{searching() ? zh.span2 : zh.span3}</span>
                     </Show>
                   </div>
                 }
@@ -441,8 +442,8 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 <div class="ag-gsearch-section-label">
                   <span>
                     {query().trim().length > 0
-                      ? `找到 ${combinedResults().length} 条结果`
-                      : "最近对话"}
+                      ? zh.span4(combinedResults().length)
+                      : zh.span5}
                   </span>
                 </div>
 
@@ -509,28 +510,28 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                               type="button"
                               class="ag-gsearch-action-btn"
                               classList={{ "is-copied": isCopied() }}
-                              title={item.codeSnippet ? "复制代码片段" : "复制匹配片段"}
-                              aria-label={item.codeSnippet ? "复制代码片段" : "复制匹配片段"}
+                              title={item.codeSnippet ? zh.agGsearchActionBtn : zh.agGsearchActionBtn2}
+                              aria-label={item.codeSnippet ? zh.agGsearchActionBtn : zh.agGsearchActionBtn2}
                               onClick={(e) => handleCopy(e, item)}
                             >
                               <Show when={isCopied()} fallback={<Copy size={12} />}>
                                 <Check size={12} />
                               </Show>
-                              <span>{isCopied() ? "已复制" : "复制"}</span>
+                              <span>{isCopied() ? zh.span6 : zh.span7}</span>
                             </button>
                           </Show>
 
                           <button
                             type="button"
                             class="ag-gsearch-action-btn is-jump"
-                            title="跳转到对话"
-                            aria-label="跳转到对话"
+                            title={zh.title2}
+                            aria-label={zh.title2}
                             onClick={(e) => {
                               e.stopPropagation();
                               selectResult(item);
                             }}
                           >
-                            <span>跳转</span>
+                            <span>{zh.span8}</span>
                             <ArrowUpRight size={12} />
                           </button>
                         </div>
@@ -545,17 +546,17 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
               <span class="ag-gsearch-hint">
                 <kbd>↑</kbd>
                 <kbd>↓</kbd>
-                <span>选择</span>
+                <span>{zh.span9}</span>
               </span>
               <span class="ag-gsearch-hint">
                 <kbd>Enter</kbd>
-                <span>跳转会话</span>
+                <span>{zh.span10}</span>
               </span>
               <span class="ag-gsearch-hint">
                 <kbd>Ctrl</kbd>
                 <kbd>Alt</kbd>
                 <kbd>F</kbd>
-                <span>全局搜索</span>
+                <span>{zh.span11}</span>
               </span>
             </div>
           </div>

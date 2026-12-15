@@ -12,6 +12,7 @@ import {
 import { For, Show, createMemo, createSignal, onMount, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./BtwSideChat.css";
+import { btwSideChatText as zh } from "../locales/zh-CN";
 
 export type BtwTurn = {
   id: string;
@@ -53,12 +54,12 @@ export function formatBtwSummaryMarkdown(
   title?: string,
 ): string {
   const heading = title?.trim()
-    ? `### 旁路讨论总结：${title.trim()}`
-    : "### 旁路讨论总结 (/btw)";
+    ? zh.heading(title.trim())
+    : zh.heading2;
   const sections = turns.map((turn, idx) => {
     const q = turn.question.trim();
-    const a = turn.answer.trim() || (turn.error ? `错误：${turn.error}` : "(尚无回复)");
-    return `${idx + 1}. **问题**：${q}\n   **结论**：${a}`;
+    const a = turn.answer.trim() || (turn.error ? zh.a(turn.error) : zh.a2);
+    return zh.sections(idx + 1, q, a);
   });
   return [heading, "", ...sections].join("\n");
 }
@@ -95,7 +96,7 @@ function BtwThreadCard(props: {
     if (props.thread.title?.trim()) return props.thread.title.trim();
     const firstQ = props.thread.turns[0]?.question?.trim();
     if (firstQ) return firstQ;
-    return "临时旁路提问";
+    return zh.cardTitle;
   });
 
   function submitQuestion() {
@@ -116,7 +117,7 @@ function BtwThreadCard(props: {
     <section
       class="btw-card"
       classList={{ "is-collapsed": collapsed(), "is-streaming": isStreaming() }}
-      aria-label={`旁路提问 ${cardTitle()}`}
+      aria-label={zh.ariaLabel(cardTitle())}
     >
       <header class="btw-card-header">
         <button
@@ -132,7 +133,7 @@ function BtwThreadCard(props: {
           <span class="btw-title" title={cardTitle()}>
             {cardTitle()}
           </span>
-          <span class="btw-turn-count">{props.thread.turns.length} 轮</span>
+          <span class="btw-turn-count">{props.thread.turns.length}{zh.btwTurnCount}</span>
           <Show when={isStreaming()}>
             <Loader2 size={12} class="btw-spin" />
           </Show>
@@ -144,19 +145,19 @@ function BtwThreadCard(props: {
               type="button"
               class="btw-summary-btn"
               disabled={props.thread.turns.length === 0 || isStreaming()}
-              title="将本旁路提问的结论整理并发送回主对话"
+              title={zh.title}
               onClick={handleSendSummary}
             >
               <CornerUpLeft size={12} />
-              <span>发送总结回主对话</span>
+              <span>{zh.span}</span>
             </button>
           </Show>
 
           <button
             type="button"
             class="btw-icon-btn"
-            aria-label={collapsed() ? "展开旁路对话" : "收起旁路对话"}
-            title={collapsed() ? "展开" : "收起"}
+            aria-label={collapsed() ? zh.btwIconBtn : zh.btwIconBtn2}
+            title={collapsed() ? zh.btwIconBtn3 : zh.btwIconBtn4}
             onClick={() => setCollapsed((prev) => !prev)}
           >
             <Show when={collapsed()} fallback={<ChevronUp size={13} />}>
@@ -168,8 +169,8 @@ function BtwThreadCard(props: {
             <button
               type="button"
               class="btw-icon-btn is-danger"
-              aria-label="删除旁路对话"
-              title="删除旁路对话"
+              aria-label={zh.ariaLabel2}
+              title={zh.ariaLabel2}
               onClick={() => props.onDeleteThread?.(props.thread.id)}
             >
               <Trash2 size={12} />
@@ -183,7 +184,7 @@ function BtwThreadCard(props: {
           <Show when={props.thread.quotedContext?.trim()}>
             {(quoted) => (
               <div class="btw-quoted-context">
-                <span class="btw-quoted-label">引用上下文</span>
+                <span class="btw-quoted-label">{zh.btwQuotedLabel}</span>
                 <div class="btw-quoted-text">{quoted()}</div>
               </div>
             )}
@@ -192,7 +193,7 @@ function BtwThreadCard(props: {
             when={props.thread.turns.length > 0}
             fallback={
               <div class="btw-empty">
-                在下方输入旁路问题，不会打断或污染当前主对话上下文。
+                {zh.btwEmpty}
               </div>
             }
           >
@@ -201,14 +202,14 @@ function BtwThreadCard(props: {
                 {(turn) => (
                   <div class="btw-turn">
                     <div class="btw-question-row">
-                      <span class="btw-role-pill is-user">问</span>
+                      <span class="btw-role-pill is-user">{zh.btwRolePill}</span>
                       <div class="btw-question-text">{turn.question}</div>
                       <Show when={props.onDeleteTurn}>
                         <button
                           type="button"
                           class="btw-turn-delete"
-                          aria-label="删除此轮旁路问答"
-                          title="删除此轮"
+                          aria-label={zh.ariaLabel3}
+                          title={zh.title2}
                           onClick={() => props.onDeleteTurn?.(turn.id, props.thread.id)}
                         >
                           <X size={11} />
@@ -217,7 +218,7 @@ function BtwThreadCard(props: {
                     </div>
 
                     <div class="btw-answer-row">
-                      <span class="btw-role-pill is-assistant">答</span>
+                      <span class="btw-role-pill is-assistant">{zh.btwRolePill2}</span>
                       <div class="btw-answer-content">
                         <Show when={turn.error}>
                           <div class="btw-turn-error">{turn.error}</div>
@@ -226,7 +227,7 @@ function BtwThreadCard(props: {
                           when={turn.answer || turn.streaming}
                           fallback={
                             <Show when={!turn.error}>
-                              <span class="btw-waiting">等待回复</span>
+                              <span class="btw-waiting">{zh.btwWaiting}</span>
                             </Show>
                           }
                         >
@@ -260,7 +261,7 @@ function BtwThreadCard(props: {
                 }}
                 class="btw-input"
                 rows={1}
-                placeholder={props.placeholder ?? "继续旁路追问 (Enter 发送，Shift+Enter 换行)"}
+                placeholder={props.placeholder ?? zh.btwInput}
                 value={draft()}
                 disabled={isStreaming()}
                 onInput={(e) => setDraft(e.currentTarget.value)}
@@ -278,8 +279,8 @@ function BtwThreadCard(props: {
                     type="submit"
                     class="btw-send-btn"
                     disabled={!draft().trim() || isStreaming()}
-                    aria-label="发送旁路提问"
-                    title="发送旁路提问"
+                    aria-label={zh.ariaLabel4}
+                    title={zh.ariaLabel4}
                   >
                     <ArrowUp size={13} />
                   </button>
@@ -288,8 +289,8 @@ function BtwThreadCard(props: {
                 <button
                   type="button"
                   class="btw-stop-btn"
-                  aria-label="停止旁路回复"
-                  title="停止旁路回复"
+                  aria-label={zh.ariaLabel5}
+                  title={zh.ariaLabel5}
                   onClick={() => props.onStop?.(props.thread.id)}
                 >
                   <Square size={10} fill="currentColor" />

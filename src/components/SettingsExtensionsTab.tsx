@@ -19,6 +19,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
 import { CustomSelect } from "./CustomSelect";
+import { settingsExtensionsTabText as zh } from "../locales/zh-CN";
 
 type McpServerItem = {
   name: string;
@@ -54,30 +55,9 @@ export type SettingsExtensionsTabProps = {
 type SubFilter = "mcp" | "rules" | "skills" | "workflows" | "plugins";
 
 const DEFAULT_TEMPLATES: Record<"rule" | "workflow" | "skill", string> = {
-  rule: `---
-trigger: always_on
----
-
-# 自定义规则
-
-- 在此编写需要助手始终遵守的约定。
-`,
-  workflow: `---
-description: 自定义工作流说明
----
-
-1. 描述第一步操作
-2. 描述验证方式
-`,
-  skill: `---
-name: my-skill
-description: 简述该技能的适用场景与核心能力
----
-
-# 技能指南
-
-在此编写详细步骤与注意事项。
-`,
+  rule: zh.defaultTemplatesRule,
+  workflow: zh.defaultTemplatesWorkflow,
+  skill: zh.defaultTemplatesSkill,
 };
 
 export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
@@ -127,7 +107,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       const data = await invoke<CustomizationInventory>("list_customizations", { host });
       setInventory(data);
     } catch (err) {
-      setError(`读取自定义扩展失败：${String(err)}`);
+      setError(zh.refreshInventory(String(err)));
     } finally {
       setLoading(false);
     }
@@ -158,10 +138,10 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         name: server.name,
         enabled,
       });
-      showBriefNotice(`已${enabled ? "启用" : "停用"} MCP 服务 ${server.name}`);
+      showBriefNotice(zh.handleToggleMcp4(enabled ? zh.handleToggleMcp : zh.handleToggleMcp2, server.name));
       await refreshInventory();
     } catch (err) {
-      setError(`切换 MCP 状态失败：${String(err)}`);
+      setError(zh.handleToggleMcp3(String(err)));
     } finally {
       setTogglingName(null);
     }
@@ -205,7 +185,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       setEditingTitle(title);
       setEditingContent(content);
     } catch (err) {
-      setError(`读取文件失败：${String(err)}`);
+      setError(zh.openFileEditor(String(err)));
     } finally {
       setLoadingFile(false);
     }
@@ -222,10 +202,10 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         path,
         content: editingContent(),
       });
-      showBriefNotice(`已保存：${written}`);
+      showBriefNotice(zh.saveFileEditor(written));
       await refreshInventory();
     } catch (err) {
-      setError(`保存失败：${String(err)}`);
+      setError(zh.saveFileEditor2(String(err)));
     } finally {
       setSavingFile(false);
     }
@@ -243,7 +223,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
     const kind = creatingKind();
     const name = createName().trim();
     if (!kind || !name) {
-      setError("请填写名称（仅支持字母、数字、点、短横线与下划线）。");
+      setError(zh.submitCreateItem);
       return;
     }
     setCreatingBusy(true);
@@ -256,10 +236,10 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         content: createContent(),
       });
       setCreatingKind(null);
-      showBriefNotice(`已创建：${written}`);
+      showBriefNotice(zh.submitCreateItem2(written));
       await refreshInventory();
     } catch (err) {
-      setError(`创建失败：${String(err)}`);
+      setError(zh.submitCreateItem3(String(err)));
     } finally {
       setCreatingBusy(false);
     }
@@ -311,13 +291,13 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
     <section class="settings-section">
       <div class="settings-section-head">
         <div>
-          <h2>自定义扩展管理</h2>
-          <p>直接管理目标主机上的 MCP 服务器、全局规则 GEMINI.md、Rules、Skills 与 Workflows，支持启停、探测连通性与在线编辑。</p>
+          <h2>{zh.h2}</h2>
+          <p>{zh.p}</p>
         </div>
         <div class="settings-head-actions">
           <CustomSelect
             class="settings-select compact"
-            ariaLabel="选择目标主机"
+            ariaLabel={zh.ariaLabel}
             value={selectedHost()}
             options={hostOptions()}
             disabled={props.hosts.length === 0}
@@ -330,7 +310,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             onClick={() => void refreshInventory()}
           >
             <RefreshCw size={13} classList={{ spin: loading() }} />
-            刷新
+            {zh.secondary}
           </button>
         </div>
       </div>
@@ -354,7 +334,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             onClick={() => setSubTab("mcp")}
           >
             <Plug size={13} />
-            <span>MCP 服务器</span>
+            <span>{zh.span}</span>
             <span class="ext-count">{inventory()?.mcpServers.length ?? 0}</span>
           </button>
           <button
@@ -412,19 +392,19 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             type="button"
             class="secondary compact"
             disabled={loadingFile()}
-            onClick={() => void openFileEditor("mcp_config", "编辑 mcp_config.json")}
+            onClick={() => void openFileEditor("mcp_config", zh.text)}
           >
             <Code2 size={13} />
-            编辑 mcp_config.json
+            {zh.text}
           </button>
           <button
             type="button"
             class="secondary compact"
             disabled={loadingFile()}
-            onClick={() => void openFileEditor("gemini_md", "编辑全局 GEMINI.md")}
+            onClick={() => void openFileEditor("gemini_md", zh.text2)}
           >
             <FileText size={13} />
-            编辑 GEMINI.md
+            {zh.secondary2}
           </button>
           <Show when={subTab() === "rules" || subTab() === "skills" || subTab() === "workflows"}>
             <button
@@ -437,7 +417,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
               }
             >
               <Plus size={13} />
-              新建{subTab() === "skills" ? " Skill" : subTab() === "workflows" ? " Workflow" : " Rule"}
+              {zh.primary}{subTab() === "skills" ? " Skill" : subTab() === "workflows" ? " Workflow" : " Rule"}
             </button>
           </Show>
         </div>
@@ -459,7 +439,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 onClick={() => void saveFileEditor()}
               >
                 <Save size={13} />
-                {savingFile() ? "保存中..." : "保存"}
+                {savingFile() ? zh.primary2 : zh.primary3}
               </button>
               <button
                 type="button"
@@ -467,7 +447,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 onClick={() => setEditingPath(null)}
               >
                 <X size={13} />
-                关闭
+                {zh.secondary3}
               </button>
             </div>
           </div>
@@ -487,10 +467,10 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             <div class="ext-editor-head">
               <div>
                 <strong>
-                  新建 {kind() === "skill" ? "Skill" : kind() === "workflow" ? "Workflow" : "Rule"}
+                  {zh.strong}{kind() === "skill" ? "Skill" : kind() === "workflow" ? "Workflow" : "Rule"}
                 </strong>
                 <span class="ext-editor-hint">
-                  将写入目标主机的 <code>~/.gemini/</code> 对应目录
+                  {zh.extEditorHint}<code>~/.gemini/</code>{zh.extEditorHint2}
                 </span>
               </div>
               <div class="ext-editor-actions">
@@ -501,7 +481,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                   onClick={() => void submitCreateItem()}
                 >
                   <Save size={13} />
-                  {creatingBusy() ? "创建中..." : "创建并保存"}
+                  {creatingBusy() ? zh.primary4 : zh.primary5}
                 </button>
                 <button
                   type="button"
@@ -509,15 +489,15 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                   onClick={() => setCreatingKind(null)}
                 >
                   <X size={13} />
-                  取消
+                  {zh.secondary4}
                 </button>
               </div>
             </div>
             <label class="ext-create-name-row">
-              <span>名称（Slug）</span>
+              <span>{zh.span2}</span>
               <input
                 type="text"
-                placeholder={kind() === "skill" ? "例如：code-audit" : "例如：team-conventions"}
+                placeholder={kind() === "skill" ? zh.input : zh.input2}
                 value={createName()}
                 onInput={(e) => setCreateName(e.currentTarget.value)}
               />
@@ -540,14 +520,14 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             fallback={
               <div class="ext-empty">
                 <Plug size={20} />
-                <p>{loading() ? "正在扫描 MCP 配置..." : "当前主机尚未配置 MCP 服务器"}</p>
+                <p>{loading() ? zh.p2 : zh.p3}</p>
                 <button
                   type="button"
                   class="secondary compact"
-                  onClick={() => void openFileEditor("mcp_config", "编辑 mcp_config.json")}
+                  onClick={() => void openFileEditor("mcp_config", zh.text)}
                 >
                   <Code2 size={13} />
-                  打开 mcp_config.json 添加服务
+                  {zh.secondary5}
                 </button>
               </div>
             }
@@ -562,7 +542,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                         <div class="ext-row-title">
                           <strong>{srv.name}</strong>
                           <span class="ext-pill" classList={{ ok: srv.enabled, muted: !srv.enabled }}>
-                            {srv.enabled ? "已启用" : "已停用"}
+                            {srv.enabled ? zh.extPill : zh.extPill2}
                           </span>
                           <Show when={srv.statusNote}>
                             <span class="ext-note">{srv.statusNote}</span>
@@ -600,9 +580,9 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                           onClick={() => void handleProbeMcp(srv)}
                         >
                           <Activity size={13} classList={{ spin: probingName() === srv.name }} />
-                          {probingName() === srv.name ? "探测中..." : "测试连通"}
+                          {probingName() === srv.name ? zh.secondary6 : zh.secondary7}
                         </button>
-                        <label class="switch" aria-label={`切换 ${srv.name}`}>
+                        <label class="switch" aria-label={zh.ariaLabel2(srv.name)}>
                           <input
                             type="checkbox"
                             checked={srv.enabled}
@@ -629,7 +609,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             fallback={
               <div class="ext-empty">
                 <FileCode2 size={20} />
-                <p>{loading() ? "正在扫描扩展目录..." : "暂无匹配项"}</p>
+                <p>{loading() ? zh.p4 : zh.p5}</p>
               </div>
             }
           >
@@ -646,7 +626,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                         <div class="ext-row-title">
                           <strong>{item.name}</strong>
                           <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
-                            {item.enabled ? "生效中" : "已停用"}
+                            {item.enabled ? zh.extPill3 : zh.extPill2}
                           </span>
                         </div>
                         <Show when={item.description}>
@@ -660,10 +640,10 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                             type="button"
                             class="secondary compact"
                             disabled={loadingFile()}
-                            onClick={() => void openFileEditor(item.path, `编辑 ${item.name}`)}
+                            onClick={() => void openFileEditor(item.path, zh.text3(item.name))}
                           >
                             <FileText size={13} />
-                            编辑
+                            {zh.secondary8}
                           </button>
                         </Show>
                       </div>

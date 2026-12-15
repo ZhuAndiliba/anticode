@@ -20,6 +20,7 @@ import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./DiffReview.css";
+import { diffReviewText as zh } from "../locales/zh-CN";
 
 export type FileDiffItem = {
   uri: string;
@@ -541,7 +542,7 @@ export function DiffReview(props: DiffReviewProps) {
                 <FileTypeIcon name={node.name} size={14} />
                 <span class="diff-file-path">{node.name}</span>
                 <Show when={isReviewed()}>
-                  <span class="diff-reviewed-pill" title="已保留审阅">
+                  <span class="diff-reviewed-pill" title={zh.title}>
                     <Check size={11} />
                   </span>
                 </Show>
@@ -552,8 +553,8 @@ export function DiffReview(props: DiffReviewProps) {
                   type="button"
                   class="diff-mini-btn keep"
                   classList={{ active: isReviewed() }}
-                  title={isReviewed() ? "取消保留标记" : "保留并标记为已审阅"}
-                  aria-label={isReviewed() ? "取消保留标记" : "保留并标记为已审阅"}
+                  title={isReviewed() ? zh.diffMiniBtn : zh.diffMiniBtn2}
+                  aria-label={isReviewed() ? zh.diffMiniBtn : zh.diffMiniBtn2}
                   onClick={(e) => {
                     e.stopPropagation();
                     toggleKeep(item.uri, !isReviewed());
@@ -564,8 +565,8 @@ export function DiffReview(props: DiffReviewProps) {
                 <button
                   type="button"
                   class="diff-mini-btn undo"
-                  title="撤销此文件更改"
-                  aria-label={`撤销 ${node.name}`}
+                  title={zh.title2}
+                  aria-label={zh.ariaLabel(node.name)}
                   disabled={!!busy()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -599,33 +600,33 @@ export function DiffReview(props: DiffReviewProps) {
                 <DiffStats additions={totals().additions} deletions={totals().deletions} />
                 <Show when={reviewedCount() > 0}>
                   <span class="diff-reviewed-progress">
-                    已保留 {reviewedCount()}/{props.items.length}
+                    {zh.diffReviewedProgress}{reviewedCount()}/{props.items.length}
                   </span>
                 </Show>
               </Show>
             </div>
             <div class="diff-toolbar-right">
               <Show when={props.items.length > 0 && !monacoFailed()}>
-                <div class="diff-view-toggle" role="group" aria-label="差异展示方式">
+                <div class="diff-view-toggle" role="group" aria-label={zh.ariaLabel2}>
                   <button
                     type="button"
                     class="diff-view-btn"
                     classList={{ active: viewMode() === "split" }}
-                    title="并排对比 (Side-by-Side)"
+                    title={zh.title3}
                     onClick={() => setViewMode("split")}
                   >
                     <Columns2 size={13} />
-                    <span>并排</span>
+                    <span>{zh.span}</span>
                   </button>
                   <button
                     type="button"
                     class="diff-view-btn"
                     classList={{ active: viewMode() === "inline" }}
-                    title="行内对比 (Inline)"
+                    title={zh.title4}
                     onClick={() => setViewMode("inline")}
                   >
                     <Rows2 size={13} />
-                    <span>行内</span>
+                    <span>{zh.span2}</span>
                   </button>
                 </div>
               </Show>
@@ -650,26 +651,26 @@ export function DiffReview(props: DiffReviewProps) {
           </div>
           <div>
             <Show when={props.items.length > 0 && !monacoFailed()}>
-              <div class="diff-view-toggle" role="group" aria-label="差异展示方式">
+              <div class="diff-view-toggle" role="group" aria-label={zh.ariaLabel2}>
                 <button
                   type="button"
                   class="diff-view-btn"
                   classList={{ active: viewMode() === "split" }}
-                  title="并排对比"
+                  title={zh.title5}
                   onClick={() => setViewMode("split")}
                 >
                   <Columns2 size={13} />
-                  <span>并排</span>
+                  <span>{zh.span}</span>
                 </button>
                 <button
                   type="button"
                   class="diff-view-btn"
                   classList={{ active: viewMode() === "inline" }}
-                  title="行内对比"
+                  title={zh.title6}
                   onClick={() => setViewMode("inline")}
                 >
                   <Rows2 size={13} />
-                  <span>行内</span>
+                  <span>{zh.span2}</span>
                 </button>
               </div>
             </Show>
@@ -718,7 +719,7 @@ export function DiffReview(props: DiffReviewProps) {
 
             <div class="diff-actions diff-batch-bar" role="group" aria-label={t.diff.batchActions}>
               <strong>
-                {t.diff.batchActions} ({reviewedCount()}/{props.items.length} 已保留)
+                {t.diff.batchActions} ({reviewedCount()}/{props.items.length}{zh.strong}
               </strong>
               <button
                 type="button"
@@ -727,7 +728,7 @@ export function DiffReview(props: DiffReviewProps) {
                 onClick={keepAll}
               >
                 <CheckCheck size={13} />
-                <span>全部保留</span>
+                <span>{zh.span3}</span>
               </button>
               <button
                 type="button"
@@ -736,7 +737,7 @@ export function DiffReview(props: DiffReviewProps) {
                 onClick={() => void discard(props.items.map((item) => item.uri))}
               >
                 <Undo2 size={13} />
-                <span>全部撤销</span>
+                <span>{zh.span4}</span>
               </button>
             </div>
 
@@ -751,15 +752,15 @@ export function DiffReview(props: DiffReviewProps) {
                   <button
                     type="button"
                     class="icon diff-open-btn"
-                    title="在编辑器中打开"
-                    aria-label="在编辑器中打开"
+                    title={zh.title7}
+                    aria-label={zh.title7}
                     onClick={() => props.onOpenInEditor?.(file().path)}
                   >
                     <ExternalLink size={13} />
                   </button>
                 </Show>
                 <span class="diff-mode-label">
-                  {monacoFailed() ? t.diff.unified : viewMode() === "split" ? "并排对比" : "行内对比"}
+                  {monacoFailed() ? t.diff.unified : viewMode() === "split" ? zh.title5 : zh.title6}
                 </span>
               </div>
             </div>
@@ -775,7 +776,7 @@ export function DiffReview(props: DiffReviewProps) {
         }}
       >
         <Show when={current() && !monacoReady() && !monacoFailed()}>
-          <div class="diff-monaco-loading">正在加载差异编辑器…</div>
+          <div class="diff-monaco-loading">{zh.diffMonacoLoading}</div>
         </Show>
       </div>
 
@@ -823,7 +824,7 @@ export function DiffReview(props: DiffReviewProps) {
                 onClick={() => toggleKeep(file().uri, !isReviewed())}
               >
                 <Check size={13} />
-                <span>{isReviewed() ? "已保留" : "保留"}</span>
+                <span>{isReviewed() ? zh.span5 : zh.span6}</span>
               </button>
               <button
                 type="button"
@@ -832,7 +833,7 @@ export function DiffReview(props: DiffReviewProps) {
                 onClick={() => void discard([file().uri])}
               >
                 <Undo2 size={13} />
-                <span>撤销</span>
+                <span>{zh.span7}</span>
               </button>
             </div>
           );

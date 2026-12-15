@@ -3,6 +3,7 @@ import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
+import { markdownMessageText as zh } from "../locales/zh-CN";
 
 export type FileLinkInfo = {
   label: string;
@@ -964,7 +965,7 @@ function tryParseLink(
       node: {
         type: "actionLink",
         kind: actionLink.kind,
-        label: label || (actionLink.kind === "swarm" ? "打开蜂群看板" : actionLink.target),
+        label: label || (actionLink.kind === "swarm" ? zh.tryParseLink : actionLink.target),
         target: actionLink.target,
         rawUrl: actionLink.rawUrl,
       },
@@ -1413,7 +1414,7 @@ function InlineMarkdownImage(props: {
     const rawSrc = props.src.trim();
     if (!rawSrc) {
       setData(null);
-      setError("图片路径为空");
+      setError(zh.text);
       return;
     }
 
@@ -1432,7 +1433,7 @@ function InlineMarkdownImage(props: {
     if (/^https?:\/\//i.test(rawSrc)) {
       setData(null);
       setLoading(false);
-      setError("外部网络图片受安全策略限制，请点击链接查看");
+      setError(zh.text2);
       return;
     }
 
@@ -1441,7 +1442,7 @@ function InlineMarkdownImage(props: {
     if (!host) {
       setData(null);
       setLoading(false);
-      setError("当前未绑定目标主机");
+      setError(zh.text3);
       return;
     }
 
@@ -1526,7 +1527,7 @@ function InlineMarkdownImage(props: {
         >
           <span class="md-inline-img-loading">
             <Loader2 size={13} class="md-spin" />
-            <span>正在加载图片 {displayName()}…</span>
+            <span>{zh.span}{displayName()}…</span>
           </span>
         </Show>
       }
@@ -1536,7 +1537,7 @@ function InlineMarkdownImage(props: {
           <button
             type="button"
             class="md-inline-img-frame"
-            title={`${displayName()}（点击查看大图）`}
+            title={zh.title(displayName())}
             onClick={openPreview}
           >
             <img src={img().dataUrl} alt={displayName()} loading="lazy" />
@@ -1576,7 +1577,7 @@ function InlineImageChip(props: {
         type="button"
         class="md-inline-img-chip"
         classList={{ "has-preview": Boolean(matched()) }}
-        title={matched() ? `${matched()!.name}（点击查看大图）` : `图片 ${props.index}`}
+        title={matched() ? zh.mdInlineImgChip(matched()!.name) : zh.mdInlineImgChip2(props.index)}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={() => setHoverPos(null)}
         onClick={() => {
@@ -1588,9 +1589,9 @@ function InlineImageChip(props: {
           when={matched()?.dataUrl}
           fallback={<ImageIcon size={12} class="md-inline-img-icon" />}
         >
-          {(src) => <img class="md-inline-img-thumb" src={src()} alt={matched()?.name ?? `图片 ${props.index}`} />}
+          {(src) => <img class="md-inline-img-thumb" src={src()} alt={matched()?.name ?? zh.mdInlineImgChip2(props.index)} />}
         </Show>
-        <span>图片 {props.index}</span>
+        <span>{zh.span2}{props.index}</span>
       </button>
       <Show when={matched() ? hoverPos() : null}>
         {(pos) => (
@@ -1604,7 +1605,7 @@ function InlineImageChip(props: {
             >
               <img src={matched()!.dataUrl} alt={matched()!.name} />
               <div class="md-img-hover-meta">
-                <span>图片 {props.index}</span>
+                <span>{zh.span2}{props.index}</span>
                 <span>{matched()!.name}</span>
               </div>
             </div>
@@ -1668,7 +1669,7 @@ function FileLinkChip(props: {
     <button
       type="button"
       class="md-file-chip"
-      title={copied() ? `已复制路径：${props.path}` : props.lineRange ? `${props.path}#${props.lineRange}` : props.path}
+      title={copied() ? zh.mdFileChip(props.path) : props.lineRange ? `${props.path}#${props.lineRange}` : props.path}
       onClick={() => void handleClick()}
       onContextMenu={handleContextMenu}
     >
@@ -1727,7 +1728,7 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
             {(n) => {
               const displayLabel = () => {
                 const raw = n().label.trim();
-                if (/^open the swarm ui$/i.test(raw)) return "打开蜂群看板";
+                if (/^open the swarm ui$/i.test(raw)) return zh.tryParseLink;
                 return raw;
               };
               const isConv = () => n().kind === "conversation";
@@ -1736,7 +1737,7 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
                   type="button"
                   class="md-action-pill"
                   classList={{ "is-swarm": n().kind === "swarm", "is-conv": isConv() }}
-                  title={isConv() ? `跳转到会话 ${n().target}` : `打开 ${displayLabel()}`}
+                  title={isConv() ? zh.mdActionPill(n().target) : zh.mdActionPill2(displayLabel())}
                   onClick={() => {
                     if (isConv()) {
                       handlers?.onOpenConversation?.(n().target);
@@ -1805,7 +1806,7 @@ function CodeBlockCard(props: {
         <div class="md-code-meta">
           <span class="md-code-lang">{props.lang || "text"}</span>
           <Show when={lineCount() > 1}>
-            <span class="md-code-lines">{lineCount()} 行</span>
+            <span class="md-code-lines">{lineCount()}{zh.mdCodeLines}</span>
           </Show>
         </div>
         <div class="md-code-header-actions">
@@ -1819,7 +1820,7 @@ function CodeBlockCard(props: {
               <Show when={isCollapsed()} fallback={<ChevronUp size={13} />}>
                 <ChevronDown size={13} />
               </Show>
-              <span>{isCollapsed() ? "展开" : "收起"}</span>
+              <span>{isCollapsed() ? zh.span3 : zh.span4}</span>
             </button>
           </Show>
           <button
@@ -1827,13 +1828,13 @@ function CodeBlockCard(props: {
             class="md-code-copy"
             classList={{ copied: copied() }}
             onClick={() => void handleCopy()}
-            aria-label={copied() ? "已复制代码" : "复制代码"}
-            title={copied() ? "已复制" : "复制"}
+            aria-label={copied() ? zh.mdCodeCopy : zh.mdCodeCopy2}
+            title={copied() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
           >
             <Show when={copied()} fallback={<Copy size={13} />}>
               <Check size={13} />
             </Show>
-            <span>{copied() ? "已复制" : "复制"}</span>
+            <span>{copied() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}</span>
           </button>
         </div>
       </div>
@@ -1872,12 +1873,12 @@ function CodeBlockCard(props: {
             fallback={
               <>
                 <ChevronUp size={13} />
-                <span>收起代码</span>
+                <span>{zh.span5}</span>
               </>
             }
           >
             <ChevronDown size={13} />
-            <span>展开全部 {lineCount()} 行</span>
+            <span>{zh.span6}{lineCount()}{zh.mdCodeLines}</span>
           </Show>
         </button>
       </Show>
@@ -1916,7 +1917,7 @@ function CarouselBlockCard(props: {
     <div class="md-carousel">
       <div class="md-carousel-head">
         <span class="md-carousel-title">
-          轮播预览 ({slides().length > 0 ? active() + 1 : 0} / {slides().length})
+          {zh.mdCarouselTitle}{slides().length > 0 ? active() + 1 : 0} / {slides().length})
         </span>
         <Show when={slides().length > 1}>
           <div class="md-carousel-nav">
@@ -1924,7 +1925,7 @@ function CarouselBlockCard(props: {
               type="button"
               class="md-carousel-btn"
               disabled={active() <= 0}
-              aria-label="上一张"
+              aria-label={zh.ariaLabel}
               onClick={() => setActive((i) => Math.max(0, i - 1))}
             >
               <ChevronLeft size={14} />
@@ -1933,7 +1934,7 @@ function CarouselBlockCard(props: {
               type="button"
               class="md-carousel-btn"
               disabled={active() >= slides().length - 1}
-              aria-label="下一张"
+              aria-label={zh.ariaLabel2}
               onClick={() => setActive((i) => Math.min(slides().length - 1, i + 1))}
             >
               <ChevronRight size={14} />
@@ -1949,14 +1950,14 @@ function CarouselBlockCard(props: {
         />
       </div>
       <Show when={slides().length > 1}>
-        <div class="md-carousel-dots" role="tablist" aria-label="轮播页码">
+        <div class="md-carousel-dots" role="tablist" aria-label={zh.ariaLabel3}>
           <For each={slides()}>
             {(_, idx) => (
               <button
                 type="button"
                 class="md-carousel-dot"
                 classList={{ "is-active": active() === idx() }}
-                aria-label={`切换到第 ${idx() + 1} 张`}
+                aria-label={zh.ariaLabel4(idx() + 1)}
                 onClick={() => setActive(idx())}
               />
             )}
@@ -2084,7 +2085,7 @@ function BlockList(props: {
                             <span
                               class="md-task-box"
                               classList={{ checked: Boolean(item().checked) }}
-                              aria-label={item().checked ? "已完成" : "未完成"}
+                              aria-label={item().checked ? zh.mdTaskBox : zh.mdTaskBox2}
                             >
                               <Show when={item().checked}>
                                 <Check size={10} strokeWidth={2.75} />
@@ -2372,7 +2373,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               autofocus
             />
             <div class="md-inline-editor-bar">
-              <span class="md-inline-editor-hint">Ctrl+Enter 保存重发  Esc 取消</span>
+              <span class="md-inline-editor-hint">{zh.mdInlineEditorHint}</span>
               <div class="md-inline-editor-btns">
                 <button
                   type="button"
@@ -2380,7 +2381,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   onClick={cancelInlineEdit}
                 >
                   <X size={12} />
-                  <span>取消</span>
+                  <span>{zh.span7}</span>
                 </button>
                 <button
                   type="button"
@@ -2389,7 +2390,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   onClick={submitInlineEdit}
                 >
                   <Send size={12} />
-                  <span>保存并重发</span>
+                  <span>{zh.span8}</span>
                 </button>
               </div>
             </div>
@@ -2403,7 +2404,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                 {(skill) => (
                   <span
                     class="md-skill-chip"
-                    title={skill.path ? `已加载技能：${skill.path}` : `技能 /${skill.name}`}
+                    title={skill.path ? zh.mdSkillChip(skill.path) : zh.mdSkillChip2(skill.name)}
                   >
                     <Sparkles size={11} />
                     <span>/{skill.name}</span>
@@ -2429,7 +2430,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           </Show>
 
           <Show when={unreferencedImages().length > 0}>
-            <div class="md-image-gallery" aria-label="附带图片">
+            <div class="md-image-gallery" aria-label={zh.ariaLabel5}>
               <For each={unreferencedImages()}>
                 {(img) => <InlineImageChip index={img.index} handlers={fileHandlers()} />}
               </For>
@@ -2437,7 +2438,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           </Show>
 
           <Show when={suggestions().length > 0}>
-            <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
+            <div class="md-next-buttons" role="group" aria-label={zh.ariaLabel6}>
               <Index each={suggestions()}>
                 {(label) => (
                   <button
@@ -2467,11 +2468,11 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               >
                 <div class="md-image-lightbox-inner">
                   <div class="md-image-lightbox-head">
-                    <span>{img().index > 0 ? `图片 ${img().index} - ${img().name}` : img().name}</span>
+                    <span>{img().index > 0 ? zh.span9(img().index, img().name) : img().name}</span>
                     <button
                       type="button"
                       class="md-image-lightbox-close"
-                      aria-label="关闭预览"
+                      aria-label={zh.ariaLabel7}
                       onClick={() => setLightboxImg(null)}
                     >
                       <X size={15} />
@@ -2489,14 +2490,14 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
             class="md-message-actions"
             classList={{ "is-user": isUserRole(), "is-visible": copiedMd() }}
             role="toolbar"
-            aria-label="消息操作"
+            aria-label={zh.ariaLabel8}
           >
             <button
               type="button"
               class="md-action-icon-btn"
               classList={{ "is-copied": copiedMd() }}
-              title={copiedMd() ? "已复制" : "复制"}
-              aria-label={copiedMd() ? "已复制" : "复制"}
+              title={copiedMd() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
+              aria-label={copiedMd() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
               onClick={() => void handleCopyMarkdown()}
             >
               <Show when={copiedMd()} fallback={<Copy size={13} strokeWidth={1.9} />}>
@@ -2508,8 +2509,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               <button
                 type="button"
                 class="md-action-icon-btn"
-                title="引用到输入框"
-                aria-label="引用到输入框"
+                title={zh.title2}
+                aria-label={zh.title2}
                 onClick={() => props.onQuote?.(skillExtract().plainCopy)}
               >
                 <Quote size={13} strokeWidth={1.9} />
@@ -2520,8 +2521,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               <button
                 type="button"
                 class="md-action-icon-btn"
-                title="发起 /btw 旁路追问"
-                aria-label="发起 /btw 旁路追问"
+                title={zh.title3}
+                aria-label={zh.title3}
                 onClick={() => props.onAskBtw?.(skillExtract().plainCopy)}
               >
                 <CornerDownRight size={13} strokeWidth={1.9} />
@@ -2532,8 +2533,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               <button
                 type="button"
                 class="md-action-icon-btn"
-                title="编辑重发"
-                aria-label="编辑重发"
+                title={zh.title4}
+                aria-label={zh.title4}
                 onClick={startInlineEdit}
               >
                 <Pencil size={13} strokeWidth={1.9} />
@@ -2544,8 +2545,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               <button
                 type="button"
                 class="md-action-icon-btn"
-                title="从此分支"
-                aria-label="从此分支"
+                title={zh.title5}
+                aria-label={zh.title5}
                 onClick={() => props.onForkHere?.()}
               >
                 <GitFork size={13} strokeWidth={1.9} />

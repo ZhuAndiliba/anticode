@@ -14,6 +14,7 @@ import {
 import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./AssistantTimeline.css";
+import { assistantTimelineText as zh } from "../locales/zh-CN";
 
 export type HistorySegment =
   | { kind: "text"; text: string }
@@ -175,15 +176,15 @@ function TaskCardRow(props: {
   const statusText = () => {
     switch (props.task.status) {
       case "running":
-        return "后台运行中";
+        return zh.statusText;
       case "done":
-        return "已完成";
+        return zh.statusText2;
       case "failed":
-        return "执行失败";
+        return zh.statusText3;
       case "canceled":
-        return "已停止";
+        return zh.statusText4;
       default:
-        return props.task.status || "后台任务";
+        return props.task.status || zh.statusText5;
     }
   };
 
@@ -242,7 +243,7 @@ function TaskCardRow(props: {
               exit {props.task.exitCode}
             </span>
           </Show>
-          <span class="ag-tl-task-toggle-hint">{open() ? "收起日志" : "查看日志"}</span>
+          <span class="ag-tl-task-toggle-hint">{open() ? zh.agTlTaskToggleHint : zh.agTlTaskToggleHint2}</span>
           <ChevronRight size={13} class="ag-tl-chevron" classList={{ "is-open": open() }} />
         </span>
       </button>
@@ -260,35 +261,35 @@ function TaskCardRow(props: {
                   type="button"
                   class="ag-tl-task-btn"
                   disabled={loadingLog()}
-                  title="拉取最新日志尾部"
+                  title={zh.title}
                   onClick={(e) => {
                     e.stopPropagation();
                     void fetchLiveLog();
                   }}
                 >
                   <RefreshCw size={11} class={loadingLog() ? "ag-tl-spin" : ""} />
-                  <span>刷新</span>
+                  <span>{zh.span}</span>
                 </button>
               </Show>
               <button
                 type="button"
                 class="ag-tl-task-btn"
-                title="复制日志内容"
+                title={zh.title2}
                 onClick={(e) => void handleCopyLog(e)}
               >
                 <Show when={copied()} fallback={<Copy size={11} />}>
                   <Check size={11} />
                 </Show>
-                <span>{copied() ? "已复制" : "复制"}</span>
+                <span>{copied() ? zh.span2 : zh.span3}</span>
               </button>
             </div>
           </div>
           <Show when={logError()}>
-            {(err) => <div class="ag-tl-task-err">读取日志失败：{err()}</div>}
+            {(err) => <div class="ag-tl-task-err">{zh.agTlTaskErr}{err()}</div>}
           </Show>
           <pre class="ag-tl-task-log" ref={logPreRef}>
             {displayedLog() ||
-              (isRunning() ? "任务正在后台执行中，暂未产生新输出…" : "暂无可展示的输出日志。")}
+              (isRunning() ? zh.agTlTaskLog : zh.agTlTaskLog2)}
           </pre>
         </div>
       </Show>

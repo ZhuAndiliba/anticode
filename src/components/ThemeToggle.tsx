@@ -2,23 +2,24 @@ import { Monitor, Moon, Sun } from "lucide-solid";
 import { For, Match, Show, Switch, type JSX } from "solid-js";
 import { setThemeMode, themeMode, type ThemeMode } from "../theme";
 import "./ThemeToggle.css";
+import { themeToggleText as zh } from "../locales/zh-CN";
 
 const MODE_ORDER: readonly ThemeMode[] = ["system", "light", "dark"];
 
 const MODE_OPTIONS: readonly { mode: ThemeMode; label: string; title: string }[] = [
-  { mode: "system", label: "跟随系统", title: "主题：跟随系统" },
-  { mode: "light", label: "浅色", title: "主题：浅色" },
-  { mode: "dark", label: "暗色", title: "主题：暗色" },
+  { mode: "system", label: zh.modeOptionsLabel, title: zh.modeOptionsTitle },
+  { mode: "light", label: zh.modeOptionsLabel2, title: zh.modeOptionsTitle2 },
+  { mode: "dark", label: zh.modeOptionsLabel3, title: zh.modeOptionsTitle3 },
 ];
 
 function getModeTitle(mode: ThemeMode): string {
   switch (mode) {
     case "light":
-      return "主题：浅色";
+      return zh.modeOptionsTitle2;
     case "dark":
-      return "主题：暗色";
+      return zh.modeOptionsTitle3;
     default:
-      return "主题：跟随系统";
+      return zh.modeOptionsTitle;
   }
 }
 
@@ -58,7 +59,7 @@ export function ThemeToggle(props: { variant?: "icon" | "segmented" }): JSX.Elem
         </button>
       }
     >
-      <div class="ag-theme-segmented" role="radiogroup" aria-label="外观主题">
+      <div class="ag-theme-segmented" role="radiogroup" aria-label={zh.ariaLabel}>
         <For each={MODE_OPTIONS}>
           {(item) => {
             const active = () => themeMode() === item.mode;

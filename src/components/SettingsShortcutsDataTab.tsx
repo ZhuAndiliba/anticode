@@ -18,6 +18,7 @@ import {
   type StorageStats,
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
+import { settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
 
 export type ShortcutActionId =
   | "globalSearch"
@@ -37,38 +38,38 @@ export type ShortcutDefinition = {
 export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   {
     id: "globalSearch",
-    label: "全局搜索会话与消息",
-    description: "跨主机与项目快速检索历史会话与内容",
+    label: zh.shortcutDefinitionsLabel,
+    description: zh.shortcutDefinitionsDescription,
     defaultCombo: "Ctrl+K",
   },
   {
     id: "quickOpen",
-    label: "快速打开文件",
-    description: "在当前工作区按路径模糊跳转代码文件",
+    label: zh.shortcutDefinitionsLabel2,
+    description: zh.shortcutDefinitionsDescription2,
     defaultCombo: "Ctrl+P",
   },
   {
     id: "newChat",
-    label: "新建对话",
-    description: "在当前项目中发起一条新会话",
+    label: zh.shortcutDefinitionsLabel3,
+    description: zh.shortcutDefinitionsDescription3,
     defaultCombo: "Ctrl+N",
   },
   {
     id: "openBtw",
-    label: "打开 /btw 旁路快问",
-    description: "不打断主对话流，随时展开临时旁路问答卡",
+    label: zh.shortcutDefinitionsLabel4,
+    description: zh.shortcutDefinitionsDescription4,
     defaultCombo: "Ctrl+Shift+B",
   },
   {
     id: "chatFind",
-    label: "当前会话内查找",
-    description: "在当前聊天记录中高亮定位关键词",
+    label: zh.shortcutDefinitionsLabel5,
+    description: zh.shortcutDefinitionsDescription5,
     defaultCombo: "Ctrl+F",
   },
   {
     id: "openSettings",
-    label: "打开配置中心",
-    description: "进入设置与客户端管理界面",
+    label: zh.shortcutDefinitionsLabel6,
+    description: zh.shortcutDefinitionsDescription6,
     defaultCombo: "Ctrl+,",
   },
 ];
@@ -126,7 +127,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       const res = await invoke<StorageStats>("get_storage_stats");
       setStats(res);
     } catch (err) {
-      setError(`读取存储占用失败：${String(err)}`);
+      setError(zh.refreshStats(String(err)));
     } finally {
       setLoadingStats(false);
     }
@@ -148,7 +149,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       setRecordingId(null);
       const next = { ...(props.settings.customKeybindings ?? {}), [targetId]: combo };
       void props.onUpdateSettings({ customKeybindings: next }).then(() => {
-        showNotice(`已更新快捷键为 ${combo}`);
+        showNotice(zh.onKeyDown(combo));
       });
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -163,13 +164,13 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
     const next = { ...(props.settings.customKeybindings ?? {}) };
     delete next[id];
     void props.onUpdateSettings({ customKeybindings: next }).then(() => {
-      showNotice("已恢复默认快捷键");
+      showNotice(zh.resetShortcut);
     });
   }
 
   function resetAllShortcuts() {
     void props.onUpdateSettings({ customKeybindings: {} }).then(() => {
-      showNotice("已恢复全部默认快捷键");
+      showNotice(zh.resetAllShortcuts);
     });
   }
 
@@ -177,7 +178,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
     const payload = {
       schema: "antigravity-desktop-settings-v1",
       exportedAt: new Date().toISOString(),
-      note: "已自动剔除所有 SSH 密码、私钥口令与登录令牌",
+      note: zh.payloadNote,
       settings: props.settings,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -189,7 +190,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
     a.download = `antigravity-desktop-settings-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showNotice("已导出脱敏配置文件");
+    showNotice(zh.exportSettingsJson);
   }
 
   async function handleImportFile(file: File) {
@@ -203,24 +204,24 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
           : parsed;
       const normalized = normalizeAppSettings(rawSettings);
       const confirmed = await askConfirm({
-        title: "导入客户端配置",
-        message: "确认用导入的配置覆盖当前客户端偏好设置吗？SSH 主机密钥与账号登录态不会被改动。",
-        confirmLabel: "确认导入",
+        title: zh.confirmedTitle,
+        message: zh.confirmedMessage,
+        confirmLabel: zh.confirmedConfirmLabel,
       });
       if (!confirmed) return;
       await props.onUpdateSettings(normalized);
-      showNotice("配置已导入并立即生效");
+      showNotice(zh.handleImportFile);
     } catch (err) {
-      setError(`导入配置失败（请确认 JSON 格式正确）：${String(err)}`);
+      setError(zh.handleImportFile2(String(err)));
     }
   }
 
   async function handleClearCaches() {
     if (!clearLogs() && !clearConvCache() && !clearSnapshots()) return;
     const confirmed = await askConfirm({
-      title: "清理本地缓存与日志",
-      message: "仅清理本客户端的本地日志、列表缓存或索引快照，不会删除语言服务里的真实历史对话记录。确认继续？",
-      confirmLabel: "开始清理",
+      title: zh.confirmedTitle2,
+      message: zh.confirmedMessage2,
+      confirmLabel: zh.confirmedConfirmLabel2,
       tone: "danger",
     });
     if (!confirmed) return;
@@ -233,9 +234,9 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
         clearSnapshots: clearSnapshots(),
       });
       setStats(res.stats);
-      showNotice(`清理完成，共释放 ${formatBytes(res.clearedBytes)}`);
+      showNotice(zh.handleClearCaches(formatBytes(res.clearedBytes)));
     } catch (err) {
-      setError(`清理失败：${String(err)}`);
+      setError(zh.handleClearCaches2(String(err)));
     } finally {
       setClearing(false);
     }
@@ -259,8 +260,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
     <section class="settings-section">
       <div class="settings-section-head">
         <div>
-          <h2>快捷键与数据管理</h2>
-          <p>查看与微调全局快捷键，一键导出/导入脱敏配置，以及管理本地日志和缓存空间。</p>
+          <h2>{zh.h2}</h2>
+          <p>{zh.p}</p>
         </div>
       </div>
 
@@ -279,8 +280,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
           <div class="settings-card-title">
             <Keyboard size={16} />
             <div>
-              <h3>全局快捷键</h3>
-              <p>点击「录制」后直接按下组合键（需包含 Ctrl / Alt）即可替换，按 Esc 取消。</p>
+              <h3>{zh.h3}</h3>
+              <p>{zh.p2}</p>
             </div>
           </div>
           <Show when={hasCustomShortcuts()}>
@@ -291,7 +292,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
               onClick={resetAllShortcuts}
             >
               <RotateCcw size={13} />
-              全部恢复默认
+              {zh.secondary}
             </button>
           </Show>
         </div>
@@ -310,7 +311,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
                   </div>
                   <div class="shortcut-controls">
                     <kbd class="shortcut-kbd" classList={{ custom: isCustom(), recording: isRec() }}>
-                      {isRec() ? "请按下组合键..." : combo()}
+                      {isRec() ? zh.shortcutKbd : combo()}
                     </kbd>
                     <button
                       type="button"
@@ -318,13 +319,13 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
                       disabled={props.savingSettings}
                       onClick={() => setRecordingId(isRec() ? null : def.id)}
                     >
-                      {isRec() ? "取消" : "录制"}
+                      {isRec() ? zh.secondary2 : zh.secondary3}
                     </button>
                     <Show when={isCustom()}>
                       <button
                         type="button"
                         class="secondary compact"
-                        title="恢复默认"
+                        title={zh.title}
                         disabled={props.savingSettings}
                         onClick={() => resetShortcut(def.id)}
                       >
@@ -345,8 +346,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
           <div class="settings-card-title">
             <Download size={16} />
             <div>
-              <h3>配置导出与导入</h3>
-              <p>导出文件仅包含工作流偏好、快捷键与项目显示设置，自动排除任何 SSH 密钥与密码。</p>
+              <h3>{zh.h32}</h3>
+              <p>{zh.p3}</p>
             </div>
           </div>
         </div>
@@ -354,7 +355,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
         <div class="data-action-row">
           <button type="button" class="secondary" onClick={exportSettingsJson}>
             <Download size={14} />
-            导出配置 JSON
+            {zh.secondary4}
           </button>
           <button
             type="button"
@@ -363,7 +364,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
             onClick={() => importInputEl?.click()}
           >
             <Upload size={14} />
-            导入配置 JSON
+            {zh.secondary5}
           </button>
           <input
             ref={importInputEl}
@@ -385,8 +386,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
           <div class="settings-card-title">
             <Database size={16} />
             <div>
-              <h3>本地日志与缓存清理</h3>
-              <p>清理客户端侧缓存不会影响本机或远端语言服务保存的真实对话记录。</p>
+              <h3>{zh.h33}</h3>
+              <p>{zh.p4}</p>
             </div>
           </div>
           <button
@@ -396,7 +397,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
             onClick={() => void refreshStats()}
           >
             <RefreshCw size={13} classList={{ spin: loadingStats() }} />
-            刷新占用
+            {zh.secondary6}
           </button>
         </div>
 
@@ -408,8 +409,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
               onChange={(e) => setClearLogs(e.currentTarget.checked)}
             />
             <div class="storage-item-body">
-              <strong>客户端运行日志 (app.log)</strong>
-              <span>{stats()?.logPath || "尚未生成日志文件"}</span>
+              <strong>{zh.strong}</strong>
+              <span>{stats()?.logPath || zh.span}</span>
             </div>
             <span class="storage-size">{formatBytes(stats()?.logBytes ?? 0)}</span>
           </label>
@@ -421,8 +422,8 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
               onChange={(e) => setClearConvCache(e.currentTarget.checked)}
             />
             <div class="storage-item-body">
-              <strong>会话列表本地缓存 (conversations.json)</strong>
-              <span>下次连接主机时会自动从语言服务重新同步</span>
+              <strong>{zh.strong2}</strong>
+              <span>{zh.span2}</span>
             </div>
             <span class="storage-size">{formatBytes(stats()?.cacheBytes ?? 0)}</span>
           </label>
@@ -434,15 +435,15 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
               onChange={(e) => setClearSnapshots(e.currentTarget.checked)}
             />
             <div class="storage-item-body">
-              <strong>历史索引快照 (snapshots/)</strong>
-              <span>诊断面板生成的每日会话 ID 备份快照</span>
+              <strong>{zh.strong3}</strong>
+              <span>{zh.span3}</span>
             </div>
             <span class="storage-size">{formatBytes(stats()?.snapshotsBytes ?? 0)}</span>
           </label>
         </div>
 
         <div class="storage-footer">
-          <span class="storage-total">总计占用：{formatBytes(stats()?.totalBytes ?? 0)}</span>
+          <span class="storage-total">{zh.storageTotal}{formatBytes(stats()?.totalBytes ?? 0)}</span>
           <button
             type="button"
             class="danger compact"
@@ -450,7 +451,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
             onClick={() => void handleClearCaches()}
           >
             <Trash2 size={13} />
-            {clearing() ? "清理中..." : "清理选中项"}
+            {clearing() ? zh.danger : zh.danger2}
           </button>
         </div>
       </div>

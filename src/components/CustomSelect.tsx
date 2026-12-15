@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./CustomSelect.css";
+import { customSelectText as zh } from "../locales/zh-CN";
 
 export type SelectOption = {
   value: string;
@@ -343,7 +344,7 @@ export function CustomSelect(props: {
           class="ag-select-value"
           classList={{ "is-placeholder": !selectedOption() }}
         >
-          {selectedOption()?.label ?? props.placeholder ?? "请选择"}
+          {selectedOption()?.label ?? props.placeholder ?? zh.agSelectValue}
         </span>
 
         <Show when={selectedOption()?.badge}>
@@ -378,7 +379,7 @@ export function CustomSelect(props: {
             >
               <Show
                 when={props.options.length > 0}
-                fallback={<div class="ag-select-empty">暂无可选项</div>}
+                fallback={<div class="ag-select-empty">{zh.agSelectEmpty}</div>}
               >
                 <For each={props.options}>
                   {(option, index) => {

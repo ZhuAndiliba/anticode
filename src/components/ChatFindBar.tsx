@@ -9,6 +9,7 @@ import {
   type JSX,
 } from "solid-js";
 import "./ChatFindBar.css";
+import { chatFindBarText as zh } from "../locales/zh-CN";
 
 export type ChatFindHighlightOptions = {
   caseSensitive?: boolean;
@@ -259,7 +260,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
 
   const counterText = () => {
     if (!query()) return "0 / 0";
-    if (matchCount() === 0) return "无匹配";
+    if (matchCount() === 0) return zh.counterText;
     return `${activeIndex() + 1} / ${matchCount()}`;
   };
 
@@ -268,7 +269,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
       <div
         class="ag-chat-find-bar"
         role="search"
-        aria-label="会话内查找"
+        aria-label={zh.ariaLabel}
         data-ag-find-ignore="true"
       >
         <Search size={13} class="ag-chat-find-icon" aria-hidden="true" />
@@ -278,8 +279,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
           }}
           type="text"
           class="ag-chat-find-input"
-          placeholder={props.placeholder ?? "在当前会话中查找..."}
-          aria-label="查找文本"
+          placeholder={props.placeholder ?? zh.agChatFindInput}
+          aria-label={zh.ariaLabel2}
           value={query()}
           onInput={(e) => {
             setActiveIndex(0);
@@ -309,8 +310,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
           type="button"
           class="ag-chat-find-case"
           classList={{ "is-active": caseSensitive() }}
-          title="区分大小写"
-          aria-label="区分大小写"
+          title={zh.title}
+          aria-label={zh.title}
           aria-pressed={caseSensitive()}
           onClick={() => setCaseSensitive((v) => !v)}
         >
@@ -322,8 +323,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
         <button
           type="button"
           class="ag-chat-find-btn"
-          title="上一个匹配 (Shift+Enter)"
-          aria-label="上一个匹配"
+          title={zh.title2}
+          aria-label={zh.ariaLabel3}
           disabled={matchCount() === 0}
           onClick={() => stepMatch(-1)}
         >
@@ -333,8 +334,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
         <button
           type="button"
           class="ag-chat-find-btn"
-          title="下一个匹配 (Enter)"
-          aria-label="下一个匹配"
+          title={zh.title3}
+          aria-label={zh.ariaLabel4}
           disabled={matchCount() === 0}
           onClick={() => stepMatch(1)}
         >
@@ -344,8 +345,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
         <button
           type="button"
           class="ag-chat-find-btn"
-          title="关闭查找 (Esc)"
-          aria-label="关闭查找"
+          title={zh.title4}
+          aria-label={zh.ariaLabel5}
           onClick={handleClose}
         >
           <X size={14} />

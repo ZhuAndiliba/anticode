@@ -19,6 +19,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./PriorityBell.css";
+import { priorityBellText as zh } from "../locales/zh-CN";
 
 export type PriorityItemStatus =
   | "awaitingApproval"
@@ -55,7 +56,7 @@ type PopoverPos = {
 const POPOVER_WIDTH = 344;
 const VIEWPORT_PAD = 10;
 const POPOVER_GAP = 8;
-const UNTITLED_LABEL = "未命名对话";
+const UNTITLED_LABEL = zh.untitledLabel;
 
 function pathBasename(rawPath: string): string {
   const cleaned = rawPath.replace(/[\\/]+$/, "");
@@ -69,14 +70,14 @@ function formatRelativeTime(iso?: string | null): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 45) return "刚刚";
+  if (diffSec < 45) return zh.formatRelativeTime;
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return zh.formatRelativeTime2(diffMin);
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} 小时前`;
+  if (diffHour < 24) return zh.formatRelativeTime3(diffHour);
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay === 1) return "昨天";
-  return `${diffDay} 天前`;
+  if (diffDay === 1) return zh.formatRelativeTime4;
+  return zh.formatRelativeTime5(diffDay);
 }
 
 function statusRank(status: PriorityItemStatus): number {
@@ -95,13 +96,13 @@ function statusRank(status: PriorityItemStatus): number {
 function statusLabel(status: PriorityItemStatus): string {
   switch (status) {
     case "awaitingApproval":
-      return "等待审批";
+      return zh.statusLabel;
     case "running":
-      return "运行中";
+      return zh.statusLabel2;
     case "finishedUnread":
-      return "已完成";
+      return zh.statusLabel3;
     case "finishedRead":
-      return "已读";
+      return zh.statusLabel4;
   }
 }
 
@@ -255,15 +256,15 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
 
   const triggerTooltip = createMemo(() => {
     if (awaitingCount() > 0) {
-      return `${awaitingCount()} 个会话等待工具审批`;
+      return zh.triggerTooltip(awaitingCount());
     }
     if (unreadCount() > 0) {
-      return `${unreadCount()} 个后台会话已完成（未读）`;
+      return zh.triggerTooltip2(unreadCount());
     }
     if (runningCount() > 0) {
-      return `${runningCount()} 个会话正在运行`;
+      return zh.triggerTooltip3(runningCount());
     }
-    return "会话状态与提醒";
+    return zh.triggerTooltip4;
   });
 
   return (
@@ -313,7 +314,7 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
             }}
             class="ag-bell-popover"
             role="dialog"
-            aria-label="会话通知中心"
+            aria-label={zh.ariaLabel}
             style={{
               top: `${popoverPos().top}px`,
               left: `${popoverPos().left}px`,
@@ -322,11 +323,11 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
           >
             <div class="ag-bell-head">
               <div class="ag-bell-head-title">
-                <span>会话动态</span>
+                <span>{zh.span}</span>
                 <Show when={runningCount() > 0}>
                   <span class="ag-bell-head-chip is-running">
                     <Loader2 size={10} class="ag-bell-spinner" />
-                    <span>{runningCount()} 运行中</span>
+                    <span>{runningCount()}{zh.span2}</span>
                   </span>
                 </Show>
               </div>
@@ -337,7 +338,7 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
                 onClick={() => props.onMarkAllRead?.()}
               >
                 <CheckCheck size={12} />
-                <span>全部标为已读</span>
+                <span>{zh.span3}</span>
               </button>
             </div>
 
@@ -347,7 +348,7 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
                 fallback={
                   <div class="ag-bell-empty">
                     <Bell size={18} class="ag-bell-empty-icon" />
-                    <span>暂无待审批、运行中或最近完成的会话</span>
+                    <span>{zh.span4}</span>
                   </div>
                 }
               >

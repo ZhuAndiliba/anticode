@@ -3,6 +3,7 @@ import { RefreshCw, Search, X } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./QuickOpenModal.css";
+import { quickOpenModalText as zh } from "../locales/zh-CN";
 
 export type QuickOpenModalProps = {
   open: boolean;
@@ -172,7 +173,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
       setFetchedFiles(Array.isArray(files) ? files : []);
     } catch (err) {
       if (token !== requestSeq) return;
-      setError(`加载文件列表失败：${String(err)}`);
+      setError(zh.loadFiles(String(err)));
     } finally {
       if (token === requestSeq) setLoading(false);
     }
@@ -335,7 +336,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
           class="qo-dialog"
           role="dialog"
           aria-modal="true"
-          aria-label="快速打开文件"
+          aria-label={zh.ariaLabel}
         >
           <div class="qo-input-row">
             <Search size={15} class="qo-search-icon" />
@@ -343,8 +344,8 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
               ref={inputRef}
               type="text"
               class="qo-input"
-              placeholder="输入文件名或路径片段快速跳转…"
-              aria-label="搜索项目文件"
+              placeholder={zh.placeholder}
+              aria-label={zh.ariaLabel2}
               value={query()}
               onInput={(e) => {
                 setQuery(e.currentTarget.value);
@@ -356,8 +357,8 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
               <button
                 type="button"
                 class="qo-icon-btn"
-                title="清空输入"
-                aria-label="清空输入"
+                title={zh.title}
+                aria-label={zh.title}
                 onClick={() => {
                   setQuery("");
                   setActiveIndex(0);
@@ -371,8 +372,8 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
               <button
                 type="button"
                 class="qo-icon-btn"
-                title="刷新文件索引"
-                aria-label="刷新文件索引"
+                title={zh.title2}
+                aria-label={zh.title2}
                 disabled={loading()}
                 onClick={() => void loadFiles(true)}
               >
@@ -385,21 +386,21 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
             <div class="qo-error" role="alert">
               <span>{error()}</span>
               <button type="button" class="qo-retry-btn" onClick={() => void loadFiles(true)}>
-                重试
+                {zh.qoRetryBtn}
               </button>
             </div>
           </Show>
 
-          <div class="qo-list" role="listbox" aria-label="匹配文件列表" ref={listRef}>
+          <div class="qo-list" role="listbox" aria-label={zh.ariaLabel3} ref={listRef}>
             <Show
               when={!loading() || results().length > 0}
-              fallback={<div class="qo-state">正在索引项目文件…</div>}
+              fallback={<div class="qo-state">{zh.qoState}</div>}
             >
               <Show
                 when={results().length > 0}
                 fallback={
                   <div class="qo-state">
-                    {query().trim() ? "没有匹配的文件" : "当前项目暂无可打开的文件"}
+                    {query().trim() ? zh.qoState2 : zh.qoState3}
                   </div>
                 }
               >
@@ -430,7 +431,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
                           </Show>
                         </div>
                         <Show when={item.recent && !query().trim()}>
-                          <span class="qo-recent-tag">最近打开</span>
+                          <span class="qo-recent-tag">{zh.qoRecentTag}</span>
                         </Show>
                       </button>
                     );
@@ -444,17 +445,17 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
             <div class="qo-hints">
               <span class="qo-hint">
                 <kbd>↑</kbd>
-                <kbd>↓</kbd> 选择
+                <kbd>↓</kbd>{zh.qoHint}
               </span>
               <span class="qo-hint">
-                <kbd>Enter</kbd> 打开
+                <kbd>Enter</kbd>{zh.qoHint2}
               </span>
               <span class="qo-hint">
-                <kbd>Esc</kbd> 关闭
+                <kbd>Esc</kbd>{zh.qoHint3}
               </span>
             </div>
             <span class="qo-count">
-              {allFiles().length > 0 ? `共索引 ${allFiles().length} 个文件` : ""}
+              {allFiles().length > 0 ? zh.qoCount(allFiles().length) : ""}
             </span>
           </footer>
         </div>

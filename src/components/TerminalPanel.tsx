@@ -19,6 +19,7 @@ import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
 import "./terminal.css";
+import { terminalPanelText as zh } from "../locales/zh-CN";
 
 type TerminalEvent =
   | { type: "output"; data: string }
@@ -283,7 +284,7 @@ export function TerminalPanel(props: Props) {
         updateTab(localId, {
           status: "error",
           backendId: undefined,
-          error: "已取消 SSH 主机指纹验证",
+          error: zh.startSessionError,
         });
         return;
       }
@@ -467,7 +468,7 @@ export function TerminalPanel(props: Props) {
                 role="tab"
                 tabIndex={0}
                 aria-selected={activeId() === tab.localId}
-                title={`${tab.customTitle || defaultTabTitle(tab)}${tab.cwd ? ` - ${tab.cwd}` : ""} (双击重命名)`}
+                title={zh.title(tab.customTitle || defaultTabTitle(tab), tab.cwd ? ` - ${tab.cwd}` : "")}
                 onClick={() => setActiveId(tab.localId)}
                 onDblClick={(event) => startRename(tab, event)}
                 onKeyDown={(event) => {
@@ -489,7 +490,7 @@ export function TerminalPanel(props: Props) {
                 >
                   <input
                     type="text"
-                    aria-label="重命名终端标签"
+                    aria-label={zh.ariaLabel}
                     value={editingTitle()}
                     style={{
                       width: "108px",

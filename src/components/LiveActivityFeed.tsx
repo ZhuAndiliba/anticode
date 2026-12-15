@@ -11,6 +11,7 @@ import {
 } from "lucide-solid";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import "./LiveActivityFeed.css";
+import { liveActivityFeedText as zh } from "../locales/zh-CN";
 
 export type ActivityStatus =
   | "running"
@@ -54,10 +55,10 @@ function isItemFailed(status: string): boolean {
 
 function formatElapsed(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return "";
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return zh.formatElapsed(sec);
   const m = Math.floor(sec / 60);
   const s = sec % 60;
-  return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+  return s > 0 ? zh.formatElapsed2(m, s) : zh.formatElapsed3(m);
 }
 
 function formatDuration(ms?: number): string | null {
@@ -175,15 +176,15 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
         const phrase = cur.detail && cur.detail !== cur.label ? `${cur.label} ${cur.detail}` : cur.label;
         return elapsed ? `${phrase} (${elapsed})` : phrase;
       }
-      return elapsed ? `思考中 (${elapsed})` : "思考中";
+      return elapsed ? zh.summaryText(elapsed) : zh.summaryText2;
     }
 
     const parts: string[] = [];
-    if (elapsed) parts.push(`用时 ${elapsed}`);
-    if (doneCount > 0) parts.push(`完成 ${doneCount} 个步骤`);
-    else if (totalCount > 0) parts.push(`${totalCount} 个步骤`);
+    if (elapsed) parts.push(zh.summaryText3(elapsed));
+    if (doneCount > 0) parts.push(zh.summaryText4(doneCount));
+    else if (totalCount > 0) parts.push(zh.summaryText5(totalCount));
     else if (latestFocus()) parts.push(latestFocus());
-    return parts.join("  ") || "已完成";
+    return parts.join("  ") || zh.summaryText6;
   });
 
   return (

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
+import { sshHostModalText as zh } from "../locales/zh-CN";
 
 function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
   if (e.target !== e.currentTarget) return false;
@@ -44,7 +45,7 @@ export function SshHostModal(props: {
       const key = await invoke<string>("app_ssh_public_key");
       setAppPublicKey(key.trim());
     } catch (err) {
-      setError(`读取软件公钥失败：${String(err)}`);
+      setError(zh.loadPublicKey(String(err)));
     } finally {
       setLoadingKey(false);
     }
@@ -74,31 +75,31 @@ export function SshHostModal(props: {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      setError("无法写入剪贴板，请手动选中复制。");
+      setError(zh.copyPublicKey);
     }
   }
 
   function validate(): string | null {
     const trimmedAlias = alias().trim();
-    if (!trimmedAlias) return "请输入主机别名。";
-    if (trimmedAlias.toLowerCase() === "local") return "别名不能使用保留名称 “local”。";
-    if (trimmedAlias.toLowerCase().startsWith("wsl:")) return "别名不能以 “wsl:” 开头。";
-    if (/\s/.test(trimmedAlias)) return "别名中不能包含空格。";
+    if (!trimmedAlias) return zh.validate;
+    if (trimmedAlias.toLowerCase() === "local") return zh.validate2;
+    if (trimmedAlias.toLowerCase().startsWith("wsl:")) return zh.validate3;
+    if (/\s/.test(trimmedAlias)) return zh.validate4;
     const prevAlias = props.editingHost?.alias;
     if (trimmedAlias !== prevAlias && props.existingAliases.includes(trimmedAlias)) {
-      return `别名 “${trimmedAlias}” 已存在，请使用其他名称。`;
+      return zh.validate5(trimmedAlias);
     }
-    if (!hostname().trim()) return "请输入主机地址（IP 或域名）。";
+    if (!hostname().trim()) return zh.validate6;
     const parsedPort = Number(port().trim());
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      return "端口必须是 1 到 65535 之间的整数。";
+      return zh.validate7;
     }
-    if (!user().trim()) return "请输入 SSH 用户名。";
+    if (!user().trim()) return zh.validate8;
     if (authMethod() === "password" && !password() && !(isEdit() && props.editingHost?.hasPassword)) {
-      return "请输入 SSH 登录密码。";
+      return zh.validate9;
     }
     if (authMethod() === "privateKey" && !privateKeyPath().trim()) {
-      return "请输入私钥文件绝对路径。";
+      return zh.validate10;
     }
     return null;
   }
@@ -159,8 +160,8 @@ export function SshHostModal(props: {
             <button
               type="button"
               class="icon"
-              title="关闭"
-              aria-label="关闭"
+              title={zh.title}
+              aria-label={zh.title}
               disabled={saving()}
               onClick={props.onClose}
             >
@@ -168,18 +169,18 @@ export function SshHostModal(props: {
             </button>
           </div>
 
-          <h2 id="ssh-host-modal-title">{isEdit() ? "编辑 SSH 主机" : "添加 SSH 主机"}</h2>
+          <h2 id="ssh-host-modal-title">{isEdit() ? zh.h2 : zh.h22}</h2>
           <p class="ssh-modal-subtitle">
-            主机配置与凭据由 Antigravity 独立保管，完全不依赖本机 <code>~/.ssh</code>。
+            {zh.sshModalSubtitle}<code>~/.ssh</code>。
           </p>
 
           <div class="ssh-form-grid">
             <div class="form-field">
-              <label for="ssh-alias">别名</label>
+              <label for="ssh-alias">{zh.label}</label>
               <input
                 id="ssh-alias"
                 autofocus
-                placeholder="例如：dev-server"
+                placeholder={zh.placeholder}
                 value={alias()}
                 onInput={(e) => setAlias(e.currentTarget.value)}
               />
@@ -187,16 +188,16 @@ export function SshHostModal(props: {
 
             <div class="form-row-two">
               <div class="form-field flex-2">
-                <label for="ssh-hostname">主机地址</label>
+                <label for="ssh-hostname">{zh.label2}</label>
                 <input
                   id="ssh-hostname"
-                  placeholder="IP 或域名，例如 192.168.1.10"
+                  placeholder={zh.placeholder2}
                   value={hostname()}
                   onInput={(e) => setHostname(e.currentTarget.value)}
                 />
               </div>
               <div class="form-field flex-1">
-                <label for="ssh-port">端口</label>
+                <label for="ssh-port">{zh.label3}</label>
                 <input
                   id="ssh-port"
                   type="number"
@@ -209,18 +210,18 @@ export function SshHostModal(props: {
             </div>
 
             <div class="form-field">
-              <label for="ssh-user">用户名</label>
+              <label for="ssh-user">{zh.label4}</label>
               <input
                 id="ssh-user"
-                placeholder="例如：root 或 ubuntu"
+                placeholder={zh.placeholder3}
                 value={user()}
                 onInput={(e) => setUser(e.currentTarget.value)}
               />
             </div>
 
             <div class="form-field">
-              <label>认证方式</label>
-              <div class="auth-segment" role="radiogroup" aria-label="认证方式">
+              <label>{zh.label5}</label>
+              <div class="auth-segment" role="radiogroup" aria-label={zh.label5}>
                 <button
                   type="button"
                   role="radio"
@@ -230,7 +231,7 @@ export function SshHostModal(props: {
                   onClick={() => setAuthMethod("appKey")}
                 >
                   <KeyRound size={13} />
-                  软件专属密钥
+                  {zh.authSegBtn}
                 </button>
                 <button
                   type="button"
@@ -241,7 +242,7 @@ export function SshHostModal(props: {
                   onClick={() => setAuthMethod("password")}
                 >
                   <Lock size={13} />
-                  密码登录
+                  {zh.authSegBtn2}
                 </button>
                 <button
                   type="button"
@@ -252,7 +253,7 @@ export function SshHostModal(props: {
                   onClick={() => setAuthMethod("privateKey")}
                 >
                   <KeyRound size={13} />
-                  自定义私钥
+                  {zh.authSegBtn3}
                 </button>
               </div>
             </div>
@@ -260,33 +261,33 @@ export function SshHostModal(props: {
             <Show when={authMethod() === "appKey"}>
               <div class="appkey-box">
                 <div class="appkey-head">
-                  <span>软件专属 Ed25519 公钥</span>
+                  <span>{zh.span}</span>
                   <button
                     type="button"
                     class="secondary compact"
                     disabled={!appPublicKey()}
                     onClick={() => void copyPublicKey()}
                   >
-                    <Show when={copied()} fallback={<><Copy size={12} /> 复制公钥</>}>
-                      <Check size={12} /> 已复制
+                    <Show when={copied()} fallback={<><Copy size={12} />{zh.secondary}</>}>
+                      <Check size={12} />{zh.secondary2}
                     </Show>
                   </button>
                 </div>
-                <pre class="pubkey-code">{loadingKey() ? "正在读取公钥…" : appPublicKey() || "暂无公钥"}</pre>
+                <pre class="pubkey-code">{loadingKey() ? zh.pubkeyCode : appPublicKey() || zh.pubkeyCode2}</pre>
                 <p class="appkey-tip">
-                  请将上方公钥追加到远端主机的 <code>~/.ssh/authorized_keys</code> 中即可免密登录。
+                  {zh.appkeyTip}<code>~/.ssh/authorized_keys</code>{zh.appkeyTip2}
                 </p>
               </div>
             </Show>
 
             <Show when={authMethod() === "password"}>
               <div class="form-field">
-                <label for="ssh-password">SSH 密码</label>
+                <label for="ssh-password">{zh.label6}</label>
                 <input
                   id="ssh-password"
                   type="password"
                   autocomplete="new-password"
-                  placeholder={isEdit() && props.editingHost?.hasPassword ? "留空则保留已保存密码" : "输入 SSH 登录密码"}
+                  placeholder={isEdit() && props.editingHost?.hasPassword ? zh.input : zh.input2}
                   value={password()}
                   onInput={(e) => setPassword(e.currentTarget.value)}
                 />
@@ -295,24 +296,24 @@ export function SshHostModal(props: {
 
             <Show when={authMethod() === "privateKey"}>
               <div class="form-field">
-                <label for="ssh-key-path">私钥文件路径</label>
+                <label for="ssh-key-path">{zh.label7}</label>
                 <input
                   id="ssh-key-path"
-                  placeholder="例如：/path/to/id_ed25519"
+                  placeholder={zh.placeholder4}
                   value={privateKeyPath()}
                   onInput={(e) => setPrivateKeyPath(e.currentTarget.value)}
                 />
               </div>
               <div class="form-field">
-                <label for="ssh-passphrase">私钥密码短语（可选）</label>
+                <label for="ssh-passphrase">{zh.label8}</label>
                 <input
                   id="ssh-passphrase"
                   type="password"
                   autocomplete="new-password"
                   placeholder={
                     isEdit() && props.editingHost?.hasPassphrase
-                      ? "留空则保留已保存密码短语"
-                      : "如果私钥未设置密码可留空"
+                      ? zh.input3
+                      : zh.input4
                   }
                   value={passphrase()}
                   onInput={(e) => setPassphrase(e.currentTarget.value)}
@@ -327,10 +328,10 @@ export function SshHostModal(props: {
 
           <div class="dialog-buttons">
             <button type="button" class="secondary" disabled={saving()} onClick={props.onClose}>
-              取消
+              {zh.secondary3}
             </button>
             <button type="submit" class="primary" disabled={saving()}>
-              {saving() ? "正在保存…" : isEdit() ? "保存修改" : "添加主机"}
+              {saving() ? zh.primary : isEdit() ? zh.primary2 : zh.primary3}
             </button>
           </div>
         </form>

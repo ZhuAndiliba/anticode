@@ -39,6 +39,7 @@ import {
 import { Portal } from "solid-js/web";
 import { chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
+import { chatComposerText as zh } from "../locales/zh-CN";
 
 export type ComposerModel = {
   id: string;
@@ -49,7 +50,7 @@ export type ComposerModel = {
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 
-export type ModelFamily = "Gemini" | "Claude / GPT" | "其他";
+export type ModelFamily = "Gemini" | "Claude / GPT" | typeof zh.otherFamily;
 
 export type BaseModelGroup = {
   key: string;
@@ -245,7 +246,7 @@ const EFFORT_BY_BASE_MODEL_KEY = "ag.composer.effortByBaseModel.v1";
 const MAX_AUTOCOMPLETE_ITEMS = 12;
 
 const EFFORT_ORDER: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
-const FAMILY_ORDER: readonly ModelFamily[] = ["Gemini", "Claude / GPT", "其他"];
+const FAMILY_ORDER: readonly ModelFamily[] = ["Gemini", "Claude / GPT", zh.otherFamily];
 const EFFORT_SUFFIX_RE = /\s*\((x-?high|extra[\s-]+high|max|high|medium|low)\)\s*$/i;
 
 const EFFORT_LEVELS: readonly {
@@ -327,7 +328,7 @@ function classifyModelFamily(baseLabel: string, id?: string): ModelFamily {
   ) {
     return "Claude / GPT";
   }
-  return "其他";
+  return zh.otherFamily;
 }
 
 export function groupComposerModels(models: readonly ComposerModel[]): BaseModelGroup[] {
@@ -1184,8 +1185,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "chat-composer-inline-quote-del";
-    del.setAttribute("aria-label", `移除引用 ${quote.index}`);
-    del.title = "移除此引用";
+    del.setAttribute("aria-label", zh.createInlineQuoteChipEl(quote.index));
+    del.title = zh.createInlineQuoteChipEl2;
     del.textContent = "×";
     del.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -1340,7 +1341,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
       chip.dataset.inlineQuoteIndex = String(quote.index);
       const del = chip.querySelector<HTMLButtonElement>(".chat-composer-inline-quote-del");
-      if (del) del.setAttribute("aria-label", `移除引用 ${quote.index}`);
+      if (del) del.setAttribute("aria-label", zh.createInlineQuoteChipEl(quote.index));
     });
   }
 
@@ -1570,8 +1571,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function formatConversationMention(item: MentionConversationItem): string {
-    const cleanTitle = (item.title || "未命名会话").replace(/[\r\n]+/g, " ").trim().slice(0, 60);
-    return `@会话「${cleanTitle}」(${item.cascadeId}) `;
+    const cleanTitle = (item.title || zh.cleanTitle).replace(/[\r\n]+/g, " ").trim().slice(0, 60);
+    return zh.formatConversationMention(cleanTitle, item.cascadeId);
   }
 
   function handleDragEnter(event: DragEvent) {
@@ -2695,7 +2696,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <MessageSquare size={18} />
             </Show>
             <span>
-              {draggingConversation() ? "松开鼠标引用该会话到输入框" : copy.dropImage}
+              {draggingConversation() ? zh.span : copy.dropImage}
             </span>
           </div>
         </Show>
@@ -2706,14 +2707,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             class="chat-composer-ac-popup"
             role="listbox"
             aria-label={
-              autocompleteState()?.kind === "slash" ? copy.slashCommand : "引用文件或历史会话"
+              autocompleteState()?.kind === "slash" ? copy.slashCommand : zh.chatComposerAcPopup
             }
           >
             <div class="chat-composer-ac-header">
               <span>
                 {autocompleteState()?.kind === "slash"
                   ? copy.slashInstructions
-                  : "引用文件或历史会话 (↑↓ 选择  Enter / Tab 补全)"}
+                  : zh.span2}
               </span>
             </div>
             <div class="chat-composer-ac-list">
@@ -2760,12 +2761,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                                 <MessageSquare size={12} />
                               </span>
                               <span class="chat-composer-ac-main">
-                                <span class="chat-composer-ac-name">{c().item.title || "未命名会话"}</span>
+                                <span class="chat-composer-ac-name">{c().item.title || zh.cleanTitle}</span>
                                 <Show when={c().item.projectName}>
                                   <span class="chat-composer-ac-sub">{c().item.projectName}</span>
                                 </Show>
                               </span>
-                              <span class="chat-composer-ac-badge">会话</span>
+                              <span class="chat-composer-ac-badge">{zh.chatComposerAcBadge}</span>
                             </>
                           )}
                         </Show>
@@ -2913,7 +2914,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               >
                 <div class="chat-composer-quote-preview-head">
                   <span class="chat-composer-inline-quote-mark" aria-hidden="true">❝</span>
-                  <span>引用片段 {hovered().quote.index}</span>
+                  <span>{zh.span3}{hovered().quote.index}</span>
                 </div>
                 <div class="chat-composer-quote-preview-body">{hovered().quote.text}</div>
               </div>
@@ -2941,11 +2942,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 >
                   <div class="chat-composer-queue-preview-head">
                     <span class="chat-composer-queue-preview-badge">#{hovered().index}</span>
-                    <span>待发送内容</span>
+                    <span>{zh.span4}</span>
                     <span class="chat-composer-queue-preview-meta">
-                      {hovered().text.length} 字 / {lineCount()} 行
+                      {hovered().text.length}{zh.chatComposerQueuePreviewMeta}{lineCount()}{zh.chatComposerQueuePreviewMeta2}
                       <Show when={hovered().imageCount > 0}>
-                        {` / ${hovered().imageCount} 张图`}
+                        {zh.chatComposerQueuePreviewMeta3(hovered().imageCount)}
                       </Show>
                     </span>
                   </div>
@@ -2992,8 +2993,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 class="chat-composer-btw-btn"
                 classList={{ "has-threads": (props.btwActiveCount ?? 0) > 0 }}
                 disabled={props.disabled}
-                title="发起 /btw 旁路追问（不污染主对话上下文）"
-                aria-label="发起 /btw 旁路追问"
+                title={zh.title}
+                aria-label={zh.ariaLabel}
                 onClick={() => props.onOpenBtw?.()}
               >
                 <CornerDownRight size={12} />
@@ -3148,7 +3149,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             >
               <Show
                 when={modelFamilySections().length > 0}
-                fallback={<div class="chat-composer-model-empty">暂无可用模型</div>}
+                fallback={<div class="chat-composer-model-empty">{zh.chatComposerModelEmpty}</div>}
               >
                 <For each={modelFamilySections()}>
                   {(section, secIdx) => (
@@ -3185,9 +3186,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                               <Show when={effortCount() >= 2}>
                                 <span
                                   class="chat-composer-model-effort-pill"
-                                  title={`支持 ${effortCount()} 档推理强度`}
+                                  title={zh.title2(effortCount())}
                                 >
-                                  {effortCount()} 档
+                                  {effortCount()}{zh.chatComposerModelEffortPill}
                                 </span>
                               </Show>
                               <span class="chat-composer-model-check" aria-hidden="true">
@@ -3274,7 +3275,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           aria-checked={isSelected()}
                           aria-disabled={!isSupported()}
                           disabled={!isSupported()}
-                          title={isSupported() ? lvl.desc : "该模型不支持"}
+                          title={isSupported() ? lvl.desc : zh.chatComposerPowerSeg}
                           class="chat-composer-power-seg"
                           classList={{
                             "is-selected": isSelected(),
@@ -3294,7 +3295,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <p class="chat-composer-power-desc">{currentEffortMeta().desc}</p>
                 <Show when={unsupportedEffortLabels().length > 0}>
                   <p class="chat-composer-power-unsupported-hint">
-                    该模型不支持：{unsupportedEffortLabels().join(" / ")}
+                    {zh.chatComposerPowerUnsupportedHint}{unsupportedEffortLabels().join(" / ")}
                   </p>
                 </Show>
               </div>
@@ -3606,7 +3607,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 const winMins = () => Math.max(1, Math.round(cacheWindowSec() / 60));
                 const shortTime = () => {
                   const sec = cacheRemainingSec();
-                  if (sec <= 0) return "已冷却";
+                  if (sec <= 0) return zh.shortTime;
                   const m = Math.floor(sec / 60);
                   const s = String(sec % 60).padStart(2, "0");
                   return `${m}:${s}`;
@@ -3643,12 +3644,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     <div class="chat-composer-pill-tooltip" role="tooltip">
                       <div class="pill-tooltip-head-row">
                         <div>
-                          <div class="pill-tooltip-title">隐式缓存热度</div>
+                          <div class="pill-tooltip-title">{zh.pillTooltipTitle}</div>
                           <div class="pill-tooltip-sub">
                             {cacheTone() === "hot"
-                              ? `热缓存${hitLabel() ? ` (${hitLabel()})` : ""}`
+                              ? zh.pillTooltipSub(hitLabel() ? ` (${hitLabel()})` : "")
                               : cacheTone() === "cooling"
-                                ? `即将过期${hitLabel() ? ` (${hitLabel()})` : ""}`
+                                ? zh.pillTooltipSub2(hitLabel() ? ` (${hitLabel()})` : "")
                                 : copy.cooledCache}
                           </div>
                         </div>
@@ -3663,8 +3664,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         />
                       </div>
                       <div class="pill-tooltip-row">
-                        <span>观察窗口</span>
-                        <span>{winMins()} 分钟 (默认估算)</span>
+                        <span>{zh.span5}</span>
+                        <span>{winMins()}{zh.span6}</span>
                       </div>
                       <Show when={hitLabel()}>
                         {(rate) => (
@@ -3687,8 +3688,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         </div>
                       </Show>
                       <div class="pill-tooltip-row">
-                        <span>缓存保活</span>
-                        <span>{cache().keepaliveEnabled ? "已开启" : "未开启"}</span>
+                        <span>{zh.span7}</span>
+                        <span>{cache().keepaliveEnabled ? zh.span8 : zh.span9}</span>
                       </div>
                     </div>
                   </div>

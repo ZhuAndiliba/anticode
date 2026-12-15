@@ -1,4 +1,5 @@
 import type { QuotaPoolItem, UserQuotaSummary } from "../types";
+import { usageOverviewLibText as zh } from "../locales/zh-CN";
 
 export type UsageRequestEvent = {
   id: string;
@@ -1076,7 +1077,7 @@ export function subscriptionIdentity(quota?: UserQuotaSummary | null): Subscript
         ? tierName || "Google AI Ultra"
         : family === "pro" && multiplier
           ? `${multiplier}x Pro`
-          : name || "未同步套餐";
+          : name || zh.label;
   return {
     family,
     multiplier,
@@ -1087,7 +1088,7 @@ export function subscriptionIdentity(quota?: UserQuotaSummary | null): Subscript
 
 export function formatCompactModelName(model: string): string {
   const raw = String(model || "").trim();
-  if (!raw) return "未知模型";
+  if (!raw) return zh.formatCompactModelName;
   return raw.replace(/^gemini[\s-]+/i, "").trim() || raw;
 }
 
@@ -1151,52 +1152,52 @@ export function formatShortDate(ms: number): string {
 
 export function formatGapDuration(ms: number): string {
   const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return zh.formatGapDuration(sec);
   if (sec < 3600) {
     const m = Math.floor(sec / 60);
     const s = sec % 60;
-    return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+    return s ? zh.formatGapDuration2(m, s) : zh.formatGapDuration3(m);
   }
-  return `${(sec / 3600).toFixed(1)} 小时`;
+  return zh.formatGapDuration4((sec / 3600).toFixed(1));
 }
 
 export function formatResetCountdown(resetMs: number | null | undefined, nowMs = Date.now()): string {
   if (resetMs == null || !Number.isFinite(resetMs)) return "";
   const diff = resetMs - nowMs;
-  if (diff <= 0) return "周期已重置";
+  if (diff <= 0) return zh.formatResetCountdown;
   const totalMins = Math.max(1, Math.ceil(diff / 60_000));
   const days = Math.floor(totalMins / 1440);
   const hours = Math.floor((totalMins % 1440) / 60);
   const mins = totalMins % 60;
-  if (days > 0) return hours > 0 ? `${days}天${hours}小时后重置` : `${days}天后重置`;
-  if (hours > 0) return mins > 0 ? `${hours}小时${mins}分后重置` : `${hours}小时后重置`;
-  return `${mins}分钟后重置`;
+  if (days > 0) return hours > 0 ? zh.formatResetCountdown2(days, hours) : zh.formatResetCountdown3(days);
+  if (hours > 0) return mins > 0 ? zh.formatResetCountdown4(hours, mins) : zh.formatResetCountdown5(hours);
+  return zh.formatResetCountdown6(mins);
 }
 
 export function anomalyBadgeLabel(a: CacheAnomaly): string {
-  if (a.cause === "ttl_expired") return "闲置超时";
-  if (a.cause === "model_switch") return "切换模型";
-  if (a.cause === "compacted") return "压缩重建";
-  if (a.cause === "missed") return "连续未命中";
-  return a.kind === "cleared" ? "缓存清零" : "疑似掉缓存";
+  if (a.cause === "ttl_expired") return zh.anomalyBadgeLabel;
+  if (a.cause === "model_switch") return zh.anomalyBadgeLabel2;
+  if (a.cause === "compacted") return zh.anomalyBadgeLabel3;
+  if (a.cause === "missed") return zh.anomalyBadgeLabel4;
+  return a.kind === "cleared" ? zh.anomalyBadgeLabel5 : zh.anomalyBadgeLabel6;
 }
 
 export function anomalyTooltip(a: CacheAnomaly): string {
   const gapStr = formatGapDuration(a.gapMs);
   if (a.cause === "ttl_expired") {
-    const winStr = a.effWindowMs ? formatGapDuration(a.effWindowMs) : "5 分钟";
-    return `闲置超时自然冷却：距上一轮同会话请求间隔 ${gapStr}（超过约 ${winStr} 缓存存活窗口），命中率由 ${a.prevHit.toFixed(1)}% (${formatCompactNumber(a.prevCache)}) 降至 ${a.curHit.toFixed(1)}% (${formatCompactNumber(a.curCache)})。`;
+    const winStr = a.effWindowMs ? formatGapDuration(a.effWindowMs) : zh.winStr;
+    return zh.anomalyTooltip(gapStr, winStr, a.prevHit.toFixed(1), formatCompactNumber(a.prevCache), a.curHit.toFixed(1), formatCompactNumber(a.curCache));
   }
   if (a.cause === "model_switch") {
-    return `切换模型导致重置：同一会话由 ${a.prevModel || "?"} 切换为 ${a.curModel || "?"}（间隔 ${gapStr}），云端前缀缓存不跨模型复用，命中率由 ${a.prevHit.toFixed(1)}% 降至 ${a.curHit.toFixed(1)}%。`;
+    return zh.anomalyTooltip2(a.prevModel || "?", a.curModel || "?", gapStr, a.prevHit.toFixed(1), a.curHit.toFixed(1));
   }
   if (a.cause === "compacted") {
-    return `压缩或回退后重建：上下文浓缩或撤回改写了历史前缀（总输入由 ${formatCompactNumber(a.prevTotalIn)} 变为 ${formatCompactNumber(a.curTotalIn)}），本轮重新预热缓存。`;
+    return zh.anomalyTooltip3(formatCompactNumber(a.prevTotalIn), formatCompactNumber(a.curTotalIn));
   }
   if (a.cause === "missed") {
-    return `短间隔连续未命中：距上一轮请求（总输入 ${formatCompactNumber(a.prevTotalIn)}）仅 ${gapStr}，缓存读取仍为 0，疑似顶部提示词持续变动或节点未建缓存。`;
+    return zh.anomalyTooltip4(formatCompactNumber(a.prevTotalIn), gapStr);
   }
-  return `同模型短间隔掉缓存：距上一轮仅 ${gapStr}，命中率由 ${a.prevHit.toFixed(1)}% (${formatCompactNumber(a.prevCache)}) 降至 ${a.curHit.toFixed(1)}% (${formatCompactNumber(a.curCache)})，疑似头部提示词或工具定义变动、或云端切节点。`;
+  return zh.anomalyTooltip5(gapStr, a.prevHit.toFixed(1), formatCompactNumber(a.prevCache), a.curHit.toFixed(1), formatCompactNumber(a.curCache));
 }
 
 export const CACHE_WINDOW_DEFAULT_MS = 300_000;
@@ -1211,7 +1212,7 @@ export function defaultModelCacheWindowMs(model = ""): number {
 
 export function formatCacheWindowLabel(windowMs: number): string {
   const mins = Math.max(1, Math.round(windowMs / 60_000));
-  return `${mins} 分钟`;
+  return zh.formatCacheWindowLabel(mins);
 }
 
 export type ConversationCacheObservation = {

@@ -1,6 +1,7 @@
 import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
 import { Show } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
+import { hostKeyModalText as zh } from "../locales/zh-CN";
 
 function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
   if (e.target !== e.currentTarget) return false;
@@ -123,8 +124,8 @@ export function HostKeyModal(props: {
               <button
                 type="button"
                 class="icon"
-                title="关闭"
-                aria-label="关闭"
+                title={zh.title}
+                aria-label={zh.title}
                 disabled={props.busy}
                 onClick={props.onCancel}
               >
@@ -133,31 +134,31 @@ export function HostKeyModal(props: {
             </div>
 
             <h2 id="host-key-title">
-              {isChanged() ? "警告：SSH 主机指纹已变更" : "确认 SSH 主机指纹"}
+              {isChanged() ? zh.h2 : zh.h22}
             </h2>
             <p class="host-key-desc">
               {isChanged()
-                ? "此服务器返回的 SSH 主机密钥与软件先前记录的指纹不一致！这可能是服务器重装所致，但也可能存在中间人攻击风险。请核对后再决定是否更新指纹。"
-                : "首次连接到该 SSH 服务器。核对下方指纹后点击“信任并继续”，软件会将其保存至独立的 known_hosts 记录中。"}
+                ? zh.hostKeyDesc
+                : zh.hostKeyDesc2}
             </p>
 
             <div class="host-key-meta">
               <div class="host-key-row">
-                <span>主机地址</span>
+                <span>{zh.span}</span>
                 <code>{prompt().hostname}:{prompt().port}</code>
               </div>
               <div class="host-key-row">
-                <span>密钥算法</span>
+                <span>{zh.span2}</span>
                 <code>{prompt().algorithm}</code>
               </div>
               <Show when={isChanged() && prompt().previousFingerprint}>
                 <div class="host-key-row column">
-                  <span>原记录 SHA-256 指纹</span>
+                  <span>{zh.span3}</span>
                   <code class="fp-box fp-old">{prompt().previousFingerprint}</code>
                 </div>
               </Show>
               <div class="host-key-row column">
-                <span>{isChanged() ? "当前服务器 SHA-256 指纹" : "SHA-256 指纹"}</span>
+                <span>{isChanged() ? zh.span4 : zh.span5}</span>
                 <code class="fp-box" classList={{ "fp-new": isChanged() }}>{prompt().fingerprint}</code>
               </div>
             </div>
@@ -168,7 +169,7 @@ export function HostKeyModal(props: {
 
             <div class="dialog-buttons">
               <button type="button" class="secondary" disabled={props.busy} onClick={props.onCancel}>
-                取消
+                {zh.secondary}
               </button>
               <button
                 type="button"
@@ -177,10 +178,10 @@ export function HostKeyModal(props: {
                 onClick={() => void props.onConfirm()}
               >
                 {props.busy
-                  ? "正在保存…"
+                  ? zh.button
                   : isChanged()
-                    ? "更新指纹并继续"
-                    : "信任并继续"}
+                    ? zh.button2
+                    : zh.button3}
               </button>
             </div>
           </dialog>

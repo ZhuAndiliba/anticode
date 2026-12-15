@@ -4,6 +4,7 @@ import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js"
 import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
+import { artifactViewerModalText as zh } from "../locales/zh-CN";
 
 type ArtifactFileContent = {
   path: string;
@@ -140,7 +141,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
           class="artifact-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label={`预览 ${titleName()}`}
+          aria-label={zh.ariaLabel(titleName())}
           onClick={(e) => {
             if (e.target === e.currentTarget) props.onClose();
           }}
@@ -156,7 +157,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                 <div class="artifact-modal-titles">
                   <div class="artifact-modal-name-row">
                     <strong>{titleName()}</strong>
-                    <span class="artifact-ro-badge">只读 Artifact</span>
+                    <span class="artifact-ro-badge">{zh.artifactRoBadge}</span>
                   </div>
                   <span class="artifact-modal-path" title={props.path ?? ""}>
                     {props.path}
@@ -169,13 +170,13 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                     <Show when={copied()} fallback={<Copy size={13} />}>
                       <Check size={13} />
                     </Show>
-                    <span>{copied() ? "已复制" : "复制全文"}</span>
+                    <span>{copied() ? zh.span : zh.span2}</span>
                   </button>
                 </Show>
                 <button
                   type="button"
                   class="artifact-modal-close"
-                  aria-label="关闭预览"
+                  aria-label={zh.ariaLabel2}
                   onClick={props.onClose}
                 >
                   <X size={16} />
@@ -187,14 +188,14 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
               <Show when={loading()}>
                 <div class="artifact-modal-state">
                   <Loader2 size={18} class="artifact-spin" />
-                  <span>正在加载 Artifact 内容…</span>
+                  <span>{zh.span3}</span>
                 </div>
               </Show>
 
               <Show when={!loading() && error()}>
                 {(err) => (
                   <div class="artifact-modal-state is-error">
-                    <span>无法加载：{err()}</span>
+                    <span>{zh.span4}{err()}</span>
                   </div>
                 )}
               </Show>
@@ -212,7 +213,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                   <div class="artifact-doc-body">
                     <Show when={d().truncated}>
                       <div class="artifact-trunc-note">
-                        文档体积超过 2 MB，当前展示前 2 MB 内容。
+                        {zh.artifactTruncNote}
                       </div>
                     </Show>
                     <Show

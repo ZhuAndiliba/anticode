@@ -14,6 +14,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX 
 import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./WorkspaceSearchPanel.css";
+import { workspaceSearchPanelText as zh } from "../locales/zh-CN";
 
 export type WorkspaceSearchMatch = {
   path: string;
@@ -200,7 +201,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       setHasSearched(true);
     } catch (err) {
       if (token !== searchSeq) return;
-      setError(`搜索失败：${String(err)}`);
+      setError(zh.runSearch(String(err)));
     } finally {
       if (token === searchSeq) setSearching(false);
     }
@@ -256,13 +257,13 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
 
     const scopeLabel =
       targetPaths && targetPaths.length === 1
-        ? `文件「${targetPaths[0]}」`
-        : `当前工作区中的 ${groups().length} 个匹配文件`;
+        ? zh.scopeLabel(targetPaths[0])
+        : zh.scopeLabel2(groups().length);
 
     const confirmed = await askConfirm({
-      title: targetPaths ? "确认替换文件内匹配项" : "确认工作区全部替换",
-      message: `将${scopeLabel}中所有「${q}」替换为「${replacement()}」？此操作会直接修改文件内容，请确认后再继续。`,
-      confirmLabel: targetPaths ? "替换此文件" : "全部替换",
+      title: targetPaths ? zh.confirmed : zh.confirmed2,
+      message: zh.confirmedMessage(scopeLabel, q, replacement()),
+      confirmLabel: targetPaths ? zh.confirmed3 : zh.confirmed4,
       tone: "warn",
     });
     if (!confirmed) return;
@@ -279,10 +280,10 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         paths: targetPaths ?? null,
         caseSensitive: caseSensitive(),
       });
-      setNotice(`已在 ${res.filesChanged} 个文件中完成 ${res.replacements} 处替换`);
+      setNotice(zh.handleReplace(res.filesChanged, res.replacements));
       await runSearch(q);
     } catch (err) {
-      setError(`替换失败：${String(err)}`);
+      setError(zh.handleReplace2(String(err)));
     } finally {
       setReplacing(false);
     }
@@ -294,21 +295,21 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     <section
       class="ws-panel"
       hidden={!isVisible()}
-      aria-label="工作区搜索与替换"
+      aria-label={zh.ariaLabel}
       aria-busy={searching() || replacing()}
     >
       <header class="ws-header">
         <div class="ws-title">
           <Search size={14} />
-          <strong>工作区搜索</strong>
+          <strong>{zh.strong}</strong>
         </div>
         <div class="ws-header-actions">
           <Show when={groups().length > 0}>
             <button
               type="button"
               class="ws-icon-btn"
-              title={allCollapsed() ? "全部展开" : "全部折叠"}
-              aria-label={allCollapsed() ? "全部展开" : "全部折叠"}
+              title={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
+              aria-label={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
               onClick={toggleAllGroups}
             >
               {allCollapsed() ? <ChevronsUpDown size={14} /> : <ChevronsDownUp size={14} />}
@@ -317,8 +318,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
           <button
             type="button"
             class="ws-icon-btn"
-            title="重新搜索"
-            aria-label="重新搜索"
+            title={zh.title}
+            aria-label={zh.title}
             disabled={!query().trim() || searching() || !isConnected()}
             onClick={() => void runSearch()}
           >
@@ -328,8 +329,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
             <button
               type="button"
               class="ws-icon-btn"
-              title="关闭搜索面板"
-              aria-label="关闭搜索面板"
+              title={zh.title2}
+              aria-label={zh.title2}
               onClick={() => props.onClose?.()}
             >
               <X size={14} />
@@ -343,8 +344,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
           <button
             type="button"
             class="ws-replace-toggle"
-            title={showReplace() ? "收起替换栏" : "展开替换栏"}
-            aria-label={showReplace() ? "收起替换栏" : "展开替换栏"}
+            title={showReplace() ? zh.wsReplaceToggle : zh.wsReplaceToggle2}
+            aria-label={showReplace() ? zh.wsReplaceToggle : zh.wsReplaceToggle2}
             aria-expanded={showReplace()}
             onClick={() => setShowReplace((prev) => !prev)}
           >
@@ -356,8 +357,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               ref={searchInputRef}
               type="text"
               class="ws-input"
-              placeholder="在当前项目中搜索内容…"
-              aria-label="搜索内容"
+              placeholder={zh.placeholder}
+              aria-label={zh.ariaLabel2}
               value={query()}
               disabled={!isConnected()}
               onInput={(e) => {
@@ -380,8 +381,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 type="button"
                 class="ws-flag-btn"
                 classList={{ active: caseSensitive() }}
-                title="区分大小写"
-                aria-label="区分大小写"
+                title={zh.title3}
+                aria-label={zh.title3}
                 aria-pressed={caseSensitive()}
                 onClick={() => setCaseSensitive((prev) => !prev)}
               >
@@ -391,8 +392,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 type="button"
                 class="ws-flag-btn"
                 classList={{ active: isRegex() }}
-                title="使用正则表达式"
-                aria-label="使用正则表达式"
+                title={zh.title4}
+                aria-label={zh.title4}
                 aria-pressed={isRegex()}
                 onClick={() => setIsRegex((prev) => !prev)}
               >
@@ -411,8 +412,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               <input
                 type="text"
                 class="ws-input"
-                placeholder="替换为…"
-                aria-label="替换内容"
+                placeholder={zh.placeholder2}
+                aria-label={zh.ariaLabel3}
                 value={replacement()}
                 disabled={!isConnected() || replacing()}
                 onInput={(e) => setReplacement(e.currentTarget.value)}
@@ -429,8 +430,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               class="ws-replace-all-btn"
               title={
                 isRegex()
-                  ? "替换暂仅支持纯文本匹配，请先关闭正则表达式"
-                  : "替换所有匹配文件中的结果"
+                  ? zh.wsReplaceAllBtn
+                  : zh.wsReplaceAllBtn2
               }
               disabled={
                 !isConnected() ||
@@ -442,12 +443,12 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               onClick={() => void handleReplace()}
             >
               <ReplaceAll size={13} />
-              <span>全部替换</span>
+              <span>{zh.confirmed4}</span>
             </button>
           </div>
           <Show when={isRegex()}>
             <div class="ws-regex-note">
-              批量替换仅支持字面量匹配，请关闭 <code>.*</code> 正则开关后执行替换。
+              {zh.wsRegexNote}<code>.*</code>{zh.wsRegexNote2}
             </div>
           </Show>
         </Show>
@@ -456,7 +457,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       <Show when={error()}>
         <div class="ws-banner error" role="alert">
           <span>{error()}</span>
-          <button type="button" class="ws-icon-btn" aria-label="关闭提示" onClick={() => setError("")}>
+          <button type="button" class="ws-icon-btn" aria-label={zh.ariaLabel4} onClick={() => setError("")}>
             <X size={13} />
           </button>
         </div>
@@ -465,7 +466,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       <Show when={notice()}>
         <div class="ws-banner success" role="status">
           <span>{notice()}</span>
-          <button type="button" class="ws-icon-btn" aria-label="关闭提示" onClick={() => setNotice("")}>
+          <button type="button" class="ws-icon-btn" aria-label={zh.ariaLabel4} onClick={() => setNotice("")}>
             <X size={13} />
           </button>
         </div>
@@ -475,12 +476,12 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         <div class="ws-summary">
           <Show
             when={!searching()}
-            fallback={<span>正在搜索工作区…</span>}
+            fallback={<span>{zh.span}</span>}
           >
             <span>
-              找到 {matches().length} 条结果（{groups().length} 个文件）
+              {zh.span2}{matches().length}{zh.span3}{groups().length}{zh.span4}
               <Show when={matches().length >= maxLimit()}>
-                <span class="ws-truncated">，已达展示上限 {maxLimit()} 条</span>
+                <span class="ws-truncated">{zh.wsTruncated}{maxLimit()}{zh.wsTruncated2}</span>
               </Show>
             </span>
           </Show>
@@ -490,17 +491,17 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       <div class="ws-results">
         <Show
           when={isConnected()}
-          fallback={<div class="ws-empty">请先连接客户端并选择项目后再使用全局搜索</div>}
+          fallback={<div class="ws-empty">{zh.wsEmpty}</div>}
         >
           <Show
             when={groups().length > 0}
             fallback={
               <div class="ws-empty">
                 {searching()
-                  ? "正在检索文件内容…"
+                  ? zh.wsEmpty2
                   : hasSearched()
-                    ? "没有找到匹配的内容"
-                    : "输入关键词在当前项目所有文本文件中搜索"}
+                    ? zh.wsEmpty3
+                    : zh.wsEmpty4}
               </div>
             }
           >
@@ -529,8 +530,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                         <button
                           type="button"
                           class="ws-group-replace-btn"
-                          title={`替换 ${group.name} 中的所有匹配项`}
-                          aria-label={`替换 ${group.name} 中的匹配项`}
+                          title={zh.title5(group.name)}
+                          aria-label={zh.ariaLabel5(group.name)}
                           disabled={replacing()}
                           onClick={() => void handleReplace([group.path])}
                         >
@@ -545,7 +546,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                             <button
                               type="button"
                               class="ws-match-row"
-                              title={`${match.path} 第 ${match.line} 行第 ${match.column} 列`}
+                              title={zh.title6(match.path, match.line, match.column)}
                               onClick={() => props.onOpenMatch(match.path, match.line, match.column)}
                             >
                               <span class="ws-match-line">{match.line}</span>

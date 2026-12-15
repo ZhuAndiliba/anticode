@@ -29,6 +29,7 @@ import { ResizeHandle } from "./components/ResizeHandle";
 import { editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
 import "./project-files.css";
+import { projectFilesText as zh } from "./locales/zh-CN";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -387,10 +388,10 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   function emitCitation(citation: string) {
     if (props.onCiteSelection) {
       props.onCiteSelection(citation);
-      flashHint(`已引用 ${citation}`);
+      flashHint(zh.emitCitation(citation));
     } else {
       void copyText(citation).then((ok) => {
-        if (ok) flashHint(`已复制引用 ${citation}`);
+        if (ok) flashHint(zh.emitCitation2(citation));
       });
     }
   }
@@ -423,7 +424,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     try {
       await invoke("reveal_in_explorer", { host: props.host, path: full });
     } catch (err) {
-      setError(`无法在文件管理器中显示：${String(err)}`);
+      setError(zh.revealPath(String(err)));
     }
   }
 
@@ -442,7 +443,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         editor: "auto",
       });
     } catch (err) {
-      setError(`无法在外部编辑器中打开：${String(err)}`);
+      setError(zh.openExternal(String(err)));
     }
   }
 
@@ -468,7 +469,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void save());
       instance.addAction({
         id: "ag.citeSelection",
-        label: "引用选中代码到对话",
+        label: zh.startEditorLabel,
         contextMenuGroupId: "navigation",
         contextMenuOrder: 1.5,
         keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyL],
@@ -643,7 +644,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     const parsed = parseEmbeddedLineRange(rawPath);
     const relPath = toProjectRelativePath(props.project, parsed.path);
     if (!relPath) {
-      setError(`文件不在当前项目目录下：${rawPath}`);
+      setError(zh.openByRawPath(rawPath));
       return;
     }
     const targetStart = startLine ?? parsed.startLine;
@@ -922,8 +923,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     <button
                       type="button"
                       class="remote-icon"
-                      title="在对话中引用"
-                      aria-label={`引用 ${entry.name} 到对话`}
+                      title={zh.title}
+                      aria-label={zh.ariaLabel(entry.name)}
                       onClick={() => emitCitation(`@${path}`)}
                     >
                       <AtSign size={13} />
@@ -931,8 +932,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     <button
                       type="button"
                       class="remote-icon"
-                      title="更多操作"
-                      aria-label={`${entry.name} 更多操作`}
+                      title={zh.title2}
+                      aria-label={zh.ariaLabel2(entry.name)}
                       onClick={(e) => openRowMenu(e, entry, rowProps.path, path)}
                     >
                       <MoreHorizontal size={13} />
@@ -1046,36 +1047,36 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             </For>
           </div>
           <Show when={activeIsMarkdown()}>
-            <div class="remote-md-toggle" role="group" aria-label="Markdown 预览模式">
+            <div class="remote-md-toggle" role="group" aria-label={zh.ariaLabel3}>
               <button
                 type="button"
                 class="remote-md-btn"
                 classList={{ active: mdMode() === "code" }}
-                title="纯源码编辑"
+                title={zh.title3}
                 onClick={() => setMdMode("code")}
               >
                 <Code2 size={13} />
-                <span>源码</span>
+                <span>{zh.span}</span>
               </button>
               <button
                 type="button"
                 class="remote-md-btn"
                 classList={{ active: mdMode() === "split" }}
-                title="左右分栏实时预览"
+                title={zh.title4}
                 onClick={() => setMdMode("split")}
               >
                 <Columns2 size={13} />
-                <span>分栏</span>
+                <span>{zh.span2}</span>
               </button>
               <button
                 type="button"
                 class="remote-md-btn"
                 classList={{ active: mdMode() === "preview" }}
-                title="仅查看渲染预览"
+                title={zh.title5}
                 onClick={() => setMdMode("preview")}
               >
                 <BookOpen size={13} />
-                <span>预览</span>
+                <span>{zh.span3}</span>
               </button>
             </div>
           </Show>
@@ -1106,8 +1107,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title="引用当前代码或文件到对话 (Ctrl+Shift+L)"
-                  aria-label="引用当前代码或文件到对话"
+                  title={zh.title6}
+                  aria-label={zh.ariaLabel4}
                   onClick={citeCurrentEditorSelection}
                 >
                   <AtSign size={13} />
@@ -1115,11 +1116,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title="复制相对路径"
-                  aria-label="复制相对路径"
+                  title={zh.title7}
+                  aria-label={zh.title7}
                   onClick={() =>
                     void copyText(tab().path).then((ok) => {
-                      if (ok) flashHint("已复制相对路径");
+                      if (ok) flashHint(zh.text);
                     })
                   }
                 >
@@ -1128,8 +1129,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title="在外部编辑器中打开"
-                  aria-label="在外部编辑器中打开"
+                  title={zh.title8}
+                  aria-label={zh.title8}
                   onClick={() => void openExternal(tab().path, instance?.getPosition()?.lineNumber)}
                 >
                   <ExternalLink size={13} />
@@ -1137,8 +1138,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title="在文件管理器中显示"
-                  aria-label="在文件管理器中显示"
+                  title={zh.title9}
+                  aria-label={zh.title9}
                   onClick={() => void revealPath(tab().path)}
                 >
                   <FolderOpen size={13} />
@@ -1178,7 +1179,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             ref={container}
           />
           <Show when={active() && effectiveMdMode() !== "code"}>
-            <div class="remote-md-preview" aria-label="Markdown 实时预览">
+            <div class="remote-md-preview" aria-label={zh.ariaLabel5}>
               <div class="remote-md-preview-inner">
                 <MarkdownMessage
                   text={mdContent()}
@@ -1237,7 +1238,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <AtSign size={13} />
-              <span>在对话中引用 @文件</span>
+              <span>{zh.span4}</span>
             </button>
             <button
               type="button"
@@ -1250,7 +1251,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <ExternalLink size={13} />
-              <span>在外部编辑器中打开</span>
+              <span>{zh.title8}</span>
             </button>
             <button
               type="button"
@@ -1263,7 +1264,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <FolderOpen size={13} />
-              <span>在文件管理器中显示</span>
+              <span>{zh.title9}</span>
             </button>
             <button
               type="button"
@@ -1273,12 +1274,12 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 const target = menu();
                 setRowMenu(null);
                 void copyText(target.path).then((ok) => {
-                  if (ok) flashHint("已复制相对路径");
+                  if (ok) flashHint(zh.text);
                 });
               }}
             >
               <Copy size={13} />
-              <span>复制相对路径</span>
+              <span>{zh.title7}</span>
             </button>
             <button
               type="button"
@@ -1289,12 +1290,12 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 setRowMenu(null);
                 const full = toFullProjectPath(props.project, target.path);
                 void copyText(full).then((ok) => {
-                  if (ok) flashHint("已复制完整路径");
+                  if (ok) flashHint(zh.text2);
                 });
               }}
             >
               <Copy size={13} />
-              <span>复制完整路径</span>
+              <span>{zh.span5}</span>
             </button>
             <div class="remote-ctx-sep" role="separator" />
             <button

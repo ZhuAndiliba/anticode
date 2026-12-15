@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./ChatMinimap.css";
+import { chatMinimapText as zh } from "../locales/zh-CN";
 
 export type MinimapItem = {
   index: number;
@@ -25,11 +26,11 @@ function hasFencedCode(item: MinimapItem): boolean {
 function roleLabel(role: MinimapItem["role"]): string {
   switch (role) {
     case "you":
-      return "你";
+      return zh.roleLabel;
     case "assistant":
-      return "助手";
+      return zh.roleLabel2;
     case "error":
-      return "错误";
+      return zh.roleLabel3;
   }
 }
 
@@ -41,7 +42,7 @@ function formatSnippet(raw: string): string {
     .replace(/[#>*_`~]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!cleaned) return "（无文本内容）";
+  if (!cleaned) return zh.formatSnippet;
   if (cleaned.length <= 80) return cleaned;
   return cleaned.slice(0, 80).trimEnd() + "…";
 }
@@ -180,7 +181,7 @@ export function ChatMinimap(props: {
 
   return (
     <Show when={props.items.length >= 3}>
-      <nav class="chat-minimap" aria-label="对话导航迷你图">
+      <nav class="chat-minimap" aria-label={zh.ariaLabel}>
         <div class="chat-minimap-rail" onMouseLeave={clearPreview}>
           <For each={props.items}>
             {(item, idx) => {
@@ -243,7 +244,7 @@ export function ChatMinimap(props: {
                   </span>
                   <span class="chat-minimap-turn">#{preview().turnOrder}</span>
                   <Show when={preview().hasCode}>
-                    <span class="chat-minimap-code-tag">代码</span>
+                    <span class="chat-minimap-code-tag">{zh.chatMinimapCodeTag}</span>
                   </Show>
                 </div>
                 <p class="chat-minimap-snippet">{formatSnippet(preview().item.text)}</p>

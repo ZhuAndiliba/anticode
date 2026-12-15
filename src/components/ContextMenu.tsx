@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./ContextMenu.css";
+import { contextMenuText as zh } from "../locales/zh-CN";
 
 export type ContextMenuDivider = {
   type: "divider";
@@ -410,7 +411,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
           class="ag-ctx-menu"
           classList={{ "is-ready": positioned() }}
           role="menu"
-          aria-label={props.ariaLabel ?? "上下文菜单"}
+          aria-label={props.ariaLabel ?? zh.agCtxMenu}
           tabIndex={-1}
           style={{
             left: `${pos().left}px`,
@@ -483,7 +484,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
               }}
               class="ag-ctx-menu ag-ctx-submenu is-ready"
               role="menu"
-              aria-label="子菜单"
+              aria-label={zh.ariaLabel}
               style={{
                 left: `${sub().left}px`,
                 top: `${sub().top}px`,

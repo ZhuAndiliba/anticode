@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, type JSX } from "solid-js";
 import "./ResizeHandle.css";
+import { resizeHandleText as zh } from "../locales/zh-CN";
 
 const KEYBOARD_STEP = 16;
 
@@ -110,8 +111,8 @@ export function ResizeHandle(props: {
       role="separator"
       tabIndex={0}
       aria-orientation={isVertical() ? "horizontal" : "vertical"}
-      aria-label={props.ariaLabel ?? (isVertical() ? "调整上下区域高度" : "调整左右面板宽度")}
-      title={props.onReset ? "拖动调整大小，双击重置" : "拖动调整大小"}
+      aria-label={props.ariaLabel ?? (isVertical() ? zh.agResizeHandle : zh.agResizeHandle2)}
+      title={props.onReset ? zh.agResizeHandle3 : zh.agResizeHandle4}
       class="ag-resize-handle"
       classList={{
         horizontal: !isVertical(),

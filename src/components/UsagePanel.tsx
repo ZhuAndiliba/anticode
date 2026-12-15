@@ -38,6 +38,7 @@ import type {
   UserQuotaSummary,
 } from "../types";
 import "./UsagePanel.css";
+import { usagePanelText as zh } from "../locales/zh-CN";
 
 export type TokenGroup = {
   label: string;
@@ -90,7 +91,7 @@ export type UsagePanelProps = {
 type QuotaTone = "ok" | "warn" | "danger";
 
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
-  { label: "关闭", tokens: 0 },
+  { label: zh.compactPresetsLabel, tokens: 0 },
   { label: "80K", tokens: 80_000 },
   { label: "120K", tokens: 120_000 },
   { label: "160K", tokens: 160_000 },
@@ -155,23 +156,23 @@ function formatResetTime(
   nowMs = Date.now(),
   isReset = false,
 ): string {
-  if (isReset) return "周期已重置";
+  if (isReset) return zh.formatResetTime;
   if (!raw) return "";
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) return raw;
   const diffMs = ms - nowMs;
-  if (diffMs <= 0) return "即将重置";
+  if (diffMs <= 0) return zh.formatResetTime2;
   const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
   const days = Math.floor(totalMins / 1440);
   const hours = Math.floor((totalMins % 1440) / 60);
   const mins = totalMins % 60;
   if (days > 0) {
-    return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
+    return hours > 0 ? zh.formatResetTime3(days, hours) : zh.formatResetTime4(days);
   }
   if (hours > 0) {
-    return mins > 0 ? `${hours} 小时 ${mins} 分钟后重置` : `${hours} 小时后重置`;
+    return mins > 0 ? zh.formatResetTime5(hours, mins) : zh.formatResetTime6(hours);
   }
-  return `${mins} 分钟后重置`;
+  return zh.formatResetTime7(mins);
 }
 
 function formatBucketSubtext(
@@ -184,8 +185,8 @@ function formatBucketSubtext(
   const text = formatResetTime(bucket.resetTime, nowMs, reset);
   if (text) return text;
   const frac = effectiveBucketFraction(bucket, nowMs);
-  if (frac != null && frac >= 1) return "满额可用";
-  return "暂无重置时间";
+  if (frac != null && frac >= 1) return zh.formatBucketSubtext;
+  return zh.formatBucketSubtext2;
 }
 
 function synthesizeFallbackPools(models: ModelQuotaItem[]): QuotaPoolItem[] {
@@ -197,8 +198,8 @@ function synthesizeFallbackPools(models: ModelQuotaItem[]): QuotaPoolItem[] {
     if (m.disabled || typeof m.remainingFraction !== "number") continue;
     const lower = m.label.toLowerCase();
     let key = "other";
-    let label = "其他模型";
-    let displayName = "其他模型";
+    let label = zh.label;
+    let displayName = zh.label;
     if (
       /claude|anthropic|opus|sonnet|haiku|fable|gpt|openai|\bo[134]\b|\b3p\b/i.test(
         lower,
@@ -298,26 +299,26 @@ function categoryBadgeLabel(category: string): string {
     case "quota":
     case "rate_limit":
     case "429":
-      return "配额受限";
+      return zh.categoryBadgeLabel;
     case "auth":
     case "unauthorized":
     case "401":
     case "403":
-      return "认证异常";
+      return zh.categoryBadgeLabel2;
     case "network":
     case "tls":
     case "eof":
-      return "网络连接";
+      return zh.categoryBadgeLabel3;
     case "context":
     case "context_limit":
-      return "上下文超限";
+      return zh.categoryBadgeLabel4;
     case "lock":
     case "sqlite":
-      return "数据锁冲突";
+      return zh.categoryBadgeLabel5;
     case "timeout":
-      return "请求超时";
+      return zh.categoryBadgeLabel6;
     default:
-      return category.trim() || "运行诊断";
+      return category.trim() || zh.categoryBadgeLabel7;
   }
 }
 
@@ -326,23 +327,23 @@ function translateTokenGroupLabel(label: string): string {
   switch (lower) {
     case "system":
     case "system_prompt":
-      return "系统提示";
+      return zh.translateTokenGroupLabel;
     case "tools":
     case "tool_definitions":
-      return "工具定义";
+      return zh.translateTokenGroupLabel2;
     case "rules":
-      return "规则";
+      return zh.translateTokenGroupLabel3;
     case "skills":
-      return "技能";
+      return zh.translateTokenGroupLabel4;
     case "history":
     case "messages":
     case "conversation":
-      return "对话历史";
+      return zh.translateTokenGroupLabel5;
     case "context":
     case "files":
-      return "文件上下文";
+      return zh.translateTokenGroupLabel6;
     case "memory":
-      return "记忆";
+      return zh.translateTokenGroupLabel7;
     default:
       return label;
   }
@@ -353,8 +354,8 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
   if (lower.includes("429") || lower.includes("quota") || lower.includes("exhaust")) {
     return {
       category: "quota",
-      title: "当前配额接口触发限流或配额已耗尽",
-      suggestion: "请等待当前周期重置，或在模型选择器中切换至仍有剩余额度的模型池。",
+      title: zh.buildLocalQuotaErrorDiagnosisTitle,
+      suggestion: zh.buildLocalQuotaErrorDiagnosisSuggestion,
       raw: rawError,
     };
   }
@@ -366,8 +367,8 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
   ) {
     return {
       category: "auth",
-      title: "账号认证凭证已过期或校验失败",
-      suggestion: "请尝试断开并重新连接当前客户端以刷新语言服务器登录态。",
+      title: zh.buildLocalQuotaErrorDiagnosisTitle2,
+      suggestion: zh.buildLocalQuotaErrorDiagnosisSuggestion2,
       raw: rawError,
     };
   }
@@ -379,15 +380,15 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
   ) {
     return {
       category: "network",
-      title: "读取语言服务器配额时连接中断或超时",
-      suggestion: "请检查本机/远端网络连通性，或点击右上角刷新按钮重试；必要时可打开诊断中心查看日志。",
+      title: zh.buildLocalQuotaErrorDiagnosisTitle3,
+      suggestion: zh.buildLocalQuotaErrorDiagnosisSuggestion3,
       raw: rawError,
     };
   }
   return {
-    category: "配额读取失败",
-    title: "无法从语言服务器获取最新额度信息",
-    suggestion: "请点击右上角刷新重试；若持续报错，可复制诊断信息并前往诊断中心检查 LS 运行状态。",
+    category: zh.buildLocalQuotaErrorDiagnosisCategory,
+    title: zh.buildLocalQuotaErrorDiagnosisTitle4,
+    suggestion: zh.buildLocalQuotaErrorDiagnosisSuggestion4,
     raw: rawError,
   };
 }
@@ -415,7 +416,7 @@ function PoolQuotaRingSvg(props: {
   const primaryHasVal = () => primaryFrac() != null;
   const primaryTone = () =>
     primaryHasVal() ? quotaTone(primaryFrac()!, props.lowThreshold) : "muted";
-  const primaryCaption = () => (props.has5h ? "5h 余量" : "周余量");
+  const primaryCaption = () => (props.has5h ? zh.primaryCaption : zh.primaryCaption2);
 
   const weeklyHasVal = () => props.fracWeekly != null;
   const weeklyPct = () => (weeklyHasVal() ? clampPct(props.fracWeekly!) : 0);
@@ -427,9 +428,9 @@ function PoolQuotaRingSvg(props: {
 
   const ariaText = () => {
     if (isDual()) {
-      return `${props.poolLabel} 5小时剩余 ${primaryHasVal() ? `${primaryPct()}%` : "未知"}，周限额剩余 ${weeklyHasVal() ? `${weeklyPct()}%` : "未知"}`;
+      return zh.ariaText2(props.poolLabel, primaryHasVal() ? `${primaryPct()}%` : zh.ariaText, weeklyHasVal() ? `${weeklyPct()}%` : zh.ariaText);
     }
-    return `${props.poolLabel} ${primaryCaption()} ${primaryHasVal() ? `${primaryPct()}%` : "未知"}`;
+    return `${props.poolLabel} ${primaryCaption()} ${primaryHasVal() ? `${primaryPct()}%` : zh.ariaText}`;
   };
 
   return (
@@ -539,15 +540,15 @@ function SpeedSparkline(props: { samples: number[] }) {
     <Show
       when={geometry()}
       fallback={
-        <div class="usage-sparkline-empty">等待生成采样点后绘制速率曲线</div>
+        <div class="usage-sparkline-empty">{zh.usageSparklineEmpty}</div>
       }
     >
       {(geo) => (
         <div class="usage-sparkline-wrap">
           <div class="usage-sparkline-head">
-            <span class="usage-sparkline-label">近期解码速度趋势</span>
+            <span class="usage-sparkline-label">{zh.usageSparklineLabel}</span>
             <span class="usage-sparkline-stats">
-              峰值 {geo().max.toFixed(1)} tok/s ({geo().count} 轮)
+              {zh.usageSparklineStats}{geo().max.toFixed(1)} tok/s ({geo().count}{zh.usageSparklineStats2}
             </span>
           </div>
           <svg
@@ -555,7 +556,7 @@ function SpeedSparkline(props: { samples: number[] }) {
             viewBox={`0 0 ${width} ${height}`}
             preserveAspectRatio="none"
             role="img"
-            aria-label="近期推理速度折线图"
+            aria-label={zh.ariaLabel}
           >
             <defs>
               <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -695,7 +696,7 @@ export function UsagePanel(props: UsagePanelProps) {
     if (list.length > 0) {
       lowestPct = Math.min(...list.map((m) => clampPct(m.remainingFraction ?? 1)));
       if (lowestPct <= threshold) {
-        lowPoolLabels.push("当前模型池");
+        lowPoolLabels.push(zh.lowQuotaSummary);
       }
     }
     return { lowPoolLabels, lowestPct };
@@ -735,7 +736,7 @@ export function UsagePanel(props: UsagePanelProps) {
     if (hasUsed && used > groupSum + 64) {
       const remainder = used - groupSum;
       segments.push({
-        label: rawGroups.length > 0 ? "对话与其他" : "当前上下文",
+        label: rawGroups.length > 0 ? zh.contextUsage : zh.contextUsage2,
         tokens: remainder,
         pctOfLimit: Math.max(0, Math.min(100, (remainder / denom) * 100)),
         colorIndex: 4,
@@ -771,13 +772,13 @@ export function UsagePanel(props: UsagePanelProps) {
     const heatPct = Math.max(0, Math.min(100, Math.round((remSec / CACHE_WINDOW_SECONDS) * 100)));
 
     let status: "hot" | "cooling" | "cold" = "cold";
-    let statusLabel = "已冷却";
+    let statusLabel = zh.statusLabel;
     if (remSec > 120) {
       status = "hot";
-      statusLabel = "缓存炽热";
+      statusLabel = zh.cacheState;
     } else if (remSec > 0) {
       status = "cooling";
-      statusLabel = "即将过期";
+      statusLabel = zh.cacheState2;
     }
 
     return { hitPct, remSec, heatPct, status, statusLabel };
@@ -792,15 +793,15 @@ export function UsagePanel(props: UsagePanelProps) {
 
   async function copyDiagnosis(diag: ErrorDiagnosis) {
     const lines = [
-      "=== Antigravity Desktop 诊断摘要 ===",
-      `时间：${diag.occurredAt || new Date().toISOString()}`,
-      `目标主机：${props.hostLabel || props.host || "未选择"}`,
-      `错误分类：${categoryBadgeLabel(diag.category)}`,
-      `中文说明：${diag.title}`,
-      `排查建议：${diag.suggestion}`,
+      zh.lines,
+      zh.lines2(diag.occurredAt || new Date().toISOString()),
+      zh.lines7(props.hostLabel || props.host || zh.lines3),
+      zh.lines4(categoryBadgeLabel(diag.category)),
+      zh.lines5(diag.title),
+      zh.lines6(diag.suggestion),
     ];
     if (diag.raw) {
-      lines.push(`原始报错：${diag.raw}`);
+      lines.push(zh.copyDiagnosis(diag.raw));
     }
     try {
       await navigator.clipboard?.writeText(lines.join("\n"));
@@ -816,17 +817,17 @@ export function UsagePanel(props: UsagePanelProps) {
       <div class="usage-header">
         <div class="usage-header-title">
           <Sparkles size={14} />
-          <strong>额度与遥测</strong>
+          <strong>{zh.strong}</strong>
           <Show when={props.hostLabel}>
             <span class="usage-host-chip">{props.hostLabel}</span>
           </Show>
           <Show when={hasLowQuotaWarning()}>
             <span
               class={`usage-low-badge ${lowQuotaSummary().lowestPct !== null && lowQuotaSummary().lowestPct! <= 5 ? "danger" : "warn"}`}
-              title={`配额池 ${lowQuotaSummary().lowPoolLabels.join("、")} 剩余配额不高于 ${lowThreshold()}%`}
+              title={zh.title(lowQuotaSummary().lowPoolLabels.join("、"), lowThreshold())}
             >
               <AlertTriangle size={11} />
-              低配额预警
+              {zh.span}
             </span>
           </Show>
         </div>
@@ -835,19 +836,19 @@ export function UsagePanel(props: UsagePanelProps) {
             <button
               type="button"
               class="usage-chip-btn"
-              title="打开完整用量概览（热力图、请求流水与单价统计）"
+              title={zh.title2}
               onClick={() => props.onOpenOverview?.({ subTab: "charts" })}
             >
               <BarChart3 size={12} />
-              <span>完整概览</span>
+              <span>{zh.span2}</span>
             </button>
           </Show>
           <Show when={props.onOpenDiagnostics}>
             <button
               type="button"
               class="icon"
-              title="打开诊断与扩展中心"
-              aria-label="打开诊断与扩展中心"
+              title={zh.title3}
+              aria-label={zh.title3}
               onClick={() => props.onOpenDiagnostics?.()}
             >
               <Stethoscope size={13} />
@@ -857,8 +858,8 @@ export function UsagePanel(props: UsagePanelProps) {
             <button
               type="button"
               class="icon"
-              title="刷新配额信息"
-              aria-label="刷新配额信息"
+              title={zh.title4}
+              aria-label={zh.title4}
               disabled={loading()}
               onClick={() => void load(true)}
             >
@@ -877,7 +878,7 @@ export function UsagePanel(props: UsagePanelProps) {
                 <div class="usage-diag-title-group">
                   <ShieldAlert size={15} />
                   <span class="usage-diag-category">{categoryBadgeLabel(diag().category)}</span>
-                  <h3>异常诊断</h3>
+                  <h3>{zh.h3}</h3>
                 </div>
                 <div class="usage-diag-actions">
                   <button
@@ -885,16 +886,16 @@ export function UsagePanel(props: UsagePanelProps) {
                     class="usage-chip-btn"
                     onClick={() => void copyDiagnosis(diag())}
                   >
-                    <Show when={copiedDiag()} fallback={<><Copy size={11} /> 复制诊断</>}>
-                      <Check size={11} /> 已复制
+                    <Show when={copiedDiag()} fallback={<><Copy size={11} />{zh.usageChipBtn}</>}>
+                      <Check size={11} />{zh.usageChipBtn2}
                     </Show>
                   </button>
                   <Show when={props.lastErrorDiagnosis && props.onDismissErrorDiagnosis}>
                     <button
                       type="button"
                       class="icon"
-                      title="忽略该提示"
-                      aria-label="忽略该提示"
+                      title={zh.title5}
+                      aria-label={zh.title5}
                       onClick={() => props.onDismissErrorDiagnosis?.()}
                     >
                       <X size={12} />
@@ -904,7 +905,7 @@ export function UsagePanel(props: UsagePanelProps) {
               </div>
               <p class="usage-diag-summary">{diag().title}</p>
               <div class="usage-diag-suggestion">
-                <strong>建议处理：</strong>
+                <strong>{zh.strong2}</strong>
                 <span>{diag().suggestion}</span>
               </div>
               <Show when={diag().raw}>
@@ -918,7 +919,7 @@ export function UsagePanel(props: UsagePanelProps) {
                     <Show when={rawDiagExpanded()} fallback={<ChevronRight size={12} />}>
                       <ChevronDown size={12} />
                     </Show>
-                    <span>查看原始错误信息</span>
+                    <span>{zh.span3}</span>
                   </button>
                   <Show when={rawDiagExpanded()}>
                     <pre class="usage-diag-raw">{diag().raw}</pre>
@@ -936,13 +937,13 @@ export function UsagePanel(props: UsagePanelProps) {
               <div class="emblem">
                 <Sparkles size={24} />
               </div>
-              <h2>客户端未连接</h2>
-              <p>连接到目标语言服务器后，即可实时查看各模型配额池、上下文 Token 构成与缓存热度。</p>
+              <h2>{zh.h2}</h2>
+              <p>{zh.p}</p>
               <Show when={props.host}>
                 <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "justify-content": "center" }}>
                   <button type="button" class="primary compact" onClick={props.onConnect}>
                     <Plug size={13} />
-                    立即连接
+                    {zh.primary}
                   </button>
                   <Show when={props.onOpenOverview}>
                     <button
@@ -951,7 +952,7 @@ export function UsagePanel(props: UsagePanelProps) {
                       onClick={() => props.onOpenOverview?.({ subTab: "charts" })}
                     >
                       <BarChart3 size={13} />
-                      <span>查看历史概览</span>
+                      <span>{zh.span4}</span>
                     </button>
                   </Show>
                 </div>
@@ -971,9 +972,9 @@ export function UsagePanel(props: UsagePanelProps) {
               when={quota()}
               fallback={
                 <div class="usage-card usage-loading">
-                  <Show when={loading()} fallback={<span>点击右上角刷新获取最新配额。</span>}>
+                  <Show when={loading()} fallback={<span>{zh.span5}</span>}>
                     <span class="spinner" />
-                    <span>正在读取实时额度与模型配额池…</span>
+                    <span>{zh.span6}</span>
                   </Show>
                 </div>
               }
@@ -987,7 +988,7 @@ export function UsagePanel(props: UsagePanelProps) {
                         <User size={16} />
                       </div>
                       <div class="usage-account-info">
-                        <strong>{data().accountName || data().email || "已登录账号"}</strong>
+                        <strong>{data().accountName || data().email || zh.strong3}</strong>
                         <Show when={data().email && data().accountName}>
                           <span>{data().email}</span>
                         </Show>
@@ -1006,7 +1007,7 @@ export function UsagePanel(props: UsagePanelProps) {
                       <div class="usage-low-banner">
                         <AlertTriangle size={13} />
                         <span>
-                          {lowQuotaSummary().lowPoolLabels.join("、")} 配额池余量不高于 {lowThreshold()}%，建议留意周期重置时间或切换其他模型池。
+                          {lowQuotaSummary().lowPoolLabels.join("、")}{zh.span7}{lowThreshold()}{zh.span8}
                         </span>
                       </div>
                     </Show>
@@ -1018,11 +1019,11 @@ export function UsagePanel(props: UsagePanelProps) {
                     fallback={
                       <section class="usage-card">
                         <div class="usage-section-head">
-                          <h3>模型配额池</h3>
-                          <span class="usage-count">{activeModels().length} 个模型</span>
+                          <h3>{zh.h32}</h3>
+                          <span class="usage-count">{activeModels().length}{zh.usageCount}</span>
                         </div>
                         <p class="usage-muted">
-                          当前语言服务器暂未下发配额池余量数据，可点击右上角刷新重试。
+                          {zh.usageMuted}
                         </p>
                       </section>
                     }
@@ -1056,9 +1057,9 @@ export function UsagePanel(props: UsagePanelProps) {
                             return "ok";
                           };
                           const sub5h = () =>
-                            formatBucketSubtext(pool.window5h, nowMs(), "官方未下发 5 小时窗口");
+                            formatBucketSubtext(pool.window5h, nowMs(), zh.sub5h);
                           const subWeekly = () =>
-                            formatBucketSubtext(pool.windowWeekly, nowMs(), "周限额：官方未下发");
+                            formatBucketSubtext(pool.windowWeekly, nowMs(), zh.subWeekly);
 
                           return (
                             <section
@@ -1071,7 +1072,7 @@ export function UsagePanel(props: UsagePanelProps) {
                                   <h3>{pool.label}</h3>
                                   <Show when={pool.modelLabels.length > 0}>
                                     <span class="usage-count">
-                                      {pool.modelLabels.length} 款模型
+                                      {pool.modelLabels.length}{zh.usageCount2}
                                     </span>
                                   </Show>
                                 </div>
@@ -1079,12 +1080,12 @@ export function UsagePanel(props: UsagePanelProps) {
                                   when={poolIsLow()}
                                   fallback={
                                     <span class="usage-pool-mode-pill">
-                                      {has5h() && hasWeekly() ? "双周期" : "5 小时周期"}
+                                      {has5h() && hasWeekly() ? zh.usagePoolModePill : zh.usagePoolModePill2}
                                     </span>
                                   }
                                 >
                                   <span class={`usage-pool-status tone-${poolWorstTone()}`}>
-                                    {poolWorstTone() === "danger" ? "即将耗尽" : "余量偏低"}
+                                    {poolWorstTone() === "danger" ? zh.span9 : zh.span10}
                                   </span>
                                 </Show>
                               </div>
@@ -1104,7 +1105,7 @@ export function UsagePanel(props: UsagePanelProps) {
                                     <span class={`usage-ring-dot outer tone-${tone5h()}`} />
                                     <div class="usage-ring-row-info">
                                       <div class="usage-ring-row-top">
-                                        <strong>5 小时周期</strong>
+                                        <strong>{zh.usagePoolModePill2}</strong>
                                         <span class={`usage-pct tone-${tone5h()}`}>
                                           {pct5h() !== null ? `${pct5h()}%` : "--"}
                                         </span>
@@ -1119,7 +1120,7 @@ export function UsagePanel(props: UsagePanelProps) {
                                     />
                                     <div class="usage-ring-row-info">
                                       <div class="usage-ring-row-top">
-                                        <strong>周限额周期</strong>
+                                        <strong>{zh.strong4}</strong>
                                         <span
                                           class={`usage-pct tone-${hasWeekly() ? toneWeekly() : "muted"}`}
                                         >
@@ -1140,7 +1141,7 @@ export function UsagePanel(props: UsagePanelProps) {
                               </div>
 
                               <Show when={pool.modelLabels.length > 0}>
-                                <div class="usage-pool-models" aria-label={`${pool.label} 包含的模型`}>
+                                <div class="usage-pool-models" aria-label={zh.ariaLabel2(pool.label)}>
                                   <For each={pool.modelLabels}>
                                     {(modelName) => (
                                       <span class="usage-model-pill" title={modelName}>
@@ -1162,7 +1163,7 @@ export function UsagePanel(props: UsagePanelProps) {
                     <div class="usage-section-head">
                       <div class="usage-section-title">
                         <Layers size={14} />
-                        <h3>上下文窗口与推理速率</h3>
+                        <h3>{zh.h33}</h3>
                       </div>
                       <Show when={contextUsage()?.hasLimit}>
                         <span class={`usage-pct tone-${contextUsage()!.tone}`}>
@@ -1175,14 +1176,14 @@ export function UsagePanel(props: UsagePanelProps) {
                       when={props.telemetry}
                       fallback={
                         <p class="usage-muted">
-                          当前会话暂无实时上下文遥测，发送对话后将自动展示上下文 Token 占比、首字延迟与解码速度曲线。
+                          {zh.usageMuted2}
                         </p>
                       }
                     >
                       {(tel) => (
                         <>
                           <div class="usage-ctx-summary">
-                            <span class="usage-ctx-label">已用上下文</span>
+                            <span class="usage-ctx-label">{zh.usageCtxLabel}</span>
                             <strong class="usage-ctx-numbers">
                               {formatTokenCount(tel().contextTokens)}
                               <Show when={tel().contextLimit}>
@@ -1197,7 +1198,7 @@ export function UsagePanel(props: UsagePanelProps) {
                             aria-valuenow={contextUsage()?.pct ?? 0}
                             aria-valuemin={0}
                             aria-valuemax={100}
-                            aria-label="上下文 Token 占用分布"
+                            aria-label={zh.ariaLabel3}
                           >
                             <Show
                               when={(contextUsage()?.segments.length ?? 0) > 0}
@@ -1238,14 +1239,14 @@ export function UsagePanel(props: UsagePanelProps) {
                             <div class="usage-perf-stat">
                               <span class="usage-perf-label">
                                 <Zap size={11} />
-                                首字延迟 (TTFT)
+                                {zh.usagePerfLabel}
                               </span>
                               <strong>{formatTtft(tel().ttftMs)}</strong>
                             </div>
                             <div class="usage-perf-stat">
                               <span class="usage-perf-label">
                                 <Gauge size={11} />
-                                解码速率
+                                {zh.usagePerfLabel2}
                               </span>
                               <strong>{formatSpeed(tel().decodeTokPerSec)}</strong>
                             </div>
@@ -1262,7 +1263,7 @@ export function UsagePanel(props: UsagePanelProps) {
                     <div class="usage-section-head">
                       <div class="usage-section-title">
                         <Flame size={14} />
-                        <h3>缓存热度与自动优化</h3>
+                        <h3>{zh.h34}</h3>
                       </div>
                       <span class={`usage-heat-badge heat-${cacheState().status}`}>
                         <span class="usage-heat-dot" />
@@ -1274,7 +1275,7 @@ export function UsagePanel(props: UsagePanelProps) {
                       <div class="usage-cache-metric-box">
                         <span class="usage-cache-label">
                           <Activity size={11} />
-                          近期缓存命中率
+                          {zh.usageCacheLabel}
                         </span>
                         <strong>
                           {cacheState().hitPct !== null ? `${cacheState().hitPct}%` : "--"}
@@ -1290,10 +1291,10 @@ export function UsagePanel(props: UsagePanelProps) {
                       <div class="usage-cache-metric-box">
                         <span class="usage-cache-label">
                           <Clock size={11} />
-                          5 分钟热度余量
+                          {zh.usageCacheLabel2}
                         </span>
                         <strong>
-                          {cacheState().remSec > 0 ? formatCountdown(cacheState().remSec) : "待预热"}
+                          {cacheState().remSec > 0 ? formatCountdown(cacheState().remSec) : zh.strong5}
                         </strong>
                         <div class="usage-bar-track">
                           <div
@@ -1307,18 +1308,18 @@ export function UsagePanel(props: UsagePanelProps) {
                     <div class="usage-opt-controls">
                       <div class="usage-opt-row">
                         <div class="usage-opt-info">
-                          <strong>缓存保活 (Keepalive)</strong>
-                          <span>降低 5 分钟缓存冷却后的重复输入消耗</span>
+                          <strong>{zh.strong6}</strong>
+                          <span>{zh.span11}</span>
                         </div>
                         <Show
                           when={props.onToggleCacheKeepalive}
                           fallback={
                             <span class="usage-pill">
-                              {props.cacheKeepaliveEnabled ? "已开启" : "未开启"}
+                              {props.cacheKeepaliveEnabled ? zh.usagePill : zh.usagePill2}
                             </span>
                           }
                         >
-                          <label class="usage-mini-switch" aria-label="切换缓存保活">
+                          <label class="usage-mini-switch" aria-label={zh.ariaLabel4}>
                             <input
                               type="checkbox"
                               checked={Boolean(props.cacheKeepaliveEnabled)}
@@ -1333,11 +1334,11 @@ export function UsagePanel(props: UsagePanelProps) {
 
                       <div class="usage-opt-row column">
                         <div class="usage-opt-head-inline">
-                          <strong>自动压缩阈值 (Auto-Compact)</strong>
+                          <strong>{zh.strong7}</strong>
                           <span class="usage-opt-val">
                             {props.autoCompactTokens && props.autoCompactTokens > 0
                               ? `${formatTokenCount(props.autoCompactTokens)} tokens`
-                              : "未启用"}
+                              : zh.usageOptVal}
                           </span>
                         </div>
                         <Show
@@ -1350,12 +1351,12 @@ export function UsagePanel(props: UsagePanelProps) {
                                 onClick={() => props.onOpenSettings?.()}
                               >
                                 <Settings size={11} />
-                                前往通用设置调整阈值
+                                {zh.usageChipBtn3}
                               </button>
                             </Show>
                           }
                         >
-                          <div class="usage-preset-pills" role="group" aria-label="自动压缩阈值预设">
+                          <div class="usage-preset-pills" role="group" aria-label={zh.ariaLabel5}>
                             <For each={COMPACT_PRESETS}>
                               {(preset) => {
                                 const active = () => (props.autoCompactTokens ?? 0) === preset.tokens;
@@ -1394,11 +1395,11 @@ export function UsagePanel(props: UsagePanelProps) {
                             <ChevronDown size={13} />
                           </Show>
                           <span>
-                            查看全部原始模型配额明细 ({modelsWithQuota().length > 0 ? modelsWithQuota().length : activeModels().length} 个变体)
+                            {zh.span12}{modelsWithQuota().length > 0 ? modelsWithQuota().length : activeModels().length}{zh.span13}
                           </span>
                         </span>
                         <span class="usage-accordion-hint">
-                          {rawModelsExpanded() ? "收起" : "展开"}
+                          {rawModelsExpanded() ? zh.usageAccordionHint : zh.usageAccordionHint2}
                         </span>
                       </button>
 
@@ -1407,7 +1408,7 @@ export function UsagePanel(props: UsagePanelProps) {
                           when={modelsWithQuota().length > 0}
                           fallback={
                             <p class="usage-muted">
-                              当前语言服务器已返回 {activeModels().length} 个可用模型变体，但未附带细分剩余百分比字段。
+                              {zh.usageMuted3}{activeModels().length}{zh.usageMuted4}
                             </p>
                           }
                         >

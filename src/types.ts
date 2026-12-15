@@ -1,3 +1,4 @@
+import { typesText as zh } from "./locales/zh-CN";
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -311,7 +312,7 @@ export type HostSessionState = Partial<HostReadiness> & {
 export function hostKindLabel(kind: TargetKind): string {
   switch (kind) {
     case "local":
-      return "本机";
+      return zh.hostKindLabel;
     case "wsl":
       return "WSL";
     case "ssh":
@@ -322,18 +323,18 @@ export function hostKindLabel(kind: TargetKind): string {
 export function authMethodLabel(method?: AuthMethod | null): string {
   switch (method) {
     case "password":
-      return "密码";
+      return zh.authMethodLabel;
     case "privateKey":
-      return "私钥";
+      return zh.authMethodLabel2;
     case "appKey":
     default:
-      return "软件密钥";
+      return zh.authMethodLabel3;
   }
 }
 
 export function hostEndpointSummary(host: Host): string {
-  if (host.kind === "local") return "本机直连";
-  if (host.kind === "wsl") return host.wslDistro ? `WSL · ${host.wslDistro}` : "WSL 直连";
+  if (host.kind === "local") return zh.hostEndpointSummary;
+  if (host.kind === "wsl") return host.wslDistro ? `WSL · ${host.wslDistro}` : zh.hostEndpointSummary2;
   const userPart = host.user ? `${host.user}@` : "";
   return `${userPart}${host.hostname}:${host.port}`;
 }

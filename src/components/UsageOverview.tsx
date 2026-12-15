@@ -59,6 +59,7 @@ import {
   type WeeklyPoolEstimate,
 } from "../lib/usageOverview";
 import "./UsageOverview.css";
+import { usageOverviewText as zh } from "../locales/zh-CN";
 
 export type OverviewSubTab = "charts" | "events" | "models";
 export type OverviewEventFilter = "all" | "error" | "cache-drop";
@@ -91,22 +92,22 @@ export type UsageOverviewProps = {
 };
 
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
-  { label: "关闭", tokens: 0 },
+  { label: zh.compactPresetsLabel, tokens: 0 },
   { label: "80K", tokens: 80_000 },
   { label: "120K", tokens: 120_000 },
   { label: "160K", tokens: 160_000 },
 ];
 
 const RANGE_OPTIONS: readonly { value: DateRangePreset; label: string }[] = [
-  { value: "weeklyQuota", label: "本轮周限额" },
-  { value: "today", label: "今天" },
-  { value: "24h", label: "最近 24 小时" },
-  { value: "yesterday", label: "昨天" },
-  { value: "week", label: "本周" },
-  { value: "month", label: "本月" },
-  { value: "30d", label: "最近 30 天" },
-  { value: "all", label: "全部时间" },
-  { value: "custom", label: "自定义" },
+  { value: "weeklyQuota", label: zh.rangeOptionsLabel },
+  { value: "today", label: zh.rangeOptionsLabel2 },
+  { value: "24h", label: zh.rangeOptionsLabel3 },
+  { value: "yesterday", label: zh.rangeOptionsLabel4 },
+  { value: "week", label: zh.rangeOptionsLabel5 },
+  { value: "month", label: zh.rangeOptionsLabel6 },
+  { value: "30d", label: zh.rangeOptionsLabel7 },
+  { value: "all", label: zh.rangeOptionsLabel8 },
+  { value: "custom", label: zh.rangeOptionsLabel9 },
 ];
 
 function todayDateStr(offsetDays = 0): string {
@@ -279,8 +280,8 @@ function UsageHeatmap(props: {
   return (
     <section class="ov-card">
       <div class="ov-card-head">
-        <h2>用量热力图</h2>
-        <div class="ov-seg" role="tablist" aria-label="热力图指标">
+        <h2>{zh.h2}</h2>
+        <div class="ov-seg" role="tablist" aria-label={zh.ariaLabel}>
           <button
             type="button"
             class="ov-seg-btn"
@@ -295,7 +296,7 @@ function UsageHeatmap(props: {
             aria-pressed={metric() === "requests"}
             onClick={() => setMetric("requests")}
           >
-            请求
+            {zh.ovSegBtn}
           </button>
           <button
             type="button"
@@ -303,7 +304,7 @@ function UsageHeatmap(props: {
             aria-pressed={metric() === "cost"}
             onClick={() => setMetric("cost")}
           >
-            费用
+            {zh.ovSegBtn2}
           </button>
         </div>
       </div>
@@ -358,19 +359,19 @@ function ModelHealthTimeline(props: {
 
   const overallPct = createMemo(() => {
     const denom = props.summary.success + props.summary.errors;
-    return denom > 0 ? `${Math.round((props.summary.success / denom) * 100)}% 成功` : "-";
+    return denom > 0 ? zh.overallPct(Math.round((props.summary.success / denom) * 100)) : "-";
   });
 
   return (
     <section class="ov-card">
       <div class="ov-card-head">
-        <h2>模型健康时间线</h2>
+        <h2>{zh.h22}</h2>
         <span class="ov-muted">{overallPct()}</span>
       </div>
       <div class="ov-health">
         <Show
           when={entries().length > 0}
-          fallback={<div class="ov-empty-inline">此时间范围内暂无请求</div>}
+          fallback={<div class="ov-empty-inline">{zh.ovEmptyInline}</div>}
         >
           <For each={entries()}>
             {(model) => {
@@ -386,7 +387,7 @@ function ModelHealthTimeline(props: {
                     <For each={buckets()}>
                       {(b) => {
                         const state = !b.total ? "idle" : b.errors > 0 ? "error" : b.good > 0 ? "ok" : "idle";
-                        const tip = b.total ? `${b.good}/${b.total} 成功` : "无请求";
+                        const tip = b.total ? zh.tip(b.good, b.total) : zh.tip2;
                         return <span class="ov-health-cell" data-state={state} title={tip} />;
                       }}
                     </For>
@@ -426,7 +427,7 @@ function DistributionRing(props: {
       if (!(value > 0 && total > 0)) return;
       const share = value / total;
       const length = share * circumference;
-      const name = m.id === "__other__" ? "其他" : m.id;
+      const name = m.id === "__other__" ? zh.name : m.id;
       const valText =
         props.metric === "cost" ? formatMoney(value, props.currency) : formatCompactNumber(value);
       out.push({
@@ -445,7 +446,7 @@ function DistributionRing(props: {
   return (
     <figure class="ov-dist-chart">
       <div class="ov-donut">
-        <svg viewBox="0 0 200 200" role="img" aria-label={props.metric === "cost" ? "各模型费用占比" : "各模型 Token 占比"}>
+        <svg viewBox="0 0 200 200" role="img" aria-label={props.metric === "cost" ? zh.svg : zh.svg2}>
           <circle cx="100" cy="100" r="76" fill="none" stroke="var(--bg-hover)" stroke-width="22" />
           <For each={segments()}>
             {(seg) => (
@@ -473,7 +474,7 @@ function DistributionRing(props: {
               : formatCompactNumber(props.total)}
           </strong>
           <span class="ov-muted">
-            {props.metric === "cost" ? `费用 (${props.currency})` : "Token"}
+            {props.metric === "cost" ? zh.ovMuted(props.currency) : "Token"}
           </span>
         </div>
       </div>
@@ -664,14 +665,14 @@ export function UsageOverview(props: UsageOverviewProps) {
     const p = preset();
     if (p === "weeklyQuota") {
       if (r.status === "active" && r.resetTimeMs) {
-        return `${formatShortDate(r.start)} 起 | ${formatResetCountdown(r.resetTimeMs, nowMs())}`;
+        return zh.rangeSummaryLabel(formatShortDate(r.start), formatResetCountdown(r.resetTimeMs, nowMs()));
       }
       if (r.status === "unstarted") {
-        return "本轮周限额尚未开始消耗";
+        return zh.rangeSummaryLabel2;
       }
-      return `最近 7 天回退窗口（${formatShortDate(r.start)} 起）`;
+      return zh.rangeSummaryLabel3(formatShortDate(r.start));
     }
-    return `${formatShortDate(r.start)} 至 ${formatShortDate(r.end)}`;
+    return zh.rangeSummaryLabel4(formatShortDate(r.start), formatShortDate(r.end));
   });
 
   const weeklyCapSummary = createMemo(() => {
@@ -680,7 +681,7 @@ export function UsageOverview(props: UsageOverviewProps) {
     return calibrated
       .map(
         (e) =>
-          `${e.label} 剩 ${formatMoney(e.remainingUsd, currency())} / 满 ${formatMoney(e.estimateUsd, currency())}`,
+          zh.weeklyCapSummary(e.label, formatMoney(e.remainingUsd, currency()), formatMoney(e.estimateUsd, currency())),
       )
       .join(" | ");
   });
@@ -773,17 +774,17 @@ export function UsageOverview(props: UsageOverviewProps) {
         <header class="ov-header">
           <div class="ov-header-left">
             <Show when={!props.embedded && props.onBack}>
-              <button type="button" class="ov-back-btn" onClick={() => props.onBack?.()} title="返回工作台">
+              <button type="button" class="ov-back-btn" onClick={() => props.onBack?.()} title={zh.title}>
                 <ArrowLeft size={15} />
-                <span>返回</span>
+                <span>{zh.span}</span>
               </button>
             </Show>
             <div class="ov-title-group">
-              <h1>{props.embedded ? "用量概览" : "概览"}</h1>
-              <span class="ov-meta-pill" title="只读扫描会话数据库">
+              <h1>{props.embedded ? zh.h1 : zh.h12}</h1>
+              <span class="ov-meta-pill" title={zh.title2}>
                 <Database size={12} />
                 <span>
-                  {dashboard()?.dataDir ?? "antigravity"} ({dashboard()?.scannedFiles ?? 0} 库)
+                  {dashboard()?.dataDir ?? "antigravity"} ({dashboard()?.scannedFiles ?? 0}{zh.span2}
                 </span>
               </span>
             </div>
@@ -793,7 +794,7 @@ export function UsageOverview(props: UsageOverviewProps) {
             <Show when={!props.embedded && props.hosts.length > 1}>
               <select
                 class="ov-select"
-                aria-label="切换主机"
+                aria-label={zh.ariaLabel2}
                 value={selectedHost()}
                 onChange={(e) => {
                   setSelectedHost(e.currentTarget.value);
@@ -804,14 +805,14 @@ export function UsageOverview(props: UsageOverviewProps) {
                 <For each={props.hosts}>
                   {(h) => (
                     <option value={h.alias}>
-                      {h.label} ({h.kind === "local" ? "本机" : h.kind === "wsl" ? "WSL" : "SSH"})
+                      {h.label} ({h.kind === "local" ? zh.option : h.kind === "wsl" ? "WSL" : "SSH"})
                     </option>
                   )}
                 </For>
               </select>
             </Show>
 
-            <div class="ov-seg" role="group" aria-label="计价货币">
+            <div class="ov-seg" role="group" aria-label={zh.ariaLabel3}>
               <button
                 type="button"
                 class="ov-seg-btn"
@@ -834,8 +835,8 @@ export function UsageOverview(props: UsageOverviewProps) {
               <button
                 type="button"
                 class="ov-action-btn ov-icon-only"
-                title="打开诊断与扩展中心"
-                aria-label="打开诊断与扩展中心"
+                title={zh.title3}
+                aria-label={zh.title3}
                 onClick={() => props.onOpenDiagnostics?.()}
               >
                 <Stethoscope size={14} />
@@ -846,8 +847,8 @@ export function UsageOverview(props: UsageOverviewProps) {
               <button
                 type="button"
                 class="ov-action-btn ov-icon-only"
-                title="宽屏展开概览"
-                aria-label="宽屏展开概览"
+                title={zh.title4}
+                aria-label={zh.title4}
                 onClick={() => props.onToggleExpand?.()}
               >
                 <Maximize2 size={14} />
@@ -859,11 +860,11 @@ export function UsageOverview(props: UsageOverviewProps) {
               class="ov-action-btn"
               disabled={loadingDash() || loadingQuota()}
               onClick={refreshAll}
-              title="重新扫描会话库并刷新实时额度"
+              title={zh.title5}
             >
               <RefreshCw size={14} class={loadingDash() || loadingQuota() ? "ov-spin" : ""} />
               <Show when={!props.embedded}>
-                <span>刷新</span>
+                <span>{zh.span3}</span>
               </Show>
             </button>
           </div>
@@ -882,7 +883,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                   <button
                     type="button"
                     class="ov-diag-close"
-                    aria-label="关闭异常提示"
+                    aria-label={zh.ariaLabel4}
                     onClick={() => props.onDismissErrorDiagnosis?.()}
                   >
                     <X size={13} />
@@ -901,7 +902,7 @@ export function UsageOverview(props: UsageOverviewProps) {
             <span>
               {dashError() ||
                 dashboard()?.degradedReason ||
-                "统计文件暂时读取受限，当前展示上次缓存记录"}
+                zh.span4}
             </span>
           </div>
         </Show>
@@ -925,7 +926,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                 </div>
                 <span class="ov-muted">
                   {quota()?.email ||
-                    (isHostOnline() ? "已连接语言服务器" : "离线只读模式（仅统计历史会话库）")}
+                    (isHostOnline() ? zh.ovMuted2 : zh.ovMuted3)}
                 </span>
               </div>
             </div>
@@ -940,13 +941,13 @@ export function UsageOverview(props: UsageOverviewProps) {
                     onClick={() => props.onConnect(selectedHost())}
                   >
                     <Plug size={14} />
-                    <span>连接获取实时额度</span>
+                    <span>{zh.span5}</span>
                   </button>
                 }
               >
                 <span class="ov-live-dot-pill">
                   <span class="ov-live-dot" />
-                  <span>实时额度已同步</span>
+                  <span>{zh.span6}</span>
                 </span>
               </Show>
             </div>
@@ -958,9 +959,9 @@ export function UsageOverview(props: UsageOverviewProps) {
               <div class="ov-quota-empty">
                 {isHostOnline()
                   ? loadingQuota()
-                    ? "正在向语言服务器同步各模型池 5 小时与周限额..."
-                    : "语言服务器未返回模型池配额明细，以下统计基于本地历史会话库。"
-                  : "当前主机未连接，下方所有请求、Token、缓存命中与费用统计均直接只读解析自会话数据库。"}
+                    ? zh.ovQuotaEmpty
+                    : zh.ovQuotaEmpty2
+                  : zh.ovQuotaEmpty3}
               </div>
             }
           >
@@ -982,12 +983,12 @@ export function UsageOverview(props: UsageOverviewProps) {
                     <div class="ov-quota-pool">
                       <div class="ov-row">
                         <strong class="ov-pool-title">{pool.label}</strong>
-                        <span class="ov-muted">{pool.modelLabels.length} 个模型</span>
+                        <span class="ov-muted">{pool.modelLabels.length}{zh.ovMuted4}</span>
                       </div>
                       <div class="ov-quota-pool-cols">
                         <div class="ov-quota-bucket">
                           <div class="ov-row">
-                            <span class="ov-muted">5 小时限额</span>
+                            <span class="ov-muted">{zh.ovMuted5}</span>
                             <span class="ov-num-strong">
                               {f5h() == null ? "-" : `${(clampFrac(f5h()) * 100).toFixed(1)}%`}
                             </span>
@@ -999,11 +1000,11 @@ export function UsageOverview(props: UsageOverviewProps) {
                               style={{ width: `${clampFrac(f5h()) * 100}%` }}
                             />
                           </div>
-                          <span class="ov-bucket-sub">{r5h() || "满额可用"}</span>
+                          <span class="ov-bucket-sub">{r5h() || zh.ovBucketSub}</span>
                         </div>
                         <div class="ov-quota-bucket">
                           <div class="ov-row">
-                            <span class="ov-muted">周限额</span>
+                            <span class="ov-muted">{zh.ovMuted6}</span>
                             <span class="ov-num-strong">
                               {fWk() == null ? "-" : `${(clampFrac(fWk()) * 100).toFixed(1)}%`}
                             </span>
@@ -1015,27 +1016,27 @@ export function UsageOverview(props: UsageOverviewProps) {
                               style={{ width: `${clampFrac(fWk()) * 100}%` }}
                             />
                           </div>
-                          <span class="ov-bucket-sub">{rWk() || "暂无重置时间"}</span>
+                          <span class="ov-bucket-sub">{rWk() || zh.ovBucketSub2}</span>
                         </div>
                       </div>
                       <div class="ov-quota-pool-est">
                         <span class="ov-est-label">
                           <Coins size={12} />
-                          <span>周额度估算</span>
+                          <span>{zh.span7}</span>
                         </span>
                         <span
                           class="ov-num"
                           title={
                             est()?.estimateUsd != null
-                              ? `本轮已消耗 ${formatMoney(est()!.cycleCostUsd, currency())}（占比 ${((est()!.usedFraction ?? 0) * 100).toFixed(1)}%），推算满额约 ${formatMoney(est()!.estimateUsd, currency())}`
-                              : "本周期消耗满 1% 后自动按官方单价推算美元额度"
+                              ? zh.ovNum(formatMoney(est()!.cycleCostUsd, currency()), ((est()!.usedFraction ?? 0) * 100).toFixed(1), formatMoney(est()!.estimateUsd, currency()))
+                              : zh.ovNum2
                           }
                         >
                           {est()?.estimateUsd != null
-                            ? `剩 ${formatMoney(est()!.remainingUsd, currency())} / 满 ${formatMoney(est()!.estimateUsd, currency())}`
+                            ? zh.ovNum3(formatMoney(est()!.remainingUsd, currency()), formatMoney(est()!.estimateUsd, currency()))
                             : est() && est()!.cycleCostUsd > 0
-                              ? `已用 ${formatMoney(est()!.cycleCostUsd, currency())}（满 1% 校准）`
-                              : "消耗满 1% 后推算"}
+                              ? zh.ovNum4(formatMoney(est()!.cycleCostUsd, currency()))
+                              : zh.ovNum5}
                         </span>
                       </div>
                     </div>
@@ -1049,9 +1050,9 @@ export function UsageOverview(props: UsageOverviewProps) {
           <Show when={props.onToggleCacheKeepalive || props.onChangeAutoCompactTokens}>
             <div class="ov-quick-config">
               <Show when={props.onToggleCacheKeepalive}>
-                <label class="ov-quick-toggle" title="对话停顿期间按需发送轻量保活，减少 5 分钟缓存冷却后的重复上下文开销">
+                <label class="ov-quick-toggle" title={zh.title6}>
                   <Flame size={13} />
-                  <span>保留缓存</span>
+                  <span>{zh.span8}</span>
                   <input
                     type="checkbox"
                     checked={Boolean(props.cacheKeepaliveEnabled)}
@@ -1061,8 +1062,8 @@ export function UsageOverview(props: UsageOverviewProps) {
               </Show>
               <Show when={props.onChangeAutoCompactTokens}>
                 <div class="ov-quick-compact">
-                  <span class="ov-muted">自动压缩阈值</span>
-                  <div class="ov-seg" role="group" aria-label="自动压缩阈值">
+                  <span class="ov-muted">{zh.ovMuted7}</span>
+                  <div class="ov-seg" role="group" aria-label={zh.ovMuted7}>
                     <For each={COMPACT_PRESETS}>
                       {(p) => (
                         <button
@@ -1082,11 +1083,11 @@ export function UsageOverview(props: UsageOverviewProps) {
                 <button
                   type="button"
                   class="ov-drill-btn"
-                  title="前往设置页调整更多缓存与告警参数"
+                  title={zh.title7}
                   onClick={() => props.onOpenSettings?.()}
                 >
                   <Settings size={12} />
-                  <span>更多配置</span>
+                  <span>{zh.span9}</span>
                 </button>
               </Show>
             </div>
@@ -1096,7 +1097,7 @@ export function UsageOverview(props: UsageOverviewProps) {
         {/* Time Range Toolbar */}
         <div class="ov-range-bar">
           <div class="ov-range-controls">
-            <div class="ov-seg ov-seg-wrap" role="tablist" aria-label="统计时间范围">
+            <div class="ov-seg ov-seg-wrap" role="tablist" aria-label={zh.ariaLabel5}>
               <For each={RANGE_OPTIONS}>
                 {(opt) => (
                   <button
@@ -1118,7 +1119,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                   value={customStart()}
                   onChange={(e) => setCustomStart(e.currentTarget.value)}
                 />
-                <span class="ov-muted">至</span>
+                <span class="ov-muted">{zh.ovMuted8}</span>
                 <input
                   type="date"
                   class="ov-date-input"
@@ -1136,22 +1137,22 @@ export function UsageOverview(props: UsageOverviewProps) {
           {/* Card 1: Requests */}
           <article class="ov-card ov-metric">
             <div class="ov-row ov-muted">
-              <span>请求次数</span>
+              <span>{zh.span10}</span>
               <Activity size={16} />
             </div>
             <div class="ov-value">{summary().requests.length.toLocaleString()}</div>
             <div class="ov-metric-detail">
-              <span>成功 {summary().success.toLocaleString()}</span>
+              <span>{zh.span11}{summary().success.toLocaleString()}</span>
               <button
                 type="button"
                 class="ov-drill-btn"
                 data-tone={summary().errors > 0 ? "danger" : undefined}
                 onClick={() => drillToSubTab("events", { eventStatus: "error" })}
-                title="点击查看错误流水"
+                title={zh.title8}
               >
-                <span>错误 {summary().errors.toLocaleString()}</span>
+                <span>{zh.span12}{summary().errors.toLocaleString()}</span>
                 <Show when={summary().retries > 0}>
-                  <span>(重试 {summary().retries})</span>
+                  <span>{zh.span13}{summary().retries})</span>
                 </Show>
                 <span>▾</span>
               </button>
@@ -1162,7 +1163,7 @@ export function UsageOverview(props: UsageOverviewProps) {
           {/* Card 2: Total Tokens & Cache Hit */}
           <article class="ov-card ov-metric">
             <div class="ov-row ov-muted">
-              <span>累计 Token</span>
+              <span>{zh.span14}</span>
               <TrendingUp size={16} />
             </div>
             <div class="ov-value" title={summary().tokens.toLocaleString()}>
@@ -1170,15 +1171,15 @@ export function UsageOverview(props: UsageOverviewProps) {
             </div>
             <div class="ov-metric-detail">
               <span>
-                输入 {formatCompactNumber(summary().inputTokens)} / 输出{" "}
+                {zh.span15}{formatCompactNumber(summary().inputTokens)}{zh.span16}{" "}
                 {formatCompactNumber(summary().outputTokens)}
               </span>
               <span
                 class="ov-cache-hit"
                 data-tone={cacheTone(summary().cacheHitPercent, false)}
-                title={`缓存读取 ${formatCompactNumber(summary().cacheReadTokens)}`}
+                title={zh.title9(formatCompactNumber(summary().cacheReadTokens))}
               >
-                缓存{" "}
+                {zh.ovCacheHit}{" "}
                 {summary().cacheHitPercent == null
                   ? "-"
                   : `${summary().cacheHitPercent!.toFixed(1)}%`}
@@ -1189,9 +1190,9 @@ export function UsageOverview(props: UsageOverviewProps) {
                   class="ov-drill-btn"
                   data-tone="danger"
                   onClick={() => drillToSubTab("events", { eventStatus: "cache-drop" })}
-                  title="点击定位掉缓存请求明细"
+                  title={zh.title10}
                 >
-                  {anomalies().size} 笔异常 ▾
+                  {anomalies().size}{zh.ovDrillBtn}
                 </button>
               </Show>
             </div>
@@ -1201,19 +1202,19 @@ export function UsageOverview(props: UsageOverviewProps) {
           {/* Card 3: Estimated Cost */}
           <article class="ov-card ov-metric">
             <div class="ov-row ov-muted">
-              <span>预估费用</span>
+              <span>{zh.span17}</span>
               <Coins size={16} />
             </div>
             <div class="ov-value">{formatMoney(summary().cost, currency())}</div>
             <div class="ov-metric-detail">
-              <span>均次 {formatMoney(avgCostPerReq(), currency())}</span>
+              <span>{zh.span18}{formatMoney(avgCostPerReq(), currency())}</span>
               <button
                 type="button"
                 class="ov-drill-btn"
                 onClick={() => drillToSubTab("models", { modelMode: "pricing" })}
-                title="查看官方百万 Token 单价参考表"
+                title={zh.title11}
               >
-                单价标准 ▾
+                {zh.ovDrillBtn2}
               </button>
             </div>
             <Show when={weeklyCapSummary()}>
@@ -1227,7 +1228,7 @@ export function UsageOverview(props: UsageOverviewProps) {
 
         {/* Sub-tabs Bar */}
         <div class="ov-subbar" ref={subbarRef}>
-          <div class="ov-seg" role="tablist" aria-label="概览视图切换">
+          <div class="ov-seg" role="tablist" aria-label={zh.ariaLabel6}>
             <button
               type="button"
               class="ov-seg-btn"
@@ -1235,7 +1236,7 @@ export function UsageOverview(props: UsageOverviewProps) {
               onClick={() => setSubTab("charts")}
             >
               <BarChart3 size={13} />
-              <span>趋势与分布</span>
+              <span>{zh.span19}</span>
             </button>
             <button
               type="button"
@@ -1244,7 +1245,7 @@ export function UsageOverview(props: UsageOverviewProps) {
               onClick={() => setSubTab("events")}
             >
               <Activity size={13} />
-              <span>请求与错误流水</span>
+              <span>{zh.span20}</span>
               <Show when={summary().errors > 0}>
                 <span class="ov-err-pill">{summary().errors}</span>
               </Show>
@@ -1256,11 +1257,11 @@ export function UsageOverview(props: UsageOverviewProps) {
               onClick={() => setSubTab("models")}
             >
               <Cpu size={13} />
-              <span>模型统计与单价</span>
+              <span>{zh.span21}</span>
             </button>
           </div>
           <span class="ov-muted">
-            已按官方标准 API 单价折算（口径更新于 {PRICING_VERIFIED_AT}）
+            {zh.ovMuted9}{PRICING_VERIFIED_AT}）
           </span>
         </div>
 
@@ -1282,8 +1283,8 @@ export function UsageOverview(props: UsageOverviewProps) {
 
             <section class="ov-card">
               <div class="ov-card-head">
-                <h2>用量分布</h2>
-                <span class="ov-muted">按基础模型聚合（Top 5 与其他）</span>
+                <h2>{zh.h23}</h2>
+                <span class="ov-muted">{zh.ovMuted10}</span>
               </div>
               <div class="ov-distribution">
                 <div class="ov-dist-charts">
@@ -1302,13 +1303,13 @@ export function UsageOverview(props: UsageOverviewProps) {
                 </div>
                 <Show
                   when={summary().requests.length > 0}
-                  fallback={<div class="ov-empty-inline">此时间范围内暂无请求</div>}
+                  fallback={<div class="ov-empty-inline">{zh.ovEmptyInline}</div>}
                 >
                   <div class="ov-dist-legend">
                     <div class="ov-dist-legend-row ov-muted">
-                      <span>模型</span>
+                      <span>{zh.span22}</span>
                       <span>Token</span>
-                      <span>费用</span>
+                      <span>{zh.ovSegBtn2}</span>
                     </div>
                     <For each={distEntries()}>
                       {(item, idx) => (
@@ -1317,9 +1318,9 @@ export function UsageOverview(props: UsageOverviewProps) {
                             <span class="ov-donut-dot" aria-hidden="true" />
                             <span
                               class="ov-label"
-                              title={item.id === "__other__" ? "其他" : item.id}
+                              title={item.id === "__other__" ? zh.name : item.id}
                             >
-                              {item.id === "__other__" ? "其他" : item.id}
+                              {item.id === "__other__" ? zh.name : item.id}
                             </span>
                           </span>
                           <span class="ov-num" title={item.tokens.toLocaleString()}>
@@ -1340,7 +1341,7 @@ export function UsageOverview(props: UsageOverviewProps) {
         <Show when={subTab() === "events"}>
           <div class="ov-stack">
             <div class="ov-toolbar">
-              <div class="ov-seg" role="tablist" aria-label="事件状态筛选">
+              <div class="ov-seg" role="tablist" aria-label={zh.ariaLabel7}>
                 <button
                   type="button"
                   class="ov-seg-btn"
@@ -1350,7 +1351,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                     setEventLimit(100);
                   }}
                 >
-                  全部 ({scopedBaseRequests().length})
+                  {zh.ovSegBtn3}{scopedBaseRequests().length})
                 </button>
                 <button
                   type="button"
@@ -1361,7 +1362,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                     setEventLimit(100);
                   }}
                 >
-                  错误 ({scopedErrorUniverse().length})
+                  {zh.ovSegBtn4}{scopedErrorUniverse().length})
                 </button>
                 <button
                   type="button"
@@ -1372,7 +1373,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                     setEventLimit(100);
                   }}
                 >
-                  缓存异常 ({anomalies().size})
+                  {zh.ovSegBtn5}{anomalies().size})
                 </button>
               </div>
 
@@ -1380,7 +1381,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                 <Search size={14} />
                 <input
                   type="search"
-                  placeholder="搜索模型、错误信息或会话 ID..."
+                  placeholder={zh.placeholder}
                   value={eventQuery()}
                   onInput={(e) => setEventQuery(e.currentTarget.value)}
                 />
@@ -1388,11 +1389,11 @@ export function UsageOverview(props: UsageOverviewProps) {
 
               <select
                 class="ov-select"
-                aria-label="筛选模型"
+                aria-label={zh.ariaLabel8}
                 value={eventModel()}
                 onChange={(e) => setEventModel(e.currentTarget.value)}
               >
-                <option value="all">全部模型</option>
+                <option value="all">{zh.option2}</option>
                 <For each={availableEventModels()}>
                   {(m) => <option value={m}>{m}</option>}
                 </For>
@@ -1401,12 +1402,12 @@ export function UsageOverview(props: UsageOverviewProps) {
               <Show when={props.activeConversationId}>
                 <select
                   class="ov-select"
-                  aria-label="筛选会话范围"
+                  aria-label={zh.ariaLabel9}
                   value={eventScope()}
                   onChange={(e) => setEventScope(e.currentTarget.value as "all" | "current")}
                 >
-                  <option value="all">全部会话</option>
-                  <option value="current">当前会话</option>
+                  <option value="all">{zh.option3}</option>
+                  <option value="current">{zh.option4}</option>
                 </select>
               </Show>
             </div>
@@ -1415,26 +1416,26 @@ export function UsageOverview(props: UsageOverviewProps) {
               <table class="ov-table ov-requests-table">
                 <thead>
                   <tr>
-                    <th style={{ width: "126px" }}>时间</th>
-                    <th style={{ width: "168px" }}>模型</th>
-                    <th style={{ width: "68px" }}>结果</th>
+                    <th style={{ width: "126px" }}>{zh.th}</th>
+                    <th style={{ width: "168px" }}>{zh.span22}</th>
+                    <th style={{ width: "68px" }}>{zh.th2}</th>
                     <th class="numeric" style={{ width: "98px" }}>
-                      速度 / 首字
+                      {zh.numeric}
                     </th>
                     <th class="numeric" style={{ width: "74px" }}>
-                      新输入
+                      {zh.numeric2}
                     </th>
                     <th class="numeric" style={{ width: "80px" }}>
-                      缓存读取
+                      {zh.numeric3}
                     </th>
                     <th class="numeric" style={{ width: "88px" }}>
-                      缓存命中
+                      {zh.numeric4}
                     </th>
                     <th class="numeric" style={{ width: "70px" }}>
-                      输出
+                      {zh.numeric5}
                     </th>
                     <th class="numeric" style={{ width: "72px" }}>
-                      费用
+                      {zh.ovSegBtn2}
                     </th>
                   </tr>
                 </thead>
@@ -1469,9 +1470,9 @@ export function UsageOverview(props: UsageOverviewProps) {
                               <Show when={row.kind === "compaction"}>
                                 <span
                                   class="ov-compaction-tag"
-                                  title="上下文压缩：生成摘要计入用量与费用，不计入解码速度"
+                                  title={zh.title12}
                                 >
-                                  压缩
+                                  {zh.ovCompactionTag}
                                 </span>
                               </Show>
                             </td>
@@ -1480,10 +1481,10 @@ export function UsageOverview(props: UsageOverviewProps) {
                                 <span class="ov-status-dot" />
                                 <span>
                                   {row.status === "success"
-                                    ? "成功"
+                                    ? zh.span23
                                     : row.status === "error"
-                                      ? "错误"
-                                      : "已记录"}
+                                      ? zh.span24
+                                      : zh.span25}
                                 </span>
                               </span>
                             </td>
@@ -1491,7 +1492,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                               class="numeric"
                               title={
                                 row.ttftMs != null && row.streamingMs != null
-                                  ? `生成速度 ${row.tps ?? "-"} tok/s | 首字 ${(row.ttftMs / 1000).toFixed(2)}s | 流式 ${(row.streamingMs / 1000).toFixed(2)}s | 总耗时 ${((row.durationMs || 0) / 1000).toFixed(2)}s`
+                                  ? zh.numeric6(row.tps ?? "-", (row.ttftMs / 1000).toFixed(2), (row.streamingMs / 1000).toFixed(2), ((row.durationMs || 0) / 1000).toFixed(2))
                                   : undefined
                               }
                             >
@@ -1555,12 +1556,12 @@ export function UsageOverview(props: UsageOverviewProps) {
                                     {copiedId() === row.id ? (
                                       <>
                                         <Check size={12} />
-                                        <span>已复制</span>
+                                        <span>{zh.span26}</span>
                                       </>
                                     ) : (
                                       <>
                                         <Copy size={12} />
-                                        <span>复制报错</span>
+                                        <span>{zh.span27}</span>
                                       </>
                                     )}
                                   </button>
@@ -1577,18 +1578,18 @@ export function UsageOverview(props: UsageOverviewProps) {
               <Show when={filteredEvents().length === 0}>
                 <div class="ov-empty-inline">
                   {eventFilter() === "error"
-                    ? "暂无错误记录"
+                    ? zh.ovEmptyInline2
                     : eventFilter() === "cache-drop"
-                      ? "当前范围未检测到缓存异常"
-                      : "暂无请求记录"}
+                      ? zh.ovEmptyInline3
+                      : zh.ovEmptyInline4}
                 </div>
               </Show>
             </div>
 
             <div class="ov-row ov-muted">
               <span>
-                已显示 {Math.min(eventLimit(), filteredEvents().length)} / {filteredEvents().length}{" "}
-                条
+                {zh.span28}{Math.min(eventLimit(), filteredEvents().length)} / {filteredEvents().length}{" "}
+                {zh.span29}
               </span>
               <Show when={filteredEvents().length > eventLimit()}>
                 <button
@@ -1596,7 +1597,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                   class="ov-action-btn"
                   onClick={() => setEventLimit((n) => n + 100)}
                 >
-                  显示更多 (+100)
+                  {zh.ovActionBtn}
                 </button>
               </Show>
             </div>
@@ -1607,14 +1608,14 @@ export function UsageOverview(props: UsageOverviewProps) {
         <Show when={subTab() === "models"}>
           <div class="ov-stack">
             <div class="ov-toolbar">
-              <div class="ov-seg" role="tablist" aria-label="模型统计视图">
+              <div class="ov-seg" role="tablist" aria-label={zh.ariaLabel10}>
                 <button
                   type="button"
                   class="ov-seg-btn"
                   aria-pressed={modelsMode() === "both"}
                   onClick={() => setModelsMode("both")}
                 >
-                  同屏总览
+                  {zh.ovSegBtn6}
                 </button>
                 <button
                   type="button"
@@ -1622,7 +1623,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                   aria-pressed={modelsMode() === "stats"}
                   onClick={() => setModelsMode("stats")}
                 >
-                  消耗与速度明细
+                  {zh.ovSegBtn7}
                 </button>
                 <button
                   type="button"
@@ -1630,7 +1631,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                   aria-pressed={modelsMode() === "pricing"}
                   onClick={() => setModelsMode("pricing")}
                 >
-                  官方百万单价
+                  {zh.ovSegBtn8}
                 </button>
               </div>
             </div>
@@ -1638,20 +1639,20 @@ export function UsageOverview(props: UsageOverviewProps) {
             <Show when={modelsMode() === "both" || modelsMode() === "stats"}>
               <section class="ov-card">
                 <div class="ov-card-head">
-                  <h2>各模型消耗与速度统计</h2>
-                  <span class="ov-muted">{summary().models.length} 个模型</span>
+                  <h2>{zh.h24}</h2>
+                  <span class="ov-muted">{summary().models.length}{zh.ovMuted4}</span>
                 </div>
                 <div class="ov-table-wrap">
                   <table class="ov-table ov-models-table">
                     <thead>
                       <tr>
-                        <th>模型</th>
-                        <th class="numeric">请求 / 成功</th>
-                        <th class="numeric">总 Token</th>
-                        <th class="numeric">缓存命中</th>
-                        <th class="numeric">均首字</th>
-                        <th class="numeric">均速 / 峰值</th>
-                        <th class="numeric">预估费用</th>
+                        <th>{zh.span22}</th>
+                        <th class="numeric">{zh.numeric7}</th>
+                        <th class="numeric">{zh.numeric8}</th>
+                        <th class="numeric">{zh.numeric4}</th>
+                        <th class="numeric">{zh.numeric9}</th>
+                        <th class="numeric">{zh.numeric10}</th>
+                        <th class="numeric">{zh.span17}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1675,16 +1676,16 @@ export function UsageOverview(props: UsageOverviewProps) {
                                 <div>{m.requests.toLocaleString()}</div>
                                 <div class="ov-muted">
                                   {okRate}
-                                  {m.errors > 0 ? ` (${m.errors}错)` : ""}
+                                  {m.errors > 0 ? zh.ovMuted11(m.errors) : ""}
                                 </div>
                               </td>
                               <td
                                 class="numeric"
-                                title={`新输入 ${m.inputTokens.toLocaleString()} / 缓存 ${m.cacheReadTokens.toLocaleString()} / 输出 ${m.outputTokens.toLocaleString()}`}
+                                title={zh.title13(m.inputTokens.toLocaleString(), m.cacheReadTokens.toLocaleString(), m.outputTokens.toLocaleString())}
                               >
                                 <div>{formatCompactNumber(m.tokens)}</div>
                                 <div class="ov-muted">
-                                  入 {formatCompactNumber(m.inputTokens)} / 出{" "}
+                                  {zh.ovMuted12}{formatCompactNumber(m.inputTokens)}{zh.ovMuted13}{" "}
                                   {formatCompactNumber(m.outputTokens)}
                                 </div>
                               </td>
@@ -1704,7 +1705,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                               <td class="numeric">
                                 <div>{m.avgTps == null ? "-" : `${m.avgTps.toFixed(1)} tok/s`}</div>
                                 <div class="ov-muted">
-                                  {m.peakTps == null ? "-" : `峰 ${m.peakTps.toFixed(1)}`}
+                                  {m.peakTps == null ? "-" : zh.ovMuted14(m.peakTps.toFixed(1))}
                                 </div>
                               </td>
                               <td class="numeric">
@@ -1722,7 +1723,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                     </tbody>
                   </table>
                   <Show when={summary().models.length === 0}>
-                    <div class="ov-empty-inline">此时间范围内暂无模型统计</div>
+                    <div class="ov-empty-inline">{zh.ovEmptyInline5}</div>
                   </Show>
                 </div>
               </section>
@@ -1731,20 +1732,20 @@ export function UsageOverview(props: UsageOverviewProps) {
             <Show when={modelsMode() === "both" || modelsMode() === "pricing"}>
               <section class="ov-card">
                 <div class="ov-card-head">
-                  <h2>官方百万 Token 标准单价参考</h2>
+                  <h2>{zh.h25}</h2>
                   <span class="ov-muted">
-                    每 1M Token（{currency()}，输出含思考） 核对日期 {PRICING_VERIFIED_AT}
+                    {zh.ovMuted15}{currency()}{zh.ovMuted16}{PRICING_VERIFIED_AT}
                   </span>
                 </div>
                 <div class="ov-table-wrap">
                   <table class="ov-table ov-pricing-table">
                     <thead>
                       <tr>
-                        <th>模型</th>
-                        <th class="numeric">输入 / 1M</th>
-                        <th class="numeric">缓存读取 / 1M</th>
-                        <th class="numeric">输出 / 1M</th>
-                        <th>备注</th>
+                        <th>{zh.span22}</th>
+                        <th class="numeric">{zh.numeric11}</th>
+                        <th class="numeric">{zh.numeric12}</th>
+                        <th class="numeric">{zh.numeric13}</th>
+                        <th>{zh.th3}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1752,10 +1753,10 @@ export function UsageOverview(props: UsageOverviewProps) {
                         {(rate) => {
                           const active = activeRateNumbers(rate, nowMs());
                           const note = rate.until && rate.next
-                            ? `${rate.until} 起调整为 ${formatMoney(rate.next.input, currency())} / ${formatMoney(rate.next.cache, currency())} / ${formatMoney(rate.next.output, currency())}`
+                            ? zh.note(rate.until, formatMoney(rate.next.input, currency()), formatMoney(rate.next.cache, currency()), formatMoney(rate.next.output, currency()))
                             : rate.cacheWrite != null
-                              ? `5m 缓存写入 ${formatMoney(rate.cacheWrite, currency())}/1M`
-                              : "标准 API 公开单价";
+                              ? zh.note2(formatMoney(rate.cacheWrite, currency()))
+                              : zh.note3;
                           return (
                             <tr>
                               <td class="ov-price-model">{rate.model}</td>

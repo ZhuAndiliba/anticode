@@ -3,6 +3,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { Download, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, messages } from "../locales/zh-CN";
+import { appUpdaterText as zh } from "../locales/zh-CN";
 
 function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
   if (e.target !== e.currentTarget) return false;
@@ -112,13 +113,13 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
         <div class="updater-panel">
           <div class="updater-panel-row">
             <div class="updater-panel-info">
-              <strong>Antigravity 桌面端 {messages.brand.version}</strong>
+              <strong>{zh.strong}{messages.brand.version}</strong>
               <span class="updater-panel-sub">
                 {update()
                   ? t.available(update()!.version)
                   : stage()
                     ? t[stage()!]
-                    : message() || "检查并安装最新桌面客户端版本。"}
+                    : message() || zh.updaterPanelSub}
               </span>
             </div>
             <div class="updater-panel-actions">
