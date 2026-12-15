@@ -1532,6 +1532,353 @@ tail -c "$cap" -- "$p" 2>/dev/null || true
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineImageData {
+    pub data_url: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub resolved_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactFileContent {
+    pub path: String,
+    pub name: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+}
+
+const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ARTIFACT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn strip_file_uri_for_read(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(pb) = parsed.to_file_path() {
+                return pb.to_string_lossy().into_owned();
+            }
+            let decoded = percent_decode_path(parsed.path());
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+                return decoded[1..].to_owned();
+            }
+            return decoded;
+        }
+        if let Some(rest) = trimmed.strip_prefix("file://") {
+            let no_frag = rest.split(['#', '?']).next().unwrap_or(rest);
+            let decoded = percent_decode_path(no_frag);
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+                return decoded[1..].to_owned();
+            }
+            return decoded;
+        }
+    }
+    trimmed.split(['#', '?']).next().unwrap_or(trimmed).to_owned()
+}
+
+fn is_windows_drive_str(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_brain_artifact_path(normalized: &str) -> bool {
+    (normalized.contains("/.gemini/") || normalized.starts_with("~/.gemini/"))
+        && normalized.contains("/brain/")
+}
+
+fn is_inside_project_root(normalized_path: &str, project_root: &str) -> bool {
+    let proj = project_root.trim().replace('\\', "/");
+    let proj = proj.trim_end_matches('/');
+    if proj.is_empty() {
+        return false;
+    }
+    if is_windows_drive_str(proj) || is_windows_drive_str(normalized_path) {
+        let lp = normalized_path.to_ascii_lowercase();
+        let lr = proj.to_ascii_lowercase();
+        lp == lr || lp.starts_with(&format!("{lr}/"))
+    } else {
+        normalized_path == proj || normalized_path.starts_with(&format!("{proj}/"))
+    }
+}
+
+fn infer_image_mime(normalized: &str) -> Option<&'static str> {
+    let ext = normalized.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn resolve_and_validate_image_path(
+    raw: &str,
+    project: Option<&str>,
+) -> Result<(String, &'static str)> {
+    let stripped = strip_file_uri_for_read(raw);
+    ensure!(
+        !stripped.is_empty() && !stripped.contains('\0'),
+        "Invalid image path."
+    );
+    let mut normalized = stripped.replace('\\', "/");
+    ensure!(
+        !normalized.split('/').any(|seg| seg == ".."),
+        "Path traversal is not allowed in image path."
+    );
+
+    let is_abs = normalized.starts_with('/')
+        || normalized.starts_with("~/")
+        || is_windows_drive_str(&normalized);
+    if !is_abs {
+        if let Some(proj) = project.map(str::trim).filter(|p| !p.is_empty()) {
+            let proj_norm = proj.replace('\\', "/");
+            let proj_clean = proj_norm.trim_end_matches('/');
+            let rel = normalized.trim_start_matches("./");
+            normalized = format!("{proj_clean}/{rel}");
+        } else {
+            bail!("Relative image path requires an active project.");
+        }
+    }
+
+    let allowed = is_brain_artifact_path(&normalized)
+        || project.is_some_and(|p| is_inside_project_root(&normalized, p));
+    ensure!(
+        allowed,
+        "Image access is restricted to the active project or ~/.gemini/.../brain/."
+    );
+
+    let mime = infer_image_mime(&normalized)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported image file extension."))?;
+
+    Ok((normalized, mime))
+}
+
+fn resolve_and_validate_artifact_path(raw: &str) -> Result<String> {
+    let stripped = strip_file_uri_for_read(raw);
+    ensure!(
+        !stripped.is_empty() && !stripped.contains('\0'),
+        "Invalid artifact path."
+    );
+    let normalized = stripped.replace('\\', "/");
+    ensure!(
+        !normalized.split('/').any(|seg| seg == ".."),
+        "Path traversal is not allowed in artifact path."
+    );
+    ensure!(
+        is_brain_artifact_path(&normalized),
+        "Artifact preview is restricted to files inside ~/.gemini/.../brain/."
+    );
+    Ok(normalized)
+}
+
+fn expand_local_tilde(path_str: &str) -> Result<PathBuf> {
+    if let Some(rest) = path_str.strip_prefix("~/") {
+        let home = std::env::home_dir().context("Could not resolve home directory")?;
+        Ok(home.join(rest))
+    } else {
+        Ok(PathBuf::from(path_str))
+    }
+}
+
+pub async fn read_inline_image(
+    target: &ResolvedTarget,
+    raw_path: &str,
+    project: Option<&str>,
+) -> Result<InlineImageData> {
+    let (valid_path, mime) = resolve_and_validate_image_path(raw_path, project)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let local_path = expand_local_tilde(&valid_path)?;
+            let valid_owned = valid_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<InlineImageData> {
+                ensure!(local_path.is_file(), "图片文件不存在：{}", local_path.display());
+                let meta = std::fs::metadata(&local_path)?;
+                let size_bytes = meta.len();
+                ensure!(
+                    size_bytes <= MAX_INLINE_IMAGE_BYTES,
+                    "图片体积过大（{} 字节，上限 10 MB）",
+                    size_bytes
+                );
+                let bytes = std::fs::read(&local_path)?;
+                let b64 = STANDARD.encode(&bytes);
+                Ok(InlineImageData {
+                    data_url: format!("data:{mime};base64,{b64}"),
+                    mime_type: mime.to_owned(),
+                    size_bytes,
+                    resolved_path: valid_owned,
+                })
+            })
+            .await
+            .context("read_inline_image worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+p="$1"
+case "$p" in
+  "~/"*) p="$HOME/${p#\~/}" ;;
+esac
+if [ ! -f "$p" ]; then
+  printf 'ERR:NOT_FOUND\n'
+  exit 0
+fi
+sz=$(stat -c '%s' -- "$p" 2>/dev/null || stat -f '%z' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
+if [ "${sz:-0}" -gt 10485760 ]; then
+  printf 'ERR:TOO_LARGE:%s\n' "${sz:-0}"
+  exit 0
+fi
+printf 'OK:%s\n' "${sz:-0}"
+base64 < "$p" | tr -d '\r\n'
+printf '\n'
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&valid_path],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("读取远端图片失败：{}", stderr.trim());
+            }
+            if stdout.starts_with("ERR:NOT_FOUND") {
+                bail!("图片文件不存在：{valid_path}");
+            }
+            if let Some(rest) = stdout.strip_prefix("ERR:TOO_LARGE:") {
+                bail!("图片体积过大（{} 字节，上限 10 MB）", rest.trim());
+            }
+            let (header, body) = stdout
+                .split_once('\n')
+                .ok_or_else(|| anyhow::anyhow!("远端图片输出格式异常"))?;
+            let size_bytes = header
+                .strip_prefix("OK:")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let b64 = body.trim();
+            ensure!(!b64.is_empty(), "图片内容为空");
+            Ok(InlineImageData {
+                data_url: format!("data:{mime};base64,{b64}"),
+                mime_type: mime.to_owned(),
+                size_bytes,
+                resolved_path: valid_path,
+            })
+        }
+    }
+}
+
+pub async fn read_artifact_file(
+    target: &ResolvedTarget,
+    raw_path: &str,
+) -> Result<ArtifactFileContent> {
+    let valid_path = resolve_and_validate_artifact_path(raw_path)?;
+    let name = valid_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&valid_path)
+        .to_owned();
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let local_path = expand_local_tilde(&valid_path)?;
+            let valid_owned = valid_path.clone();
+            let name_owned = name.clone();
+            tokio::task::spawn_blocking(move || -> Result<ArtifactFileContent> {
+                ensure!(local_path.is_file(), "文档文件不存在：{}", local_path.display());
+                let meta = std::fs::metadata(&local_path)?;
+                let size_bytes = meta.len();
+                let truncated = size_bytes > MAX_ARTIFACT_FILE_BYTES;
+                let mut file = std::fs::File::open(&local_path)?;
+                let to_read = size_bytes.min(MAX_ARTIFACT_FILE_BYTES) as usize;
+                let mut buf = vec![0u8; to_read];
+                file.read_exact(&mut buf)?;
+                Ok(ArtifactFileContent {
+                    path: valid_owned,
+                    name: name_owned,
+                    content: String::from_utf8_lossy(&buf).into_owned(),
+                    size_bytes,
+                    truncated,
+                })
+            })
+            .await
+            .context("read_artifact_file worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+p="$1"
+case "$p" in
+  "~/"*) p="$HOME/${p#\~/}" ;;
+esac
+if [ ! -f "$p" ]; then
+  printf 'ERR:NOT_FOUND\n'
+  exit 0
+fi
+sz=$(stat -c '%s' -- "$p" 2>/dev/null || stat -f '%z' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
+printf 'OK:%s\n' "${sz:-0}"
+head -c 2097152 -- "$p"
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&valid_path],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("读取远端文档失败：{}", stderr.trim());
+            }
+            if stdout.starts_with("ERR:NOT_FOUND") {
+                bail!("文档文件不存在：{valid_path}");
+            }
+            let (header, body) = stdout
+                .split_once('\n')
+                .ok_or_else(|| anyhow::anyhow!("远端文档输出格式异常"))?;
+            let size_bytes = header
+                .strip_prefix("OK:")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(body.len() as u64);
+            Ok(ArtifactFileContent {
+                path: valid_path,
+                name,
+                content: body.to_owned(),
+                size_bytes,
+                truncated: size_bytes > MAX_ARTIFACT_FILE_BYTES,
+            })
+        }
+    }
+}
+
 fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(
@@ -2309,5 +2656,48 @@ sys.stdin.read()
         assert_eq!(cleared.cleared_bytes, 19);
         assert_eq!(cleared.stats.total_bytes, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validates_inline_image_and_artifact_paths() {
+        // Brain images and docs are allowed (with or without file://)
+        let (p1, m1) = resolve_and_validate_image_path(
+            "/root/.gemini/antigravity/brain/abc-123/icon.png",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p1, "/root/.gemini/antigravity/brain/abc-123/icon.png");
+        assert_eq!(m1, "image/png");
+
+        let (p2, m2) = resolve_and_validate_image_path(
+            "file:///code/antigravity-desktop/screenshots-local/a.webp",
+            Some("/code/antigravity-desktop"),
+        )
+        .unwrap();
+        assert_eq!(p2, "/code/antigravity-desktop/screenshots-local/a.webp");
+        assert_eq!(m2, "image/webp");
+
+        // Relative image resolved under active project
+        let (p3, m3) = resolve_and_validate_image_path(
+            "./assets/logo.svg",
+            Some("/code/antigravity-desktop"),
+        )
+        .unwrap();
+        assert_eq!(p3, "/code/antigravity-desktop/assets/logo.svg");
+        assert_eq!(m3, "image/svg+xml");
+
+        // Reject traversal, outside-project paths, and non-image extensions
+        assert!(resolve_and_validate_image_path("/etc/passwd", Some("/code/antigravity-desktop")).is_err());
+        assert!(resolve_and_validate_image_path("/root/.gemini/antigravity/brain/a/../../secret.png", None).is_err());
+        assert!(resolve_and_validate_image_path("/root/.gemini/antigravity/brain/a/notes.md", None).is_err());
+        assert!(resolve_and_validate_image_path("./assets/logo.png", None).is_err());
+
+        // Artifact preview allows brain docs only
+        assert_eq!(
+            resolve_and_validate_artifact_path("file:///root/.gemini/antigravity/brain/abc/my%20plan.md#L12-L30").unwrap(),
+            "/root/.gemini/antigravity/brain/abc/my plan.md"
+        );
+        assert!(resolve_and_validate_artifact_path("/code/antigravity-desktop/README.md").is_err());
+        assert!(resolve_and_validate_artifact_path("/root/.gemini/antigravity/brain/a/../../etc/passwd").is_err());
     }
 }

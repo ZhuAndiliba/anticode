@@ -1,5 +1,6 @@
-import { ArrowUpRight, Check, ChevronDown, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, MessageSquare, Pencil, Quote, Send, Sparkles, X } from "lucide-solid";
-import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { invoke } from "@tauri-apps/api/core";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Send, Sparkles, X } from "lucide-solid";
+import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 
@@ -25,6 +26,8 @@ export type MarkdownMessageProps = {
   onSelectSuggestion?: (text: string) => void;
   onOpenFile?: (path: string) => void;
   // Phase 2 optional upgrades
+  host?: string;
+  project?: string;
   role?: "user" | "assistant" | "system";
   images?: readonly MessageImage[];
   codeCollapseLineThreshold?: number;
@@ -180,17 +183,52 @@ type ParsedFileLink = {
 
 function parseFileHref(raw: string): ParsedFileLink | null {
   const trimmed = raw.trim();
-  if (!/^file:\/\//i.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "file:") return null;
-    let decoded = decodeURIComponent(parsed.pathname);
-    // Normalize /D:/path -> D:/path on Windows drive URIs
-    if (/^\/[a-zA-Z]:\//.test(decoded)) {
-      decoded = decoded.slice(1);
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "file:") return null;
+      let decoded = decodeURIComponent(parsed.pathname);
+      // Normalize /D:/path -> D:/path on Windows drive URIs
+      if (/^\/[a-zA-Z]:\//.test(decoded)) {
+        decoded = decoded.slice(1);
+      }
+      if (!decoded) return null;
+      const hash = parsed.hash ? parsed.hash.replace(/^#/, "") : "";
+      const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
+      if (lineMatch) {
+        const startLine = Number.parseInt(lineMatch[1], 10);
+        const endLine = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
+        return {
+          path: decoded,
+          lineRange: hash,
+          startLine: Number.isFinite(startLine) ? startLine : undefined,
+          endLine: endLine !== undefined && Number.isFinite(endLine) ? endLine : undefined,
+        };
+      }
+      return { path: decoded };
+    } catch {
+      return null;
+    }
+  }
+
+  // Also recognize bare absolute file paths (e.g. /root/.gemini/.../brain/doc.md or ~/... or C:/...)
+  if (
+    (trimmed.startsWith("/") && !trimmed.startsWith("//")) ||
+    trimmed.startsWith("~/") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed)
+  ) {
+    const hashIdx = trimmed.indexOf("#");
+    const rawPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const hash = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      // Keep rawPath if not valid percent encoding
     }
     if (!decoded) return null;
-    const hash = parsed.hash ? parsed.hash.replace(/^#/, "") : "";
     const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
     if (lineMatch) {
       const startLine = Number.parseInt(lineMatch[1], 10);
@@ -203,9 +241,9 @@ function parseFileHref(raw: string): ParsedFileLink | null {
       };
     }
     return { path: decoded };
-  } catch {
-    return null;
   }
+
+  return null;
 }
 
 function fileChipBadge(labelOrPath: string): { tag: string; tone: string } {
@@ -219,6 +257,7 @@ function fileChipBadge(labelOrPath: string): { tag: string; tone: string } {
     return { tag: "{}", tone: "data" };
   }
   if (clean.endsWith(".md")) return { tag: "MD", tone: "doc" };
+  if (/\.(?:png|jpe?g|webp|gif|svg|bmp|ico)$/.test(clean)) return { tag: "IMG", tone: "react" };
   if (clean.endsWith(".exe") || clean.endsWith(".sh") || clean.endsWith(".ps1")) return { tag: "BIN", tone: "bin" };
   return { tag: "FILE", tone: "plain" };
 }
@@ -559,6 +598,7 @@ type InlineNode =
       rawUrl: string;
     }
   | { type: "imageRef"; index: number }
+  | { type: "mdImage"; alt: string; src: string }
   | { type: "br" };
 
 function parseInline(input: string, depth = 0): InlineNode[] {
@@ -616,6 +656,16 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       pushText(delim);
       i += tickCount;
       continue;
+    }
+
+    // Markdown inline image: ![alt](src)
+    if (ch === "!" && input[i + 1] === "[") {
+      const parsedImg = tryParseMarkdownImage(input, i);
+      if (parsedImg) {
+        nodes.push(parsedImg.node);
+        i = parsedImg.nextIndex;
+        continue;
+      }
     }
 
     // Inline image reference: [Image #N] or [Image #N: name]
@@ -772,6 +822,69 @@ function findSingleClosing(input: string, delim: string, start: number, wordSafe
     idx += 1;
   }
   return -1;
+}
+
+function tryParseMarkdownImage(
+  input: string,
+  start: number,
+): { node: InlineNode; nextIndex: number } | null {
+  if (input[start] !== "!" || input[start + 1] !== "[") return null;
+  let bracketDepth = 0;
+  let closeBracket = -1;
+  for (let j = start + 1; j < input.length; j++) {
+    if (input[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (input[j] === "\n") return null;
+    if (input[j] === "[") bracketDepth++;
+    else if (input[j] === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) {
+        closeBracket = j;
+        break;
+      }
+    }
+  }
+  if (closeBracket < 0 || input[closeBracket + 1] !== "(") return null;
+
+  let parenDepth = 0;
+  let closeParen = -1;
+  for (let j = closeBracket + 1; j < input.length; j++) {
+    if (input[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (input[j] === "\n") return null;
+    if (input[j] === "(") parenDepth++;
+    else if (input[j] === ")") {
+      parenDepth--;
+      if (parenDepth === 0) {
+        closeParen = j;
+        break;
+      }
+    }
+  }
+  if (closeParen < 0) return null;
+
+  const alt = input.slice(start + 2, closeBracket).trim();
+  let srcRaw = input.slice(closeBracket + 2, closeParen).trim();
+  if (!srcRaw) return null;
+
+  // Strip optional Markdown title suffix: ("title") or ('title')
+  const titleMatch = srcRaw.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
+  if (titleMatch) {
+    srcRaw = titleMatch[1].trim();
+  }
+  if (srcRaw.startsWith("<") && srcRaw.endsWith(">")) {
+    srcRaw = srcRaw.slice(1, -1).trim();
+  }
+  if (!srcRaw || /[\u0000-\u001f\u007f]/.test(srcRaw)) return null;
+
+  return {
+    node: { type: "mdImage", alt, src: srcRaw },
+    nextIndex: closeParen + 1,
+  };
 }
 
 function tryParseLink(
@@ -1195,6 +1308,8 @@ function parseBlocks(lines: string[], depth: number): BlockNode[] {
 // JSX Renderers
 // ---------------------------------------------------------------------------
 type FileLinkHandlers = {
+  host?: string;
+  project?: string;
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
@@ -1203,6 +1318,189 @@ type FileLinkHandlers = {
   images?: readonly MessageImage[];
   onPreviewImage?: (img: MessageImage) => void;
 };
+
+type InlineImagePayload = {
+  dataUrl: string;
+  mimeType: string;
+  sizeBytes: number;
+  resolvedPath: string;
+};
+
+const INLINE_IMAGE_CACHE = new Map<string, InlineImagePayload>();
+const INLINE_IMAGE_CACHE_LIMIT = 60;
+
+function getCachedInlineImage(key: string): InlineImagePayload | undefined {
+  const hit = INLINE_IMAGE_CACHE.get(key);
+  if (!hit) return undefined;
+  INLINE_IMAGE_CACHE.delete(key);
+  INLINE_IMAGE_CACHE.set(key, hit);
+  return hit;
+}
+
+function putCachedInlineImage(key: string, value: InlineImagePayload): void {
+  if (INLINE_IMAGE_CACHE.has(key)) INLINE_IMAGE_CACHE.delete(key);
+  INLINE_IMAGE_CACHE.set(key, value);
+  if (INLINE_IMAGE_CACHE.size > INLINE_IMAGE_CACHE_LIMIT) {
+    const oldest = INLINE_IMAGE_CACHE.keys().next().value;
+    if (oldest !== undefined) INLINE_IMAGE_CACHE.delete(oldest);
+  }
+}
+
+function InlineMarkdownImage(props: {
+  alt: string;
+  src: string;
+  handlers?: FileLinkHandlers;
+}): JSX.Element {
+  const [data, setData] = createSignal<InlineImagePayload | null>(null);
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+
+  const displayName = () => {
+    if (props.alt.trim()) return props.alt.trim();
+    const cleaned = props.src.replace(/^file:\/\//i, "").replace(/\\/g, "/");
+    return cleaned.split("/").filter(Boolean).pop() || props.src;
+  };
+
+  createEffect(() => {
+    const rawSrc = props.src.trim();
+    if (!rawSrc) {
+      setData(null);
+      setError("图片路径为空");
+      return;
+    }
+
+    if (/^data:image\//i.test(rawSrc)) {
+      setError(null);
+      setLoading(false);
+      setData({
+        dataUrl: rawSrc,
+        mimeType: rawSrc.slice(5, rawSrc.indexOf(";")) || "image/png",
+        sizeBytes: rawSrc.length,
+        resolvedPath: rawSrc,
+      });
+      return;
+    }
+
+    if (/^https?:\/\//i.test(rawSrc)) {
+      setData(null);
+      setLoading(false);
+      setError("外部网络图片受安全策略限制，请点击链接查看");
+      return;
+    }
+
+    const host = props.handlers?.host?.trim() ?? "";
+    const project = props.handlers?.project?.trim() ?? "";
+    if (!host) {
+      setData(null);
+      setLoading(false);
+      setError("当前未绑定目标主机");
+      return;
+    }
+
+    const cacheKey = `${host}::${project}::${rawSrc}`;
+    const cached = getCachedInlineImage(cacheKey);
+    if (cached) {
+      setError(null);
+      setLoading(false);
+      setData(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void invoke<InlineImagePayload>("read_inline_image", {
+      host,
+      path: rawSrc,
+      project: project || null,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        putCachedInlineImage(cacheKey, res);
+        setData(res);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setData(null);
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  function openPreview() {
+    const img = data();
+    if (!img) return;
+    props.handlers?.onPreviewImage?.({
+      index: 0,
+      name: displayName(),
+      mimeType: img.mimeType,
+      dataUrl: img.dataUrl,
+    });
+  }
+
+  return (
+    <Show
+      when={data()}
+      fallback={
+        <Show
+          when={loading()}
+          fallback={
+            <button
+              type="button"
+              class="md-inline-img-fallback"
+              title={error() ? `${props.src}（${error()}）` : props.src}
+              onClick={() => {
+                if (/^https?:\/\//i.test(props.src)) {
+                  window.open(props.src, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                const info: FileLinkInfo = { label: displayName(), path: props.src };
+                if (props.handlers?.onOpenFileAtLine) {
+                  props.handlers.onOpenFileAtLine(info);
+                } else {
+                  props.handlers?.onOpenFile?.(props.src);
+                }
+              }}
+            >
+              <ImageIcon size={13} />
+              <span class="md-inline-img-fallback-name">{displayName()}</span>
+              <Show when={error()}>
+                <span class="md-inline-img-fallback-err">{error()}</span>
+              </Show>
+            </button>
+          }
+        >
+          <span class="md-inline-img-loading">
+            <Loader2 size={13} class="md-spin" />
+            <span>正在加载图片 {displayName()}…</span>
+          </span>
+        </Show>
+      }
+    >
+      {(img) => (
+        <figure class="md-inline-figure">
+          <button
+            type="button"
+            class="md-inline-img-frame"
+            title={`${displayName()}（点击查看大图）`}
+            onClick={openPreview}
+          >
+            <img src={img().dataUrl} alt={displayName()} loading="lazy" />
+          </button>
+          <Show when={props.alt.trim()}>
+            <figcaption class="md-inline-img-caption">{props.alt.trim()}</figcaption>
+          </Show>
+        </figure>
+      )}
+    </Show>
+  );
+}
 
 function InlineImageChip(props: {
   index: number;
@@ -1411,6 +1709,9 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
           <Match when={node.type === "imageRef" && node}>
             {(n) => <InlineImageChip index={n().index} handlers={handlers} />}
           </Match>
+          <Match when={node.type === "mdImage" && node}>
+            {(n) => <InlineMarkdownImage alt={n().alt} src={n().src} handlers={handlers} />}
+          </Match>
         </Switch>
       )}
     </For>
@@ -1536,6 +1837,88 @@ function CodeBlockCard(props: {
   );
 }
 
+function CarouselBlockCard(props: {
+  code: string;
+  handlers?: FileLinkHandlers;
+  codeCollapseThreshold: number;
+}): JSX.Element {
+  const slides = createMemo(() =>
+    props.code
+      .split(/^\s*<!--\s*slide\s*-->\s*$/im)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+  const [active, setActive] = createSignal(0);
+
+  createEffect(() => {
+    const total = slides().length;
+    if (total > 0 && active() >= total) {
+      setActive(total - 1);
+    }
+  });
+
+  const currentBlocks = createMemo(() => {
+    const list = slides();
+    if (list.length === 0) return [];
+    const idx = Math.max(0, Math.min(active(), list.length - 1));
+    return parseMarkdown(list[idx]);
+  });
+
+  return (
+    <div class="md-carousel">
+      <div class="md-carousel-head">
+        <span class="md-carousel-title">
+          轮播预览 ({slides().length > 0 ? active() + 1 : 0} / {slides().length})
+        </span>
+        <Show when={slides().length > 1}>
+          <div class="md-carousel-nav">
+            <button
+              type="button"
+              class="md-carousel-btn"
+              disabled={active() <= 0}
+              aria-label="上一张"
+              onClick={() => setActive((i) => Math.max(0, i - 1))}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              type="button"
+              class="md-carousel-btn"
+              disabled={active() >= slides().length - 1}
+              aria-label="下一张"
+              onClick={() => setActive((i) => Math.min(slides().length - 1, i + 1))}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        </Show>
+      </div>
+      <div class="md-carousel-stage">
+        <BlockList
+          blocks={currentBlocks()}
+          handlers={props.handlers}
+          codeCollapseThreshold={props.codeCollapseThreshold}
+        />
+      </div>
+      <Show when={slides().length > 1}>
+        <div class="md-carousel-dots" role="tablist" aria-label="轮播页码">
+          <For each={slides()}>
+            {(_, idx) => (
+              <button
+                type="button"
+                class="md-carousel-dot"
+                classList={{ "is-active": active() === idx() }}
+                aria-label={`切换到第 ${idx() + 1} 张`}
+                onClick={() => setActive(idx())}
+              />
+            )}
+          </For>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
 function asBlock<T extends BlockNode["type"]>(
   block: BlockNode,
   type: T,
@@ -1600,12 +1983,23 @@ function BlockList(props: {
 
             <Match when={asBlock(block(), "code")}>
               {(b) => (
-                <CodeBlockCard
-                  lang={b().lang}
-                  code={b().code}
-                  streamingCursor={isLast()}
-                  collapseThreshold={props.codeCollapseThreshold}
-                />
+                <Show
+                  when={b().lang.trim().toLowerCase() === "carousel"}
+                  fallback={
+                    <CodeBlockCard
+                      lang={b().lang}
+                      code={b().code}
+                      streamingCursor={isLast()}
+                      collapseThreshold={props.codeCollapseThreshold}
+                    />
+                  }
+                >
+                  <CarouselBlockCard
+                    code={b().code}
+                    handlers={props.handlers}
+                    codeCollapseThreshold={props.codeCollapseThreshold}
+                  />
+                </Show>
               )}
             </Match>
 
@@ -1825,6 +2219,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
   const fileHandlers = createMemo<FileLinkHandlers>(() => ({
+    host: props.host,
+    project: props.project,
     onOpenFile: props.onOpenFile,
     onOpenFileAtLine: props.onOpenFileAtLine,
     onFileLinkContextMenu: props.onFileLinkContextMenu,
@@ -2021,7 +2417,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               >
                 <div class="md-image-lightbox-inner">
                   <div class="md-image-lightbox-head">
-                    <span>图片 {img().index} - {img().name}</span>
+                    <span>{img().index > 0 ? `图片 ${img().index} - ${img().name}` : img().name}</span>
                     <button
                       type="button"
                       class="md-image-lightbox-close"

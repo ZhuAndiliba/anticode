@@ -3123,6 +3123,35 @@ async fn read_task_log_tail(
 }
 
 #[tauri::command]
+async fn read_inline_image(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+    project: Option<String>,
+) -> CommandResult<diagnostics::InlineImageData> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        diagnostics::read_inline_image(&target, &path, project.as_deref()).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn read_artifact_file(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+) -> CommandResult<diagnostics::ArtifactFileContent> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        diagnostics::read_artifact_file(&target, &path).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 fn get_active_stream_count(state: State<'_, AppState>) -> usize {
     state.active_streams.load(Ordering::SeqCst)
 }
@@ -3399,6 +3428,8 @@ fn main() {
             snapshot_conversation_index,
             read_app_log_tail,
             read_task_log_tail,
+            read_inline_image,
+            read_artifact_file,
             get_active_stream_count,
             confirm_force_close,
             cancel_chat,

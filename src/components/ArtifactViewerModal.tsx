@@ -1,0 +1,243 @@
+import { invoke } from "@tauri-apps/api/core";
+import { Check, Copy, FileText, Image as ImageIcon, Loader2, X } from "lucide-solid";
+import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Portal } from "solid-js/web";
+import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
+import "./ArtifactViewerModal.css";
+
+type ArtifactFileContent = {
+  path: string;
+  name: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+};
+
+type InlineImageData = {
+  dataUrl: string;
+  mimeType: string;
+  sizeBytes: number;
+  resolvedPath: string;
+};
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico)$/i;
+
+export function isBrainArtifactPath(rawPath: string): boolean {
+  const norm = String(rawPath || "")
+    .trim()
+    .replace(/^file:\/\//i, "")
+    .replace(/\\/g, "/");
+  return (norm.includes("/.gemini/") || norm.startsWith("~/.gemini/")) && norm.includes("/brain/");
+}
+
+export function isImageFilePath(rawPath: string): boolean {
+  const clean = String(rawPath || "").trim().split(/[?#]/)[0];
+  return IMAGE_EXT_RE.test(clean);
+}
+
+export type ArtifactViewerModalProps = {
+  host: string;
+  project?: string;
+  path: string | null;
+  onClose: () => void;
+  onOpenFileAtLine?: (info: FileLinkInfo) => void;
+  onOpenSwarm?: (target?: string) => void;
+  onOpenConversation?: (conversationId: string) => void;
+};
+
+export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Element {
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const [doc, setDoc] = createSignal<ArtifactFileContent | null>(null);
+  const [image, setImage] = createSignal<InlineImageData | null>(null);
+  const [copied, setCopied] = createSignal(false);
+
+  const isImg = () => Boolean(props.path && isImageFilePath(props.path));
+  const titleName = () => {
+    const p = props.path ?? "";
+    const norm = p.replace(/^file:\/\//i, "").replace(/\\/g, "/");
+    return norm.split("/").filter(Boolean).pop() || p;
+  };
+
+  createEffect(() => {
+    const path = props.path;
+    const host = props.host;
+    if (!path || !host) {
+      setDoc(null);
+      setImage(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setDoc(null);
+    setImage(null);
+
+    if (isImageFilePath(path)) {
+      void invoke<InlineImageData>("read_inline_image", {
+        host,
+        path,
+        project: props.project || null,
+      })
+        .then((res) => {
+          if (!cancelled) setImage(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    } else {
+      void invoke<ArtifactFileContent>("read_artifact_file", { host, path })
+        .then((res) => {
+          if (!cancelled) setDoc(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }
+
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  createEffect(() => {
+    if (!props.path) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        props.onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => window.removeEventListener("keydown", onKey, true));
+  });
+
+  const handleCopy = async () => {
+    const text = doc()?.content || props.path || "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  const isMarkdownDoc = () => /\.md$/i.test(titleName());
+
+  return (
+    <Show when={props.path}>
+      <Portal>
+        <div
+          class="artifact-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览 ${titleName()}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) props.onClose();
+          }}
+        >
+          <div class="artifact-modal-card">
+            <header class="artifact-modal-head">
+              <div class="artifact-modal-title-group">
+                <span class="artifact-modal-icon">
+                  <Show when={isImg()} fallback={<FileText size={15} />}>
+                    <ImageIcon size={15} />
+                  </Show>
+                </span>
+                <div class="artifact-modal-titles">
+                  <div class="artifact-modal-name-row">
+                    <strong>{titleName()}</strong>
+                    <span class="artifact-ro-badge">只读 Artifact</span>
+                  </div>
+                  <span class="artifact-modal-path" title={props.path ?? ""}>
+                    {props.path}
+                  </span>
+                </div>
+              </div>
+              <div class="artifact-modal-actions">
+                <Show when={doc()}>
+                  <button type="button" class="artifact-modal-btn" onClick={() => void handleCopy()}>
+                    <Show when={copied()} fallback={<Copy size={13} />}>
+                      <Check size={13} />
+                    </Show>
+                    <span>{copied() ? "已复制" : "复制全文"}</span>
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="artifact-modal-close"
+                  aria-label="关闭预览"
+                  onClick={props.onClose}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </header>
+
+            <div class="artifact-modal-body">
+              <Show when={loading()}>
+                <div class="artifact-modal-state">
+                  <Loader2 size={18} class="artifact-spin" />
+                  <span>正在加载 Artifact 内容…</span>
+                </div>
+              </Show>
+
+              <Show when={!loading() && error()}>
+                {(err) => (
+                  <div class="artifact-modal-state is-error">
+                    <span>无法加载：{err()}</span>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={!loading() && image()}>
+                {(img) => (
+                  <div class="artifact-img-stage">
+                    <img src={img().dataUrl} alt={titleName()} />
+                  </div>
+                )}
+              </Show>
+
+              <Show when={!loading() && doc()}>
+                {(d) => (
+                  <div class="artifact-doc-body">
+                    <Show when={d().truncated}>
+                      <div class="artifact-trunc-note">
+                        文档体积超过 2 MB，当前展示前 2 MB 内容。
+                      </div>
+                    </Show>
+                    <Show
+                      when={isMarkdownDoc()}
+                      fallback={<pre class="artifact-raw-pre">{d().content}</pre>}
+                    >
+                      <MarkdownMessage
+                        role="assistant"
+                        host={props.host}
+                        project={props.project}
+                        text={d().content}
+                        showSuggestions={false}
+                        showActions={false}
+                        onOpenFileAtLine={props.onOpenFileAtLine}
+                        onOpenSwarm={props.onOpenSwarm}
+                        onOpenConversation={props.onOpenConversation}
+                      />
+                    </Show>
+                  </div>
+                )}
+              </Show>
+            </div>
+          </div>
+        </div>
+      </Portal>
+    </Show>
+  );
+}

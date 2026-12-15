@@ -40,6 +40,7 @@ type TaskLogTail = {
 
 export type AssistantTimelineProps = {
   host?: string;
+  project?: string;
   segments: readonly HistorySegment[];
   streaming?: boolean;
   onOpenFile?: (path: string) => void;
@@ -317,6 +318,8 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                   <div class="ag-tl-text">
                     <MarkdownMessage
                       role="assistant"
+                      host={props.host}
+                      project={props.project}
                       text={textSeg.text}
                       streaming={Boolean(props.streaming && isTailSegment())}
                       showSuggestions={false}

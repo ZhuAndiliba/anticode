@@ -37,6 +37,11 @@ import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
+import {
+  ArtifactViewerModal,
+  isBrainArtifactPath,
+  isImageFilePath,
+} from "./components/ArtifactViewerModal";
 import { AssistantTimeline, type HistorySegment } from "./components/AssistantTimeline";
 import { BtwSideChat, type BtwSideThread as UiBtwSideThread, type BtwTurn } from "./components/BtwSideChat";
 import {
@@ -790,6 +795,7 @@ function App() {
   const [globalSearchOpen, setGlobalSearchOpen] = createSignal(false);
   const [chatFindOpen, setChatFindOpen] = createSignal(false);
   const [quickOpenVisible, setQuickOpenVisible] = createSignal(false);
+  const [artifactPreviewPath, setArtifactPreviewPath] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
   const [mentionFilesByProject, setMentionFilesByProject] = createStore<Record<string, string[]>>({});
@@ -2874,6 +2880,10 @@ function App() {
   function openFileAtLine(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
     const host = selectedHost();
     const project = selectedPath();
+    if (host && (isBrainArtifactPath(info.path) || (isImageFilePath(info.path) && Boolean(project)))) {
+      setArtifactPreviewPath(info.path);
+      return;
+    }
     if (!host || !project || !isConfiguredProject()) {
       void copyText(info.path);
       showToast("未打开所属项目，已复制文件路径");
@@ -4806,6 +4816,8 @@ function App() {
                                                   <div class="message-user-wrap">
                                                     <div class="message-body">
                                                       <MarkdownMessage
+                                                        host={selectedHost()}
+                                                        project={selectedPath() || undefined}
                                                         role="user"
                                                         text={message.text}
                                                         images={message.images}
@@ -4883,6 +4895,8 @@ function App() {
                                                           }
                                                         >
                                                           <MarkdownMessage
+                                                            host={selectedHost()}
+                                                            project={selectedPath() || undefined}
                                                             role="assistant"
                                                             text={message.text}
                                                             streaming={isStreamingThis()}
@@ -4912,6 +4926,7 @@ function App() {
                                                   >
                                                     <AssistantTimeline
                                                       host={selectedHost()}
+                                                      project={selectedPath() || undefined}
                                                       segments={message.segments!}
                                                       streaming={isStreamingThis()}
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
@@ -4954,6 +4969,8 @@ function App() {
                                         <article class="message you">
                                           <div class="bubble">
                                             <MarkdownMessage
+                                              host={selectedHost()}
+                                              project={selectedPath() || undefined}
                                               role="user"
                                               text={echo().text}
                                               images={echo().images}
@@ -5551,6 +5568,28 @@ function App() {
             openSearchResult(result);
           }}
           enableShortcut={false}
+        />
+
+        {/* Read-only Brain Artifact & Image Preview Modal */}
+        <ArtifactViewerModal
+          host={selectedHost()}
+          project={selectedPath() || undefined}
+          path={artifactPreviewPath()}
+          onClose={() => setArtifactPreviewPath(null)}
+          onOpenFileAtLine={(info) => {
+            if (!isBrainArtifactPath(info.path) && !isImageFilePath(info.path)) {
+              setArtifactPreviewPath(null);
+            }
+            openFileAtLine(info);
+          }}
+          onOpenSwarm={() => {
+            setArtifactPreviewPath(null);
+            selectPanel("Swarm");
+          }}
+          onOpenConversation={(cid) => {
+            setArtifactPreviewPath(null);
+            void openOrphanConversation(selectedHost(), cid);
+          }}
         />
 
         {/* Quick Open File Modal (Ctrl+P) */}
