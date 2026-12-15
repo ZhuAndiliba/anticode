@@ -145,6 +145,10 @@ fn install_panic_hook() {
     }));
 }
 
+pub fn now_utc_iso8601() -> String {
+    format_utc_timestamp()
+}
+
 fn format_utc_timestamp() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)

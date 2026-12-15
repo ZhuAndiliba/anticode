@@ -11,7 +11,9 @@ async fn main() -> anyhow::Result<()> {
     let ls = LsManager::new(config_dir);
     let target = store.resolve_target(&alias).await?;
     let custom_path = ls.custom_path(&alias).await?;
-    let remote = Remote::connect_target(target, &ls, custom_path.as_deref()).await?;
+    let settings = store.get_settings().await?;
+    let remote =
+        Remote::connect_target(target, &ls, custom_path.as_deref(), settings.data_dir_mode).await?;
     for _ in 0..40 {
         if let Some(url) = remote.oauth_url() {
             println!("OAuth: {url}");

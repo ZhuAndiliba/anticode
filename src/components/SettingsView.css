@@ -427,6 +427,22 @@
   color: #b0564e;
 }
 
+.client-inline-note.warn {
+  background: #fff8eb;
+  border-color: #f2ddb6;
+  color: #8a5410;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.client-conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .client-card-actions {
   display: flex;
   align-items: center;
@@ -1052,6 +1068,66 @@
 .general-divider {
   height: 1px;
   background: #eef0f6;
+}
+
+.general-setting-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.data-dir-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.data-dir-option {
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid #e1e5f0;
+  background: #fafbfe;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.data-dir-option:hover:not(:disabled) {
+  border-color: #b8c4fb;
+  background: #f5f7ff;
+}
+
+.data-dir-option.active {
+  border-color: #4560f5;
+  background: #f2f5ff;
+  box-shadow: 0 0 0 2px #4560f514;
+}
+
+.data-dir-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.data-dir-option-head strong {
+  font-size: 12px;
+  color: #242938;
+}
+
+.data-dir-option-head code {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e9edf9;
+  color: #44537c;
+}
+
+.data-dir-option span {
+  font-size: 11px;
+  line-height: 1.55;
+  color: #6b7388;
 }
 
 .settings-select {

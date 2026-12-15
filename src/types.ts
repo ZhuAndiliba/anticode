@@ -1,5 +1,6 @@
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
+export type DataDirMode = "shared" | "isolated";
 
 export type Host = {
   alias: string;
@@ -18,7 +19,34 @@ export type Host = {
 export type AppSettings = {
   autoConnect: boolean;
   defaultTarget: string;
+  dataDirMode: DataDirMode;
 };
+
+export type OfficialConflict = {
+  host: string;
+  process: string;
+  reason: string;
+};
+
+export function parseOfficialConflictError(err: unknown): OfficialConflict | null {
+  const text = typeof err === "string" ? err : err instanceof Error ? err.message : String(err ?? "");
+  const marker = "OFFICIAL_LS_CONFLICT:";
+  const idx = text.indexOf(marker);
+  if (idx < 0) return null;
+  const raw = text.slice(idx + marker.length).trim();
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(start, end + 1)) as Partial<OfficialConflict>;
+    if (typeof parsed.host === "string" && typeof parsed.process === "string" && typeof parsed.reason === "string") {
+      return { host: parsed.host, process: parsed.process, reason: parsed.reason };
+    }
+  } catch {
+    // Ignore malformed payload
+  }
+  return null;
+}
 
 export type Sidebar = {
   hosts: Host[];
@@ -114,6 +142,7 @@ export type HostReadiness = {
   filesReady: boolean;
   languageServerVersion: string;
   languageServerUpdate: string | null;
+  dataDirMode?: DataDirMode;
 };
 
 export type HostSessionState = Partial<HostReadiness> & {
@@ -121,6 +150,8 @@ export type HostSessionState = Partial<HostReadiness> & {
   models?: { id: string; label: string }[];
   model?: string;
   error?: string;
+  conflict?: OfficialConflict | null;
+  runtimeConflict?: OfficialConflict | null;
   upgrading?: boolean;
 };
 

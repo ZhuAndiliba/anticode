@@ -116,7 +116,7 @@ export function SettingsView(props: {
   initialLsHost?: string;
   onBack: () => void;
   onOpenWorkspace: (alias: string) => void;
-  onConnect: (alias: string) => Promise<void>;
+  onConnect: (alias: string, options?: { isolated?: boolean }) => Promise<void>;
   onDisconnect: (alias: string) => Promise<void>;
   onRefreshHosts: () => Promise<void>;
   onAddSshHost: () => void;
@@ -746,6 +746,47 @@ export function SettingsView(props: {
                               <span>{t.phase[phase()]}</span>
                             </div>
                           </div>
+
+                          <Show when={sess().conflict}>
+                            {(conflict) => (
+                              <div class="client-inline-note warn">
+                                <span>{conflict().reason}</span>
+                                <div class="client-conflict-actions">
+                                  <button
+                                    type="button"
+                                    class="primary compact"
+                                    onClick={() => void props.onConnect(host.alias)}
+                                  >
+                                    已关闭官方，重试共享
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    onClick={() => void props.onConnect(host.alias, { isolated: true })}
+                                  >
+                                    临时用隔离目录启动
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </Show>
+
+                          <Show when={sess().runtimeConflict}>
+                            {(conflict) => (
+                              <div class="client-inline-note warn">
+                                <span>{conflict().reason}</span>
+                                <div class="client-conflict-actions">
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    onClick={() => void props.onDisconnect(host.alias)}
+                                  >
+                                    安全断开
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </Show>
 
                           <Show when={sess().error}>
                             <div class="client-inline-note error">{sess().error}</div>
@@ -1472,6 +1513,51 @@ export function SettingsView(props: {
                       )}
                     </For>
                   </select>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-info">
+                    <strong>历史记录与数据目录模式</strong>
+                    <p>
+                      控制启动语言服务器时使用的 <code>--app_data_dir</code>。切换后重新连接已在线的客户端即可生效。
+                    </p>
+                  </div>
+                  <div class="data-dir-options" role="radiogroup" aria-label="历史记录与数据目录模式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.settings.dataDirMode === "shared"}
+                      class="data-dir-option"
+                      classList={{ active: props.settings.dataDirMode === "shared" }}
+                      disabled={savingSettings()}
+                      onClick={() => void updateSettings({ dataDirMode: "shared" })}
+                    >
+                      <div class="data-dir-option-head">
+                        <strong>共享官方目录（推荐）</strong>
+                        <code>antigravity</code>
+                      </div>
+                      <span>
+                        与官方 Antigravity 共用历史对话、brain 与规则；连接前自动检测官方进程并在冲突时温和拦截，不影响 WSL / SSH。
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.settings.dataDirMode === "isolated"}
+                      class="data-dir-option"
+                      classList={{ active: props.settings.dataDirMode === "isolated" }}
+                      disabled={savingSettings()}
+                      onClick={() => void updateSettings({ dataDirMode: "isolated" })}
+                    >
+                      <div class="data-dir-option-head">
+                        <strong>独立隔离目录</strong>
+                        <code>antigravity-desktop</code>
+                      </div>
+                      <span>数据完全独立存储，可与官方 Antigravity 同时双开且零并发锁冲突。</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 

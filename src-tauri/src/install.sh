@@ -11,7 +11,8 @@ action=$3
 version=$4
 latest=$5
 custom_path=$6
-shift 6
+app_data_dir=${7:-antigravity}
+shift 7
 marker="$base/installed-version"
 record_version() {
     mkdir -p "$base"
@@ -24,7 +25,7 @@ if [ "$action" = launch ] && [ -z "$version" ] && [ -n "$custom_path" ]; then
     [ -x "$custom_path" ] || { echo "AGD_ERROR: Configured custom language server is not executable: $custom_path" >&2; exit 1; }
     printf 'AGD_VERSION: custom\n'
     exec python3 -c "$supervisor" "$custom_path" --standalone --https_server_port=0 "--csrf_token=$csrf" \
-        --app_data_dir=antigravity-desktop --disable_telemetry --override_ide_name=antigravity \
+        "--app_data_dir=$app_data_dir" --disable_telemetry --override_ide_name=antigravity \
         --subclient_type=hub "--override_ide_version=$latest" --override_user_agent_name=antigravity \
         --api_server_url=https://generativelanguage.googleapis.com \
         --cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com
@@ -105,7 +106,7 @@ fi
 if [ "$record" = 1 ]; then record_version; fi
 printf 'AGD_VERSION: %s\n' "$version"
 exec python3 -c "$supervisor" "$launch_bin" --standalone --https_server_port=0 "--csrf_token=$csrf" \
-    --app_data_dir=antigravity-desktop --disable_telemetry --override_ide_name=antigravity \
+    "--app_data_dir=$app_data_dir" --disable_telemetry --override_ide_name=antigravity \
     --subclient_type=hub "--override_ide_version=$version" --override_user_agent_name=antigravity \
     --api_server_url=https://generativelanguage.googleapis.com \
     --cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com

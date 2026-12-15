@@ -2,7 +2,7 @@
 
 use antigravity_desktop::{
     chat, files, logging, ls,
-    remote::{Remote, latest_version},
+    remote::{self, Remote, latest_version},
     ssh, swarm, terminal,
 };
 use anyhow::{Context, Result, bail};
@@ -20,11 +20,13 @@ use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
 
 type Projects = BTreeMap<String, Vec<String>>;
+type ConversationCache = BTreeMap<String, Vec<chat::ConversationSummary>>;
 type CommandResult<T> = std::result::Result<T, String>;
 
 struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
+    hydrated: Mutex<bool>,
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
@@ -35,6 +37,7 @@ impl HostSession {
         Self {
             remote,
             authorized: Mutex::new(authorized),
+            hydrated: Mutex::new(false),
             project_cascades: Mutex::new(HashMap::new()),
             active_cascades: Mutex::new(HashMap::new()),
             file_mutations: Mutex::new(()),
@@ -57,6 +60,7 @@ struct AppState {
     ls: ls::LsManager,
     hosts: Mutex<HashMap<String, Connection>>,
     projects: Mutex<Projects>,
+    conversations: Mutex<ConversationCache>,
     terminals: terminal::TerminalManager,
 }
 
@@ -84,6 +88,7 @@ struct HostReadiness {
     files_ready: bool,
     language_server_version: String,
     language_server_update: Option<&'static str>,
+    data_dir_mode: ssh::DataDirMode,
 }
 
 impl HostReadiness {
@@ -94,6 +99,7 @@ impl HostReadiness {
         Self {
             language_server_version: version,
             language_server_update: update,
+            data_dir_mode: remote.data_dir_mode(),
             phase,
             files_ready,
         }
@@ -103,6 +109,10 @@ impl HostReadiness {
 fn error(err: anyhow::Error) -> String {
     if let Some(raw) = ssh::extract_host_key_error(&err) {
         logging::info("command returned SSH host key verification prompt");
+        return raw;
+    }
+    if let Some(raw) = remote::extract_official_conflict_error(&err) {
+        logging::info("command returned official Antigravity conflict prompt");
         return raw;
     }
     let message = format!("{err:#}");
@@ -139,6 +149,38 @@ async fn save_projects(path: &Path, projects: &Projects) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+fn conversation_cache_key(host: &str, app_data_dir: &str) -> String {
+    format!("{host}::{app_data_dir}")
+}
+
+async fn conversations_file(app: &AppHandle) -> Result<PathBuf> {
+    let dir = app.path().app_config_dir()?;
+    fs::create_dir_all(&dir).await?;
+    Ok(dir.join("conversations.json"))
+}
+
+async fn save_conversations(path: &Path, cache: &ConversationCache) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec_pretty(cache)?).await?;
+    if let Err(err) = fs::rename(&tmp, path).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn fallback_title_from_input(text: &str) -> String {
+    let clean = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut title: String = clean.chars().take(48).collect();
+    if clean.chars().count() > 48 {
+        title.push('…');
+    }
+    title
 }
 
 async fn disconnect_host_internal(state: &AppState, host: &str, close_terminals: bool) -> Result<()> {
@@ -460,6 +502,7 @@ async fn switch_connected_version(
     };
 
     let prev_version = previous.remote.version().to_owned();
+    let prev_mode = previous.remote.data_dir_mode();
     let prev_custom_path = state.ls.custom_path(host).await.ok().flatten();
     let mut stopping = false;
 
@@ -475,6 +518,7 @@ async fn switch_connected_version(
             &state.ls,
             target_version,
             None,
+            prev_mode,
         )
         .await?;
 
@@ -543,6 +587,7 @@ async fn switch_connected_version(
                     &state.ls,
                     rollback_ver,
                     prev_custom_path.as_deref(),
+                    prev_mode,
                 )
                 .await
                 .ok()
@@ -703,9 +748,18 @@ async fn add_project(
 }
 
 #[tauri::command]
-async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
+async fn connect(
+    state: State<'_, AppState>,
+    host: String,
+    isolated: Option<bool>,
+) -> CommandResult<()> {
     Box::pin(async {
-        logging::info(&format!("connect host={host}"));
+        let mode = if isolated == Some(true) {
+            ssh::DataDirMode::Isolated
+        } else {
+            state.ssh.get_settings().await?.data_dir_mode
+        };
+        logging::info(&format!("connect host={host} mode={mode:?}"));
         let (target, endpoint) = {
             let mut hosts = state.hosts.lock().await;
             match hosts.get(&host).map(|connection| &connection.phase) {
@@ -725,7 +779,7 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
             (target, endpoint)
         };
         let custom_path = state.ls.custom_path(&host).await.ok().flatten();
-        let result = Remote::connect_target(target, &state.ls, custom_path.as_deref()).await;
+        let result = Remote::connect_target(target, &state.ls, custom_path.as_deref(), mode).await;
         let mut hosts = state.hosts.lock().await;
         if !hosts
             .get(&host)
@@ -736,8 +790,9 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
         match result {
             Ok(remote) => {
                 logging::info(&format!(
-                    "connect ok host={host} ls_version={}",
-                    remote.version()
+                    "connect ok host={host} ls_version={} mode={:?}",
+                    remote.version(),
+                    remote.data_dir_mode()
                 ));
                 hosts.insert(
                     host,
@@ -753,6 +808,19 @@ async fn connect(state: State<'_, AppState>, host: String) -> CommandResult<()> 
                 Err(err)
             }
         }
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn check_official_conflict(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<Option<remote::OfficialConflict>> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        Ok(session.remote.check_official_conflict(&host).await)
     })
     .await
     .map_err(error)
@@ -905,14 +973,85 @@ async fn model_catalog(
 
 #[tauri::command]
 async fn list_conversations(
+    app: AppHandle,
     state: State<'_, AppState>,
     host: String,
     project: Option<String>,
+    force_refresh: Option<bool>,
 ) -> CommandResult<Vec<chat::ConversationSummary>> {
-    async {
+    Box::pin(async {
         let session = session(&state, &host).await?;
-        chat::list_conversations(&session.remote, project.as_deref()).await
-    }
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let cached = state
+            .conversations
+            .lock()
+            .await
+            .get(&cache_key)
+            .cloned()
+            .unwrap_or_default();
+        let known_ids: Vec<String> = cached.iter().map(|c| c.cascade_id.clone()).collect();
+
+        let should_hydrate = {
+            let hydrated = session.hydrated.lock().await;
+            !*hydrated || force_refresh.unwrap_or(false)
+        };
+
+        let live = chat::list_conversations_hydrated(
+            &session.remote,
+            project.as_deref(),
+            &known_ids,
+            should_hydrate,
+        )
+        .await?;
+
+        if should_hydrate {
+            *session.hydrated.lock().await = true;
+        }
+
+        if project.is_some() {
+            return Ok(live);
+        }
+
+        // Only keep cached items that either appear in live LS or still have a .pb on disk (or if disk scan returned empty alongside empty live).
+        let surviving_cached: Vec<chat::ConversationSummary> = if should_hydrate {
+            let disk_ids: std::collections::HashSet<String> = session
+                .remote
+                .list_disk_conversation_ids(200)
+                .await
+                .into_iter()
+                .collect();
+            if !disk_ids.is_empty() {
+                cached
+                    .into_iter()
+                    .filter(|item| disk_ids.contains(&item.cascade_id))
+                    .collect()
+            } else if !live.is_empty() {
+                Vec::new()
+            } else {
+                cached
+            }
+        } else {
+            cached
+        };
+
+        let mut merged = chat::merge_conversation_summaries(live, &surviving_cached);
+        merged.truncate(80);
+        logging::info(&format!(
+            "list_conversations host={host} data_dir={} hydrated={should_hydrate} count={}",
+            session.remote.app_data_dir(),
+            merged.len()
+        ));
+
+        {
+            let mut guard = state.conversations.lock().await;
+            guard.insert(cache_key, merged.clone());
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+        }
+
+        Ok(merged)
+    })
     .await
     .map_err(error)
 }
@@ -924,7 +1063,7 @@ async fn load_conversation(
     cascade_id: String,
     project: Option<String>,
 ) -> CommandResult<chat::LoadedConversation> {
-    async {
+    Box::pin(async {
         let session = session(&state, &host).await?;
         let loaded = chat::load_conversation(&session.remote, &cascade_id).await?;
         if let Some(project) = project.filter(|p| !p.is_empty()) {
@@ -935,18 +1074,19 @@ async fn load_conversation(
                 .insert(project, loaded.cascade_id.clone());
         }
         Ok(loaded)
-    }
+    })
     .await
     .map_err(error)
 }
 
 #[tauri::command]
 async fn delete_conversation(
+    app: AppHandle,
     state: State<'_, AppState>,
     host: String,
     cascade_id: String,
 ) -> CommandResult<()> {
-    async {
+    Box::pin(async {
         let session = session(&state, &host).await?;
         let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
         let lock = session
@@ -967,14 +1107,28 @@ async fn delete_conversation(
             .lock()
             .await
             .retain(|_, active| active != &cascade_id);
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        {
+            let mut guard = state.conversations.lock().await;
+            if let Some(list) = guard.get_mut(&cache_key) {
+                let before = list.len();
+                list.retain(|item| item.cascade_id != cascade_id);
+                if list.len() != before
+                    && let Ok(path) = conversations_file(&app).await
+                {
+                    let _ = save_conversations(&path, &guard).await;
+                }
+            }
+        }
         Ok(())
-    }
+    })
     .await
     .map_err(error)
 }
 
 #[tauri::command]
 async fn send_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     host: String,
     project: String,
@@ -1029,6 +1183,42 @@ async fn send_message(
         let _ = on_update.send(chat::ChatEvent::Started {
             cascade_id: cascade_id.clone(),
         });
+
+        let fallback_title = fallback_title_from_input(&text);
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let now = logging::now_utc_iso8601();
+        if let Ok(uri) = chat::workspace_uri(&project) {
+            let norm_path = chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project.clone());
+            let mut guard = state.conversations.lock().await;
+            let list = guard.entry(cache_key.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
+                existing.updated_at = Some(now.clone());
+                if existing.title.is_empty() {
+                    existing.title = fallback_title;
+                }
+            } else {
+                list.insert(
+                    0,
+                    chat::ConversationSummary {
+                        cascade_id: cascade_id.clone(),
+                        title: fallback_title,
+                        step_count: 1,
+                        status: "running".to_owned(),
+                        created_at: Some(now.clone()),
+                        updated_at: Some(now),
+                        workspace_uris: vec![uri],
+                        workspace_paths: vec![norm_path],
+                        archived: false,
+                        pinned: false,
+                    },
+                );
+                list.truncate(80);
+            }
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+        }
+
         chat::send(
             &session.remote,
             &cascade_id,
@@ -1339,17 +1529,21 @@ fn main() {
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             logging::info(&format!("setup config_dir={}", config_dir.display()));
-            let projects = tauri::async_runtime::block_on(async {
+            let (projects, conversations) = tauri::async_runtime::block_on(async {
                 fs::create_dir_all(&config_dir).await?;
                 let path = config_dir.join("projects.json");
-                match fs::read(path).await {
-                    Ok(json) => Ok(serde_json::from_slice::<Projects>(&json)
-                        .context("Invalid projects.json")?),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(Projects::default())
-                    }
-                    Err(err) => Err(anyhow::Error::from(err)),
-                }
+                let projects = match fs::read(path).await {
+                    Ok(json) => serde_json::from_slice::<Projects>(&json)
+                        .context("Invalid projects.json")?,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Projects::default(),
+                    Err(err) => return Err(anyhow::Error::from(err)),
+                };
+                let conv_path = config_dir.join("conversations.json");
+                let conversations = match fs::read(conv_path).await {
+                    Ok(json) => serde_json::from_slice::<ConversationCache>(&json).unwrap_or_default(),
+                    Err(_) => ConversationCache::default(),
+                };
+                Ok((projects, conversations))
             })
             .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
             app.manage(AppState {
@@ -1357,6 +1551,7 @@ fn main() {
                 ls: ls::LsManager::new(config_dir),
                 hosts: Mutex::new(HashMap::new()),
                 projects: Mutex::new(projects),
+                conversations: Mutex::new(conversations),
                 terminals: terminal::TerminalManager::default(),
             });
             logging::info("setup completed");
@@ -1386,6 +1581,7 @@ fn main() {
             ls_set_custom_path,
             add_project,
             connect,
+            check_official_conflict,
             disconnect,
             host_status,
             upgrade_language_server,
@@ -1414,11 +1610,40 @@ fn main() {
             terminal_resize,
             terminal_close,
         ])
-        .run(tauri::generate_context!());
-    if let Err(err) = result {
-        logging::error(&format!("fatal tauri run error: {err:#}"));
-        panic!("Could not run Antigravity Desktop: {err}");
-    }
+        .build(tauri::generate_context!());
+    let app = match result {
+        Ok(app) => app,
+        Err(err) => {
+            logging::error(&format!("fatal tauri build error: {err:#}"));
+            panic!("Could not build Antigravity Desktop: {err}");
+        }
+    };
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            logging::info("app exiting: gracefully closing active language servers");
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                tauri::async_runtime::block_on(async {
+                    let sessions: Vec<Arc<HostSession>> = {
+                        let mut hosts = state.hosts.lock().await;
+                        hosts
+                            .drain()
+                            .filter_map(|(_, conn)| match conn.phase {
+                                ConnectionPhase::Open(sess) => Some(sess),
+                                ConnectionPhase::Connecting => None,
+                            })
+                            .collect()
+                    };
+                    for sess in sessions {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(1200),
+                            sess.remote.close(),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -58,11 +58,30 @@ pub struct Host {
     pub has_passphrase: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum DataDirMode {
+    #[default]
+    Shared,
+    Isolated,
+}
+
+impl DataDirMode {
+    pub fn app_data_dir_name(self) -> &'static str {
+        match self {
+            Self::Shared => "antigravity",
+            Self::Isolated => "antigravity-desktop",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub auto_connect: bool,
     pub default_target: String,
+    #[serde(default)]
+    pub data_dir_mode: DataDirMode,
 }
 
 impl Default for AppSettings {
@@ -70,6 +89,7 @@ impl Default for AppSettings {
         Self {
             auto_connect: true,
             default_target: LOCAL_ALIAS.to_owned(),
+            data_dir_mode: DataDirMode::Shared,
         }
     }
 }
@@ -1180,7 +1200,8 @@ mod tests {
             defaults,
             AppSettings {
                 auto_connect: true,
-                default_target: "local".into()
+                default_target: "local".into(),
+                data_dir_mode: DataDirMode::Shared,
             }
         );
 
@@ -1188,11 +1209,13 @@ mod tests {
             .save_settings(AppSettings {
                 auto_connect: false,
                 default_target: "prod-box".into(),
+                data_dir_mode: DataDirMode::Isolated,
             })
             .await
             .unwrap();
         assert_eq!(updated.auto_connect, false);
         assert_eq!(updated.default_target, "prod-box");
+        assert_eq!(updated.data_dir_mode, DataDirMode::Isolated);
         assert_eq!(store.get_settings().await.unwrap(), updated);
 
         std::fs::remove_dir_all(dir).unwrap();

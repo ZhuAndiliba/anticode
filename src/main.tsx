@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowRight,
   ArrowUp,
@@ -43,10 +44,12 @@ import { SwarmBoard } from "./SwarmBoard";
 import {
   hostEndpointSummary,
   hostKindLabel,
+  parseOfficialConflictError,
   type AppSettings,
   type Host,
   type HostReadiness,
   type HostSessionState,
+  type OfficialConflict,
   type ParsedHostKeyError,
   type Phase,
   type Sidebar,
@@ -130,7 +133,11 @@ function App() {
 
   const [hosts, setHosts] = createSignal<Host[]>([]);
   const [projects, setProjects] = createSignal<Record<string, string[]>>({});
-  const [settings, setSettings] = createSignal<AppSettings>({ autoConnect: true, defaultTarget: "local" });
+  const [settings, setSettings] = createSignal<AppSettings>({
+    autoConnect: true,
+    defaultTarget: "local",
+    dataDirMode: "shared",
+  });
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
@@ -171,6 +178,8 @@ function App() {
   let loadSeq = 0;
   let didAutoConnect = false;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const conflictTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const dismissedRuntimeConflict = new Map<string, number>();
   const epochs = new Map<string, number>();
 
   const projectPaths = (alias: string): string[] => (Object.hasOwn(projects(), alias) ? projects()[alias] : []);
@@ -394,7 +403,10 @@ function App() {
       window.removeEventListener("keydown", onKeyDown);
     });
   });
-  onCleanup(() => timers.forEach(clearTimeout));
+  onCleanup(() => {
+    timers.forEach(clearTimeout);
+    conflictTimers.forEach(clearInterval);
+  });
 
   function open(alias: string, path = "", cascadeId = "") {
     selectHost(alias);
@@ -425,6 +437,38 @@ function App() {
   function clearPoll(host: string) {
     clearTimeout(timers.get(host));
     timers.delete(host);
+    clearInterval(conflictTimers.get(host));
+    conflictTimers.delete(host);
+  }
+
+  function startConflictWatcher(host: string, epoch: number) {
+    clearInterval(conflictTimers.get(host));
+    const check = async () => {
+      if (epochs.get(host) !== epoch) {
+        clearInterval(conflictTimers.get(host));
+        conflictTimers.delete(host);
+        return;
+      }
+      if (sessions[hostKey(host)]?.phase !== "online" || sessions[hostKey(host)]?.dataDirMode !== "shared") {
+        clearInterval(conflictTimers.get(host));
+        conflictTimers.delete(host);
+        return;
+      }
+      try {
+        const conflict = await invoke<OfficialConflict | null>("check_official_conflict", { host });
+        if (epochs.get(host) !== epoch) return;
+        if (conflict) {
+          if (dismissedRuntimeConflict.get(host) !== epoch) {
+            setSessions(hostKey(host), "runtimeConflict", conflict);
+          }
+        } else {
+          setSessions(hostKey(host), "runtimeConflict", null);
+        }
+      } catch {
+        // Ignore transient watcher errors
+      }
+    };
+    conflictTimers.set(host, setInterval(() => void check(), 12_000));
   }
 
   function resetHostChats(host: string) {
@@ -445,6 +489,9 @@ function App() {
       models: undefined,
       model: undefined,
       error: undefined,
+      conflict: null,
+      runtimeConflict: null,
+      dataDirMode: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
       upgrading: false,
@@ -468,11 +515,11 @@ function App() {
     }
   }
 
-  async function loadHistory(host: string, epoch = epochs.get(host)) {
+  async function loadHistory(host: string, epoch = epochs.get(host), forceRefresh = false) {
     if (epochs.get(host) !== epoch) return;
     setHistory(hostKey(host), { items: hostHistory(host).items, loading: true, error: undefined });
     try {
-      const items = await invoke<ConversationSummary[]>("list_conversations", { host });
+      const items = await invoke<ConversationSummary[]>("list_conversations", { host, forceRefresh });
       if (epochs.get(host) === epoch) {
         setHistory(hostKey(host), { items, loading: false, error: undefined });
       }
@@ -556,8 +603,11 @@ function App() {
       if (phase === "online") {
         const models = await invoke<Model[]>("model_catalog", { host });
         if (epochs.get(host) === epoch) {
-          setSessions(hostKey(host), { models, model: models[0]?.id, error: undefined });
+          setSessions(hostKey(host), { models, model: models[0]?.id, error: undefined, conflict: null });
           void loadHistory(host, epoch);
+          if (status.dataDirMode === "shared") {
+            startConflictWatcher(host, epoch);
+          }
         }
       } else if (phase !== "signIn" && attempt < 12) {
         timers.set(host, setTimeout(() => void poll(host, epoch, attempt + 1), 1100));
@@ -572,24 +622,35 @@ function App() {
     }
   }
 
-  async function connect(host: string) {
+  async function connect(host: string, options?: { isolated?: boolean }) {
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
+    dismissedRuntimeConflict.delete(host);
     setSessions(hostKey(host), {
       phase: "connecting",
       filesReady: false,
       error: undefined,
+      conflict: null,
+      runtimeConflict: null,
       models: undefined,
       model: undefined,
+      dataDirMode: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
     });
     try {
-      await runWithHostKeyRetry(() => invoke("connect", { host }));
+      await runWithHostKeyRetry(() => invoke("connect", { host, isolated: options?.isolated ?? false }));
       if (epochs.get(host) === epoch) await poll(host, epoch);
     } catch (error) {
-      if (epochs.get(host) === epoch) setSessions(hostKey(host), { phase: "offline", error: String(error) });
+      if (epochs.get(host) === epoch) {
+        const conflict = parseOfficialConflictError(error);
+        if (conflict) {
+          setSessions(hostKey(host), { phase: "offline", conflict, error: undefined });
+        } else {
+          setSessions(hostKey(host), { phase: "offline", conflict: null, error: String(error) });
+        }
+      }
     }
   }
 
@@ -1149,7 +1210,7 @@ function App() {
             initialLsHost={settingsLsTarget()}
             onBack={() => setView("workspace")}
             onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
-            onConnect={(alias) => connect(alias)}
+            onConnect={(alias, opts) => connect(alias, opts)}
             onDisconnect={(alias) => disconnect(alias)}
             onRefreshHosts={refresh}
             onAddSshHost={openAddSshModal}
@@ -1197,13 +1258,25 @@ function App() {
                   <div
                     class="connection"
                     title={
-                      session().languageServerVersion
-                        ? serverUpdate.installed(session().languageServerVersion!)
-                        : undefined
+                      [
+                        session().languageServerVersion
+                          ? serverUpdate.installed(session().languageServerVersion!)
+                          : "",
+                        session().dataDirMode === "isolated"
+                          ? "隔离数据目录（antigravity-desktop）"
+                          : session().dataDirMode === "shared"
+                            ? "共享官方数据目录（antigravity）"
+                            : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" / ") || undefined
                     }
                   >
                     <i class={session().phase} />
                     {t.phase[session().phase]}
+                    <Show when={session().phase === "online" && session().dataDirMode === "isolated"}>
+                      <span class="mode-tag isolated">隔离</span>
+                    </Show>
                     <Show when={session().phase !== "offline" && session().phase !== "connecting"}>
                       <button
                         class="icon"
@@ -1227,6 +1300,36 @@ function App() {
                 </button>
               </div>
             </header>
+            <Show when={session().runtimeConflict}>
+              {(conflict) => (
+                <div class="runtime-conflict-banner" role="alert">
+                  <AlertTriangle size={15} />
+                  <span>{conflict().reason}</span>
+                  <div class="runtime-conflict-actions">
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      onClick={() => void disconnect(selectedHost())}
+                    >
+                      安全断开当前客户端
+                    </button>
+                    <button
+                      type="button"
+                      class="icon"
+                      title="忽略本次提醒"
+                      aria-label="忽略本次提醒"
+                      onClick={() => {
+                        const host = selectedHost();
+                        dismissedRuntimeConflict.set(host, epochs.get(host) ?? 0);
+                        setSessions(hostKey(host), "runtimeConflict", null);
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
             <div class="project-workspace">
               <Show
                 when={current()}
@@ -1291,6 +1394,33 @@ function App() {
                           callback={callback()}
                           setCallback={setCallback}
                         />
+                        <Show when={session().conflict}>
+                          {(conflict) => (
+                            <div class="conflict-card" role="alert">
+                              <div class="conflict-card-head">
+                                <AlertTriangle size={16} />
+                                <strong>检测到官方 Antigravity 正在运行（{conflict().process}）</strong>
+                              </div>
+                              <p>{conflict().reason}</p>
+                              <div class="conflict-card-actions">
+                                <button
+                                  type="button"
+                                  class="primary compact"
+                                  onClick={() => void connect(selectedHost())}
+                                >
+                                  已关闭官方，重试共享连接
+                                </button>
+                                <button
+                                  type="button"
+                                  class="secondary compact"
+                                  onClick={() => void connect(selectedHost(), { isolated: true })}
+                                >
+                                  本次临时用隔离目录启动
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </Show>
                         <Show when={session().error}>
                           <div class="notice error">{session().error}</div>
                         </Show>
@@ -1308,7 +1438,7 @@ function App() {
                             class="icon"
                             title={t.sidebar.refreshHistory}
                             aria-label={t.sidebar.refreshHistory}
-                            onClick={() => void loadHistory(selectedHost())}
+                            onClick={() => void loadHistory(selectedHost(), epochs.get(selectedHost()), true)}
                           >
                             <RefreshCw size={13} classList={{ spin: !!hostHistory(selectedHost()).loading }} />
                           </button>

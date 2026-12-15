@@ -17,7 +17,7 @@ pub struct Model {
     label: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
     pub cascade_id: String,
@@ -413,28 +413,187 @@ pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
     messages
 }
 
+pub async fn load_trajectory(remote: &Remote, cascade_id: &str) -> Result<()> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    remote
+        .unary("LoadTrajectory", json!({"cascadeId": cascade_id}))
+        .await?;
+    Ok(())
+}
+
 pub async fn list_conversations(
     remote: &Remote,
     project: Option<&str>,
 ) -> Result<Vec<ConversationSummary>> {
+    list_conversations_hydrated(remote, project, &[], false).await
+}
+
+pub async fn list_conversations_hydrated(
+    remote: &Remote,
+    project: Option<&str>,
+    extra_known_ids: &[String],
+    hydrate_from_disk: bool,
+) -> Result<Vec<ConversationSummary>> {
     let project_uri = project.map(workspace_uri).transpose()?;
-    let response = remote
+    let mut response = remote
         .unary(
             "GetAllCascadeTrajectories",
             json!({"excludeSubtrajectories": true}),
         )
         .await?;
+
+    if hydrate_from_disk {
+        let existing: HashSet<String> = response["trajectorySummaries"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let disk_ids = remote.list_disk_conversation_ids(40).await;
+        let mut missing: Vec<String> = Vec::new();
+        for id in disk_ids.into_iter().chain(extra_known_ids.iter().cloned()) {
+            if !existing.contains(&id)
+                && !missing.iter().any(|seen| seen == &id)
+                && validate_cascade_id(&id).is_ok()
+            {
+                missing.push(id);
+                if missing.len() >= 40 {
+                    break;
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let mut hydrated_any = false;
+            for chunk in missing.chunks(6) {
+                let mut futs = Vec::with_capacity(chunk.len());
+                for id in chunk {
+                    futs.push(async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            load_trajectory(remote, id),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some()
+                    });
+                }
+                for ok in futures_join_small(futs).await {
+                    hydrated_any |= ok;
+                }
+            }
+            if hydrated_any
+                && let Ok(refreshed) = remote
+                    .unary(
+                        "GetAllCascadeTrajectories",
+                        json!({"excludeSubtrajectories": true}),
+                    )
+                    .await
+            {
+                response = refreshed;
+            }
+        }
+    }
+
     Ok(parse_conversations(&response, project_uri.as_deref()))
+}
+
+async fn futures_join_small<F>(futs: Vec<F>) -> Vec<bool>
+where
+    F: std::future::Future<Output = bool>,
+{
+    let mut results = Vec::with_capacity(futs.len());
+    // Run small bounded batches via JoinSet? Wait: F is borrowed from &Remote, so poll sequentially/cooperatively in chunk via tokio::join-like manual polling!
+    let mut pinned: Vec<std::pin::Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
+    let mut done: Vec<Option<bool>> = vec![None; pinned.len()];
+    std::future::poll_fn(|cx| {
+        let mut all_ready = true;
+        for (idx, fut) in pinned.iter_mut().enumerate() {
+            if done[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => done[idx] = Some(val),
+                std::task::Poll::Pending => all_ready = false,
+            }
+        }
+        if all_ready {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    for item in done {
+        results.push(item.unwrap_or(false));
+    }
+    results
+}
+
+pub fn merge_conversation_summaries(
+    live: Vec<ConversationSummary>,
+    cached: &[ConversationSummary],
+) -> Vec<ConversationSummary> {
+    let mut merged: BTreeMap<String, ConversationSummary> = BTreeMap::new();
+    for item in cached {
+        merged.insert(item.cascade_id.clone(), item.clone());
+    }
+    for mut item in live {
+        if item.title.is_empty()
+            && let Some(prev) = merged.get(&item.cascade_id)
+            && !prev.title.is_empty()
+        {
+            item.title = prev.title.clone();
+        }
+        if item.workspace_paths.is_empty()
+            && let Some(prev) = merged.get(&item.cascade_id)
+            && !prev.workspace_paths.is_empty()
+        {
+            item.workspace_paths = prev.workspace_paths.clone();
+            item.workspace_uris = prev.workspace_uris.clone();
+        }
+        merged.insert(item.cascade_id.clone(), item);
+    }
+    let mut items: Vec<ConversationSummary> = merged.into_values().collect();
+    items.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.cascade_id.cmp(&b.cascade_id))
+    });
+    items
 }
 
 pub async fn load_conversation(remote: &Remote, cascade_id: &str) -> Result<LoadedConversation> {
     let cascade_id = validate_cascade_id(cascade_id)?;
-    let steps_resp = remote
+    let steps_resp = match remote
         .unary(
             "GetCascadeTrajectorySteps",
             json!({"cascadeId": cascade_id}),
         )
-        .await?;
+        .await
+    {
+        Ok(resp)
+            if resp["steps"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()) =>
+        {
+            resp
+        }
+        first => {
+            if load_trajectory(remote, cascade_id).await.is_ok() {
+                remote
+                    .unary(
+                        "GetCascadeTrajectorySteps",
+                        json!({"cascadeId": cascade_id}),
+                    )
+                    .await?
+            } else {
+                first?
+            }
+        }
+    };
     let steps = steps_resp["steps"]
         .as_array()
         .map(Vec::as_slice)
@@ -1016,9 +1175,21 @@ pub async fn send(
     if input.trim().is_empty() || input.len() > 128 * 1024 {
         bail!("Enter a non-empty message under 128 KiB.");
     }
-    let prior = remote
+    let prior = match remote
         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
-        .await?;
+        .await
+    {
+        Ok(resp) => resp,
+        Err(first_err) => {
+            if load_trajectory(remote, cascade).await.is_ok() {
+                remote
+                    .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
+                    .await?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
     let offset = prior["steps"].as_array().map_or(0, Vec::len);
     let response = remote
         .stream(

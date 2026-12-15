@@ -359,3 +359,11 @@ select { background: transparent; color: #626b83; border: 0; padding: 5px 3px; f
 .fp-box.fp-new { background: #fff2f0; border-color: #efb8b0; color: #b73a2f; font-weight: 600; }
 .danger-btn { background: #d6453a; border-color: #c2372c; }
 .danger-btn:hover:not(:disabled) { background: #be362b; }
+.mode-tag.isolated { font-size: 9px; font-weight: 600; padding: 1px 6px; border-radius: 99px; background: #fff4df; color: #9a5d10; border: 1px solid #f0d7a8; }
+.runtime-conflict-banner { display: flex; align-items: center; gap: 10px; padding: 8px 16px; background: #fff8eb; border-bottom: 1px solid #f2ddb6; color: #8c5510; font-size: 11px; flex: none; }
+.runtime-conflict-banner > span { flex: 1; line-height: 1.5; }
+.runtime-conflict-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.conflict-card { margin-top: 14px; max-width: 480px; width: 100%; text-align: left; padding: 14px 16px; border-radius: 10px; background: #fff8eb; border: 1px solid #f2ddb6; color: #8a5410; display: flex; flex-direction: column; gap: 10px; }
+.conflict-card-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.conflict-card p { font-size: 11px; line-height: 1.65; color: #7a4e17; }
+.conflict-card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

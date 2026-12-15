@@ -1,6 +1,7 @@
 use crate::{
+    chat,
     ls::{self, LsManager},
-    ssh::{self, ResolvedTarget, TargetTransport, hidden_command},
+    ssh::{self, DataDirMode, ResolvedTarget, TargetTransport, hidden_command},
 };
 use anyhow::{Context, Result, bail};
 use reqwest::{Certificate, Client, Response};
@@ -10,6 +11,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(windows)]
 use std::path::Path;
@@ -32,12 +34,269 @@ use url::Url;
 use uuid::Uuid;
 
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
+pub const OFFICIAL_CONFLICT_PREFIX: &str = "OFFICIAL_LS_CONFLICT:";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialConflict {
+    pub host: String,
+    pub process: String,
+    pub reason: String,
+}
+
+pub fn extract_official_conflict_error(err: &anyhow::Error) -> Option<String> {
+    let text = format!("{err:#}");
+    let idx = text.find(OFFICIAL_CONFLICT_PREFIX)?;
+    Some(text[idx..].to_owned())
+}
+
+fn official_conflict_error(host: &str, process: &str) -> anyhow::Error {
+    let payload = OfficialConflict {
+        host: host.to_owned(),
+        process: process.to_owned(),
+        reason: format!(
+            "检测到官方 Antigravity（{process}）正在运行并占用官方数据目录，为防止历史记录与状态库并发写入冲突，已暂停共享模式连接。可关闭官方客户端后重试，或本次临时以隔离目录启动。"
+        ),
+    };
+    let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    anyhow::anyhow!("{OFFICIAL_CONFLICT_PREFIX}{encoded}")
+}
+
+pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(token) = own_csrf.filter(|t| !t.is_empty())
+        && trimmed.contains(token)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("antigravity-desktop") {
+        return false;
+    }
+    if !lower.contains("language_server") {
+        return false;
+    }
+    lower.contains("app_data_dir=antigravity")
+        || lower.contains("app_data_dir antigravity")
+        || lower.contains("app_data_dir=\"antigravity\"")
+        || lower.contains(".antigravity-server")
+        || lower.contains(".antigravity-hub-server")
+        || lower.contains(".antigravity-ide-server")
+        || lower.contains(r"\antigravity\resources\bin\language_server")
+        || lower.contains("/antigravity/resources/bin/language_server")
+        || lower.contains("antigravity.app/contents/resources/bin/language_server")
+}
+
+async fn detect_official_conflict_local(
+    own_csrf: Option<&str>,
+    fast_runtime_only: bool,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(2),
+            hidden_command("tasklist")
+                .args(["/FI", "IMAGENAME eq Antigravity.exe", "/FO", "CSV", "/NH"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.to_ascii_lowercase().contains("antigravity.exe") {
+                return Some("Antigravity.exe".to_owned());
+            }
+        }
+
+        if fast_runtime_only {
+            // Only invoke PowerShell CIM if >1 language_server.exe exists on Windows.
+            if let Ok(Ok(out)) = timeout(
+                Duration::from_secs(2),
+                hidden_command("tasklist")
+                    .args([
+                        "/FI",
+                        "IMAGENAME eq language_server.exe",
+                        "/FO",
+                        "CSV",
+                        "/NH",
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            {
+                let count = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().contains("language_server.exe"))
+                    .count();
+                if count <= usize::from(own_csrf.is_some()) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(4),
+            hidden_command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%'\" | ForEach-Object { $_.CommandLine }",
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if is_conflicting_ls_cmdline(line, own_csrf) {
+                    return Some("language_server.exe".to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = fast_runtime_only;
+        let own_csrf = own_csrf.map(str::to_owned);
+        tokio::task::spawn_blocking(move || -> Option<String> {
+            let entries = std::fs::read_dir("/proc").ok()?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                if bytes.is_empty() {
+                    continue;
+                }
+                let cmdline = bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if is_conflicting_ls_cmdline(&cmdline, own_csrf.as_deref()) {
+                    return Some("language_server".to_owned());
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fast_runtime_only;
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            hidden_command("ps")
+                .args(["-eo", "args="])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if is_conflicting_ls_cmdline(line, own_csrf) {
+                    return Some("language_server".to_owned());
+                }
+            }
+        }
+        None
+    }
+}
+
+async fn detect_official_conflict_wsl(distro: &str, own_csrf: Option<&str>) -> Option<String> {
+    let out = timeout(
+        Duration::from_secs(4),
+        hidden_command("wsl.exe")
+            .args(["-d", distro, "--exec", "sh", "-c", "ps -eo args= 2>/dev/null || true"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if is_conflicting_ls_cmdline(line, own_csrf) {
+            return Some("language_server (WSL)".to_owned());
+        }
+    }
+    None
+}
+
+async fn detect_official_conflict_ssh(
+    ssh: &client::Handle<ssh::VerifyHost>,
+    own_csrf: Option<&str>,
+) -> Option<String> {
+    let (_, stdout, _) = timeout(
+        Duration::from_secs(5),
+        ssh::exec_output(ssh, "ps -eo args= 2>/dev/null || true"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    for line in stdout.lines() {
+        if is_conflicting_ls_cmdline(line, own_csrf) {
+            return Some("language_server (SSH)".to_owned());
+        }
+    }
+    None
+}
+
+fn parse_pb_conversation_ids(lines: &str, limit: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+    for raw in lines.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+        let Some(stem) = file_name.strip_suffix(".pb") else {
+            continue;
+        };
+        if let Ok(valid) = chat::validate_cascade_id(stem)
+            && !ids.iter().any(|existing: &String| existing == valid)
+        {
+            ids.push(valid.to_owned());
+            if ids.len() >= limit {
+                break;
+            }
+        }
+    }
+    ids
+}
 
 pub fn latest_version() -> &'static str {
     ls::latest_verified_version()
 }
 
-fn setup_args(action: &str, version: &str, csrf: &str, custom_path: &str) -> Vec<String> {
+fn setup_args(
+    action: &str,
+    version: &str,
+    csrf: &str,
+    custom_path: &str,
+    app_data_dir: &str,
+) -> Vec<String> {
     let mut command = vec![
         "sh".to_owned(),
         "-c".to_owned(),
@@ -49,6 +308,7 @@ fn setup_args(action: &str, version: &str, csrf: &str, custom_path: &str) -> Vec
         version.to_owned(),
         latest_version().to_owned(),
         custom_path.to_owned(),
+        app_data_dir.to_owned(),
     ];
     for &(ver, build, checksum, _) in ls::VERIFIED_RELEASES {
         command.extend([
@@ -60,8 +320,14 @@ fn setup_args(action: &str, version: &str, csrf: &str, custom_path: &str) -> Vec
     command
 }
 
-fn setup_command(action: &str, version: &str, csrf: &str, custom_path: &str) -> String {
-    shell_words::join(setup_args(action, version, csrf, custom_path))
+fn setup_command(
+    action: &str,
+    version: &str,
+    csrf: &str,
+    custom_path: &str,
+    app_data_dir: &str,
+) -> String {
+    shell_words::join(setup_args(action, version, csrf, custom_path, app_data_dir))
 }
 
 #[derive(Default)]
@@ -138,6 +404,7 @@ pub struct Remote {
     csrf: String,
     remote_port: u16,
     version: String,
+    data_dir_mode: DataDirMode,
 }
 
 impl Drop for Remote {
@@ -497,8 +764,9 @@ impl Remote {
         target: ResolvedTarget,
         ls_manager: &LsManager,
         custom_path: Option<&str>,
+        data_dir_mode: DataDirMode,
     ) -> Result<Self> {
-        Self::connect_target_version(target, ls_manager, "", custom_path).await
+        Self::connect_target_version(target, ls_manager, "", custom_path, data_dir_mode).await
     }
 
     pub async fn connect_target_version(
@@ -506,25 +774,55 @@ impl Remote {
         ls_manager: &LsManager,
         version: &str,
         custom_path: Option<&str>,
+        data_dir_mode: DataDirMode,
     ) -> Result<Self> {
+        let host_alias = target.host.alias.clone();
         match target.transport {
             TargetTransport::Local => {
-                Box::pin(Self::connect_local(ls_manager, version, custom_path)).await
+                Box::pin(Self::connect_local(
+                    &host_alias,
+                    ls_manager,
+                    version,
+                    custom_path,
+                    data_dir_mode,
+                ))
+                .await
             }
             TargetTransport::Wsl { distro } => {
-                Box::pin(Self::connect_wsl(distro, version, custom_path)).await
+                Box::pin(Self::connect_wsl(
+                    &host_alias,
+                    distro,
+                    version,
+                    custom_path,
+                    data_dir_mode,
+                ))
+                .await
             }
             TargetTransport::Ssh(settings) => {
-                Box::pin(Self::connect_ssh_version(settings, version, custom_path)).await
+                Box::pin(Self::connect_ssh_version(
+                    settings,
+                    version,
+                    custom_path,
+                    data_dir_mode,
+                ))
+                .await
             }
         }
     }
 
     async fn connect_local(
+        host_alias: &str,
         ls_manager: &LsManager,
         version: &str,
         custom_path: Option<&str>,
+        data_dir_mode: DataDirMode,
     ) -> Result<Self> {
+        if data_dir_mode == DataDirMode::Shared
+            && let Some(process) = detect_official_conflict_local(None, false).await
+        {
+            return Err(official_conflict_error(host_alias, &process));
+        }
+
         let requested = (!version.trim().is_empty()).then_some(version.trim());
         let (binary_path, resolved_version) = ls_manager
             .resolve_local_launch_binary(requested, custom_path)
@@ -542,7 +840,7 @@ impl Remote {
             "--standalone",
             "--https_server_port=0",
             &format!("--csrf_token={csrf}"),
-            "--app_data_dir=antigravity-desktop",
+            &format!("--app_data_dir={}", data_dir_mode.app_data_dir_name()),
             "--disable_telemetry",
             "--override_ide_name=antigravity",
             "--subclient_type=hub",
@@ -608,16 +906,31 @@ impl Remote {
             csrf,
             remote_port,
             version,
+            data_dir_mode,
         })
     }
 
     async fn connect_wsl(
+        host_alias: &str,
         distro: String,
         version: &str,
         custom_path: Option<&str>,
+        data_dir_mode: DataDirMode,
     ) -> Result<Self> {
+        if data_dir_mode == DataDirMode::Shared
+            && let Some(process) = detect_official_conflict_wsl(&distro, None).await
+        {
+            return Err(official_conflict_error(host_alias, &process));
+        }
+
         let csrf = Uuid::new_v4().to_string();
-        let args = setup_args("launch", version, &csrf, custom_path.unwrap_or(""));
+        let args = setup_args(
+            "launch",
+            version,
+            &csrf,
+            custom_path.unwrap_or(""),
+            data_dir_mode.app_data_dir_name(),
+        );
         let mut cmd = hidden_command("wsl.exe");
         cmd.args(["-d", &distro, "--exec"])
             .args(&args)
@@ -670,6 +983,7 @@ impl Remote {
             csrf,
             remote_port,
             version,
+            data_dir_mode,
         })
     }
 
@@ -677,18 +991,34 @@ impl Remote {
         settings: ssh::SshSettings,
         version: &str,
         custom_path: Option<&str>,
+        data_dir_mode: DataDirMode,
     ) -> Result<Self> {
+        let host_alias = settings.host.alias.clone();
         let ssh = Arc::new(
             timeout(Duration::from_secs(25), Box::pin(ssh::connect(settings)))
                 .await
                 .context("Timed out connecting to SSH host")??,
         );
+        if data_dir_mode == DataDirMode::Shared
+            && let Some(process) = detect_official_conflict_ssh(&ssh, None).await
+        {
+            let _ = ssh
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            return Err(official_conflict_error(&host_alias, &process));
+        }
         let channel = ssh.channel_open_session().await?;
         let csrf = Uuid::new_v4().to_string();
         channel
             .exec(
                 true,
-                setup_command("launch", version, &csrf, custom_path.unwrap_or("")),
+                setup_command(
+                    "launch",
+                    version,
+                    &csrf,
+                    custom_path.unwrap_or(""),
+                    data_dir_mode.app_data_dir_name(),
+                ),
             )
             .await?;
         let (mut output, stdin) = channel.split();
@@ -787,6 +1117,7 @@ impl Remote {
             csrf,
             remote_port,
             version,
+            data_dir_mode,
         })
     }
 
@@ -794,12 +1125,129 @@ impl Remote {
         &self.version
     }
 
+    pub fn data_dir_mode(&self) -> DataDirMode {
+        self.data_dir_mode
+    }
+
+    pub fn app_data_dir(&self) -> &'static str {
+        self.data_dir_mode.app_data_dir_name()
+    }
+
+    pub async fn check_official_conflict(&self, host_alias: &str) -> Option<OfficialConflict> {
+        if self.data_dir_mode != DataDirMode::Shared {
+            return None;
+        }
+        let process = match &self.transport {
+            RemoteTransport::Local { .. } => {
+                detect_official_conflict_local(Some(self.csrf.as_str()), true).await
+            }
+            RemoteTransport::Wsl { distro, .. } => {
+                detect_official_conflict_wsl(distro, Some(self.csrf.as_str())).await
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                detect_official_conflict_ssh(ssh, Some(self.csrf.as_str())).await
+            }
+        }?;
+        Some(OfficialConflict {
+            host: host_alias.to_owned(),
+            process: process.clone(),
+            reason: format!(
+                "检测到官方 Antigravity（{process}）已启动，与当前共享模式共用官方数据目录。为避免历史记录库并发写冲突，建议安全断开当前客户端或关闭官方客户端。"
+            ),
+        })
+    }
+
+    pub async fn list_disk_conversation_ids(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let dir_name = self.app_data_dir();
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                let Some(home) = std::env::home_dir() else {
+                    return Vec::new();
+                };
+                let conv_dir = home.join(".gemini").join(dir_name).join("conversations");
+                tokio::task::spawn_blocking(move || -> Vec<String> {
+                    let Ok(entries) = std::fs::read_dir(&conv_dir) else {
+                        return Vec::new();
+                    };
+                    let mut rows: Vec<(std::time::SystemTime, String)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        let Some(stem) = name_str.strip_suffix(".pb") else {
+                            continue;
+                        };
+                        let Ok(id) = chat::validate_cascade_id(stem) else {
+                            continue;
+                        };
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        rows.push((mtime, id.to_owned()));
+                    }
+                    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    rows.into_iter().take(limit).map(|(_, id)| id).collect()
+                })
+                .await
+                .unwrap_or_default()
+            }
+            RemoteTransport::Wsl { distro, .. } => {
+                let script = r#"dir="$HOME/.gemini/$1/conversations"; [ -d "$dir" ] || exit 0; ls -1t -- "$dir"/*.pb 2>/dev/null | head -n "$2""#;
+                let limit_str = limit.to_string();
+                let Ok(Ok(out)) = timeout(
+                    Duration::from_secs(5),
+                    hidden_command("wsl.exe")
+                        .args([
+                            "-d",
+                            distro,
+                            "--exec",
+                            "sh",
+                            "-c",
+                            script,
+                            "antigravity-conv",
+                            dir_name,
+                            &limit_str,
+                        ])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                else {
+                    return Vec::new();
+                };
+                parse_pb_conversation_ids(&String::from_utf8_lossy(&out.stdout), limit)
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                let cmd = shell_words::join([
+                    "sh",
+                    "-c",
+                    r#"dir="$HOME/.gemini/$1/conversations"; [ -d "$dir" ] || exit 0; ls -1t -- "$dir"/*.pb 2>/dev/null | head -n "$2""#,
+                    "antigravity-conv",
+                    dir_name,
+                    &limit.to_string(),
+                ]);
+                let Ok(Ok((_, stdout, _))) =
+                    timeout(Duration::from_secs(6), ssh::exec_output(ssh, &cmd)).await
+                else {
+                    return Vec::new();
+                };
+                parse_pb_conversation_ids(&stdout, limit)
+            }
+        }
+    }
+
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
+        let app_data_dir = self.app_data_dir();
         match &self.transport {
             RemoteTransport::Ssh { ssh, .. } => timeout(Duration::from_secs(380), async {
                 let mut channel = ssh.channel_open_session().await?;
                 channel
-                    .exec(true, setup_command(action, version, "", ""))
+                    .exec(true, setup_command(action, version, "", "", app_data_dir))
                     .await?;
                 let mut errors = Vec::new();
                 while let Some(event) = channel.wait().await {
@@ -827,7 +1275,7 @@ impl Remote {
             .await
             .context("Timed out preparing the language server upgrade")?,
             RemoteTransport::Wsl { distro, .. } => {
-                let args = setup_args(action, version, "", "");
+                let args = setup_args(action, version, "", "", app_data_dir);
                 let output = timeout(
                     Duration::from_secs(380),
                     hidden_command("wsl.exe")
@@ -975,18 +1423,22 @@ impl Remote {
     }
 
     pub async fn close(&self) -> Result<()> {
-        self.reader.abort();
         let _ = self.stdin.eof().await;
         self.state.lock().unwrap().closed = true;
         match &self.transport {
             RemoteTransport::Local { child } | RemoteTransport::Wsl { child, .. } => {
                 if let Some(mut proc) = child.lock().await.take() {
-                    let _ = proc.kill().await;
-                    let _ = proc.wait().await;
+                    // Allow language_server a brief moment after stdin EOF to flush .pb/DB state cleanly.
+                    if timeout(Duration::from_millis(700), proc.wait()).await.is_err() {
+                        let _ = proc.kill().await;
+                        let _ = proc.wait().await;
+                    }
                 }
+                self.reader.abort();
                 Ok(())
             }
             RemoteTransport::Ssh { ssh, forward } => {
+                self.reader.abort();
                 forward.abort();
                 let _ = ssh
                     .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -1130,6 +1582,7 @@ mod tests {
                     version,
                     "2.40.1",
                     custom_path,
+                    "antigravity",
                     "2.40.0",
                     url.as_str(),
                     sha,
@@ -1155,7 +1608,7 @@ mod tests {
         let args = String::from_utf8(upgraded.stdout).unwrap();
         assert!(args.contains("AGD_VERSION: 2.40.1"));
         assert!(args.contains("--override_ide_version=2.40.1"));
-        assert!(args.contains("--app_data_dir=antigravity-desktop"));
+        assert!(args.contains("--app_data_dir=antigravity"));
         assert_eq!(std::fs::read(legacy).unwrap(), b"abc");
 
         // Also supports launching a pre-installed experimental version
@@ -1242,5 +1695,37 @@ mod tests {
         assert!(state.waiting_for_callback());
         state.callback_sent = true;
         assert!(!state.waiting_for_callback());
+    }
+
+    #[test]
+    fn detects_only_external_official_language_server_conflicts() {
+        assert!(is_conflicting_ls_cmdline(
+            r#"C:\Users\me\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe --app_data_dir=antigravity --csrf_token=other"#,
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline(
+            r#"C:\Users\me\.antigravity-desktop\versions\2.40.1\language_server.exe --app_data_dir=antigravity --csrf_token=mine-123"#,
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline(
+            r#"language_server.exe --app_data_dir=antigravity-desktop --csrf_token=other"#,
+            Some("mine-123"),
+        ));
+        assert!(is_conflicting_ls_cmdline(
+            "/home/u/.antigravity-hub-server/bin/language_server --standalone",
+            None,
+        ));
+        assert!(!is_conflicting_ls_cmdline("bash -c echo hello", None));
+    }
+
+    #[test]
+    fn parses_pb_conversation_ids_deduped_and_bounded() {
+        let out = "\
+/home/u/.gemini/antigravity/conversations/aaa-111.pb\n\
+/home/u/.gemini/antigravity/conversations/bbb-222.pb\n\
+/home/u/.gemini/antigravity/conversations/aaa-111.pb\n\
+/home/u/.gemini/antigravity/conversations/not-a-pb.txt\n\
+/home/u/.gemini/antigravity/conversations/ccc-333.pb\n";
+        assert_eq!(parse_pb_conversation_ids(out, 2), ["aaa-111", "bbb-222"]);
     }
 }
