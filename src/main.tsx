@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
-  BarChart3,
   Bug,
   ChevronRight,
   CircleHelp,
@@ -99,11 +98,12 @@ import {
   type OverviewModelsMode,
   type OverviewSubTab,
 } from "./components/UsageOverview";
+import { type ErrorDiagnosis as UiErrorDiagnosis } from "./components/UsagePanel";
 import {
-  UsagePanel,
-  type ErrorDiagnosis as UiErrorDiagnosis,
-  type SessionTelemetry,
-} from "./components/UsagePanel";
+  computeConversationCacheObservation,
+  defaultModelCacheWindowMs,
+  type UsageDashboardData,
+} from "./lib/usageOverview";
 import { WorkspaceSearchPanel } from "./components/WorkspaceSearchPanel";
 import { locale, t as reviewText, ui } from "./i18n";
 import { editorText, messages as t, serverUpdate } from "./locales/zh-CN";
@@ -792,6 +792,9 @@ function App() {
   const [slashCommandsByScope, setSlashCommandsByScope] = createStore<Record<string, SlashCommandItem[]>>({});
   const [gitSummaryByProject, setGitSummaryByProject] = createStore<Record<string, GitStatusSummary | null>>({});
   const [quotaByHost, setQuotaByHost] = createStore<Record<string, UserQuotaSummary | null>>({});
+  const [usageDashboardByHost, setUsageDashboardByHost] = createStore<
+    Record<string, UsageDashboardData | null>
+  >({});
   const [lsMemoryByHost, setLsMemoryByHost] = createStore<Record<string, LsMemoryInfo | null>>({});
   const [gitDiffPreview, setGitDiffPreview] = createSignal<{
     host: string;
@@ -1006,6 +1009,29 @@ function App() {
       // Non-fatal quota poll error
     }
   }
+
+  async function refreshHostUsageDashboard(
+    host: string,
+    force = false,
+  ): Promise<UsageDashboardData | null> {
+    if (!host) return null;
+    try {
+      const data = await invoke<UsageDashboardData>("get_usage_dashboard", {
+        host,
+        forceRefresh: force,
+      });
+      setUsageDashboardByHost(hostKey(host), data);
+      return data;
+    } catch {
+      return usageDashboardByHost[hostKey(host)] ?? null;
+    }
+  }
+
+  createEffect(() => {
+    const host = selectedHost();
+    if (!host) return;
+    void refreshHostUsageDashboard(host, false);
+  });
 
   async function refreshHostLsMemory(host: string) {
     if (!host || sessions[hostKey(host)]?.phase !== "online") return;
@@ -1942,6 +1968,7 @@ function App() {
         if (transitionedToIdle) {
           void loadHistory(host, epoch);
           void refreshHostQuota(host);
+          window.setTimeout(() => void refreshHostUsageDashboard(host, true), 1200);
           const currentDiffs = chats[finalKey]?.diffs ?? [];
           if (resolvedProject) {
             void refreshGitStatus(host, resolvedProject);
@@ -3331,10 +3358,22 @@ function App() {
       typeof incoming.decodeTokPerSec === "number" && Number.isFinite(incoming.decodeTokPerSec) && incoming.decodeTokPerSec > 0
         ? [...prevSpeeds.slice(-29), incoming.decodeTokPerSec]
         : prevSpeeds;
+    const now = Date.now();
+    const hasCacheSignal =
+      incoming.cacheExpiresAt != null ||
+      incoming.cacheHitRate != null ||
+      (incoming.contextTokens != null && incoming.contextTokens > 0);
+    const enriched: StreamTelemetry =
+      hasCacheSignal && incoming.cacheExpiresAt == null
+        ? {
+            ...incoming,
+            cacheExpiresAt: now + defaultModelCacheWindowMs(session().model ?? ""),
+          }
+        : incoming;
     setChats(activeKey, {
-      telemetry: incoming,
+      telemetry: enriched,
       speedHistory: nextSpeeds,
-      lastActivityAt: Date.now(),
+      lastActivityAt: now,
     });
   }
 
@@ -3765,11 +3804,51 @@ function App() {
 
   const composerCacheStatus = createMemo<ComposerCacheStatus | null>(() => {
     const tel = chat()?.telemetry;
-    if (!tel || (tel.cacheExpiresAt == null && tel.cacheHitRate == null)) return null;
-    return {
-      expiresAtMs: tel.cacheExpiresAt ?? null,
-      hitRate: tel.cacheHitRate ?? null,
-    };
+    const activeModel = session().model ?? "";
+    const defaultWinMs = defaultModelCacheWindowMs(activeModel);
+    const dbObs = computeConversationCacheObservation(
+      usageDashboardByHost[hostKey(selectedHost())]?.requests,
+      selectedCascade(),
+      activeModel,
+    );
+    const telExp = tel?.cacheExpiresAt ?? null;
+    const dbExp = dbObs?.expiresAtMs ?? null;
+    const keepaliveEnabled = Boolean(settings().cacheKeepaliveEnabled);
+
+    if (dbObs && (telExp == null || dbExp! >= telExp)) {
+      return {
+        expiresAtMs: dbObs.expiresAtMs,
+        windowMs: dbObs.windowMs,
+        hitRate: dbObs.hitRate ?? tel?.cacheHitRate ?? null,
+        cachedTokens: dbObs.cachedTokens,
+        totalInputTokens: dbObs.totalInputTokens,
+        model: dbObs.model,
+        keepaliveEnabled,
+      };
+    }
+    if (tel && (telExp != null || tel.cacheHitRate != null)) {
+      return {
+        expiresAtMs: telExp,
+        windowMs: defaultWinMs,
+        hitRate: tel.cacheHitRate ?? dbObs?.hitRate ?? null,
+        cachedTokens: dbObs?.cachedTokens ?? null,
+        totalInputTokens: dbObs?.totalInputTokens ?? null,
+        model: activeModel || dbObs?.model || null,
+        keepaliveEnabled,
+      };
+    }
+    if (dbObs) {
+      return {
+        expiresAtMs: dbObs.expiresAtMs,
+        windowMs: dbObs.windowMs,
+        hitRate: dbObs.hitRate,
+        cachedTokens: dbObs.cachedTokens,
+        totalInputTokens: dbObs.totalInputTokens,
+        model: dbObs.model,
+        keepaliveEnabled,
+      };
+    }
+    return null;
   });
 
   const composerLsMemoryStatus = createMemo<ComposerLsMemoryStatus | null>(() => {
@@ -3805,24 +3884,6 @@ function App() {
       elapsedSeconds,
       message: `已等待超过 ${thresholdMin} 分钟仍无新输出，可检查连接或查看诊断日志`,
       diagnosticsText,
-    };
-  });
-
-  const activeSessionTelemetry = createMemo<SessionTelemetry | null>(() => {
-    const c = chat();
-    const tel = c?.telemetry;
-    if (!tel && !(c?.speedHistory?.length)) return null;
-    const turnCount = (c?.messages ?? []).filter((m) => m.role === "you").length;
-    return {
-      ttftMs: tel?.ttftMs ?? null,
-      decodeTokPerSec: tel?.decodeTokPerSec ?? null,
-      contextTokens: tel?.contextTokens ?? null,
-      contextLimit: tel?.contextLimit ?? null,
-      tokenGroups: tel?.tokenGroups ?? [],
-      cacheHitRate: tel?.cacheHitRate ?? null,
-      cacheExpiresAt: tel?.cacheExpiresAt ?? null,
-      speedHistory: c?.speedHistory ?? [],
-      turnCount,
     };
   });
 
@@ -4076,23 +4137,6 @@ function App() {
             <button
               type="button"
               class="rail-settings-btn"
-              classList={{ active: view() === "overview" }}
-              aria-current={view() === "overview" ? "page" : undefined}
-              title="用量与配额概览"
-              onClick={() => {
-                if (view() === "overview") {
-                  setView("workspace");
-                } else {
-                  openOverview({ subTab: "charts" });
-                }
-              }}
-            >
-              <BarChart3 size={14} />
-              <span>概览</span>
-            </button>
-            <button
-              type="button"
-              class="rail-settings-btn"
               classList={{ active: view() === "settings" }}
               aria-current={view() === "settings" ? "page" : undefined}
               onClick={() => {
@@ -4161,12 +4205,26 @@ function App() {
             >
               <UsageOverview
                 hosts={hosts()}
-                sessions={sessions}
                 initialHost={selectedHost() || hosts()[0]?.alias || "local"}
+                isHostOnline={(alias) => sessions[hostKey(alias)]?.phase === "online"}
+                quotaForHost={(alias) => quotaByHost[hostKey(alias)] ?? null}
+                dashboardForHost={(alias) => usageDashboardByHost[hostKey(alias)] ?? null}
+                onRefreshHostDashboard={(alias, force) => refreshHostUsageDashboard(alias, force)}
+                onRefreshHostQuota={(alias) => refreshHostQuota(alias)}
                 activeConversationId={selectedCascade() || null}
                 initialSubTab={overviewInit().subTab}
                 initialEventFilter={overviewInit().eventFilter}
                 initialModelsMode={overviewInit().modelsMode}
+                cacheKeepaliveEnabled={Boolean(settings().cacheKeepaliveEnabled)}
+                autoCompactTokens={settings().autoCompactTokens ?? 0}
+                onToggleCacheKeepalive={(enabled) => void patchAppSettings({ cacheKeepaliveEnabled: enabled })}
+                onChangeAutoCompactTokens={(tokens) => void patchAppSettings({ autoCompactTokens: tokens })}
+                lastErrorDiagnosis={chat()?.lastErrorDiagnosis ?? null}
+                onDismissErrorDiagnosis={() => {
+                  const k = chatKey();
+                  if (chats[k]) setChats(k, "lastErrorDiagnosis", null);
+                }}
+                onOpenSettings={() => openSettings()}
                 onBack={() => setView("workspace")}
                 onConnect={(alias) => void connect(alias)}
               />
@@ -5132,30 +5190,31 @@ function App() {
                   onHostKeyPrompt={promptHostKeyTrust}
                 />
 
-                {/* Usage & Telemetry */}
+                {/* Usage & Overview */}
                 <Show when={panelOpen() && tab() === "Usage"}>
-                  <UsagePanel
-                    visible={panelOpen() && tab() === "Usage"}
-                    host={selectedHost()}
-                    hostLabel={current()?.label}
-                    online={session().phase === "online"}
-                    telemetry={activeSessionTelemetry()}
-                    lastErrorDiagnosis={chat()?.lastErrorDiagnosis ?? null}
-                    lowQuotaAlertPercent={settings().lowQuotaAlertPercent ?? 15}
+                  <UsageOverview
+                    embedded={true}
+                    hosts={hosts()}
+                    initialHost={selectedHost() || hosts()[0]?.alias || "local"}
+                    isHostOnline={(alias) => sessions[hostKey(alias)]?.phase === "online"}
+                    quotaForHost={(alias) => quotaByHost[hostKey(alias)] ?? null}
+                    dashboardForHost={(alias) => usageDashboardByHost[hostKey(alias)] ?? null}
+                    onRefreshHostDashboard={(alias, force) => refreshHostUsageDashboard(alias, force)}
+                    onRefreshHostQuota={(alias) => refreshHostQuota(alias)}
+                    activeConversationId={selectedCascade() || null}
                     cacheKeepaliveEnabled={Boolean(settings().cacheKeepaliveEnabled)}
                     autoCompactTokens={settings().autoCompactTokens ?? 0}
                     onToggleCacheKeepalive={(enabled) => void patchAppSettings({ cacheKeepaliveEnabled: enabled })}
                     onChangeAutoCompactTokens={(tokens) => void patchAppSettings({ autoCompactTokens: tokens })}
-                    onOpenSettings={() => openSettings()}
-                    onOpenDiagnostics={() => selectPanel("Diagnostics")}
-                    onOpenOverview={(opts) => openOverview(opts)}
+                    lastErrorDiagnosis={chat()?.lastErrorDiagnosis ?? null}
                     onDismissErrorDiagnosis={() => {
                       const k = chatKey();
                       if (chats[k]) setChats(k, "lastErrorDiagnosis", null);
                     }}
-                    onConnect={() => {
-                      if (selectedHost()) void connect(selectedHost());
-                    }}
+                    onOpenSettings={() => openSettings()}
+                    onOpenDiagnostics={() => selectPanel("Diagnostics")}
+                    onToggleExpand={() => openOverview({ subTab: "charts" })}
+                    onConnect={(alias) => void connect(alias)}
                   />
                 </Show>
 

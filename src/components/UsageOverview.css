@@ -3,6 +3,8 @@
    ========================================================================== */
 
 .ov-page {
+  container-type: inline-size;
+  container-name: ov-page;
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -16,6 +18,87 @@
   --ov-chart-3: #8b5cf6;
   --ov-chart-4: #0ea5e9;
   --ov-chart-5: #94a3b8;
+}
+
+.ov-page.is-embedded .ov-content {
+  max-width: none;
+  padding: 12px 14px 28px;
+  gap: 12px;
+}
+
+.ov-page.is-embedded .ov-header h1 {
+  font-size: 16px;
+}
+
+.ov-icon-only {
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+}
+
+.ov-diag-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  font-size: 12.5px;
+}
+
+.ov-diag-alert-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.ov-diag-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 4px;
+}
+
+.ov-diag-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ov-quick-config {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+
+.ov-quick-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.ov-quick-toggle input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ov-quick-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 [data-theme="dark"] .ov-page {
@@ -512,6 +595,21 @@
 @media (max-width: 780px) {
   .ov-metrics {
     grid-template-columns: 1fr;
+  }
+}
+
+@container ov-page (max-width: 680px) {
+  .ov-metrics {
+    grid-template-columns: 1fr;
+  }
+  .ov-quota-hub-grid {
+    grid-template-columns: 1fr;
+  }
+  .ov-dist-charts {
+    grid-template-columns: 1fr;
+  }
+  .ov-health-row {
+    grid-template-columns: 112px minmax(0, 1fr) 38px;
   }
 }
 

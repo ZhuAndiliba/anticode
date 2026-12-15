@@ -1794,6 +1794,58 @@
   stroke: var(--success);
 }
 
+.ring-fill.tone-cold {
+  stroke: var(--text-faint);
+}
+
+.pill-tooltip-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.pill-tooltip-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.pill-tooltip-clock {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.pill-tooltip-bar-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+  margin-bottom: 7px;
+}
+
+.pill-tooltip-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  transition: width 250ms ease;
+}
+
+.pill-tooltip-bar-fill.is-cache-hot {
+  background: var(--success);
+}
+
+.pill-tooltip-bar-fill.is-cache-cooling {
+  background: var(--warn);
+}
+
+.pill-tooltip-bar-fill.is-cache-cold {
+  background: var(--text-faint);
+}
+
 .ring-fill.tone-warn {
   stroke: var(--warn);
 }

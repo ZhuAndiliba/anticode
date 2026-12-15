@@ -135,8 +135,12 @@ export type ComposerContextStatus = {
 
 export type ComposerCacheStatus = {
   expiresAtMs?: number | null;
+  windowMs?: number | null;
   hitRate?: number | null;
   cachedTokens?: number | null;
+  totalInputTokens?: number | null;
+  model?: string | null;
+  keepaliveEnabled?: boolean;
 };
 
 export type ComposerLsMemoryStatus = {
@@ -2393,15 +2397,29 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return clampPct((ctx.usedTokens / ctx.limitTokens) * 100);
   });
 
+  const cacheWindowSec = createMemo(() => {
+    const winMs = props.cacheStatus?.windowMs;
+    if (typeof winMs === "number" && Number.isFinite(winMs) && winMs > 0) {
+      return Math.max(30, Math.round(winMs / 1000));
+    }
+    return 300;
+  });
+
   const cacheRemainingSec = createMemo(() => {
     const exp = props.cacheStatus?.expiresAtMs;
     if (!exp) return 0;
     return Math.max(0, Math.ceil((exp - nowMs()) / 1000));
   });
 
+  const cacheRemainingPct = createMemo(() => {
+    const win = cacheWindowSec();
+    if (win <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((cacheRemainingSec() / win) * 100)));
+  });
+
   const cacheTone = createMemo<"hot" | "cooling" | "cold">(() => {
     const sec = cacheRemainingSec();
-    if (sec > 120) return "hot";
+    if (sec > 90) return "hot";
     if (sec > 0) return "cooling";
     return "cold";
   });
@@ -3502,37 +3520,77 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               }}
             </Show>
 
-            {/* Cache heat 5-min countdown pill */}
+            {/* Cache heat countdown pill (agy-max style) */}
             <Show when={props.cacheStatus}>
               {(cache) => {
                 const hitLabel = () => formatHitRate(cache().hitRate);
+                const winMins = () => Math.max(1, Math.round(cacheWindowSec() / 60));
+                const shortTime = () => {
+                  const sec = cacheRemainingSec();
+                  if (sec <= 0) return "已冷却";
+                  const m = Math.floor(sec / 60);
+                  const s = String(sec % 60).padStart(2, "0");
+                  return `${m}:${s}`;
+                };
+                const ringDash = () => {
+                  const circ = 2 * Math.PI * 5;
+                  const pct = cacheRemainingPct() / 100;
+                  return `${(circ * pct).toFixed(2)} ${circ.toFixed(2)}`;
+                };
+                const ringToneClass = () =>
+                  cacheTone() === "hot"
+                    ? "tone-ok"
+                    : cacheTone() === "cooling"
+                      ? "tone-warn"
+                      : "tone-cold";
                 return (
                   <div class="chat-composer-pill-wrap">
                     <span class={`chat-composer-status-pill is-cache-${cacheTone()}`}>
-                      <Flame size={11} />
-                      <span>
-                        {cacheRemainingSec() > 0
-                          ? formatCountdown(cacheRemainingSec())
-                          : "缓存已冷"}
-                      </span>
+                      <svg class="status-single-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                        <circle class="ring-track" cx="7" cy="7" r="5" />
+                        <Show when={cacheRemainingSec() > 0}>
+                          <circle
+                            class={`ring-fill ${ringToneClass()}`}
+                            cx="7"
+                            cy="7"
+                            r="5"
+                            stroke-dasharray={ringDash()}
+                          />
+                        </Show>
+                      </svg>
+                      <span>{shortTime()}</span>
                     </span>
 
                     <div class="chat-composer-pill-tooltip" role="tooltip">
-                      <div class="pill-tooltip-title">提示缓存热度 (5 分钟窗口)</div>
+                      <div class="pill-tooltip-head-row">
+                        <div>
+                          <div class="pill-tooltip-title">隐式缓存热度</div>
+                          <div class="pill-tooltip-sub">
+                            {cacheTone() === "hot"
+                              ? `热缓存${hitLabel() ? ` (${hitLabel()})` : ""}`
+                              : cacheTone() === "cooling"
+                                ? `即将过期${hitLabel() ? ` (${hitLabel()})` : ""}`
+                                : "已冷却"}
+                          </div>
+                        </div>
+                        <strong class="pill-tooltip-clock">
+                          {cacheRemainingSec() > 0 ? formatCountdown(cacheRemainingSec()) : "00:00"}
+                        </strong>
+                      </div>
+                      <div class="pill-tooltip-bar-track">
+                        <div
+                          class={`pill-tooltip-bar-fill is-cache-${cacheTone()}`}
+                          style={{ width: `${cacheRemainingPct()}%` }}
+                        />
+                      </div>
                       <div class="pill-tooltip-row">
-                        <span>当前状态</span>
-                        <span>
-                          {cacheTone() === "hot"
-                            ? "热缓存 (命中快)"
-                            : cacheTone() === "cooling"
-                              ? "即将冷却"
-                              : "已冷却"}
-                        </span>
+                        <span>观察窗口</span>
+                        <span>{winMins()} 分钟 (默认估算)</span>
                       </div>
                       <Show when={hitLabel()}>
                         {(rate) => (
                           <div class="pill-tooltip-row">
-                            <span>缓存命中率</span>
+                            <span>最近缓存命中</span>
                             <span>{rate()}</span>
                           </div>
                         )}
@@ -3545,10 +3603,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         }
                       >
                         <div class="pill-tooltip-row">
-                          <span>已缓存 Token</span>
+                          <span>缓存复用 Token</span>
                           <span>{formatCompactTokens(cache().cachedTokens!)}</span>
                         </div>
                       </Show>
+                      <div class="pill-tooltip-row">
+                        <span>缓存保活</span>
+                        <span>{cache().keepaliveEnabled ? "已开启" : "未开启"}</span>
+                      </div>
                     </div>
                   </div>
                 );

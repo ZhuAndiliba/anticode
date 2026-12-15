@@ -9,11 +9,17 @@ import {
   Copy,
   Cpu,
   Database,
+  Flame,
+  Maximize2,
   Plug,
   RefreshCw,
   Search,
+  Settings,
+  ShieldAlert,
   Sparkles,
+  Stethoscope,
   TrendingUp,
+  X,
 } from "lucide-solid";
 import {
   createEffect,
@@ -24,7 +30,8 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import type { Host, HostSessionState, QuotaPoolItem, UserQuotaSummary } from "../types";
+import type { Host, QuotaPoolItem, UserQuotaSummary } from "../types";
+import type { ErrorDiagnosis } from "./UsagePanel";
 import {
   activeRateNumbers,
   annotateCacheAnomalies,
@@ -57,16 +64,37 @@ export type OverviewEventFilter = "all" | "error" | "cache-drop";
 export type OverviewModelsMode = "both" | "stats" | "pricing";
 
 export type UsageOverviewProps = {
+  embedded?: boolean;
   hosts: Host[];
-  sessions: Record<string, HostSessionState | undefined>;
   initialHost: string;
+  isHostOnline: (hostAlias: string) => boolean;
+  quotaForHost?: (hostAlias: string) => UserQuotaSummary | null;
+  dashboardForHost?: (hostAlias: string) => UsageDashboardData | null;
+  onRefreshHostDashboard?: (hostAlias: string, force: boolean) => Promise<UsageDashboardData | null>;
+  onRefreshHostQuota?: (hostAlias: string) => Promise<void>;
   activeConversationId?: string | null;
   initialSubTab?: OverviewSubTab;
   initialEventFilter?: OverviewEventFilter;
   initialModelsMode?: OverviewModelsMode;
-  onBack: () => void;
+  cacheKeepaliveEnabled?: boolean;
+  autoCompactTokens?: number;
+  onToggleCacheKeepalive?: (enabled: boolean) => void;
+  onChangeAutoCompactTokens?: (tokens: number) => void;
+  lastErrorDiagnosis?: ErrorDiagnosis | null;
+  onDismissErrorDiagnosis?: () => void;
+  onOpenSettings?: () => void;
+  onOpenDiagnostics?: () => void;
+  onToggleExpand?: () => void;
+  onBack?: () => void;
   onConnect: (hostAlias: string) => void;
 };
+
+const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
+  { label: "关闭", tokens: 0 },
+  { label: "80K", tokens: 80_000 },
+  { label: "120K", tokens: 120_000 },
+  { label: "160K", tokens: 160_000 },
+];
 
 const RANGE_OPTIONS: readonly { value: DateRangePreset; label: string }[] = [
   { value: "weeklyQuota", label: "本轮周限额" },
@@ -474,8 +502,8 @@ export function UsageOverview(props: UsageOverviewProps) {
   const [expandedRowId, setExpandedRowId] = createSignal("");
   const [copiedId, setCopiedId] = createSignal("");
 
-  const [dashboard, setDashboard] = createSignal<UsageDashboardData | null>(null);
-  const [quota, setQuota] = createSignal<UserQuotaSummary | null>(null);
+  const [localDashboard, setLocalDashboard] = createSignal<UsageDashboardData | null>(null);
+  const [localQuota, setLocalQuota] = createSignal<UserQuotaSummary | null>(null);
   const [loadingDash, setLoadingDash] = createSignal(false);
   const [loadingQuota, setLoadingQuota] = createSignal(false);
   const [dashError, setDashError] = createSignal<string | null>(null);
@@ -486,6 +514,11 @@ export function UsageOverview(props: UsageOverviewProps) {
   const clockTimer = window.setInterval(() => setNowMs(Date.now()), 30_000);
   onCleanup(() => window.clearInterval(clockTimer));
 
+  createEffect(() => {
+    if (props.embedded && props.initialHost) {
+      setSelectedHost(props.initialHost);
+    }
+  });
   createEffect(() => {
     if (props.initialSubTab) setSubTab(props.initialSubTab);
   });
@@ -499,19 +532,28 @@ export function UsageOverview(props: UsageOverviewProps) {
   const currentHostObj = createMemo(
     () => props.hosts.find((h) => h.alias === selectedHost()) ?? props.hosts[0],
   );
-  const isHostOnline = createMemo(() => props.sessions[selectedHost()]?.phase === "online");
+  const isHostOnline = createMemo(() => props.isHostOnline(selectedHost()));
+
+  const dashboard = createMemo(
+    () => props.dashboardForHost?.(selectedHost()) ?? localDashboard(),
+  );
+  const quota = createMemo(
+    () => props.quotaForHost?.(selectedHost()) ?? localQuota(),
+  );
 
   async function loadDashboard(host: string, force = false) {
     if (!host) return;
     setLoadingDash(true);
     setDashError(null);
     try {
-      const data = await invoke<UsageDashboardData>("get_usage_dashboard", {
-        host,
-        forceRefresh: force,
-      });
-      if (selectedHost() === host) {
-        setDashboard(data);
+      const data = props.onRefreshHostDashboard
+        ? await props.onRefreshHostDashboard(host, force)
+        : await invoke<UsageDashboardData>("get_usage_dashboard", {
+            host,
+            forceRefresh: force,
+          });
+      if (selectedHost() === host && data) {
+        setLocalDashboard(data);
       }
     } catch (err) {
       if (selectedHost() === host) {
@@ -525,15 +567,19 @@ export function UsageOverview(props: UsageOverviewProps) {
   }
 
   async function loadQuota(host: string) {
-    if (!host || props.sessions[host]?.phase !== "online") {
-      setQuota(null);
+    if (!host || !props.isHostOnline(host)) {
+      setLocalQuota(null);
       return;
     }
     setLoadingQuota(true);
     try {
-      const q = await invoke<UserQuotaSummary>("get_user_quota", { host });
-      if (selectedHost() === host) {
-        setQuota(q);
+      if (props.onRefreshHostQuota) {
+        await props.onRefreshHostQuota(host);
+      } else {
+        const q = await invoke<UserQuotaSummary>("get_user_quota", { host });
+        if (selectedHost() === host) {
+          setLocalQuota(q);
+        }
       }
     } catch {
       // Keep prior quota if transient error
@@ -546,16 +592,18 @@ export function UsageOverview(props: UsageOverviewProps) {
 
   createEffect(() => {
     const host = selectedHost();
-    void loadDashboard(host, false);
+    if (!props.dashboardForHost?.(host)) {
+      void loadDashboard(host, false);
+    }
   });
 
   createEffect(() => {
     const host = selectedHost();
     const online = isHostOnline();
-    if (online) {
+    if (online && !props.quotaForHost?.(host)) {
       void loadQuota(host);
-    } else {
-      setQuota(null);
+    } else if (!online) {
+      setLocalQuota(null);
     }
   });
 
@@ -718,17 +766,19 @@ export function UsageOverview(props: UsageOverviewProps) {
   });
 
   return (
-    <div class="ov-page">
+    <div class="ov-page" classList={{ "is-embedded": Boolean(props.embedded) }}>
       <div class="ov-content">
         {/* Top Page Header */}
         <header class="ov-header">
           <div class="ov-header-left">
-            <button type="button" class="ov-back-btn" onClick={props.onBack} title="返回工作台">
-              <ArrowLeft size={15} />
-              <span>返回</span>
-            </button>
+            <Show when={!props.embedded && props.onBack}>
+              <button type="button" class="ov-back-btn" onClick={() => props.onBack?.()} title="返回工作台">
+                <ArrowLeft size={15} />
+                <span>返回</span>
+              </button>
+            </Show>
             <div class="ov-title-group">
-              <h1>概览</h1>
+              <h1>{props.embedded ? "用量概览" : "概览"}</h1>
               <span class="ov-meta-pill" title="只读扫描会话数据库">
                 <Database size={12} />
                 <span>
@@ -739,24 +789,26 @@ export function UsageOverview(props: UsageOverviewProps) {
           </div>
 
           <div class="ov-header-right">
-            <select
-              class="ov-select"
-              aria-label="切换主机"
-              value={selectedHost()}
-              onChange={(e) => {
-                setSelectedHost(e.currentTarget.value);
-                setEventLimit(100);
-                setEventModel("all");
-              }}
-            >
-              <For each={props.hosts}>
-                {(h) => (
-                  <option value={h.alias}>
-                    {h.label} ({h.kind === "local" ? "本机" : h.kind === "wsl" ? "WSL" : "SSH"})
-                  </option>
-                )}
-              </For>
-            </select>
+            <Show when={!props.embedded && props.hosts.length > 1}>
+              <select
+                class="ov-select"
+                aria-label="切换主机"
+                value={selectedHost()}
+                onChange={(e) => {
+                  setSelectedHost(e.currentTarget.value);
+                  setEventLimit(100);
+                  setEventModel("all");
+                }}
+              >
+                <For each={props.hosts}>
+                  {(h) => (
+                    <option value={h.alias}>
+                      {h.label} ({h.kind === "local" ? "本机" : h.kind === "wsl" ? "WSL" : "SSH"})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </Show>
 
             <div class="ov-seg" role="group" aria-label="计价货币">
               <button
@@ -765,7 +817,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                 aria-pressed={currency() === "USD"}
                 onClick={() => setCurrency("USD")}
               >
-                $ USD
+                $
               </button>
               <button
                 type="button"
@@ -773,9 +825,33 @@ export function UsageOverview(props: UsageOverviewProps) {
                 aria-pressed={currency() === "CNY"}
                 onClick={() => setCurrency("CNY")}
               >
-                ¥ CNY
+                ¥
               </button>
             </div>
+
+            <Show when={props.embedded && props.onOpenDiagnostics}>
+              <button
+                type="button"
+                class="ov-action-btn ov-icon-only"
+                title="打开诊断与扩展中心"
+                aria-label="打开诊断与扩展中心"
+                onClick={() => props.onOpenDiagnostics?.()}
+              >
+                <Stethoscope size={14} />
+              </button>
+            </Show>
+
+            <Show when={props.embedded && props.onToggleExpand}>
+              <button
+                type="button"
+                class="ov-action-btn ov-icon-only"
+                title="宽屏展开概览"
+                aria-label="宽屏展开概览"
+                onClick={() => props.onToggleExpand?.()}
+              >
+                <Maximize2 size={14} />
+              </button>
+            </Show>
 
             <button
               type="button"
@@ -785,10 +861,37 @@ export function UsageOverview(props: UsageOverviewProps) {
               title="重新扫描会话库并刷新实时额度"
             >
               <RefreshCw size={14} class={loadingDash() || loadingQuota() ? "ov-spin" : ""} />
-              <span>刷新</span>
+              <Show when={!props.embedded}>
+                <span>刷新</span>
+              </Show>
             </button>
           </div>
         </header>
+
+        {/* Active Error Diagnosis Banner */}
+        <Show when={props.lastErrorDiagnosis}>
+          {(diag) => (
+            <div class="ov-diag-alert" role="alert">
+              <div class="ov-row">
+                <div class="ov-diag-alert-head">
+                  <ShieldAlert size={14} />
+                  <strong>{diag().title}</strong>
+                </div>
+                <Show when={props.onDismissErrorDiagnosis}>
+                  <button
+                    type="button"
+                    class="ov-diag-close"
+                    aria-label="关闭异常提示"
+                    onClick={() => props.onDismissErrorDiagnosis?.()}
+                  >
+                    <X size={13} />
+                  </button>
+                </Show>
+              </div>
+              <div class="ov-muted">{diag().suggestion}</div>
+            </div>
+          )}
+        </Show>
 
         {/* Degraded / Error Notice */}
         <Show when={dashError() || dashboard()?.degraded || dashboard()?.degradedReason}>
@@ -938,6 +1041,53 @@ export function UsageOverview(props: UsageOverviewProps) {
                   );
                 }}
               </For>
+            </div>
+          </Show>
+
+          {/* Compact Cache Keepalive & Auto-Compact Quick Config Bar */}
+          <Show when={props.onToggleCacheKeepalive || props.onChangeAutoCompactTokens}>
+            <div class="ov-quick-config">
+              <Show when={props.onToggleCacheKeepalive}>
+                <label class="ov-quick-toggle" title="对话停顿期间按需发送轻量保活，减少 5 分钟缓存冷却后的重复上下文开销">
+                  <Flame size={13} />
+                  <span>保留缓存</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(props.cacheKeepaliveEnabled)}
+                    onChange={(e) => props.onToggleCacheKeepalive?.(e.currentTarget.checked)}
+                  />
+                </label>
+              </Show>
+              <Show when={props.onChangeAutoCompactTokens}>
+                <div class="ov-quick-compact">
+                  <span class="ov-muted">自动压缩阈值</span>
+                  <div class="ov-seg" role="group" aria-label="自动压缩阈值">
+                    <For each={COMPACT_PRESETS}>
+                      {(p) => (
+                        <button
+                          type="button"
+                          class="ov-seg-btn"
+                          aria-pressed={(props.autoCompactTokens ?? 0) === p.tokens}
+                          onClick={() => props.onChangeAutoCompactTokens?.(p.tokens)}
+                        >
+                          {p.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+              <Show when={props.onOpenSettings}>
+                <button
+                  type="button"
+                  class="ov-drill-btn"
+                  title="前往设置页调整更多缓存与告警参数"
+                  onClick={() => props.onOpenSettings?.()}
+                >
+                  <Settings size={12} />
+                  <span>更多配置</span>
+                </button>
+              </Show>
             </div>
           </Show>
         </section>

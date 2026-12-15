@@ -1180,3 +1180,70 @@ export function anomalyTooltip(a: CacheAnomaly): string {
   }
   return `同模型短间隔掉缓存：距上一轮仅 ${gapStr}，命中率由 ${a.prevHit.toFixed(1)}% (${formatCompactNumber(a.prevCache)}) 降至 ${a.curHit.toFixed(1)}% (${formatCompactNumber(a.curCache)})，疑似头部提示词或工具定义变动、或云端切节点。`;
 }
+
+export const CACHE_WINDOW_DEFAULT_MS = 300_000;
+export const CARBON_CACHE_WINDOW_MS = 120_000;
+export const CACHE_EXPIRING_MS = 90_000;
+
+export function defaultModelCacheWindowMs(model = ""): number {
+  const key = modelIdentity(model).id;
+  if (key.includes("carbon")) return CARBON_CACHE_WINDOW_MS;
+  return CACHE_WINDOW_DEFAULT_MS;
+}
+
+export function formatCacheWindowLabel(windowMs: number): string {
+  const mins = Math.max(1, Math.round(windowMs / 60_000));
+  return `${mins} 分钟`;
+}
+
+export type ConversationCacheObservation = {
+  expiresAtMs: number;
+  windowMs: number;
+  lastRequestAtMs: number;
+  hitRate: number | null;
+  cachedTokens: number | null;
+  totalInputTokens: number | null;
+  model: string;
+};
+
+export function computeConversationCacheObservation(
+  requests: readonly UsageRequestEvent[] | null | undefined,
+  conversationId: string | null | undefined,
+  fallbackModel = "",
+): ConversationCacheObservation | null {
+  if (!requests?.length || !conversationId) return null;
+  let latest: UsageRequestEvent | null = null;
+  let latestEnd = -1;
+  for (const r of requests) {
+    if (r.conversationId !== conversationId) continue;
+    if (r.status === "error" || (r.error && r.error.trim())) continue;
+    if (isAuxiliaryRequest(r)) continue;
+    if (r.timestampMs == null || !Number.isFinite(r.timestampMs)) continue;
+    const totalIn = (r.inputTokens || 0) + (r.cacheReadTokens || 0);
+    if (totalIn <= 0) continue;
+    const endMs = r.timestampMs + (r.durationMs != null && r.durationMs > 0 ? r.durationMs : 0);
+    if (endMs > latestEnd) {
+      latestEnd = endMs;
+      latest = r;
+    }
+  }
+  if (!latest || latestEnd <= 0) return null;
+  const model = latest.model || fallbackModel;
+  const windowMs = defaultModelCacheWindowMs(model);
+  const totalIn = (latest.inputTokens || 0) + (latest.cacheReadTokens || 0);
+  const hitRate =
+    latest.cacheHitPercent != null
+      ? latest.cacheHitPercent
+      : totalIn > 0
+        ? Number(((latest.cacheReadTokens / totalIn) * 100).toFixed(1))
+        : null;
+  return {
+    expiresAtMs: latestEnd + windowMs,
+    windowMs,
+    lastRequestAtMs: latestEnd,
+    hitRate,
+    cachedTokens: latest.cacheReadTokens || 0,
+    totalInputTokens: totalIn,
+    model,
+  };
+}
