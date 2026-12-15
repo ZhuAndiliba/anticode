@@ -1986,6 +1986,15 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         };
     }
 
+    if contains_any(&lower, &["oversized frame"]) {
+        return ErrorDiagnosis {
+            category: "stream_frame".into(),
+            title: "语言服务返回的单帧数据包过大".into(),
+            suggestion: "当前会话包含较多图片或大体积差异数据，建议新建或分叉会话以减小单次同步帧体积。".into(),
+            raw,
+        };
+    }
+
     if contains_any(
         &lower,
         &[
@@ -2000,7 +2009,6 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
             "input exceeds",
             "payload too large",
             "413",
-            "oversized frame",
         ],
     ) {
         return ErrorDiagnosis {

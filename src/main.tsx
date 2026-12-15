@@ -49,6 +49,7 @@ import {
   type ComposerQuotaSummary,
   type ComposerSendPayload,
   type ComposerStallHint,
+  type MentionConversationItem,
   type PastedTextCapsule,
   type QueuedMessage,
   type ReasoningEffort,
@@ -75,6 +76,7 @@ import {
   type MessageImage,
 } from "./components/MarkdownMessage";
 import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
+import { SelectionQuoteBar } from "./components/SelectionQuoteBar";
 import {
   ProjectSidebarTree,
   type ConversationStatusBadge,
@@ -2656,6 +2658,67 @@ function App() {
     }
   }
 
+  function formatQuotedBlock(rawText: string, maxChars = 1200): string {
+    const cleaned = extractNextButtons(rawText).body.trim();
+    if (!cleaned) return "";
+    const clipped = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars).trimEnd()}…` : cleaned;
+    return clipped
+      .split(/\r?\n/)
+      .map((line) => `> ${line}`)
+      .join("\n");
+  }
+
+  function quoteTextToComposer(rawText: string) {
+    const quoted = formatQuotedBlock(rawText);
+    if (!quoted) return;
+    const key = chatKey();
+    const existing = drafts[key] ?? "";
+    const next = existing.trim() ? `${existing.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`;
+    setDrafts(key, next);
+    queueMicrotask(() => composerInputRef?.focus());
+    showToast("已引用到输入框", "success");
+  }
+
+  function openBtwCard(quotedContext?: string) {
+    const key = chatKey();
+    const parentCascadeId = selectedCascade();
+    const trimmedQuote = quotedContext ? extractNextButtons(quotedContext).body.trim() : "";
+    const currentList = [...(btwThreads[key] ?? [])];
+
+    if (!trimmedQuote) {
+      const existingEmpty = currentList.find((th) => th.turns.length === 0 && !th.quotedContext);
+      if (existingEmpty) {
+        setBtwThreads(
+          key,
+          currentList.map((th) => (th.id === existingEmpty.id ? { ...th, collapsed: false } : th)),
+        );
+        scroll(true);
+        requestAnimationFrame(() => {
+          const input = messageListEl()?.querySelector<HTMLInputElement>(".btw-input");
+          input?.focus();
+        });
+        return;
+      }
+    }
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const created: ManagedBtwThread = {
+      id: makeUid("btw-thread"),
+      title: trimmedQuote ? trimmedQuote.replace(/\s+/g, " ").slice(0, 48) : "旁路提问",
+      turns: [],
+      createdAt: now,
+      parentCascadeId,
+      sideCascadeId: null,
+      collapsed: false,
+      quotedContext: trimmedQuote || undefined,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+    setBtwThreads(key, [...currentList, created]);
+    scroll(true);
+  }
+
   async function askBtwQuestion(question: string, existingThreadId?: string) {
     const trimmed = question.trim();
     if (!trimmed) return;
@@ -2701,11 +2764,21 @@ function App() {
       const existing = currentList[targetIdx];
       currentList[targetIdx] = {
         ...existing,
+        title:
+          existing.turns.length === 0 && (!existing.title || existing.title === "旁路提问")
+            ? trimmed.slice(0, 60)
+            : existing.title,
         collapsed: false,
         updatedAtIso: nowIso,
         turns: [...existing.turns, newTurn],
       };
     }
+
+    const targetThread = currentList[targetIdx];
+    const promptForLs =
+      targetThread.turns.length === 1 && targetThread.quotedContext?.trim()
+        ? `${formatQuotedBlock(targetThread.quotedContext)}\n\n${trimmed}`
+        : trimmed;
 
     setBtwThreads(key, currentList);
     scroll(true);
@@ -2763,7 +2836,7 @@ function App() {
         host,
         project: sideCascadeId ? "" : project,
         model,
-        text: trimmed,
+        text: promptForLs,
         cascadeId: sideCascadeId,
         images: null,
         effort: selectedEffort() || null,
@@ -3415,6 +3488,25 @@ function App() {
   const activeProjectScope = createMemo(() => makeProjectScopeKey(selectedHost(), selectedPath()));
 
   const activeMentionFiles = createMemo<readonly string[]>(() => mentionFilesByProject[activeProjectScope()] ?? []);
+  const activeMentionConversations = createMemo<readonly MentionConversationItem[]>(() => {
+    const host = selectedHost();
+    const currentId = selectedCascade();
+    return hostHistory(host)
+      .items.filter((item) => !item.archived && item.cascadeId !== currentId)
+      .map((item) => {
+        const primaryPath = item.workspacePaths[0] ?? "";
+        const projectName = primaryPath
+          ? (projectAliasFor(host, primaryPath) ??
+            primaryPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ??
+            primaryPath)
+          : undefined;
+        return {
+          cascadeId: item.cascadeId,
+          title: item.title || item.cascadeId.slice(0, 8),
+          projectName,
+        };
+      });
+  });
   const activeRecentFiles = createMemo<readonly string[]>(() => recentFilesByProject[activeProjectScope()] ?? []);
   const activeSlashCommands = createMemo<readonly SlashCommandItem[]>(
     () => slashCommandsByScope[activeProjectScope()] ?? slashCommandsByScope[makeProjectScopeKey(selectedHost(), "")] ?? [],
@@ -4295,6 +4387,8 @@ function App() {
                                                             ? (nextText) => void editAndResendMessage(index(), nextText)
                                                             : undefined
                                                         }
+                                                        onQuote={(txt) => quoteTextToComposer(txt)}
+                                                        onAskBtw={(txt) => openBtwCard(txt)}
                                                       />
                                                     </div>
                                                   </div>
@@ -4369,6 +4463,8 @@ function App() {
                                                               )
                                                           : undefined
                                                       }
+                                                      onQuote={(txt) => quoteTextToComposer(txt)}
+                                                      onAskBtw={(txt) => openBtwCard(txt)}
                                                     />
                                                   </Show>
                                                 </div>
@@ -4434,6 +4530,11 @@ function App() {
                               <Show when={(chat()?.error && !chat()?.lastErrorDiagnosis) || session().error}>
                                 <div class="notice error">{chat()?.error ?? session().error}</div>
                               </Show>
+                              <SelectionQuoteBar
+                                container={messageListEl}
+                                onQuote={(selectedText) => quoteTextToComposer(selectedText)}
+                                onAskBtw={(selectedText) => openBtwCard(selectedText)}
+                              />
                               <Show when={activeBtwThreads().length > 0}>
                                 <div class="chat-btw-wrap">
                                   <BtwSideChat
@@ -4490,6 +4591,9 @@ function App() {
                               pastedBlocks={composerPastes[chatKey()] ?? []}
                               onPastedBlocksChange={(next) => setComposerPastes(chatKey(), next)}
                               mentionFiles={activeMentionFiles()}
+                              mentionConversations={activeMentionConversations()}
+                              onOpenBtw={() => openBtwCard()}
+                              btwActiveCount={activeBtwThreads().length}
                               slashCommands={activeSlashCommands()}
                               queuedMessages={queues[chatKey()] ?? []}
                               onEnqueueMessage={(item) =>

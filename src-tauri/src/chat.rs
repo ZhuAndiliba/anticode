@@ -797,7 +797,7 @@ pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
             current_turn.push(TurnChunk::Text(text.to_owned()));
             continue;
         }
-        if let Some(err) = step_error(step) {
+        if let Some(err) = fatal_step_error(step) {
             flush_assistant_turn(&mut current_turn, &mut messages);
             messages.push(HistoryMessage {
                 role: "error".into(),
@@ -2446,13 +2446,19 @@ fn envelope(body: Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+const MAX_CONNECT_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
 fn next_frame(buffer: &[u8]) -> Result<Option<(usize, u8, Value)>> {
     if buffer.len() < 5 {
         return Ok(None);
     }
     let length = u32::from_be_bytes(buffer[1..5].try_into()?) as usize;
-    if length > 24 * 1024 * 1024 {
-        bail!("The language server sent an oversized frame.");
+    if length > MAX_CONNECT_FRAME_BYTES {
+        bail!(
+            "The language server sent an oversized frame ({:.1} MB > {} MB).",
+            length as f64 / (1024.0 * 1024.0),
+            MAX_CONNECT_FRAME_BYTES / (1024 * 1024)
+        );
     }
     let end = length + 5;
     if buffer.len() < end {
@@ -2479,6 +2485,20 @@ pub(crate) fn step_error(step: &Value) -> Option<&str> {
         step.pointer("/errorMessage/error")
             .unwrap_or(&step["error"]),
     )
+}
+
+/// Returns an error only for conversation-level fatal error steps (such as
+/// `CORTEX_STEP_TYPE_ERROR_MESSAGE` or `errorMessage.error`), ignoring
+/// recoverable errors attached to individual tool-call steps.
+pub(crate) fn fatal_step_error(step: &Value) -> Option<&str> {
+    if let Some(err) = step.pointer("/errorMessage/error").and_then(error_message) {
+        return Some(err);
+    }
+    let step_type = step["type"].as_str().unwrap_or_default();
+    if step_type.is_empty() || step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE" {
+        return error_message(&step["error"]);
+    }
+    None
 }
 
 fn error_message(error: &Value) -> Option<&str> {
@@ -3148,7 +3168,7 @@ async fn receive_turn(
             cancelled |= cancellation_detected(update, offset);
             let mut changed = false;
             for (index, step) in update_steps(trajectory).filter(|(index, _)| *index >= offset) {
-                if !cancelled && let Some(error) = step_error(step) {
+                if !cancelled && let Some(error) = fatal_step_error(step) {
                     bail!("{error}");
                 }
                 if let Some(text) = answer(step)
@@ -3186,7 +3206,10 @@ async fn receive_turn(
                 ) {
                     busy = true;
                 }
-                if status.ends_with("_IDLE") && (busy || cancelled || !replies.is_empty()) {
+                let run_errored = status == "CASCADE_RUN_STATUS_ERROR";
+                if (status.ends_with("_IDLE") || run_errored)
+                    && (busy || cancelled || run_errored || !replies.is_empty())
+                {
                     if let Ok(items) = get_diffs(remote, cascade, project).await
                         && !items.iter().eq(diffs.values())
                     {
@@ -3195,7 +3218,9 @@ async fn receive_turn(
                     if cancelled {
                         return Ok(true);
                     }
-                    if let Some(error) = error_message(&trajectory["lastStepError"]) {
+                    let last_step_err =
+                        error_message(&trajectory["lastStepError"]).map(str::to_owned);
+                    if run_errored && let Some(error) = last_step_err.as_deref() {
                         bail!("{error}");
                     }
                     let result = remote
@@ -3230,16 +3255,38 @@ async fn receive_turn(
                             telemetry: telemetry.clone(),
                         })?;
                     }
+                    let mut fatal_err: Option<(usize, String)> = None;
+                    let mut last_reply_idx: Option<usize> = None;
                     for (index, step) in final_steps.iter().enumerate().skip(offset) {
-                        if let Some(error) = step_error(step) {
-                            bail!("{error}");
+                        if let Some(error) = fatal_step_error(step) {
+                            fatal_err = Some((index, error.to_owned()));
                         }
                         if let Some(text) = answer(step) {
                             replies.insert(index, text.to_owned());
+                            last_reply_idx = Some(index);
                         }
                     }
                     publish(&replies, stream)?;
+                    if let Some((err_idx, error)) = fatal_err
+                        && (replies.is_empty() || last_reply_idx.is_none_or(|idx| err_idx > idx))
+                    {
+                        bail!("{error}");
+                    }
+                    if run_errored {
+                        let fallback = turn_slice
+                            .iter()
+                            .rev()
+                            .find_map(step_error)
+                            .unwrap_or("The agent stopped with an error.");
+                        bail!("{fallback}");
+                    }
                     if replies.is_empty() {
+                        if let Some(error) = last_step_err {
+                            bail!("{error}");
+                        }
+                        if let Some(error) = turn_slice.iter().rev().find_map(step_error) {
+                            bail!("{error}");
+                        }
                         bail!("The agent stopped without returning a text reply.");
                     }
                     return Ok(false);
@@ -3768,6 +3815,33 @@ mod tests {
         assert_eq!(msgs[1].activities[1].kind, "tool");
         assert!(msgs[1].activities[1].text.contains("main.tsx"));
         assert!(msgs[1].activities[2].text.contains("npm run build"));
+
+        // Recoverable tool-step error must not trigger fatal_step_error or split history with an error notice
+        let recoverable_tool_step = json!({
+            "type": "CORTEX_STEP_TYPE_MCP_TOOL",
+            "status": "CORTEX_STEP_STATUS_ERROR",
+            "mcpToolCall": {"toolName": "fast_apply_edits"},
+            "error": {"modelErrorMessage": "Partial edit applied (5/6 file(s) written)"}
+        });
+        assert!(step_error(&recoverable_tool_step).is_some());
+        assert!(fatal_step_error(&recoverable_tool_step).is_none());
+
+        let recovered_steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"items": [{"text": "改代码"}]}
+            }),
+            recoverable_tool_step,
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "plannerResponse": {"response": "已重试并完成修改。"}
+            }),
+        ];
+        let recovered_msgs = parse_history_steps(&recovered_steps);
+        assert_eq!(recovered_msgs.len(), 2);
+        assert_eq!(recovered_msgs[1].role, "assistant");
+        assert_eq!(recovered_msgs[1].text, "已重试并完成修改。");
+        assert_eq!(recovered_msgs[1].tool_count, 1);
 
         let discovered = parse_discovered_projects(&json!({
             "projects": [

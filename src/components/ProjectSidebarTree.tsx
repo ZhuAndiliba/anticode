@@ -666,9 +666,21 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         }}
         title={
           props.hostOnline
-            ? displayTitle()
+            ? `${displayTitle()}（可拖入输入框引用）`
             : `${displayTitle()}（离线缓存，点击后连接查看）`
         }
+        draggable={!isEditing()}
+        onDragStart={(e) => {
+          if (isEditing() || !e.dataTransfer) return;
+          const payload = JSON.stringify({
+            cascadeId: conv.cascadeId,
+            title: displayTitle(),
+            projectName: projectPath ? pathBasename(projectPath) : "",
+          });
+          e.dataTransfer.effectAllowed = "copy";
+          e.dataTransfer.setData("application/x-antigravity-conversation", payload);
+          e.dataTransfer.setData("text/plain", `@会话「${displayTitle()}」(${conv.cascadeId}) `);
+        }}
         role="button"
         tabIndex={0}
         onClick={handleRowClick}

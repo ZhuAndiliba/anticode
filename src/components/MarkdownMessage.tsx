@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronUp, Copy, GitFork, Image as ImageIcon, Pencil, Send, X } from "lucide-solid";
+import { Check, ChevronDown, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, Pencil, Quote, Send, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
@@ -32,6 +32,8 @@ export type MarkdownMessageProps = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   showActions?: boolean;
   onCopyMarkdown?: (text: string) => void;
+  onQuote?: (text: string) => void;
+  onAskBtw?: (text: string) => void;
   onForkHere?: () => void;
   onEditResend?: (nextText: string) => void;
 };
@@ -1709,6 +1711,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
       !props.streaming &&
       (Boolean(props.showActions) ||
         Boolean(props.onCopyMarkdown) ||
+        Boolean(props.onQuote) ||
+        Boolean(props.onAskBtw) ||
         Boolean(props.onForkHere) ||
         canEditResend()),
   );
@@ -1894,6 +1898,32 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   <span>{copiedMd() ? "已复制" : "复制"}</span>
                 </button>
 
+                <Show when={props.onQuote}>
+                  <button
+                    type="button"
+                    class="md-action-btn"
+                    title="引用此消息到输入框"
+                    aria-label="引用此消息"
+                    onClick={() => props.onQuote?.(parsed().body)}
+                  >
+                    <Quote size={12} />
+                    <span>引用</span>
+                  </button>
+                </Show>
+
+                <Show when={props.onAskBtw}>
+                  <button
+                    type="button"
+                    class="md-action-btn"
+                    title="针对此消息发起 /btw 旁路追问"
+                    aria-label="旁路追问"
+                    onClick={() => props.onAskBtw?.(parsed().body)}
+                  >
+                    <CornerDownRight size={12} />
+                    <span>/btw</span>
+                  </button>
+                </Show>
+
                 <Show when={props.onForkHere}>
                   <button
                     type="button"
@@ -1940,6 +1970,30 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   <Check size={13} strokeWidth={2.1} />
                 </Show>
               </button>
+
+              <Show when={props.onQuote}>
+                <button
+                  type="button"
+                  class="md-action-icon-btn"
+                  title="引用到输入框"
+                  aria-label="引用到输入框"
+                  onClick={() => props.onQuote?.(parsed().body)}
+                >
+                  <Quote size={13} strokeWidth={1.9} />
+                </button>
+              </Show>
+
+              <Show when={props.onAskBtw}>
+                <button
+                  type="button"
+                  class="md-action-icon-btn"
+                  title="发起 /btw 旁路追问"
+                  aria-label="发起 /btw 旁路追问"
+                  onClick={() => props.onAskBtw?.(parsed().body)}
+                >
+                  <CornerDownRight size={13} strokeWidth={1.9} />
+                </button>
+              </Show>
 
               <Show when={canEditResend()}>
                 <button

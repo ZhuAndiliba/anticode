@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-solid";
-import { For, Show, createMemo, createSignal, type JSX } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./BtwSideChat.css";
 
@@ -25,6 +25,7 @@ export type BtwTurn = {
 export type BtwSideThread = {
   id: string;
   title?: string;
+  quotedContext?: string;
   turns: readonly BtwTurn[];
   createdAt?: number;
 };
@@ -78,6 +79,13 @@ function BtwThreadCard(props: {
 }): JSX.Element {
   const [collapsed, setCollapsed] = createSignal(Boolean(props.defaultCollapsed));
   const [draft, setDraft] = createSignal("");
+  let inputRef: HTMLTextAreaElement | undefined;
+
+  onMount(() => {
+    if (props.thread.turns.length === 0 && !collapsed()) {
+      queueMicrotask(() => inputRef?.focus());
+    }
+  });
 
   const isStreaming = createMemo(
     () => Boolean(props.pending) || props.thread.turns.some((t) => Boolean(t.streaming)),
@@ -172,6 +180,14 @@ function BtwThreadCard(props: {
 
       <Show when={!collapsed()}>
         <div class="btw-card-body">
+          <Show when={props.thread.quotedContext?.trim()}>
+            {(quoted) => (
+              <div class="btw-quoted-context">
+                <span class="btw-quoted-label">引用上下文</span>
+                <div class="btw-quoted-text">{quoted()}</div>
+              </div>
+            )}
+          </Show>
           <Show
             when={props.thread.turns.length > 0}
             fallback={
@@ -239,6 +255,9 @@ function BtwThreadCard(props: {
               }}
             >
               <textarea
+                ref={(el) => {
+                  inputRef = el;
+                }}
                 class="btw-input"
                 rows={1}
                 placeholder={props.placeholder ?? "继续旁路追问 (Enter 发送，Shift+Enter 换行)"}

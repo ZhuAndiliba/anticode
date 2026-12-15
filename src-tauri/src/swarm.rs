@@ -724,7 +724,7 @@ fn entries(steps: &Value) -> Vec<Entry> {
         {
             entries.push(Entry::Agent(text.into()));
         }
-        if let Some(error) = crate::chat::step_error(step) {
+        if let Some(error) = crate::chat::fatal_step_error(step) {
             entries.push(Entry::Error(error.into()));
         }
     }

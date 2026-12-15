@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  CornerDownRight,
   Cpu,
   FileText,
   Flame,
@@ -73,6 +74,12 @@ export type PastedTextCapsule = {
   text: string;
   charCount: number;
   lineCount: number;
+};
+
+export type MentionConversationItem = {
+  cascadeId: string;
+  title: string;
+  projectName?: string;
 };
 
 export type SlashCommandItem = {
@@ -185,9 +192,13 @@ export type ChatComposerProps = {
   onSendPayload?: (payload: ComposerSendPayload) => void;
 
   mentionFiles?: readonly string[];
+  mentionConversations?: readonly MentionConversationItem[];
   slashCommands?: readonly SlashCommandItem[];
   onSelectSlashCommand?: (command: SlashCommandItem) => void;
   onSelectMentionFile?: (filePath: string) => void;
+  onSelectMentionConversation?: (item: MentionConversationItem) => void;
+  onOpenBtw?: () => void;
+  btwActiveCount?: number;
 
   selectedEffort?: ReasoningEffort | string;
   onSelectEffort?: (effort: ReasoningEffort) => void;
@@ -248,6 +259,7 @@ type AutocompleteState =
 
 type AutocompleteOption =
   | { kind: "mention"; path: string; isDir: boolean; baseName: string; dirName: string }
+  | { kind: "conversation"; item: MentionConversationItem }
   | { kind: "slash"; item: SlashCommandItem; displayName: string };
 
 function uid(prefix: string): string {
@@ -582,6 +594,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   // UI interaction state
   const [draggingFiles, setDraggingFiles] = createSignal(false);
+  const [draggingConversation, setDraggingConversation] = createSignal(false);
   const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
     img: ComposerImageAttachment;
     left: number;
@@ -1322,17 +1335,34 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     insertPlainTextAtCaret(pastedText);
   }
 
+  function formatConversationMention(item: MentionConversationItem): string {
+    const cleanTitle = (item.title || "未命名会话").replace(/[\r\n]+/g, " ").trim().slice(0, 60);
+    return `@会话「${cleanTitle}」(${item.cascadeId}) `;
+  }
+
   function handleDragEnter(event: DragEvent) {
     if (props.disabled) return;
-    if (!event.dataTransfer?.types?.includes("Files")) return;
+    const types = event.dataTransfer?.types;
+    if (!types) return;
+    const isConv = types.includes("application/x-antigravity-conversation");
+    const isFiles = types.includes("Files");
+    if (!isConv && !isFiles) return;
     event.preventDefault();
     dragDepth += 1;
-    setDraggingFiles(true);
+    if (isConv) {
+      setDraggingConversation(true);
+      setDraggingFiles(false);
+    } else {
+      setDraggingFiles(true);
+      setDraggingConversation(false);
+    }
   }
 
   function handleDragOver(event: DragEvent) {
     if (props.disabled) return;
-    if (!event.dataTransfer?.types?.includes("Files")) return;
+    const types = event.dataTransfer?.types;
+    if (!types) return;
+    if (!types.includes("Files") && !types.includes("application/x-antigravity-conversation")) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = "copy";
@@ -1340,21 +1370,42 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleDragLeave(event: DragEvent) {
-    if (!draggingFiles()) return;
+    if (!draggingFiles() && !draggingConversation()) return;
     event.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) {
       setDraggingFiles(false);
+      setDraggingConversation(false);
     }
   }
 
   function handleDrop(event: DragEvent) {
+    const rawConv = event.dataTransfer?.getData("application/x-antigravity-conversation");
+    if (rawConv) {
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepth = 0;
+      setDraggingFiles(false);
+      setDraggingConversation(false);
+      try {
+        const parsed = JSON.parse(rawConv) as MentionConversationItem;
+        if (parsed?.cascadeId) {
+          insertPlainTextAtCaret(formatConversationMention(parsed));
+          props.onSelectMentionConversation?.(parsed);
+        }
+      } catch {
+        // Ignore malformed drag payload
+      }
+      return;
+    }
+
     if (!draggingFiles() && !event.dataTransfer?.files?.length) return;
     const files = Array.from(event.dataTransfer?.files ?? []).filter((f) =>
       f.type.startsWith("image/"),
     );
     dragDepth = 0;
     setDraggingFiles(false);
+    setDraggingConversation(false);
     if (files.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1466,9 +1517,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       };
     }
 
-    // @ mention preceded by start or whitespace
+    // @ mention preceded by start or whitespace (supports both files & historical conversations)
     const mentionMatch = before.match(/(?:^|\s)@([^\s@]*)$/);
-    if (mentionMatch && (props.mentionFiles?.length ?? 0) > 0) {
+    if (
+      mentionMatch &&
+      ((props.mentionFiles?.length ?? 0) > 0 || (props.mentionConversations?.length ?? 0) > 0)
+    ) {
       const tokenLen = mentionMatch[1].length + 1; // "@" + query
       return {
         kind: "mention",
@@ -1504,8 +1558,33 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     const q = state.query.toLowerCase();
+    const convs = props.mentionConversations ?? [];
     const files = props.mentionFiles ?? [];
     const scored: { opt: AutocompleteOption; score: number }[] = [];
+
+    for (let idx = 0; idx < convs.length; idx++) {
+      const item = convs[idx];
+      const titleLower = (item.title || "").toLowerCase();
+      const projLower = (item.projectName || "").toLowerCase();
+      const idLower = item.cascadeId.toLowerCase();
+      let score = 0;
+      if (!q) {
+        score = 30 - idx * 0.05;
+      } else if (titleLower.startsWith(q)) {
+        score = 105 - titleLower.length * 0.01;
+      } else if (titleLower.includes(q)) {
+        score = 80 - titleLower.indexOf(q) * 0.1;
+      } else if (projLower.includes(q) || idLower.startsWith(q)) {
+        score = 55;
+      } else {
+        continue;
+      }
+      scored.push({
+        score,
+        opt: { kind: "conversation", item },
+      });
+    }
+
     for (const rawPath of files) {
       const isDir = rawPath.endsWith("/") || rawPath.endsWith("\\");
       const trimmed = rawPath.replace(/[\\/]+$/, "");
@@ -1562,7 +1641,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
     const text = props.value ?? "";
     const insertion =
-      option.kind === "slash" ? `${option.displayName} ` : `@${option.path} `;
+      option.kind === "slash"
+        ? `${option.displayName} `
+        : option.kind === "conversation"
+          ? formatConversationMention(option.item)
+          : `@${option.path} `;
     const nextVal =
       text.slice(0, state.replaceStart) + insertion + text.slice(state.replaceEnd);
     const nextCaret = state.replaceStart + insertion.length;
@@ -1573,6 +1656,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
     if (option.kind === "slash") {
       props.onSelectSlashCommand?.(option.item);
+    } else if (option.kind === "conversation") {
+      props.onSelectMentionConversation?.(option.item);
     } else {
       props.onSelectMentionFile?.(option.path);
     }
@@ -2302,7 +2387,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         classList={{
           "is-disabled": props.disabled,
           "is-pending": props.pending,
-          "is-dragging-files": draggingFiles(),
+          "is-dragging-files": draggingFiles() || draggingConversation(),
         }}
         onSubmit={handleSubmit}
         onDragEnter={handleDragEnter}
@@ -2311,10 +2396,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         onDrop={handleDrop}
       >
         {/* Drag-and-drop overlay */}
-        <Show when={draggingFiles()}>
+        <Show when={draggingFiles() || draggingConversation()}>
           <div class="chat-composer-drop-overlay" aria-hidden="true">
-            <ImagePlus size={18} />
-            <span>松开鼠标添加图片附件</span>
+            <Show when={draggingConversation()} fallback={<ImagePlus size={18} />}>
+              <MessageSquare size={18} />
+            </Show>
+            <span>
+              {draggingConversation() ? "松开鼠标引用该会话到输入框" : "松开鼠标添加图片附件"}
+            </span>
           </div>
         </Show>
 
@@ -2324,14 +2413,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             class="chat-composer-ac-popup"
             role="listbox"
             aria-label={
-              autocompleteState()?.kind === "slash" ? "快捷斜杠命令" : "引用工作区文件"
+              autocompleteState()?.kind === "slash" ? "快捷斜杠命令" : "引用文件或历史会话"
             }
           >
             <div class="chat-composer-ac-header">
               <span>
                 {autocompleteState()?.kind === "slash"
                   ? "斜杠命令 (↑↓ 选择  Enter / Tab 补全)"
-                  : "引用文件或目录 (↑↓ 选择  Enter / Tab 补全)"}
+                  : "引用文件或历史会话 (↑↓ 选择  Enter / Tab 补全)"}
               </span>
             </div>
             <div class="chat-composer-ac-list">
@@ -2350,20 +2439,40 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     <Show
                       when={option.kind === "slash" && option}
                       fallback={
-                        <Show when={option.kind === "mention" && option}>
-                          {(m) => (
+                        <Show
+                          when={option.kind === "conversation" && option}
+                          fallback={
+                            <Show when={option.kind === "mention" && option}>
+                              {(m) => (
+                                <>
+                                  <span class="chat-composer-ac-icon">
+                                    <Show when={m().isDir} fallback={<FileText size={13} />}>
+                                      <Folder size={13} />
+                                    </Show>
+                                  </span>
+                                  <span class="chat-composer-ac-main">
+                                    <span class="chat-composer-ac-name">{m().baseName}</span>
+                                    <Show when={m().dirName}>
+                                      <span class="chat-composer-ac-sub">{m().dirName}</span>
+                                    </Show>
+                                  </span>
+                                </>
+                              )}
+                            </Show>
+                          }
+                        >
+                          {(c) => (
                             <>
-                              <span class="chat-composer-ac-icon">
-                                <Show when={m().isDir} fallback={<FileText size={13} />}>
-                                  <Folder size={13} />
-                                </Show>
+                              <span class="chat-composer-ac-icon is-slash">
+                                <MessageSquare size={12} />
                               </span>
                               <span class="chat-composer-ac-main">
-                                <span class="chat-composer-ac-name">{m().baseName}</span>
-                                <Show when={m().dirName}>
-                                  <span class="chat-composer-ac-sub">{m().dirName}</span>
+                                <span class="chat-composer-ac-name">{c().item.title || "未命名会话"}</span>
+                                <Show when={c().item.projectName}>
+                                  <span class="chat-composer-ac-sub">{c().item.projectName}</span>
                                 </Show>
                               </span>
+                              <span class="chat-composer-ac-badge">会话</span>
                             </>
                           )}
                         </Show>
@@ -2522,6 +2631,24 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             >
               <ImagePlus size={14} />
             </button>
+
+            <Show when={props.onOpenBtw}>
+              <button
+                type="button"
+                class="chat-composer-btw-btn"
+                classList={{ "has-threads": (props.btwActiveCount ?? 0) > 0 }}
+                disabled={props.disabled}
+                title="发起 /btw 旁路追问（不污染主对话上下文）"
+                aria-label="发起 /btw 旁路追问"
+                onClick={() => props.onOpenBtw?.()}
+              >
+                <CornerDownRight size={12} />
+                <span>/btw</span>
+                <Show when={(props.btwActiveCount ?? 0) > 0}>
+                  <span class="chat-composer-btw-count">{props.btwActiveCount}</span>
+                </Show>
+              </button>
+            </Show>
 
             <div
               ref={modelRootRef}
