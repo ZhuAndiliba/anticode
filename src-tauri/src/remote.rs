@@ -18,8 +18,11 @@ use std::path::Path;
 use std::{
     net::IpAddr,
     process::Stdio,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -35,6 +38,582 @@ use uuid::Uuid;
 
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 pub const OFFICIAL_CONFLICT_PREFIX: &str = "OFFICIAL_LS_CONFLICT:";
+pub const SMOOTH_RESTART_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LsMemoryInfo {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub rss_bytes: u64,
+    pub host: String,
+    pub version: String,
+    pub process_name: String,
+    pub sampled_at_ms: u64,
+}
+
+pub fn can_smooth_restart(
+    active_streams: usize,
+    last_restart_ms: Option<u64>,
+    now_ms: u64,
+    force: bool,
+) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    if active_streams > 0 {
+        return Err(format!(
+            "当前仍有 {active_streams} 个活跃对话流正在运行，请等待回复完成后再平滑重启（或选择强制重启）。"
+        ));
+    }
+    if let Some(last_ms) = last_restart_ms {
+        let elapsed_ms = now_ms.saturating_sub(last_ms);
+        if elapsed_ms < SMOOTH_RESTART_COOLDOWN_MS {
+            let remaining_secs = (SMOOTH_RESTART_COOLDOWN_MS - elapsed_ms).div_ceil(1000);
+            let mins = remaining_secs / 60;
+            let secs = remaining_secs % 60;
+            let wait_text = if mins > 0 && secs > 0 {
+                format!("{mins} 分 {secs} 秒")
+            } else if mins > 0 {
+                format!("{mins} 分钟")
+            } else {
+                format!("{secs} 秒")
+            };
+            return Err(format!(
+                "平滑重启处于 10 分钟冷却期内，请在 {wait_text} 后重试（或选择强制重启）。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn default_ls_process_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "language_server.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "language_server"
+    }
+}
+
+pub fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("VmRSS:")
+            .or_else(|| trimmed.strip_prefix("vmrss:"))
+        else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let raw_num = parts.next()?.replace(',', "");
+        let value = raw_num.parse::<u64>().ok()?;
+        let multiplier: u64 = match parts.next().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("kb") | Some("kib") | Some("k") => 1024,
+            Some("mb") | Some("mib") | Some("m") => 1024 * 1024,
+            Some("gb") | Some("gib") | Some("g") => 1024 * 1024 * 1024,
+            Some("b") | Some("bytes") => 1,
+            Some(_) => 1024,
+        };
+        return Some(value.saturating_mul(multiplier));
+    }
+    None
+}
+
+pub fn parse_proc_status_name(status: &str) -> Option<String> {
+    for line in status.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Name:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_ps_rss_kb_to_bytes(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed.split_whitespace().next()?;
+        if let Ok(kb) = first.parse::<u64>() {
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+pub fn parse_ps_pid_rss_comm(line: &str) -> Option<(u32, u64, String)> {
+    let trimmed = line.trim_start();
+    let idx1 = trimmed.find(char::is_whitespace)?;
+    let pid = trimmed[..idx1].parse::<u32>().ok()?;
+    let rest1 = trimmed[idx1..].trim_start();
+    let idx2 = rest1.find(char::is_whitespace)?;
+    let rss_kb = rest1[..idx2].parse::<u64>().ok()?;
+    let comm_raw = rest1[idx2..].trim();
+    if comm_raw.is_empty() {
+        return None;
+    }
+    let comm = comm_raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(comm_raw)
+        .trim_matches(['"', '\'']);
+    if comm.is_empty() {
+        return None;
+    }
+    Some((pid, rss_kb.saturating_mul(1024), comm.to_owned()))
+}
+
+pub fn parse_ps_pid_rss_args(line: &str) -> Option<(u32, u64, &str)> {
+    let trimmed = line.trim_start();
+    let idx1 = trimmed.find(char::is_whitespace)?;
+    let pid = trimmed[..idx1].parse::<u32>().ok()?;
+    let rest1 = trimmed[idx1..].trim_start();
+    let idx2 = rest1.find(char::is_whitespace)?;
+    let rss_kb = rest1[..idx2].parse::<u64>().ok()?;
+    let args = rest1[idx2..].trim();
+    if args.is_empty() {
+        return None;
+    }
+    Some((pid, rss_kb.saturating_mul(1024), args))
+}
+
+fn has_csrf_token(cmdline: &str, csrf: &str) -> bool {
+    let csrf = csrf.trim();
+    if csrf.is_empty() {
+        return false;
+    }
+    let patterns = [
+        format!("--csrf_token={csrf}"),
+        format!("--csrf_token {csrf}"),
+    ];
+    for pat in patterns {
+        let mut search = cmdline;
+        while let Some(idx) = search.find(&pat) {
+            let after = &search[idx + pat.len()..];
+            let boundary_ok = match after.bytes().next() {
+                None => true,
+                Some(b) => b.is_ascii_whitespace() || matches!(b, b'"' | b'\''),
+            };
+            if boundary_ok {
+                return true;
+            }
+            search = &search[idx + pat.len()..];
+        }
+    }
+    false
+}
+
+fn is_wrapper_process_name(name: &str) -> bool {
+    let lower = name.trim_matches(['"', '\'']).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ash"
+            | "ksh"
+            | "fish"
+            | "python"
+            | "python2"
+            | "python3"
+            | "ps"
+            | "grep"
+            | "awk"
+            | "sed"
+            | "env"
+            | "timeout"
+            | "wsl.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+    ) || lower.starts_with("python3.")
+        || lower.starts_with("python2.")
+}
+
+fn extract_process_name_from_args(args: &str) -> String {
+    let head = args.split(" --").next().unwrap_or(args).trim();
+    let candidate = if head.is_empty() {
+        args.split_whitespace().next().unwrap_or("language_server")
+    } else {
+        head
+    };
+    let trimmed = candidate.trim_matches(['"', '\'']);
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if basename.is_empty() {
+        "language_server".to_owned()
+    } else {
+        basename.to_owned()
+    }
+}
+
+pub fn find_managed_ls_in_ps_output(output: &str, csrf: &str) -> Option<(u32, u64, String)> {
+    let csrf = csrf.trim();
+    if csrf.is_empty() {
+        return None;
+    }
+    let mut best: Option<(bool, u32, u64, String)> = None;
+    for line in output.lines() {
+        let Some((pid, rss_bytes, args)) = parse_ps_pid_rss_args(line) else {
+            continue;
+        };
+        if !has_csrf_token(args, csrf) {
+            continue;
+        }
+        let first_tok = args.split_whitespace().next().unwrap_or("");
+        let first_base = first_tok.rsplit(['/', '\\']).next().unwrap_or(first_tok);
+        if is_wrapper_process_name(first_base) {
+            continue;
+        }
+        let proc_name = extract_process_name_from_args(args);
+        if is_wrapper_process_name(&proc_name) {
+            continue;
+        }
+        let is_ls_name = proc_name.to_ascii_lowercase().contains("language_server");
+        let replace = match &best {
+            None => true,
+            Some((prev_ls, prev_pid, prev_rss, _)) => {
+                (is_ls_name, rss_bytes, pid) > (*prev_ls, *prev_rss, *prev_pid)
+            }
+        };
+        if replace {
+            best = Some((is_ls_name, pid, rss_bytes, proc_name));
+        }
+    }
+    best.map(|(_, pid, rss_bytes, name)| (pid, rss_bytes, name))
+}
+
+pub fn parse_windows_cim_memory_line(line: &str) -> Option<(u32, u64, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('\t');
+    let pid = parts.next()?.trim().parse::<u32>().ok()?;
+    let rss_bytes = parts.next()?.trim().parse::<u64>().ok()?;
+    let name = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("language_server.exe")
+        .to_owned();
+    Some((pid, rss_bytes, name))
+}
+
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.trim().chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                ',' => {
+                    fields.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+fn parse_tasklist_mem_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut digits = String::new();
+    let mut unit = String::new();
+    let mut seen_digit = false;
+    let mut in_unit = false;
+    for ch in trimmed.chars() {
+        if !in_unit && ch.is_ascii_digit() {
+            digits.push(ch);
+            seen_digit = true;
+        } else if !in_unit && matches!(ch, ',' | '.' | '_' | ' ' | '\u{a0}' | '\u{202f}') {
+            continue;
+        } else if seen_digit {
+            in_unit = true;
+            if !ch.is_whitespace() {
+                unit.push(ch);
+            }
+        } else {
+            return None;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let value = digits.parse::<u64>().ok()?;
+    let lower_unit = unit.to_lowercase();
+    let multiplier: u64 = match lower_unit.as_str() {
+        "" | "k" | "kb" | "kib" | "ko" | "кб" => 1024,
+        "m" | "mb" | "mib" | "mo" | "мб" => 1024 * 1024,
+        "g" | "gb" | "gib" | "go" | "гб" => 1024 * 1024 * 1024,
+        "b" | "bytes" | "o" => 1,
+        _ => 1024,
+    };
+    Some(value.saturating_mul(multiplier))
+}
+
+pub fn parse_windows_tasklist_csv_line(line: &str) -> Option<(u32, u64, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('"') {
+        return None;
+    }
+    let fields = parse_csv_fields(trimmed);
+    if fields.len() < 5 {
+        return None;
+    }
+    let name = fields[0].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let pid = fields[1].trim().parse::<u32>().ok()?;
+    let rss_bytes = parse_tasklist_mem_bytes(&fields[4])?;
+    Some((pid, rss_bytes, name.to_owned()))
+}
+
+async fn query_local_ls_memory(pid: u32) -> Option<(u32, u64, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_sample = tokio::task::spawn_blocking(move || -> Option<(u32, u64, String)> {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let rss_bytes = parse_proc_status_vm_rss_bytes(&status)?;
+            let name =
+                parse_proc_status_name(&status).unwrap_or_else(|| "language_server".to_owned());
+            Some((pid, rss_bytes, name))
+        })
+        .await
+        .ok()
+        .flatten();
+        if proc_sample.is_some() {
+            return proc_sample;
+        }
+        let pid_str = pid.to_string();
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            hidden_command("ps")
+                .args(["-o", "pid=,rss=,comm=", "-p", &pid_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some((found_pid, rss_bytes, name)) = parse_ps_pid_rss_comm(line)
+                    && found_pid == pid
+                {
+                    return Some((found_pid, rss_bytes, name));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid_str = pid.to_string();
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            hidden_command("ps")
+                .args(["-o", "pid=,rss=,comm=", "-p", &pid_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some((found_pid, rss_bytes, name)) = parse_ps_pid_rss_comm(line)
+                    && found_pid == pid
+                {
+                    return Some((found_pid, rss_bytes, name));
+                }
+            }
+        }
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            hidden_command("ps")
+                .args(["-o", "rss=", "-p", &pid_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(rss_bytes) = parse_ps_rss_kb_to_bytes(&stdout) {
+                return Some((pid, rss_bytes, "language_server".to_owned()));
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(4),
+            hidden_command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\" | ForEach-Object {{ \"$($_.ProcessId)`t$($_.WorkingSetSize)`t$($_.Name)\" }}"
+                    ),
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some((found_pid, rss_bytes, name)) = parse_windows_cim_memory_line(line)
+                    && found_pid == pid
+                {
+                    return Some((found_pid, rss_bytes, name));
+                }
+            }
+        }
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            hidden_command("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some((found_pid, rss_bytes, name)) = parse_windows_tasklist_csv_line(line)
+                    && found_pid == pid
+                {
+                    return Some((found_pid, rss_bytes, name));
+                }
+            }
+        }
+        None
+    }
+}
+
+async fn query_wsl_ls_memory(
+    distro: &str,
+    cached_pid: Option<u32>,
+    csrf: &str,
+) -> Option<(u32, u64, String)> {
+    if let Some(pid) = cached_pid {
+        let pid_str = pid.to_string();
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(4),
+            hidden_command("wsl.exe")
+                .args([
+                    "-d",
+                    distro,
+                    "--exec",
+                    "sh",
+                    "-c",
+                    r#"ps -ww -o pid=,rss=,args= -p "$1" 2>/dev/null || ps -o pid=,rss=,args= -p "$1" 2>/dev/null || true"#,
+                    "antigravity-mem",
+                    &pid_str,
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(sample) = find_managed_ls_in_ps_output(&stdout, csrf) {
+                return Some(sample);
+            }
+        }
+    }
+
+    let out = timeout(
+        Duration::from_secs(4),
+        hidden_command("wsl.exe")
+            .args([
+                "-d",
+                distro,
+                "--exec",
+                "sh",
+                "-c",
+                "ps -eww -o pid=,rss=,args= 2>/dev/null || ps -eo pid=,rss=,args= 2>/dev/null || true",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    find_managed_ls_in_ps_output(&stdout, csrf)
+}
+
+async fn query_ssh_ls_memory(
+    ssh: &client::Handle<ssh::VerifyHost>,
+    cached_pid: Option<u32>,
+    csrf: &str,
+) -> Option<(u32, u64, String)> {
+    if let Some(pid) = cached_pid
+        && let Ok(Ok((_, stdout, _))) = timeout(
+            Duration::from_secs(5),
+            ssh::exec_output(
+                ssh,
+                &format!(
+                    "ps -ww -o pid=,rss=,args= -p {pid} 2>/dev/null || ps -o pid=,rss=,args= -p {pid} 2>/dev/null || true"
+                ),
+            ),
+        )
+        .await
+        && let Some(sample) = find_managed_ls_in_ps_output(&stdout, csrf)
+    {
+        return Some(sample);
+    }
+
+    let (_, stdout, _) = timeout(
+        Duration::from_secs(5),
+        ssh::exec_output(
+            ssh,
+            "ps -eww -o pid=,rss=,args= 2>/dev/null || ps -eo pid=,rss=,args= 2>/dev/null || true",
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    find_managed_ls_in_ps_output(&stdout, csrf)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -917,6 +1496,7 @@ pub struct Remote {
     remote_port: u16,
     version: String,
     data_dir_mode: DataDirMode,
+    managed_pid: AtomicU32,
 }
 
 impl Drop for Remote {
@@ -1404,6 +1984,7 @@ impl Remote {
             }
         };
 
+        let child_pid = child.id().unwrap_or(0);
         Ok(Self {
             transport: RemoteTransport::Local {
                 child: Arc::new(AsyncMutex::new(Some(child))),
@@ -1417,6 +1998,7 @@ impl Remote {
             remote_port,
             version,
             data_dir_mode,
+            managed_pid: AtomicU32::new(child_pid),
         })
     }
 
@@ -1496,6 +2078,7 @@ impl Remote {
             remote_port,
             version,
             data_dir_mode,
+            managed_pid: AtomicU32::new(0),
         })
     }
 
@@ -1630,11 +2213,78 @@ impl Remote {
             remote_port,
             version,
             data_dir_mode,
+            managed_pid: AtomicU32::new(0),
         })
     }
 
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    pub fn ls_version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn managed_pid(&self) -> Option<u32> {
+        if self.closed() {
+            return None;
+        }
+        let pid = self.managed_pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            return Some(pid);
+        }
+        match &self.transport {
+            RemoteTransport::Local { child } => child
+                .try_lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(Child::id)),
+            RemoteTransport::Wsl { .. } | RemoteTransport::Ssh { .. } => None,
+        }
+    }
+
+    pub async fn get_ls_memory_usage(&self, host: &str) -> Result<LsMemoryInfo> {
+        if self.closed() {
+            bail!("Language server for host '{host}' is not running.");
+        }
+        let sample = match &self.transport {
+            RemoteTransport::Local { .. } => match self.managed_pid() {
+                Some(pid) => query_local_ls_memory(pid).await,
+                None => None,
+            },
+            RemoteTransport::Wsl { distro, .. } => {
+                let found = query_wsl_ls_memory(distro, self.managed_pid(), &self.csrf).await;
+                if let Some((pid, _, _)) = &found {
+                    self.managed_pid.store(*pid, Ordering::Relaxed);
+                }
+                found
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                let found = query_ssh_ls_memory(ssh, self.managed_pid(), &self.csrf).await;
+                if let Some((pid, _, _)) = &found {
+                    self.managed_pid.store(*pid, Ordering::Relaxed);
+                }
+                found
+            }
+        };
+        let sampled_at_ms = now_epoch_ms();
+        match sample {
+            Some((pid, rss_bytes, process_name)) => Ok(LsMemoryInfo {
+                pid: Some(pid),
+                rss_bytes,
+                host: host.to_owned(),
+                version: self.version.clone(),
+                process_name,
+                sampled_at_ms,
+            }),
+            None => Ok(LsMemoryInfo {
+                pid: None,
+                rss_bytes: 0,
+                host: host.to_owned(),
+                version: self.version.clone(),
+                process_name: default_ls_process_name().to_owned(),
+                sampled_at_ms,
+            }),
+        }
     }
 
     pub fn data_dir_mode(&self) -> DataDirMode {
@@ -1876,6 +2526,7 @@ impl Remote {
 
     pub async fn stop_for_upgrade(&self) -> Result<()> {
         let _ = self.stdin.eof().await;
+        self.managed_pid.store(0, Ordering::Relaxed);
         match &self.transport {
             RemoteTransport::Local { child } => {
                 if let Some(mut proc) = child.lock().await.take() {
@@ -1972,6 +2623,7 @@ impl Remote {
 
     pub async fn close(&self) -> Result<()> {
         let _ = self.stdin.eof().await;
+        self.managed_pid.store(0, Ordering::Relaxed);
         self.state.lock().unwrap().closed = true;
         match &self.transport {
             RemoteTransport::Local { child } | RemoteTransport::Wsl { child, .. } => {
@@ -2335,5 +2987,206 @@ mod tests {
             sanitize_cmdline_preview("ls.exe --csrf_token=secret-123 --app_data_dir antigravity"),
             "ls.exe --csrf_token=*** --app_data_dir antigravity"
         );
+    }
+
+    #[test]
+    fn ls_memory_info_serializes_with_camel_case_keys() {
+        let info = LsMemoryInfo {
+            pid: Some(4242),
+            rss_bytes: 512 * 1024 * 1024,
+            host: "wsl:Ubuntu-24.04".into(),
+            version: "2.40.1".into(),
+            process_name: "language_server".into(),
+            sampled_at_ms: 1_760_000_000_000,
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["pid"], 4242);
+        assert_eq!(value["rssBytes"], 512 * 1024 * 1024);
+        assert_eq!(value["host"], "wsl:Ubuntu-24.04");
+        assert_eq!(value["version"], "2.40.1");
+        assert_eq!(value["processName"], "language_server");
+        assert_eq!(value["sampledAtMs"], 1_760_000_000_000u64);
+
+        let decoded: LsMemoryInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, info);
+
+        let no_pid: LsMemoryInfo = serde_json::from_str(
+            r#"{"pid":null,"rssBytes":0,"host":"local","version":"2.40.1","processName":"language_server","sampledAtMs":100}"#,
+        )
+        .unwrap();
+        assert_eq!(no_pid.pid, None);
+        assert_eq!(no_pid.rss_bytes, 0);
+    }
+
+    #[test]
+    fn parses_linux_proc_status_vm_rss_and_process_name() {
+        let sample = "\
+Name:\tlanguage_server
+Umask:\t0022
+State:\tS (sleeping)
+Tgid:\t9012
+VmPeak:\t 1234568 kB
+VmSize:\t  987654 kB
+VmRSS:\t  245760 kB
+RssAnon:\t 200000 kB
+";
+        assert_eq!(parse_proc_status_vm_rss_bytes(sample), Some(245_760 * 1024));
+        assert_eq!(
+            parse_proc_status_name(sample).as_deref(),
+            Some("language_server")
+        );
+
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\t512 MB\n"),
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\t2 GB\n"),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS:\t4096 B\n"), Some(4096));
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tfoo\n"), None);
+        assert_eq!(parse_proc_status_vm_rss_bytes(""), None);
+    }
+
+    #[test]
+    fn parses_ps_rss_and_selects_managed_ls_excluding_supervisor_wrappers() {
+        assert_eq!(parse_ps_rss_kb_to_bytes("   131072 \n"), Some(131_072 * 1024));
+        assert_eq!(parse_ps_rss_kb_to_bytes("  \n"), None);
+        assert_eq!(parse_ps_rss_kb_to_bytes("not-a-number"), None);
+
+        assert_eq!(
+            parse_ps_pid_rss_comm("  4123  245760 /opt/antigravity/language_server"),
+            Some((4123, 245_760 * 1024, "language_server".into()))
+        );
+        assert_eq!(parse_ps_pid_rss_comm("bad line"), None);
+
+        let ps_table = "\
+  100   12000 sh -c ps -eo pid=,rss=,args= --csrf_token=tok-abc-123
+  101   18432 python3 -c import os /home/u/.antigravity-desktop/versions/2.40.1/language_server --standalone --csrf_token=tok-abc-123
+  102  420000 /home/u/.antigravity-desktop/versions/2.40.1/language_server --standalone --https_server_port=0 --csrf_token=tok-abc-123 --app_data_dir=antigravity
+  103  510000 /home/u/.antigravity-desktop/versions/2.40.1/language_server --standalone --https_server_port=0 --csrf_token=tok-abc-123-extra
+  104  600000 /home/u/.antigravity-desktop/versions/2.40.1/language_server --standalone --https_server_port=0 --csrf_token=other-token
+";
+        assert_eq!(
+            find_managed_ls_in_ps_output(ps_table, "tok-abc-123"),
+            Some((102, 420_000 * 1024, "language_server".into()))
+        );
+        assert_eq!(find_managed_ls_in_ps_output(ps_table, "missing-tok"), None);
+        assert_eq!(find_managed_ls_in_ps_output(ps_table, ""), None);
+
+        // Handles paths containing spaces cleanly
+        let spaced = "  555  300000 /Users/Alice Smith/Antigravity/language_server --standalone --csrf_token=tok-space\n";
+        assert_eq!(
+            find_managed_ls_in_ps_output(spaced, "tok-space"),
+            Some((555, 300_000 * 1024, "language_server".into()))
+        );
+    }
+
+    #[test]
+    fn parses_windows_cim_and_tasklist_csv_memory_outputs() {
+        assert_eq!(
+            parse_windows_cim_memory_line("39660\t268435456\tlanguage_server.exe\r\n"),
+            Some((39660, 268_435_456, "language_server.exe".into()))
+        );
+        assert_eq!(
+            parse_windows_cim_memory_line("39660\t1048576"),
+            Some((39660, 1_048_576, "language_server.exe".into()))
+        );
+        assert_eq!(parse_windows_cim_memory_line(""), None);
+        assert_eq!(parse_windows_cim_memory_line("bad\tline"), None);
+
+        // English / Chinese Windows CSV format
+        assert_eq!(
+            parse_windows_tasklist_csv_line(
+                "\"language_server.exe\",\"12345\",\"Console\",\"1\",\"245,760 K\""
+            ),
+            Some((12345, 245_760 * 1024, "language_server.exe".into()))
+        );
+        // German dot grouping
+        assert_eq!(
+            parse_windows_tasklist_csv_line(
+                "\"language_server.exe\",\"12345\",\"Console\",\"1\",\"1.048.576 K\""
+            ),
+            Some((12345, 1_048_576 * 1024, "language_server.exe".into()))
+        );
+        // French NBSP grouping + Ko unit
+        assert_eq!(
+            parse_windows_tasklist_csv_line(
+                "\"language_server.exe\",\"12345\",\"Console\",\"1\",\"245\u{a0}760 Ko\""
+            ),
+            Some((12345, 245_760 * 1024, "language_server.exe".into()))
+        );
+        // Non-matching tasklist info banners do not panic
+        assert_eq!(
+            parse_windows_tasklist_csv_line(
+                "INFO: No tasks are running which match the specified criteria."
+            ),
+            None
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_line("信息: 没有运行的任务匹配指定标准。"),
+            None
+        );
+    }
+
+    #[test]
+    fn smooth_restart_guard_enforces_idle_cooldown_and_force_override() {
+        // First restart when idle succeeds
+        assert_eq!(can_smooth_restart(0, None, 1_000_000, false), Ok(()));
+
+        // Active stream blocks non-forced restart
+        let active_err = can_smooth_restart(2, None, 1_000_000, false).unwrap_err();
+        assert!(active_err.contains("2 个活跃对话流"), "got: {active_err}");
+        assert!(!active_err.contains('\u{00b7}'), "no middle dot allowed");
+
+        // Force overrides active stream check
+        assert_eq!(can_smooth_restart(2, None, 1_000_000, true), Ok(()));
+
+        // Cooldown blocks restart within 10 minutes
+        let last = 1_000_000;
+        let early_err = can_smooth_restart(0, Some(last), last + 120_000, false).unwrap_err();
+        assert!(early_err.contains("8 分钟"), "got: {early_err}");
+        assert!(!early_err.contains('\u{00b7}'), "no middle dot allowed");
+
+        let near_edge_err =
+            can_smooth_restart(0, Some(last), last + SMOOTH_RESTART_COOLDOWN_MS - 1, false)
+                .unwrap_err();
+        assert!(near_edge_err.contains("1 秒"), "got: {near_edge_err}");
+
+        // Force overrides cooldown
+        assert_eq!(
+            can_smooth_restart(0, Some(last), last + 5_000, true),
+            Ok(())
+        );
+
+        // Exact 10-minute boundary and after cooldown succeeds
+        assert_eq!(
+            can_smooth_restart(0, Some(last), last + SMOOTH_RESTART_COOLDOWN_MS, false),
+            Ok(())
+        );
+        assert_eq!(
+            can_smooth_restart(0, Some(last), last + SMOOTH_RESTART_COOLDOWN_MS + 30_000, false),
+            Ok(())
+        );
+
+        // Backward clock jump does not underflow or panic
+        assert!(can_smooth_restart(0, Some(last), last - 5_000, false).is_err());
+        assert_eq!(
+            can_smooth_restart(0, Some(last), last - 5_000, true),
+            Ok(())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_local_linux_memory_query_reads_current_process() {
+        let self_pid = std::process::id();
+        let (pid, rss_bytes, name) = query_local_ls_memory(self_pid)
+            .await
+            .expect("should read current Linux process memory from /proc");
+        assert_eq!(pid, self_pid);
+        assert!(rss_bytes > 0, "expected non-zero RSS for current process");
+        assert!(!name.is_empty(), "expected non-empty process name");
     }
 }
