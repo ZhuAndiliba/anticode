@@ -129,6 +129,23 @@ export type ModelQuotaItem = {
   disabled: boolean;
 };
 
+export type QuotaBucketItem = {
+  bucketId: string;
+  window: "5h" | "weekly" | string;
+  remainingFraction?: number | null;
+  resetTime?: string | null;
+  isReset: boolean;
+};
+
+export type QuotaPoolItem = {
+  key: string;
+  label: string;
+  displayName: string;
+  window5h?: QuotaBucketItem | null;
+  windowWeekly?: QuotaBucketItem | null;
+  modelLabels: string[];
+};
+
 export type UserQuotaSummary = {
   accountName?: string | null;
   email?: string | null;
@@ -139,6 +156,7 @@ export type UserQuotaSummary = {
   flowCreditsRemaining?: number | null;
   flowCreditsMonthly?: number | null;
   models: ModelQuotaItem[];
+  quotaPools?: QuotaPoolItem[];
   rawQuotaSummary?: unknown;
 };
 

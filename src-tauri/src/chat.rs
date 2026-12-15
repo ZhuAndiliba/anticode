@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::ipc::Channel;
 use tokio::time::timeout;
@@ -121,6 +121,33 @@ pub struct ModelQuotaItem {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuotaBucketItem {
+    pub bucket_id: String,
+    pub window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    #[serde(default)]
+    pub is_reset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaPoolItem {
+    pub key: String,
+    pub label: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_5h: Option<QuotaBucketItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_weekly: Option<QuotaBucketItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserQuotaSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
@@ -139,6 +166,8 @@ pub struct UserQuotaSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_credits_monthly: Option<i64>,
     pub models: Vec<ModelQuotaItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_pools: Vec<QuotaPoolItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_quota_summary: Option<Value>,
 }
@@ -1572,7 +1601,726 @@ fn non_empty_str(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn unix_seconds_to_iso8601(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn parse_iso8601_to_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        rest = &after_dot[frac_end..];
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() >= 5 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = if rest.as_bytes().get(3) == Some(&b':') {
+            rest.get(4..6)?.parse().ok()?
+        } else {
+            rest.get(3..5)?.parse().ok()?
+        };
+        sign * (tz_h * 3_600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - tz_offset_secs)
+}
+
+fn parse_reset_timestamp(
+    value: Option<&Value>,
+    fallback_ms: Option<&Value>,
+) -> (Option<String>, Option<i64>) {
+    if let Some(v) = value {
+        if let Some(s) = non_empty_str(v) {
+            let secs = parse_iso8601_to_unix_secs(&s);
+            return (Some(s), secs);
+        }
+        if let Some(obj) = v.as_object() {
+            if let Some(secs) = obj.get("seconds").and_then(json_i64) {
+                return (Some(unix_seconds_to_iso8601(secs)), Some(secs));
+            }
+        }
+        if let Some(num) = json_i64(v) {
+            let secs = if num.abs() >= 1_000_000_000_000 {
+                num / 1_000
+            } else {
+                num
+            };
+            if secs > 0 {
+                return (Some(unix_seconds_to_iso8601(secs)), Some(secs));
+            }
+        }
+    }
+    if let Some(ms) = fallback_ms.and_then(json_i64) {
+        let secs = if ms.abs() >= 1_000_000_000_000 {
+            ms / 1_000
+        } else {
+            ms
+        };
+        if secs > 0 {
+            return (Some(unix_seconds_to_iso8601(secs)), Some(secs));
+        }
+    }
+    (None, None)
+}
+
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack_lower[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_idx = abs + needle.len();
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_claude_or_gpt_text(lower: &str) -> bool {
+    lower.contains("claude")
+        || lower.contains("anthropic")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("fable")
+        || lower.contains("gpt")
+        || lower.contains("openai")
+        || contains_ascii_word(lower, "o1")
+        || contains_ascii_word(lower, "o3")
+        || contains_ascii_word(lower, "o4")
+        || contains_ascii_word(lower, "3p")
+}
+
+fn is_gemini_family_text(lower: &str) -> bool {
+    lower.contains("gemini")
+        || lower.contains("orchestrator")
+        || lower.contains("carbon")
+        || lower.contains("argon")
+        || lower.contains("neon")
+        || lower.contains("hydrogen")
+        || lower.contains("helix")
+        || lower.contains("flash")
+        || lower.contains("nano banana")
+        || lower.contains("nano-banana")
+}
+
+fn slugify_pool_key(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn quota_pool_identity(display_name: &str, bucket_ids: &str, index: usize) -> (String, String) {
+    let g_name = display_name.trim();
+    let g_lower = g_name.to_ascii_lowercase();
+    let b_lower = bucket_ids.trim().to_ascii_lowercase();
+    let combined = format!("{g_lower} {b_lower}");
+
+    if b_lower.contains("carbon") || (g_lower.contains("carbon") && g_lower != "gemini models") {
+        return ("carbon".to_owned(), "Carbon".to_owned());
+    }
+    if b_lower.contains("argon") || (g_lower.contains("argon") && g_lower != "gemini models") {
+        return ("argon".to_owned(), "Argon".to_owned());
+    }
+    if is_claude_or_gpt_text(&combined) {
+        return ("claude".to_owned(), "Claude / GPT".to_owned());
+    }
+    if is_gemini_family_text(&combined) {
+        return ("gemini".to_owned(), "Gemini".to_owned());
+    }
+    let clean = if !g_name.is_empty() {
+        g_name
+    } else if !bucket_ids.trim().is_empty() {
+        bucket_ids.trim()
+    } else {
+        "Quota"
+    };
+    let slug = slugify_pool_key(clean);
+    let key = if slug.is_empty() {
+        format!("group-{index}")
+    } else {
+        slug
+    };
+    (key, clean.to_owned())
+}
+
+fn is_effort_tag(tag: &str) -> bool {
+    let norm = tag
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "low" | "medium" | "high" | "xhigh" | "extra high" | "max" | "minimal" | "thinking"
+    )
+}
+
+fn strip_model_effort_suffix(label: &str) -> String {
+    let mut cur = label.trim().to_owned();
+    loop {
+        if let Some(open) = cur.rfind('(') {
+            if cur.ends_with(')') && open < cur.len() - 1 {
+                let inner = &cur[open + 1..cur.len() - 1];
+                if is_effort_tag(inner) {
+                    let candidate = cur[..open].trim_end();
+                    if !candidate.is_empty() {
+                        cur = candidate.to_owned();
+                        continue;
+                    }
+                }
+            }
+        }
+        let lower = cur.to_ascii_lowercase();
+        let stripped_sep = [
+            "-extra-high",
+            "_extra_high",
+            "-xhigh",
+            "_xhigh",
+            "-medium",
+            "_medium",
+            "-high",
+            "_high",
+            "-low",
+            "_low",
+            "-minimal",
+            "_minimal",
+            "-max",
+            "_max",
+        ]
+        .iter()
+        .find_map(|suffix| {
+            lower
+                .ends_with(suffix)
+                .then(|| cur[..cur.len() - suffix.len()].trim_end())
+                .filter(|c| !c.is_empty())
+        });
+        if let Some(next) = stripped_sep {
+            cur = next.to_owned();
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn resolve_model_pool_key(
+    model_label: &str,
+    has_carbon_pool: bool,
+    has_argon_pool: bool,
+) -> Option<&'static str> {
+    let orig = model_label.trim();
+    if orig.is_empty() {
+        return None;
+    }
+    let orig_lower = orig.to_ascii_lowercase();
+    if is_claude_or_gpt_text(&orig_lower) {
+        return Some("claude");
+    }
+    let is_orchestrator = orig_lower.starts_with("orchestrator")
+        || orig_lower.starts_with("gemini-pro-orchestrator");
+    let orch_other = orig_lower.contains("neon")
+        || orig_lower.contains("argon")
+        || orig_lower.contains("hydrogen")
+        || orig_lower.contains("helix")
+        || orig_lower.contains("flash")
+        || orig_lower.contains("worker");
+    if has_carbon_pool && (orig_lower.contains("carbon") || (is_orchestrator && !orch_other)) {
+        return Some("carbon");
+    }
+    let inner_lower = if is_orchestrator {
+        orig.find('(')
+            .and_then(|start| orig[start + 1..].find(')').map(|end| orig[start + 1..start + 1 + end].to_ascii_lowercase()))
+            .unwrap_or_else(|| orig_lower.clone())
+    } else {
+        orig_lower.clone()
+    };
+    if has_argon_pool && inner_lower.contains("argon") {
+        return Some("argon");
+    }
+    if is_gemini_family_text(&orig_lower) {
+        return Some("gemini");
+    }
+    None
+}
+
+fn pool_sort_rank(key: &str) -> u8 {
+    match key {
+        "gemini" => 0,
+        "carbon" => 1,
+        "argon" => 2,
+        "claude" => 3,
+        _ => 4,
+    }
+}
+
+fn extract_quota_groups(summary: &Value) -> Option<&Vec<Value>> {
+    summary
+        .get("groups")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| {
+            summary
+                .pointer("/response/groups")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .or_else(|| {
+            summary
+                .pointer("/quotaSummary/groups")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .or_else(|| {
+            summary
+                .pointer("/userQuotaSummary/groups")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+}
+
+fn extract_top_level_buckets(summary: &Value) -> Option<&Vec<Value>> {
+    summary
+        .get("buckets")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| {
+            summary
+                .pointer("/response/buckets")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .or_else(|| {
+            summary
+                .pointer("/quotaSummary/buckets")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+}
+
+fn quota_summary_has_groups(summary: &Value) -> bool {
+    extract_quota_groups(summary).is_some() || extract_top_level_buckets(summary).is_some()
+}
+
+fn parse_bucket_remaining_fraction(bucket: &Value) -> Option<f64> {
+    let raw = bucket
+        .get("remainingFraction")
+        .and_then(json_f64)
+        .or_else(|| bucket.pointer("/remaining/remainingFraction").and_then(json_f64))
+        .or_else(|| {
+            let case = bucket
+                .pointer("/remaining/case")
+                .and_then(Value::as_str)
+                .map(|s| s.trim());
+            if case.is_none() || case == Some("remainingFraction") {
+                bucket.pointer("/remaining/value").and_then(json_f64)
+            } else {
+                None
+            }
+        })?;
+    Some(raw.clamp(0.0, 1.0))
+}
+
+fn parse_quota_bucket(bucket: &Value, now_secs: i64) -> Option<QuotaBucketItem> {
+    if bucket["disabled"].as_bool() == Some(true) {
+        return None;
+    }
+    let bucket_id = non_empty_str(&bucket["bucketId"])
+        .or_else(|| non_empty_str(&bucket["id"]))
+        .unwrap_or_default();
+    let raw_window = non_empty_str(&bucket["window"]).unwrap_or_default();
+    let win_lower = raw_window.to_ascii_lowercase();
+    let id_lower = bucket_id.to_ascii_lowercase();
+    let window = if win_lower == "weekly" || win_lower.contains("week") || id_lower.contains("weekly") || id_lower.contains("week") {
+        "weekly".to_owned()
+    } else {
+        "5h".to_owned()
+    };
+    let remaining_fraction = parse_bucket_remaining_fraction(bucket);
+    let (reset_time, reset_secs) =
+        parse_reset_timestamp(bucket.get("resetTime"), bucket.get("resetTimeMs"));
+    let is_reset = reset_secs.is_some_and(|ts| now_secs >= ts)
+        && remaining_fraction.is_none_or(|f| f < 1.0);
+    Some(QuotaBucketItem {
+        bucket_id,
+        window,
+        remaining_fraction,
+        reset_time,
+        is_reset,
+    })
+}
+
+fn prefer_bucket(current: &QuotaBucketItem, candidate: &QuotaBucketItem) -> bool {
+    let cur_eff = if current.is_reset {
+        Some(1.0)
+    } else {
+        current.remaining_fraction
+    };
+    let cand_eff = if candidate.is_reset {
+        Some(1.0)
+    } else {
+        candidate.remaining_fraction
+    };
+    match (cur_eff, cand_eff) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(a), Some(b)) => (b - a) < -1e-6,
+        (None, None) => current.reset_time.is_none() && candidate.reset_time.is_some(),
+    }
+}
+
+fn parse_description_model_labels(description: &str) -> Vec<String> {
+    let lower = description.to_ascii_lowercase();
+    let marker = "models within this group:";
+    let Some(idx) = lower.find(marker) else {
+        return Vec::new();
+    };
+    let rest = &description[idx + marker.len()..];
+    let line = rest.lines().next().unwrap_or("").trim().trim_end_matches('.');
+    let mut labels = Vec::new();
+    for part in line.split(',') {
+        let base = strip_model_effort_suffix(part.trim());
+        if !base.is_empty() && !labels.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&base)) {
+            labels.push(base);
+        }
+    }
+    labels
+}
+
+fn synthesize_5h_bucket_for_models(
+    pool_key: &str,
+    pool_models: &[&ModelQuotaItem],
+    now_secs: i64,
+) -> Option<QuotaBucketItem> {
+    let mut best: Option<(&ModelQuotaItem, f64, Option<i64>)> = None;
+    for model in pool_models {
+        let Some(frac) = model.remaining_fraction else {
+            continue;
+        };
+        let clamped = frac.clamp(0.0, 1.0);
+        let reset_secs = model
+            .reset_time
+            .as_deref()
+            .and_then(parse_iso8601_to_unix_secs);
+        let is_better = match best {
+            None => true,
+            Some((_, best_frac, best_reset)) => {
+                clamped < best_frac - 1e-6
+                    || ((clamped - best_frac).abs() <= 1e-6
+                        && reset_secs.is_some_and(|rs| best_reset.is_none_or(|b| rs < b)))
+            }
+        };
+        if is_better {
+            best = Some((model, clamped, reset_secs));
+        }
+    }
+    let (chosen, clamped, reset_secs) = best?;
+    let is_reset = reset_secs.is_some_and(|ts| now_secs >= ts) && clamped < 1.0;
+    Some(QuotaBucketItem {
+        bucket_id: format!("{pool_key}-5h-synthesized"),
+        window: "5h".to_owned(),
+        remaining_fraction: Some(clamped),
+        reset_time: chosen.reset_time.clone(),
+        is_reset,
+    })
+}
+
+fn apply_bucket_to_pool(pool: &mut QuotaPoolItem, bucket: QuotaBucketItem) {
+    if bucket.window == "weekly" {
+        if pool
+            .window_weekly
+            .as_ref()
+            .is_none_or(|cur| prefer_bucket(cur, &bucket))
+        {
+            pool.window_weekly = Some(bucket);
+        }
+    } else if pool
+        .window_5h
+        .as_ref()
+        .is_none_or(|cur| prefer_bucket(cur, &bucket))
+    {
+        pool.window_5h = Some(bucket);
+    }
+}
+
+fn build_quota_pools(
+    models: &[ModelQuotaItem],
+    quota_summary: Option<&Value>,
+    now_secs: i64,
+) -> Vec<QuotaPoolItem> {
+    let mut pools: Vec<QuotaPoolItem> = Vec::new();
+    let mut desc_labels_by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(summary) = quota_summary {
+        if let Some(groups) = extract_quota_groups(summary) {
+            for (index, group) in groups.iter().enumerate() {
+                let display_name = non_empty_str(&group["displayName"])
+                    .or_else(|| non_empty_str(&group["name"]))
+                    .unwrap_or_default();
+                let raw_buckets = group["buckets"].as_array();
+                let parsed_buckets: Vec<QuotaBucketItem> = raw_buckets
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| parse_quota_bucket(b, now_secs))
+                    .collect();
+                if parsed_buckets.is_empty() {
+                    continue;
+                }
+                let bucket_ids_joined = parsed_buckets
+                    .iter()
+                    .map(|b| b.bucket_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let (key, label) = quota_pool_identity(&display_name, &bucket_ids_joined, index);
+                let resolved_display = if display_name.is_empty() {
+                    label.clone()
+                } else {
+                    display_name
+                };
+                if let Some(desc) = non_empty_str(&group["description"]) {
+                    let parsed_labels = parse_description_model_labels(&desc);
+                    if !parsed_labels.is_empty() {
+                        let entry = desc_labels_by_key.entry(key.clone()).or_default();
+                        for lbl in parsed_labels {
+                            if !entry.iter().any(|e| e.eq_ignore_ascii_case(&lbl)) {
+                                entry.push(lbl);
+                            }
+                        }
+                    }
+                }
+                if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
+                    for bucket in parsed_buckets {
+                        apply_bucket_to_pool(existing, bucket);
+                    }
+                } else {
+                    let mut pool = QuotaPoolItem {
+                        key: key.clone(),
+                        label,
+                        display_name: resolved_display,
+                        window_5h: None,
+                        window_weekly: None,
+                        model_labels: Vec::new(),
+                    };
+                    for bucket in parsed_buckets {
+                        apply_bucket_to_pool(&mut pool, bucket);
+                    }
+                    pools.push(pool);
+                }
+            }
+        } else if let Some(buckets) = extract_top_level_buckets(summary) {
+            for (index, raw_bucket) in buckets.iter().enumerate() {
+                let Some(bucket) = parse_quota_bucket(raw_bucket, now_secs) else {
+                    continue;
+                };
+                let (key, label) = quota_pool_identity("", &bucket.bucket_id, index);
+                if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
+                    apply_bucket_to_pool(existing, bucket);
+                } else {
+                    let mut pool = QuotaPoolItem {
+                        key: key.clone(),
+                        label: label.clone(),
+                        display_name: label,
+                        window_5h: None,
+                        window_weekly: None,
+                        model_labels: Vec::new(),
+                    };
+                    apply_bucket_to_pool(&mut pool, bucket);
+                    pools.push(pool);
+                }
+            }
+        }
+    }
+
+    let active_models: Vec<&ModelQuotaItem> = models.iter().filter(|m| !m.disabled).collect();
+
+    if !pools.is_empty() {
+        let has_carbon = pools.iter().any(|p| p.key == "carbon");
+        let has_argon = pools.iter().any(|p| p.key == "argon");
+        let mut models_by_pool: BTreeMap<String, Vec<&ModelQuotaItem>> = BTreeMap::new();
+        for model in &active_models {
+            if let Some(pool_key) = resolve_model_pool_key(&model.label, has_carbon, has_argon) {
+                models_by_pool
+                    .entry(pool_key.to_owned())
+                    .or_default()
+                    .push(model);
+            }
+        }
+        for pool in &mut pools {
+            if let Some(matched) = models_by_pool.get(&pool.key) {
+                for model in matched {
+                    let base = strip_model_effort_suffix(&model.label);
+                    if !base.is_empty()
+                        && !pool
+                            .model_labels
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&base))
+                    {
+                        pool.model_labels.push(base);
+                    }
+                }
+                if pool.window_5h.is_none() {
+                    pool.window_5h = synthesize_5h_bucket_for_models(&pool.key, matched, now_secs);
+                }
+            }
+            if pool.model_labels.is_empty() {
+                if let Some(desc_labels) = desc_labels_by_key.get(&pool.key) {
+                    pool.model_labels = desc_labels.clone();
+                }
+            }
+        }
+        pools.sort_by_key(|p| pool_sort_rank(&p.key));
+        return pools;
+    }
+
+    // Fallback synthesis from models[] when LS did not return groups/buckets.
+    // Never fabricate weekly quota from legacy promptCredits/flowCredits!
+    let mut grouped: BTreeMap<String, Vec<&ModelQuotaItem>> = BTreeMap::new();
+    for model in &active_models {
+        if model.remaining_fraction.is_none() {
+            continue;
+        }
+        let key = resolve_model_pool_key(&model.label, false, false)
+            .unwrap_or("other")
+            .to_owned();
+        grouped.entry(key).or_default().push(model);
+    }
+    // Also attach non-quota active models to already-discovered pools so pills stay complete.
+    for model in &active_models {
+        if model.remaining_fraction.is_some() {
+            continue;
+        }
+        if let Some(key) = resolve_model_pool_key(&model.label, false, false) {
+            if let Some(list) = grouped.get_mut(key) {
+                list.push(model);
+            }
+        }
+    }
+
+    for (key, pool_models) in grouped {
+        let Some(window_5h) = synthesize_5h_bucket_for_models(&key, &pool_models, now_secs) else {
+            continue;
+        };
+        let (label, display_name) = match key.as_str() {
+            "gemini" => ("Gemini".to_owned(), "Gemini Models".to_owned()),
+            "claude" => ("Claude / GPT".to_owned(), "Claude / GPT Models".to_owned()),
+            "carbon" => ("Carbon".to_owned(), "Carbon".to_owned()),
+            "argon" => ("Argon".to_owned(), "Argon".to_owned()),
+            _ => ("其他模型".to_owned(), "其他模型".to_owned()),
+        };
+        let mut model_labels = Vec::new();
+        for model in &pool_models {
+            let base = strip_model_effort_suffix(&model.label);
+            if !base.is_empty()
+                && !model_labels
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&base))
+            {
+                model_labels.push(base);
+            }
+        }
+        pools.push(QuotaPoolItem {
+            key,
+            label,
+            display_name,
+            window_5h: Some(window_5h),
+            window_weekly: None,
+            model_labels,
+        });
+    }
+    pools.sort_by_key(|p| pool_sort_rank(&p.key));
+    pools
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub fn parse_user_quota(user_status: &Value, quota_summary: Option<&Value>) -> UserQuotaSummary {
+    parse_user_quota_at(user_status, quota_summary, current_unix_secs())
+}
+
+fn parse_user_quota_at(
+    user_status: &Value,
+    quota_summary: Option<&Value>,
+    now_secs: i64,
+) -> UserQuotaSummary {
     let status = user_status.get("userStatus").unwrap_or(user_status);
     let account_name = non_empty_str(&status["name"]);
     let email = non_empty_str(&status["email"]);
@@ -1635,6 +2383,8 @@ pub fn parse_user_quota(user_status: &Value, quota_summary: Option<&Value>) -> U
         });
     }
 
+    let quota_pools = build_quota_pools(&models, quota_summary, now_secs);
+
     UserQuotaSummary {
         account_name,
         email,
@@ -1645,19 +2395,29 @@ pub fn parse_user_quota(user_status: &Value, quota_summary: Option<&Value>) -> U
         flow_credits_remaining,
         flow_credits_monthly,
         models,
+        quota_pools,
         raw_quota_summary: quota_summary.cloned(),
     }
 }
 
 pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
     let user_status = remote.unary("GetUserStatus", json!({})).await?;
-    let quota_summary = timeout(
-        Duration::from_secs(5),
-        remote.unary("GetUserQuotaSummary", json!({})),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
+    let mut quota_summary: Option<Value> = None;
+    for (method, body) in [
+        ("RetrieveUserQuotaSummary", json!({ "forceRefresh": false })),
+        ("RetrieveUserQuotaSummary", json!({})),
+        ("GetUserQuotaSummary", json!({})),
+    ] {
+        if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), remote.unary(method, body)).await {
+            if quota_summary_has_groups(&resp) {
+                quota_summary = Some(resp);
+                break;
+            }
+            if quota_summary.is_none() {
+                quota_summary = Some(resp);
+            }
+        }
+    }
     Ok(parse_user_quota(&user_status, quota_summary.as_ref()))
 }
 
@@ -3184,5 +3944,266 @@ mod tests {
         assert_eq!(telemetry["telemetry"]["ttftMs"], 320);
         assert_eq!(telemetry["telemetry"]["decodeTokPerSec"], 68.5);
         assert_eq!(telemetry["telemetry"]["cacheHitRate"], 0.85);
+    }
+
+    #[test]
+    fn parses_retrieve_user_quota_summary_groups_with_5h_and_weekly_buckets() {
+        let now_secs = parse_iso8601_to_unix_secs("2026-12-15T10:00:00Z").unwrap();
+        let user_status = json!({
+            "userStatus": {
+                "name": "Dev User",
+                "email": "dev@example.com",
+                "planStatus": {
+                    "availablePromptCredits": 500,
+                    "planInfo": {
+                        "planName": "Google AI Ultra",
+                        "monthlyPromptCredits": 50000
+                    }
+                },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_NEON_XH"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:30:00Z"}},
+                        {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_NEON_H"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:30:00Z"}},
+                        {"label": "Gemini 4 Neon (Medium)", "modelOrAlias": {"model": "MODEL_NEON_M"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:30:00Z"}},
+                        {"label": "Gemini 4 Neon (Low)", "modelOrAlias": {"model": "MODEL_NEON_L"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:30:00Z"}},
+                        {"label": "Gemini 4 Hydrogen (Extra High)", "modelOrAlias": {"model": "MODEL_HYD_XH"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:30:00Z"}},
+                        {"label": "Gemini 4 Carbon (High)", "modelOrAlias": {"model": "MODEL_CARB_H"}, "quotaInfo": {"remainingFraction": 0.62, "resetTime": "2026-12-15T13:00:00Z"}},
+                        {"label": "Orchestrator (Carbon) (High)", "modelOrAlias": {"model": "MODEL_ORCH_C"}, "quotaInfo": {"remainingFraction": 0.62, "resetTime": "2026-12-15T13:00:00Z"}},
+                        {"label": "Claude Opus 4.6 (Thinking)", "modelOrAlias": {"model": "MODEL_OPUS"}, "quotaInfo": {"remainingFraction": 0.91, "resetTime": "2026-12-15T15:00:00Z"}},
+                        {"label": "Claude Sonnet 4.6 (High)", "modelOrAlias": {"model": "MODEL_SONNET_H"}, "quotaInfo": {"remainingFraction": 0.91, "resetTime": "2026-12-15T15:00:00Z"}},
+                        {"label": "Claude Sonnet 4.6 (Low)", "modelOrAlias": {"model": "MODEL_SONNET_L"}, "quotaInfo": {"remainingFraction": 0.91, "resetTime": "2026-12-15T15:00:00Z"}},
+                        {"label": "GPT-5.2 (High)", "modelOrAlias": {"model": "MODEL_GPT"}, "quotaInfo": {"remainingFraction": 0.91, "resetTime": "2026-12-15T15:00:00Z"}}
+                    ]
+                }
+            }
+        });
+        let quota_summary = json!({
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Claude / GPT Models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-5h",
+                                "remaining": {"case": "remainingFraction", "value": 0.91},
+                                "resetTime": {"seconds": "1797346800", "nanos": 0}
+                            },
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.72,
+                                "resetTime": {"seconds": 1797847200, "nanos": 500000000}
+                            }
+                        ]
+                    },
+                    {
+                        "displayName": "Carbon",
+                        "buckets": [
+                            {
+                                "bucketId": "carbon-5h",
+                                "remaining": {"remainingFraction": 0.62},
+                                "resetTime": "2026-12-15T13:00:00Z"
+                            },
+                            {
+                                "bucketId": "carbon-weekly",
+                                "remainingFraction": 0.55,
+                                "resetTime": "2026-12-20T00:00:00Z"
+                            }
+                        ]
+                    },
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-5h",
+                                "remainingFraction": 0.84,
+                                "resetTime": "2026-12-15T14:30:00Z"
+                            },
+                            {
+                                "bucketId": "gemini-weekly",
+                                "remainingFraction": 0.68,
+                                "resetTime": "2026-12-21T10:00:00Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let summary = parse_user_quota_at(&user_status, Some(&quota_summary), now_secs);
+        assert_eq!(summary.quota_pools.len(), 3);
+        // Canonical ordering: gemini -> carbon -> claude
+        assert_eq!(summary.quota_pools[0].key, "gemini");
+        assert_eq!(summary.quota_pools[0].label, "Gemini");
+        assert_eq!(
+            summary.quota_pools[0].model_labels,
+            vec!["Gemini 4 Neon", "Gemini 4 Hydrogen"]
+        );
+        assert_eq!(
+            summary.quota_pools[0]
+                .window_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction,
+            Some(0.84)
+        );
+        assert_eq!(
+            summary.quota_pools[0]
+                .window_weekly
+                .as_ref()
+                .unwrap()
+                .remaining_fraction,
+            Some(0.68)
+        );
+
+        assert_eq!(summary.quota_pools[1].key, "carbon");
+        assert_eq!(summary.quota_pools[1].label, "Carbon");
+        assert_eq!(
+            summary.quota_pools[1].model_labels,
+            vec!["Gemini 4 Carbon", "Orchestrator (Carbon)"]
+        );
+        assert_eq!(
+            summary.quota_pools[1]
+                .window_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction,
+            Some(0.62)
+        );
+        assert_eq!(
+            summary.quota_pools[1]
+                .window_weekly
+                .as_ref()
+                .unwrap()
+                .remaining_fraction,
+            Some(0.55)
+        );
+
+        assert_eq!(summary.quota_pools[2].key, "claude");
+        assert_eq!(summary.quota_pools[2].label, "Claude / GPT");
+        assert_eq!(
+            summary.quota_pools[2].model_labels,
+            vec!["Claude Opus 4.6", "Claude Sonnet 4.6", "GPT-5.2"]
+        );
+        let claude_5h = summary.quota_pools[2].window_5h.as_ref().unwrap();
+        assert_eq!(claude_5h.remaining_fraction, Some(0.91));
+        assert_eq!(
+            claude_5h.reset_time.as_deref(),
+            Some("2026-12-15T15:00:00Z")
+        );
+        assert!(!claude_5h.is_reset);
+        let claude_weekly = summary.quota_pools[2].window_weekly.as_ref().unwrap();
+        assert_eq!(claude_weekly.window, "weekly");
+        assert_eq!(claude_weekly.remaining_fraction, Some(0.72));
+        assert_eq!(
+            claude_weekly.reset_time.as_deref(),
+            Some("2026-12-21T10:00:00Z")
+        );
+
+        // Verify camelCase serialization matches TypeScript QuotaPoolItem / QuotaBucketItem
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert_eq!(serialized["quotaPools"][0]["key"], "gemini");
+        assert_eq!(serialized["quotaPools"][0]["window5h"]["bucketId"], "gemini-5h");
+        assert_eq!(
+            serialized["quotaPools"][0]["windowWeekly"]["bucketId"],
+            "gemini-weekly"
+        );
+        assert_eq!(serialized["quotaPools"][0]["windowWeekly"]["isReset"], false);
+        assert_eq!(serialized["quotaPools"][0]["modelLabels"][0], "Gemini 4 Neon");
+    }
+
+    #[test]
+    fn parses_protobuf_timestamp_and_marks_expired_bucket_as_reset() {
+        assert_eq!(unix_seconds_to_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            parse_iso8601_to_unix_secs("1970-01-01T00:00:00Z"),
+            Some(0)
+        );
+        let sample_secs = parse_iso8601_to_unix_secs("2026-12-15T12:34:56Z").unwrap();
+        assert_eq!(unix_seconds_to_iso8601(sample_secs), "2026-12-15T12:34:56Z");
+        assert_eq!(
+            parse_iso8601_to_unix_secs("2026-12-15T20:34:56+08:00"),
+            Some(sample_secs)
+        );
+
+        let now_secs = sample_secs + 60; // 1 minute past resetTime
+        let quota_summary = json!({
+            "quotaSummary": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-5h",
+                                "remainingFraction": 0.15,
+                                "resetTime": {"seconds": sample_secs, "nanos": 0}
+                            },
+                            {
+                                "bucketId": "gemini-weekly",
+                                "remainingFraction": 1.0,
+                                "resetTime": {"seconds": sample_secs, "nanos": 0}
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let summary = parse_user_quota_at(&json!({"userStatus": {}}), Some(&quota_summary), now_secs);
+        assert_eq!(summary.quota_pools.len(), 1);
+        let b5h = summary.quota_pools[0].window_5h.as_ref().unwrap();
+        assert!(b5h.is_reset);
+        assert_eq!(b5h.reset_time.as_deref(), Some("2026-12-15T12:34:56Z"));
+        // Already at 1.0 does not need is_reset flag
+        let bweek = summary.quota_pools[0].window_weekly.as_ref().unwrap();
+        assert!(!bweek.is_reset);
+    }
+
+    #[test]
+    fn synthesizes_consolidated_pools_from_models_without_fake_weekly_quota() {
+        let now_secs = parse_iso8601_to_unix_secs("2026-12-15T10:00:00Z").unwrap();
+        let user_status = json!({
+            "userStatus": {
+                "planStatus": {
+                    "availablePromptCredits": 500,
+                    "availableFlowCredits": 100,
+                    "planInfo": {
+                        "planName": "Google AI Pro",
+                        "monthlyPromptCredits": 50000,
+                        "monthlyFlowCredits": 150000
+                    }
+                },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_1"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:00:00Z"}},
+                        {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_2"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:00:00Z"}},
+                        {"label": "Gemini 4 Neon (Low)", "modelOrAlias": {"model": "MODEL_3"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:00:00Z"}},
+                        {"label": "Gemini 4 Carbon (High)", "modelOrAlias": {"model": "MODEL_4"}, "quotaInfo": {"remainingFraction": 0.84, "resetTime": "2026-12-15T14:00:00Z"}},
+                        {"label": "Claude Opus 4.6 (High)", "modelOrAlias": {"model": "MODEL_5"}, "quotaInfo": {"remainingFraction": 0.50, "resetTime": "2026-12-15T13:30:00Z"}},
+                        {"label": "Claude Sonnet 4.6 (Medium)", "modelOrAlias": {"model": "MODEL_6"}, "quotaInfo": {"remainingFraction": 0.50, "resetTime": "2026-12-15T13:30:00Z"}},
+                        {"label": "GPT-5.2 (High)", "modelOrAlias": {"model": "MODEL_7"}, "quotaInfo": {"remainingFraction": 0.50, "resetTime": "2026-12-15T13:30:00Z"}}
+                    ]
+                }
+            }
+        });
+
+        let summary = parse_user_quota_at(&user_status, None, now_secs);
+        assert_eq!(summary.quota_pools.len(), 2);
+
+        let gemini = &summary.quota_pools[0];
+        assert_eq!(gemini.key, "gemini");
+        assert_eq!(gemini.label, "Gemini");
+        assert_eq!(gemini.window_5h.as_ref().unwrap().remaining_fraction, Some(0.84));
+        assert!(gemini.window_weekly.is_none(), "must never fabricate weekly quota from legacy promptCredits");
+        assert_eq!(gemini.model_labels, vec!["Gemini 4 Neon", "Gemini 4 Carbon"]);
+
+        let claude = &summary.quota_pools[1];
+        assert_eq!(claude.key, "claude");
+        assert_eq!(claude.label, "Claude / GPT");
+        assert_eq!(claude.window_5h.as_ref().unwrap().remaining_fraction, Some(0.50));
+        assert!(claude.window_weekly.is_none(), "must never fabricate weekly quota from legacy promptCredits");
+        assert_eq!(
+            claude.model_labels,
+            vec!["Claude Opus 4.6", "Claude Sonnet 4.6", "GPT-5.2"]
+        );
     }
 }
