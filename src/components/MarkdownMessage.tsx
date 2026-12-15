@@ -1683,6 +1683,19 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     onPreviewImage: (img) => setLightboxImg(img),
   }));
 
+  // Only show compact inline chips below text for attached images not already referenced inline as [Image #N].
+  const unreferencedImages = createMemo<readonly MessageImage[]>(() => {
+    const list = props.images;
+    if (!list || list.length === 0) return [];
+    const body = parsed().body;
+    const inlineNums = new Set<number>();
+    for (const m of body.matchAll(/\[Image #(\d+)(?::[^\]\r\n]+)?\]/g)) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isInteger(n) && n > 0) inlineNums.add(n);
+    }
+    return list.filter((img, i) => !inlineNums.has(img.index) && !inlineNums.has(i + 1));
+  });
+
   const collapseThreshold = () => props.codeCollapseLineThreshold ?? DEFAULT_CODE_COLLAPSE_LINES;
 
   const isUserRole = () => props.role === "user";
@@ -1801,20 +1814,10 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
             />
           </Show>
 
-          <Show when={(props.images?.length ?? 0) > 0}>
+          <Show when={unreferencedImages().length > 0}>
             <div class="md-image-gallery" aria-label="附带图片">
-              <For each={props.images ?? []}>
-                {(img) => (
-                  <button
-                    type="button"
-                    class="md-image-card"
-                    title={`${img.name}（点击查看大图）`}
-                    onClick={() => setLightboxImg(img)}
-                  >
-                    <img src={img.dataUrl} alt={img.name} />
-                    <span class="md-image-card-badge">图片 {img.index}</span>
-                  </button>
-                )}
+              <For each={unreferencedImages()}>
+                {(img) => <InlineImageChip index={img.index} handlers={fileHandlers()} />}
               </For>
             </div>
           </Show>
