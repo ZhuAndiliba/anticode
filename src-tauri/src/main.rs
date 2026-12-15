@@ -2888,6 +2888,7 @@ async fn git_stash_apply(
     index: String,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::stash_apply(&target, &project, &index).await
     })
@@ -2903,6 +2904,7 @@ async fn git_stash_drop(
     index: String,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::stash_drop(&target, &project, &index).await
     })

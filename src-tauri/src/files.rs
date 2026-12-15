@@ -1429,6 +1429,12 @@ exit 127
                 let read_script = r#"
 target="$1/$2"
 if [ -L "$target" ] || [ ! -f "$target" ]; then exit 3; fi
+root=$(cd -- "$1" 2>/dev/null && pwd -P) || exit 3
+dir=$(cd -- "$(dirname -- "$target")" 2>/dev/null && pwd -P) || exit 3
+case "$dir/" in
+  "${root%/}/"*) ;;
+  *) exit 3 ;;
+esac
 size=$(wc -c < "$target")
 if [ "$size" -gt "$3" ]; then exit 4; fi
 base64 < "$target"
@@ -1463,8 +1469,15 @@ base64 < "$target"
                     let write_script = r#"
 target="$1/$2"
 if [ -L "$target" ] || [ ! -f "$target" ]; then exit 3; fi
+root=$(cd -- "$1" 2>/dev/null && pwd -P) || exit 3
+dir=$(cd -- "$(dirname -- "$target")" 2>/dev/null && pwd -P) || exit 3
+case "$dir/" in
+  "${root%/}/"*) ;;
+  *) exit 3 ;;
+esac
 tmp="${target}.agd-tmp-$$"
-if base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
+# cp -p keeps the original mode; the redirect then only replaces the content.
+if cp -p -- "$target" "$tmp" && base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
   exit 0
 fi
 rm -f -- "$tmp"
