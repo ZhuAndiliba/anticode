@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod chat_ops;
 pub mod files;
 pub mod logging;
 pub mod ls;

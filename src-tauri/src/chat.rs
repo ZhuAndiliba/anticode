@@ -1,20 +1,26 @@
-use crate::{files, remote::Remote};
+use crate::{chat_ops, files, remote::Remote};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
 use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
 
+pub use crate::chat_ops::{
+    BtwMessage, BtwSideThread, EditResendResult, ErrorDiagnosis, ForkResult, ImageAttachment,
+    LiveActivityEvent, PlanStepItem, SendOptions, SlashCommandItem, StreamTelemetry, TokenGroup,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Model {
-    id: String,
-    label: String,
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +469,7 @@ fn assistant_step_text(step: &Value) -> Option<&str> {
         })
 }
 
-fn short_path_label(raw: &str) -> String {
+pub(crate) fn short_path_label(raw: &str) -> String {
     let trimmed = raw.trim();
     let decoded = workspace_path_from_uri(trimmed).unwrap_or_else(|| trimmed.to_owned());
     decoded
@@ -475,7 +481,7 @@ fn short_path_label(raw: &str) -> String {
         .to_owned()
 }
 
-fn truncate_activity(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_activity(text: &str, max_chars: usize) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = clean.chars().take(max_chars).collect();
     if clean.chars().count() > max_chars {
@@ -1548,7 +1554,7 @@ fn next_frame(buffer: &[u8]) -> Result<Option<(usize, u8, Value)>> {
     )))
 }
 
-fn answer(step: &Value) -> Option<&str> {
+pub(crate) fn answer(step: &Value) -> Option<&str> {
     step.pointer("/plannerResponse/response")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
@@ -1567,7 +1573,7 @@ fn error_message(error: &Value) -> Option<&str> {
         .find_map(|field| error[field].as_str().filter(|text| !text.is_empty()))
 }
 
-fn update_steps<'a>(update: &'a Value) -> impl Iterator<Item = (usize, &'a Value)> {
+pub(crate) fn update_steps<'a>(update: &'a Value) -> impl Iterator<Item = (usize, &'a Value)> {
     let table = &update["stepsUpdate"];
     table["indices"]
         .as_array()
@@ -1577,7 +1583,7 @@ fn update_steps<'a>(update: &'a Value) -> impl Iterator<Item = (usize, &'a Value
         .filter_map(|(index, step)| Some((step_index(index)? as usize, step)))
 }
 
-fn step_index(value: &Value) -> Option<u32> {
+pub(crate) fn step_index(value: &Value) -> Option<u32> {
     value
         .as_u64()
         .and_then(|index| index.try_into().ok())
@@ -2026,6 +2032,15 @@ pub enum ChatEvent {
     Diffs {
         items: Vec<FileDiffItem>,
     },
+    Activity {
+        items: Vec<LiveActivityEvent>,
+    },
+    PlanSteps {
+        steps: Vec<PlanStepItem>,
+    },
+    Telemetry {
+        telemetry: StreamTelemetry,
+    },
     Cancelled,
 }
 
@@ -2049,12 +2064,32 @@ pub async fn send(
     input: String,
     stream: Channel<ChatEvent>,
 ) -> Result<()> {
-    if !model.starts_with("MODEL_") || model.len() > 128 {
-        bail!("Choose a model from this host's catalog.");
-    }
-    if input.trim().is_empty() || input.len() > 128 * 1024 {
-        bail!("Enter a non-empty message under 128 KiB.");
-    }
+    send_message(
+        remote,
+        cascade,
+        project,
+        model,
+        input,
+        SendOptions::default(),
+        stream,
+    )
+    .await
+}
+
+pub async fn send_message(
+    remote: &Remote,
+    cascade: &str,
+    project: &str,
+    model: &str,
+    input: String,
+    opts: SendOptions,
+    stream: Channel<ChatEvent>,
+) -> Result<()> {
+    let cascade = validate_cascade_id(cascade)?;
+    let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
+    // Validate input and image attachments before opening the stream.
+    let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
+
     let prior = match remote
         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
         .await
@@ -2080,18 +2115,12 @@ pub async fn send(
             }))?,
         )
         .await?;
-    let config = json!({
-        "plannerConfig": {
-            "requestedModel": {"model": model},
-            "conversational": {"plannerMode": "CONVERSATIONAL_PLANNER_MODE_DEFAULT", "agenticMode": true},
-            "toolConfig": {"runCommand": {"autoCommandConfig": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"}}}
-        }
-    });
     let input = if let Some(prompt) = input.trim().strip_prefix("/swarm ") {
+        let base_config = chat_ops::build_cascade_config(model, None)?;
         let commands = remote
             .unary(
                 "GetSlashCommands",
-                json!({"cascadeId": cascade, "cascadeConfig": config}),
+                json!({"cascadeId": cascade, "cascadeConfig": base_config}),
             )
             .await?;
         let instruction = commands["commands"]
@@ -2106,16 +2135,22 @@ pub async fn send(
     } else {
         input
     };
-    remote
-        .unary(
-            "SendUserCascadeMessage",
-            json!({
-                "cascadeId": cascade,
-                "items": [{"text": input}],
-                "cascadeConfig": config,
-            }),
-        )
-        .await?;
+    let payload = chat_ops::build_send_user_message_payload(cascade, &input, config, &opts)?;
+    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
+        if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
+            crate::logging::info(&format!(
+                "SendUserCascadeMessage rejected effort config for {cascade}; retrying without reasoningConfig: {err:#}"
+            ));
+            let fallback_config = chat_ops::build_cascade_config(model, None)?;
+            let fallback_payload =
+                chat_ops::build_send_user_message_payload(cascade, &input, fallback_config, &opts)?;
+            remote
+                .unary("SendUserCascadeMessage", fallback_payload)
+                .await?;
+        } else {
+            return Err(err);
+        }
+    }
 
     let turn = receive_turn(remote, cascade, project, response, offset, &stream).await;
     let cleared = stream.send(ChatEvent::Approvals { items: Vec::new() });
@@ -2139,6 +2174,11 @@ async fn receive_turn(
     let mut replies = BTreeMap::new();
     let mut approvals = BTreeMap::new();
     let mut diffs = BTreeMap::new();
+    let mut activities = BTreeMap::new();
+    let mut plan_steps: Vec<PlanStepItem> = Vec::new();
+    let mut telemetry = StreamTelemetry::default();
+    let turn_started = Instant::now();
+    let mut first_token_ms: Option<u64> = None;
     let mut trajectory_id = String::new();
     let mut busy = false;
     let mut cancelled = false;
@@ -2178,6 +2218,19 @@ async fn receive_turn(
                     items: diffs.values().cloned().collect(),
                 })?;
             }
+            if chat_ops::update_live_activities(&mut activities, trajectory, offset) {
+                stream.send(ChatEvent::Activity {
+                    items: activities.values().cloned().collect(),
+                })?;
+            }
+            if let Some(next_steps) = chat_ops::extract_plan_steps_from_update(trajectory, offset)
+                && next_steps != plan_steps
+            {
+                plan_steps = next_steps;
+                stream.send(ChatEvent::PlanSteps {
+                    steps: plan_steps.clone(),
+                })?;
+            }
             cancelled |= cancellation_detected(update, offset);
             let mut changed = false;
             for (index, step) in update_steps(trajectory).filter(|(index, _)| *index >= offset) {
@@ -2187,9 +2240,27 @@ async fn receive_turn(
                 if let Some(text) = answer(step)
                     && !replies.get(&index).is_some_and(|previous| previous == text)
                 {
+                    if first_token_ms.is_none() {
+                        first_token_ms =
+                            Some(turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    }
                     replies.insert(index, text.to_owned());
                     changed = true;
                 }
+            }
+            let elapsed_ms = Some(turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            let now_ms = chat_ops::now_epoch_ms();
+            if chat_ops::merge_stream_telemetry(
+                &mut telemetry,
+                update,
+                offset,
+                elapsed_ms,
+                first_token_ms,
+                now_ms,
+            ) {
+                stream.send(ChatEvent::Telemetry {
+                    telemetry: telemetry.clone(),
+                })?;
             }
             if changed {
                 publish(&replies, stream)?;
@@ -2216,16 +2287,36 @@ async fn receive_turn(
                     let result = remote
                         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
                         .await?;
-                    let steps = result["steps"]
+                    let final_steps = result["steps"]
                         .as_array()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                        .skip(offset);
-                    if steps.clone().any(|(_, step)| cancelled_step(step)) {
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let turn_slice = &final_steps[offset.min(final_steps.len())..];
+                    if turn_slice.iter().any(cancelled_step) {
                         return Ok(true);
                     }
-                    for (index, step) in steps {
+                    let final_plan = chat_ops::extract_plan_steps(turn_slice);
+                    if !final_plan.is_empty() && final_plan != plan_steps {
+                        plan_steps = final_plan;
+                        stream.send(ChatEvent::PlanSteps {
+                            steps: plan_steps.clone(),
+                        })?;
+                    }
+                    let final_elapsed_ms =
+                        Some(turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    if chat_ops::merge_stream_telemetry_from_steps(
+                        &mut telemetry,
+                        final_steps,
+                        offset,
+                        final_elapsed_ms,
+                        first_token_ms,
+                        chat_ops::now_epoch_ms(),
+                    ) {
+                        stream.send(ChatEvent::Telemetry {
+                            telemetry: telemetry.clone(),
+                        })?;
+                    }
+                    for (index, step) in final_steps.iter().enumerate().skip(offset) {
                         if let Some(error) = step_error(step) {
                             bail!("{error}");
                         }
@@ -2871,5 +2962,51 @@ mod tests {
             quota.models[0].reset_time.as_deref(),
             Some("2026-12-16T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn serializes_extended_chat_events_in_camel_case() {
+        let activity = serde_json::to_value(ChatEvent::Activity {
+            items: vec![LiveActivityEvent {
+                step_id: "step-1".into(),
+                kind: "command".into(),
+                label: "运行命令".into(),
+                detail: "cargo test".into(),
+                status: "running".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(activity["type"], "activity");
+        assert_eq!(activity["items"][0]["stepId"], "step-1");
+
+        let plan = serde_json::to_value(ChatEvent::PlanSteps {
+            steps: vec![PlanStepItem {
+                title: "验证编译".into(),
+                status: "done".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(plan["type"], "planSteps");
+        assert_eq!(plan["steps"][0]["title"], "验证编译");
+
+        let telemetry = serde_json::to_value(ChatEvent::Telemetry {
+            telemetry: StreamTelemetry {
+                ttft_ms: Some(320),
+                decode_tok_per_sec: Some(68.5),
+                context_tokens: Some(12000),
+                context_limit: Some(200000),
+                token_groups: vec![TokenGroup {
+                    label: "Tools".into(),
+                    tokens: 3000,
+                }],
+                cache_hit_rate: Some(0.85),
+                cache_expires_at: Some(1_700_000_300_000),
+            },
+        })
+        .unwrap();
+        assert_eq!(telemetry["type"], "telemetry");
+        assert_eq!(telemetry["telemetry"]["ttftMs"], 320);
+        assert_eq!(telemetry["telemetry"]["decodeTokPerSec"], 68.5);
+        assert_eq!(telemetry["telemetry"]["cacheHitRate"], 0.85);
     }
 }
