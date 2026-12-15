@@ -1,4 +1,5 @@
 import { version } from "../../package.json";
+import type { TargetKind } from "../types";
 
 export const appUpdate = {
   check: "检查更新",
@@ -17,7 +18,7 @@ export const serverUpdate = {
   installed: (version: string) => `语言服务器 ${version}`,
   upgrade: (version: string) => `更新 LS 至 ${version}`,
   confirm: (host: string, current: string, next: string) =>
-    `将 ${host} 的语言服务器从 ${current} 更新至 ${next}？更新会重启该服务器及此应用的 SSH 终端，并保留远程登录。`,
+    `将 ${host} 的语言服务器从 ${current} 更新至 ${next}？更新会重启该客户端上的语言服务器，并保留已有登录状态。`,
   updating: "正在更新语言服务器…",
   failed: "语言服务器更新失败",
 };
@@ -104,11 +105,11 @@ export const editorText = {
     missingEntry: "路径已不存在，或不是常规文件或文件夹。",
     fileTooLarge: "文件超过 2 MiB。",
     notText: "无法编辑二进制文件或非 UTF-8 文本。",
-    fileChanged: "远程文件已更改，未覆盖。请先复制本地修改，再关闭并重新打开文件。",
+    fileChanged: "目标文件已更改，未覆盖。请先复制本地修改，再关闭并重新打开文件。",
     entryExists: "此名称已存在。",
     entryOpen: "目标路径有已打开的文件。请先关闭对应标签页。",
-    renameFailed: "无法通过 SSH 重命名文件或文件夹。",
-    unknownProject: "此项目不属于当前 SSH 主机。",
+    renameFailed: "无法重命名文件或文件夹。",
+    unknownProject: "此项目不属于当前客户端。",
   } as Record<string, string>,
 };
 
@@ -128,16 +129,15 @@ export const messages = {
   },
   sidebar: {
     newChat: "新建对话",
-    sshHosts: "SSH 主机",
-    sshBadge: "SSH",
-    reloadSshConfig: "重新加载 SSH 配置",
-    expandHost: "展开主机",
-    collapseHost: "收起主机",
+    clients: "客户端",
+    addSshHost: "添加 SSH 主机",
+    reloadClients: "刷新客户端列表",
+    settings: "设置",
+    expandHost: "展开客户端",
+    collapseHost: "收起客户端",
     addProjectFolder: "添加项目目录",
     addProjectTo: (host: string) => `为 ${host} 添加项目目录`,
-    noHostsHintPrefix: "请在 ",
-    noHostsHintMiddle: " 中添加具名 ",
-    noHostsHintSuffix: "，然后点击刷新。",
+    noHostsHint: "暂无可用客户端，请在设置中扫描本机/WSL 或添加 SSH 主机。",
     otherConversations: "其他历史对话",
     refreshHistory: "刷新对话历史",
     loadingHistory: "加载历史中…",
@@ -149,26 +149,51 @@ export const messages = {
   },
   topbar: {
     workspace: "工作区",
-    disconnectHost: "断开主机连接",
+    disconnectHost: "断开当前客户端",
+    openSettings: "打开设置",
   },
   empty: {
-    noHostTitle: "远程工作区",
-    noHostDescription: "在 ~/.ssh/config 中添加具名 SSH 主机即可开始。",
-    remoteWorkspace: "远程工作区",
+    noHostTitle: "工作区",
+    noHostDescription: "在设置中扫描本机 / WSL 客户端，或添加独立的 SSH 主机即可开始。",
+    openSettings: "打开设置",
+    addSshHost: "添加 SSH 主机",
+    manageClientLs: "管理客户端与 LS",
+    workspaceEyebrow: (kind?: TargetKind) =>
+      kind === "local" ? "本机工作区" : kind === "wsl" ? "WSL 工作区" : "远程工作区",
     signInTitle: "登录 Antigravity",
     chooseProjectTitle: "选择一个项目目录",
-    offlineDescription: "通过 SSH 连接并在该主机上启动官方语言服务器。",
-    connectToHost: "连接主机",
-    startingDescription: "首次连接会在远端主机上自动下载并校验官方语言服务器。",
-    onlineNoProjectDescription: "项目是远端主机上的目录。在左侧栏选择或添加一个项目即可开始对话。",
+    offlineDescription: (kind?: TargetKind) => {
+      if (kind === "local") return "在本机直接启动官方语言服务器，零 SSH 配置即可开始开发。";
+      if (kind === "wsl") return "在 WSL 发行版中启动官方语言服务器，直接操作 WSL 工作区。";
+      return "通过软件内置 SSH 连接并在该远端主机上启动官方语言服务器。";
+    },
+    connectAction: (kind?: TargetKind) => {
+      if (kind === "local") return "启动本机服务";
+      if (kind === "wsl") return "连接 WSL";
+      return "连接主机";
+    },
+    startingDescription: (kind?: TargetKind) => {
+      if (kind === "local") return "正在本机准备并启动官方语言服务器，首次运行将自动校验版本。";
+      if (kind === "wsl") return "正在 WSL 环境中准备并启动官方语言服务器。";
+      return "首次连接会在远端主机上自动下载并校验官方语言服务器。";
+    },
+    onlineNoProjectDescription: (kind?: TargetKind) => {
+      if (kind === "local") return "在左侧栏选择或添加一个本机项目目录即可开始对话。";
+      if (kind === "wsl") return "在左侧栏选择或添加一个 WSL 内的项目目录即可开始对话。";
+      return "项目是远端主机上的目录。在左侧栏选择或添加一个项目即可开始对话。";
+    },
     signInDescription: "请在浏览器中完成登录。如果 localhost 页面无法打开，请从地址栏复制完整回调链接并粘贴到下方。",
     openGoogleSignIn: "打开 Google 登录",
     callbackUrlLabel: "回调链接",
     callbackUrlPlaceholder: "http://localhost:…/auth/callback?…",
     signingIn: "正在登录…",
     completeSignIn: "完成登录",
-    authNote: "登录令牌仅保存在该 SSH 主机上。",
-    hostNotReadyError: "远端语言服务器未就绪，请检查登录状态或重新连接。",
+    authNote: (kind?: TargetKind) => {
+      if (kind === "local") return "登录令牌仅保存在本机。";
+      if (kind === "wsl") return "登录令牌仅保存在该 WSL 环境中。";
+      return "登录令牌仅保存在该 SSH 主机上。";
+    },
+    hostNotReadyError: "语言服务器未就绪，请检查登录状态、LS 版本管理或重新连接。",
   },
   chat: {
     agentEyebrow: "ANTIGRAVITY 智能体",
@@ -188,7 +213,11 @@ export const messages = {
     modelAriaLabel: "选择模型",
     loadingModels: "加载模型中…",
     sendMessage: "发送消息",
-    connectedViaSsh: "通过 SSH 连接",
+    connectionMode: (kind?: TargetKind) => {
+      if (kind === "local") return "本机直连";
+      if (kind === "wsl") return "WSL 直连";
+      return "通过 SSH 连接";
+    },
     enterToSend: "Enter 发送",
     resumedBadge: "已恢复会话",
     readOnlyHint: "该对话所属目录未添加到左侧项目列表，添加后即可继续发送消息。",
@@ -197,10 +226,14 @@ export const messages = {
   dialog: {
     close: "关闭",
     addProjectTitle: "添加项目目录",
-    addProjectDescPrefix: "输入远端主机 ",
-    addProjectDescSuffix: " 上的绝对路径。",
-    remotePathLabel: "远端路径",
-    remotePathPlaceholder: "/home/user/projects/my-app",
+    addProjectDesc: (label: string, kind?: TargetKind) => {
+      if (kind === "local") return `输入本机上的项目绝对路径。`;
+      if (kind === "wsl") return `输入 ${label} 中的项目绝对路径。`;
+      return `输入客户端 ${label} 上的项目绝对路径。`;
+    },
+    projectPathLabel: "项目绝对路径",
+    projectPathPlaceholder: (kind?: TargetKind) =>
+      kind === "local" ? "/path/to/my-app" : "/home/user/projects/my-app",
     cancel: "取消",
     addFolder: "添加目录",
   },
@@ -237,11 +270,11 @@ export const app = {
   Usage: "用量",
   panel: "工作区面板",
   filesTitle: "项目文件，一目了然",
-  filesDescription: "选择远程项目后，即可浏览文件与编辑代码；文件会保留在远程主机上。",
+  filesDescription: "选择项目后，即可浏览文件与编辑代码；文件会保留在对应客户端上。",
   usageTitle: "看清每一次投入",
   usageDescription: "模型用量统计尚未接入。本版本不会显示未经核实的消耗数据。",
   notConnected: "尚未接入",
-  remoteContext: "远程工作空间",
+  remoteContext: "工作空间",
   projectContext: "项目上下文",
   noProjectContext: "选择项目后，在这里查看工作区上下文",
   conversationCount: "{count} 个项目会话",
@@ -251,24 +284,24 @@ export const app = {
   signIn: "需要登录",
   authorizing: "正在登录",
   online: "已连接",
-  serverNotReady: "远程语言服务尚未就绪，请检查登录状态或重新连接。",
+  serverNotReady: "语言服务尚未就绪，请检查登录状态或重新连接。",
   searchLabel: "搜索项目和会话",
   searchPlaceholder: "搜索项目或会话…",
   clearSearch: "清除搜索",
   projects: "项目",
-  reload: "重新加载 SSH 配置",
+  reload: "刷新客户端列表",
   expandHost: "展开 {host}",
   collapseHost: "收起 {host}",
   addProjectTo: "为 {host} 添加项目",
   addProjectFolder: "添加项目文件夹",
   configureHostBefore: "请在",
-  configureHostAfter: "中添加具名 Host，然后重新加载列表。",
+  configureHostAfter: "中添加客户端，然后刷新列表。",
   noProjects: "没有匹配的项目",
   conversations: "最近会话",
   noConversations: "没有匹配的会话",
   conversationsEmpty: "项目会话会显示在这里",
   sessionOnly: "会话仅保留在本次应用运行期间",
-  sshWorkspaces: "SSH 工作空间",
+  sshWorkspaces: "客户端工作空间",
   localDevice: "仅存储在此设备",
   workspace: "工作空间",
   disconnect: "断开连接",
@@ -283,14 +316,14 @@ export const app = {
   workspacePreview: "工作空间预览",
   swarmTitle: "让多个智能体并肩协作",
   changesTitle: "每一处变更，尽在掌握",
-  terminalTitle: "你的远程终端",
-  swarmDescription: "连接主机并选择项目，使用 Antigravity 原生协作看板管理成员、分配任务和查看对话。",
+  terminalTitle: "交互式终端",
+  swarmDescription: "连接客户端并选择项目，使用 Antigravity 原生协作看板管理成员、分配任务和查看对话。",
   changesDescription: "这里将呈现文件差异与代码审阅。本版本尚未接入变更追踪功能。",
-  terminalDescription: "通过 SSH 直接在远程主机启动交互式终端会话。",
+  terminalDescription: "在当前客户端上直接启动交互式终端会话。",
   backToConversation: "返回对话",
-  remoteWorkspaces: "你的远程工作空间",
-  addHostToStart: "添加一个具名 SSH 主机，开始工作",
-  remoteWorkspace: "远程工作空间",
+  remoteWorkspaces: "你的工作空间",
+  addHostToStart: "选择或添加一个客户端，开始工作",
+  remoteWorkspace: "工作空间",
   signInTitle: "登录 Antigravity",
   chooseFolder: "选择项目文件夹",
   projectConversation: "项目会话",
@@ -317,13 +350,13 @@ export const app = {
   workspaceDetails: "工作空间详情",
   focus: "专注",
   connection: "连接",
-  selectHostDetails: "选择一个 SSH 主机以查看详情",
-  host: "主机",
+  selectHostDetails: "选择一个客户端以查看详情",
+  host: "客户端",
   user: "用户",
   port: "端口",
   currentProject: "当前项目",
   selectProject: "从侧栏选择一个项目文件夹",
-  filesStayRemote: "文件保留在你的主机上",
+  filesStayRemote: "文件保留在目标客户端上",
   agentActivity: "智能体动态",
   workingOnRequest: "正在处理你的请求",
   clearStartingPoint: "一切从这里开始",
@@ -338,21 +371,21 @@ export const app = {
   moreFocus: "多一点专注",
   close: "关闭",
   addFolderDescription: "在 {host} 上选择一个绝对路径。",
-  remotePath: "远程路径",
+  remotePath: "项目绝对路径",
   remotePathPlaceholder: "/home/user/projects/my-app",
   cancel: "取消",
   addFolder: "添加文件夹",
-  connectDescription: "通过 SSH 连接，在此主机上启动官方语言服务。",
-  connectToHost: "连接主机",
-  firstConnection: "首次连接会在主机上下载并校验官方语言服务。",
-  chooseProjectDescription: "项目是远程机器上的文件夹。在侧栏选择一个，即可开始对话。",
+  connectDescription: "连接并在此客户端上启动官方语言服务。",
+  connectToHost: "连接客户端",
+  firstConnection: "首次连接会自动下载并校验官方语言服务。",
+  chooseProjectDescription: "在侧栏选择或添加一个项目目录，即可开始对话。",
   loginDescription: "在浏览器中完成登录。如果本地回调页面无法打开，请复制地址栏中的完整网址并粘贴到这里。",
   openGoogleSignIn: "打开 Google 登录",
   callbackUrl: "回调网址",
   callbackPlaceholder: "http://localhost:…/auth/callback?…",
   signingIn: "正在登录…",
   completeSignIn: "完成登录",
-  tokensStayRemote: "登录令牌仅保留在此 SSH 主机上",
+  tokensStayRemote: "登录令牌仅保留在当前客户端上",
 } as const;
 
 export const terminal = {
@@ -368,11 +401,23 @@ export const terminal = {
   exitedWithCode: (code: number) => `进程已退出（退出码 ${code}）`,
   exitedWithReason: (reason: string) => `进程已退出（${reason}）`,
   disconnected: "终端连接已关闭",
-  noHostTitle: "未选择 SSH 主机",
-  noHostDesc: "请先在左侧选择一台 SSH 主机，再打开远程终端。",
-  emptyTitle: "SSH 远程终端",
-  emptyDesc: (host: string, cwd?: string) =>
-    cwd ? `将在 ${host} 的 ${cwd} 启动交互式 Shell` : `将在 ${host} 启动交互式 Shell`,
-  openFirst: "新建 SSH 终端",
+  noHostTitle: "未选择客户端",
+  noHostDesc: "请先在左侧选择一个客户端，再打开终端。",
+  emptyTitle: (kind?: TargetKind) => {
+    if (kind === "local") return "本机终端";
+    if (kind === "wsl") return "WSL 终端";
+    return "SSH 终端";
+  },
+  emptyDesc: (label: string, kind?: TargetKind, cwd?: string) => {
+    if (kind === "local") {
+      return cwd ? `将在本机目录 ${cwd} 启动交互式 Shell` : "将在本机启动交互式 Shell";
+    }
+    return cwd ? `将在 ${label} 的 ${cwd} 启动交互式 Shell` : `将在 ${label} 启动交互式 Shell`;
+  },
+  openFirst: (kind?: TargetKind) => {
+    if (kind === "local") return "新建本机终端";
+    if (kind === "wsl") return "新建 WSL 终端";
+    return "新建 SSH 终端";
+  },
   tabLabel: (index: number) => `终端 ${index}`,
 };

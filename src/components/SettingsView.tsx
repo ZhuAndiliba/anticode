@@ -1,0 +1,1463 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Box,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Cpu,
+  Download,
+  ExternalLink,
+  FolderInput,
+  HardDrive,
+  KeyRound,
+  Monitor,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  Unplug,
+  Wrench,
+  X,
+} from "lucide-solid";
+import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
+import { createStore } from "solid-js/store";
+import { messages as t } from "../locales/zh-CN";
+import {
+  authMethodLabel,
+  formatBytes,
+  hostEndpointSummary,
+  hostKindLabel,
+  type AppSettings,
+  type Host,
+  type HostSessionState,
+  type InstalledLsVersion,
+  type KnownHostRecord,
+  type LsInstallProgress,
+  type LsReleaseItem,
+  type LsStatus,
+  type TargetKind,
+} from "../types";
+import { AppUpdater } from "./AppUpdater";
+import "./SettingsView.css";
+
+type SettingsTab = "clients" | "ssh" | "general";
+type ClientFilter = "all" | TargetKind;
+
+type TestState = {
+  busy?: boolean;
+  ok?: boolean;
+  message?: string;
+};
+
+const hostKey = (alias: string) => JSON.stringify(alias);
+
+const stageLabel = (stage: LsInstallProgress["stage"]): string => {
+  switch (stage) {
+    case "probing":
+      return "正在探测目标环境";
+    case "downloading":
+      return "正在下载语言服务器";
+    case "extracting":
+      return "正在解压文件";
+    case "verifying":
+      return "正在校验 SHA-256";
+    case "activating":
+      return "正在设为启用版本";
+    case "done":
+      return "安装完成";
+  }
+};
+
+const sourceLabel = (source: InstalledLsVersion["source"]): string => {
+  switch (source) {
+    case "managed":
+      return "软件托管";
+    case "imported":
+      return "导入自官方";
+    case "custom":
+      return "自定义";
+  }
+};
+
+export function HostKindIcon(props: { kind: TargetKind; size?: number }) {
+  const size = () => props.size ?? 15;
+  return (
+    <Show
+      when={props.kind === "local"}
+      fallback={
+        <Show when={props.kind === "wsl"} fallback={<Server size={size()} />}>
+          <Box size={size()} />
+        </Show>
+      }
+    >
+      <Monitor size={size()} />
+    </Show>
+  );
+}
+
+export function SettingsView(props: {
+  hosts: Host[];
+  settings: AppSettings;
+  sessions: Record<string, HostSessionState>;
+  initialLsHost?: string;
+  onBack: () => void;
+  onOpenWorkspace: (alias: string) => void;
+  onConnect: (alias: string) => Promise<void>;
+  onDisconnect: (alias: string) => Promise<void>;
+  onRefreshHosts: () => Promise<void>;
+  onAddSshHost: () => void;
+  onEditSshHost: (host: Host) => void;
+  onDeletedHost: (alias: string) => Promise<void>;
+  onSettingsSaved: (settings: AppSettings) => void;
+  runWithHostKeyRetry: <T>(action: () => Promise<T>) => Promise<T>;
+}) {
+  const [activeTab, setActiveTab] = createSignal<SettingsTab>("clients");
+  const [filter, setFilter] = createSignal<ClientFilter>("all");
+  const [banner, setBanner] = createSignal<{ kind: "info" | "success" | "error"; text: string } | null>(null);
+
+  // Client scan & official releases fetch
+  const [scanning, setScanning] = createSignal(false);
+  const [fetchingReleases, setFetchingReleases] = createSignal(false);
+  const [officialReleases, setOfficialReleases] = createSignal<LsReleaseItem[]>([]);
+
+  // Per-host test results & deletion busy
+  const [testStates, setTestStates] = createStore<Record<string, TestState>>({});
+  const [deletingAlias, setDeletingAlias] = createSignal<string | null>(null);
+
+  // LS management state
+  const [lsHostAlias, setLsHostAlias] = createSignal<string>(props.initialLsHost ?? "");
+  const [lsStatuses, setLsStatuses] = createStore<Record<string, LsStatus | undefined>>({});
+  const [lsLoading, setLsLoading] = createStore<Record<string, boolean>>({});
+  const [lsError, setLsError] = createStore<Record<string, string | undefined>>({});
+  const [lsActionBusy, setLsActionBusy] = createStore<Record<string, string | undefined>>({});
+  const [installProgress, setInstallProgress] = createStore<Record<string, LsInstallProgress | undefined>>({});
+  const [customPathOpen, setCustomPathOpen] = createSignal(false);
+  const [customPathDraft, setCustomPathDraft] = createSignal("");
+  let lsPanelRef: HTMLDivElement | undefined;
+
+  // SSH keys & known hosts state
+  const [publicKey, setPublicKey] = createSignal("");
+  const [keyLoading, setKeyLoading] = createSignal(false);
+  const [keyCopied, setKeyCopied] = createSignal(false);
+  const [regenerating, setRegenerating] = createSignal(false);
+  const [knownHosts, setKnownHosts] = createSignal<KnownHostRecord[]>([]);
+  const [knownLoading, setKnownLoading] = createSignal(false);
+  const [removingEndpoint, setRemovingEndpoint] = createSignal<string | null>(null);
+  const [sshTabError, setSshTabError] = createSignal("");
+
+  // General settings state
+  const [savingSettings, setSavingSettings] = createSignal(false);
+  const [settingsSavedHint, setSettingsSavedHint] = createSignal("");
+  const [settingsError, setSettingsError] = createSignal("");
+
+  const hostCounts = createMemo(() => {
+    const all = props.hosts.length;
+    const local = props.hosts.filter((h) => h.kind === "local").length;
+    const wsl = props.hosts.filter((h) => h.kind === "wsl").length;
+    const ssh = props.hosts.filter((h) => h.kind === "ssh").length;
+    return { all, local, wsl, ssh };
+  });
+
+  const filteredHosts = createMemo(() => {
+    const f = filter();
+    if (f === "all") return props.hosts;
+    return props.hosts.filter((h) => h.kind === f);
+  });
+
+  const selectedLsHost = createMemo(() => props.hosts.find((h) => h.alias === lsHostAlias()));
+  const selectedLsStatus = createMemo(() => {
+    const alias = lsHostAlias();
+    return alias ? lsStatuses[hostKey(alias)] : undefined;
+  });
+
+  const mergedReleases = createMemo(() => {
+    const status = selectedLsStatus();
+    const map = new Map<string, LsReleaseItem>();
+    for (const item of status?.verifiedReleases ?? []) {
+      map.set(item.version, item);
+    }
+    for (const item of officialReleases()) {
+      if (!map.has(item.version)) {
+        map.set(item.version, item);
+      }
+    }
+    const list = Array.from(map.values());
+    return {
+      verified: list.filter((r) => r.verified),
+      experimental: list.filter((r) => !r.verified),
+    };
+  });
+
+  createEffect(() => {
+    if (props.initialLsHost) {
+      setActiveTab("clients");
+      setLsHostAlias(props.initialLsHost);
+      void loadLsStatus(props.initialLsHost);
+    }
+  });
+
+  createEffect(() => {
+    const status = selectedLsStatus();
+    if (status) {
+      setCustomPathDraft(status.customPath ?? "");
+    }
+  });
+
+  createEffect(() => {
+    const alias = lsHostAlias();
+    if (alias && !props.hosts.some((h) => h.alias === alias)) {
+      setLsHostAlias("");
+    }
+  });
+
+  createEffect(() => {
+    if (activeTab() === "ssh") {
+      void loadSshSecurityData();
+    }
+  });
+
+  onMount(() => {
+    if (props.initialLsHost) {
+      void loadLsStatus(props.initialLsHost);
+    } else if (props.hosts.length > 0) {
+      const preferred = props.hosts.find((h) => h.alias === props.settings.defaultTarget)?.alias ?? props.hosts[0].alias;
+      setLsHostAlias(preferred);
+      void loadLsStatus(preferred);
+    }
+  });
+
+  function showNotice(kind: "info" | "success" | "error", text: string) {
+    setBanner({ kind, text });
+  }
+
+  async function scanLocalTargets() {
+    setScanning(true);
+    setBanner(null);
+    try {
+      const found = await invoke<Host[]>("scan_local_targets");
+      await props.onRefreshHosts();
+      const wslCount = found.filter((h) => h.kind === "wsl").length;
+      showNotice(
+        "success",
+        wslCount > 0
+          ? `扫描完成：检测到本机与 ${wslCount} 个 WSL 发行版。`
+          : "扫描完成：已同步本机目标（当前系统未检测到 WSL 发行版）。",
+      );
+    } catch (err) {
+      showNotice("error", `扫描本机 / WSL 失败：${String(err)}`);
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function fetchOfficialReleases() {
+    setFetchingReleases(true);
+    setBanner(null);
+    try {
+      const releases = await invoke<LsReleaseItem[]>("ls_fetch_official_releases");
+      setOfficialReleases(releases);
+      const expCount = releases.filter((r) => !r.verified).length;
+      showNotice(
+        "success",
+        expCount > 0
+          ? `已拉取官方 LS 版本目录，共 ${releases.length} 个版本（含 ${expCount} 个官方新版）。`
+          : `已同步官方 LS 版本目录，共 ${releases.length} 个已验证版本。`,
+      );
+    } catch (err) {
+      showNotice("error", `检查官方 LS 版本失败：${String(err)}`);
+    } finally {
+      setFetchingReleases(false);
+    }
+  }
+
+  async function testSshHost(host: Host) {
+    const key = hostKey(host.alias);
+    setTestStates(key, { busy: true, ok: undefined, message: "正在测试 SSH 连通性…" });
+    try {
+      const output = await props.runWithHostKeyRetry(() =>
+        invoke<string>("test_ssh_host", { alias: host.alias }),
+      );
+      setTestStates(key, {
+        busy: false,
+        ok: true,
+        message: output ? `连接成功：${output.trim()}` : "SSH 连接成功",
+      });
+    } catch (err) {
+      setTestStates(key, {
+        busy: false,
+        ok: false,
+        message: `测试失败：${String(err)}`,
+      });
+    }
+  }
+
+  async function deleteSshHost(host: Host) {
+    const ok = window.confirm(
+      `确定删除 SSH 主机「${host.label}」吗？该主机下的连接、终端和项目列表记录也将一并移除。`,
+    );
+    if (!ok) return;
+    setDeletingAlias(host.alias);
+    try {
+      await invoke("delete_ssh_host", { alias: host.alias });
+      if (lsHostAlias() === host.alias) setLsHostAlias("");
+      await props.onDeletedHost(host.alias);
+      showNotice("success", `已删除 SSH 主机「${host.label}」。`);
+    } catch (err) {
+      showNotice("error", `删除 SSH 主机失败：${String(err)}`);
+    } finally {
+      setDeletingAlias(null);
+    }
+  }
+
+  async function openLsManager(alias: string) {
+    setLsHostAlias(alias);
+    setCustomPathOpen(false);
+    await loadLsStatus(alias);
+    requestAnimationFrame(() => {
+      lsPanelRef?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  async function loadLsStatus(alias: string) {
+    const key = hostKey(alias);
+    setLsLoading(key, true);
+    setLsError(key, undefined);
+    try {
+      const status = await props.runWithHostKeyRetry(() =>
+        invoke<LsStatus>("ls_status", { host: alias }),
+      );
+      setLsStatuses(key, status);
+      if (lsHostAlias() === alias) {
+        setCustomPathDraft(status.customPath ?? "");
+      }
+    } catch (err) {
+      setLsError(key, String(err));
+    } finally {
+      setLsLoading(key, false);
+    }
+  }
+
+  async function installLsRelease(alias: string, release: LsReleaseItem) {
+    const key = hostKey(alias);
+    setLsError(key, undefined);
+    setLsActionBusy(key, `install:${release.version}`);
+    setInstallProgress(key, {
+      stage: "probing",
+      version: release.version,
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+      message: "正在准备下载环境…",
+    });
+    try {
+      const updated = await props.runWithHostKeyRetry(async () => {
+        const channel = new Channel<LsInstallProgress>();
+        channel.onmessage = (progress) => {
+          setInstallProgress(key, progress);
+        };
+        return invoke<LsStatus>("ls_install", {
+          host: alias,
+          version: release.version,
+          executionId: release.executionId || null,
+          onProgress: channel,
+        });
+      });
+      setLsStatuses(key, updated);
+      showNotice("success", `已为「${selectedLsHost()?.label ?? alias}」安装语言服务器 v${release.version}。`);
+    } catch (err) {
+      setLsError(key, `安装失败：${String(err)}`);
+    } finally {
+      setLsActionBusy(key, undefined);
+      setTimeout(() => {
+        if (!lsActionBusy[key]) {
+          setInstallProgress(key, undefined);
+        }
+      }, 1500);
+    }
+  }
+
+  async function importOfficialLs(alias: string, candidatePath: string, version?: string | null) {
+    const key = hostKey(alias);
+    setLsError(key, undefined);
+    setLsActionBusy(key, `import:${candidatePath}`);
+    try {
+      const updated = await props.runWithHostKeyRetry(() =>
+        invoke<LsStatus>("ls_import_official", {
+          host: alias,
+          candidatePath,
+          version: version ?? null,
+        }),
+      );
+      setLsStatuses(key, updated);
+      showNotice("success", "已免下载导入官方语言服务器到软件托管目录。");
+    } catch (err) {
+      setLsError(key, `导入失败：${String(err)}`);
+    } finally {
+      setLsActionBusy(key, undefined);
+    }
+  }
+
+  async function activateLsVersion(alias: string, version: string) {
+    const key = hostKey(alias);
+    setLsError(key, undefined);
+    setLsActionBusy(key, `activate:${version}`);
+    try {
+      const updated = await props.runWithHostKeyRetry(() =>
+        invoke<LsStatus>("ls_activate", { host: alias, version }),
+      );
+      setLsStatuses(key, updated);
+      const isOnline = props.sessions[key]?.phase === "online";
+      showNotice(
+        "success",
+        isOnline
+          ? `已将启用版本切换为 v${version}（重新连接该客户端后生效）。`
+          : `已将启用版本切换为 v${version}。`,
+      );
+    } catch (err) {
+      setLsError(key, `切换启用版本失败：${String(err)}`);
+    } finally {
+      setLsActionBusy(key, undefined);
+    }
+  }
+
+  async function uninstallLsVersion(alias: string, version: string) {
+    if (!window.confirm(`确定删除语言服务器版本 v${version} 吗？删除后如需使用可重新下载。`)) {
+      return;
+    }
+    const key = hostKey(alias);
+    setLsError(key, undefined);
+    setLsActionBusy(key, `uninstall:${version}`);
+    try {
+      const updated = await props.runWithHostKeyRetry(() =>
+        invoke<LsStatus>("ls_uninstall", { host: alias, version }),
+      );
+      setLsStatuses(key, updated);
+      showNotice("success", `已卸载语言服务器 v${version}。`);
+    } catch (err) {
+      setLsError(key, `卸载失败：${String(err)}`);
+    } finally {
+      setLsActionBusy(key, undefined);
+    }
+  }
+
+  async function saveCustomLsPath(alias: string, pathValue: string | null) {
+    const key = hostKey(alias);
+    setLsError(key, undefined);
+    setLsActionBusy(key, "customPath");
+    try {
+      const updated = await props.runWithHostKeyRetry(() =>
+        invoke<LsStatus>("ls_set_custom_path", { host: alias, path: pathValue }),
+      );
+      setLsStatuses(key, updated);
+      setCustomPathDraft(updated.customPath ?? "");
+      showNotice("success", pathValue ? "已保存自定义 LS 路径。" : "已清除自定义 LS 路径。");
+    } catch (err) {
+      setLsError(key, `更新自定义路径失败：${String(err)}`);
+    } finally {
+      setLsActionBusy(key, undefined);
+    }
+  }
+
+  async function loadSshSecurityData() {
+    setSshTabError("");
+    setKeyLoading(true);
+    setKnownLoading(true);
+    try {
+      const [key, records] = await Promise.all([
+        invoke<string>("app_ssh_public_key"),
+        invoke<KnownHostRecord[]>("list_known_hosts"),
+      ]);
+      setPublicKey(key.trim());
+      setKnownHosts(records);
+    } catch (err) {
+      setSshTabError(`加载 SSH 安全数据失败：${String(err)}`);
+    } finally {
+      setKeyLoading(false);
+      setKnownLoading(false);
+    }
+  }
+
+  async function copyAppPublicKey() {
+    const key = publicKey();
+    if (!key) return;
+    try {
+      await navigator.clipboard?.writeText(key);
+      setKeyCopied(true);
+      setTimeout(() => setKeyCopied(false), 1800);
+    } catch {
+      setSshTabError("无法写入剪贴板，请手动选中复制。");
+    }
+  }
+
+  async function regenerateAppKey() {
+    const ok = window.confirm(
+      "确定重新生成软件专属 Ed25519 密钥吗？旧密钥将被永久覆盖，所有使用“软件专属密钥”的远端主机都需要重新写入新的公钥。",
+    );
+    if (!ok) return;
+    setRegenerating(true);
+    setSshTabError("");
+    try {
+      const nextKey = await invoke<string>("regenerate_app_ssh_key");
+      setPublicKey(nextKey.trim());
+      setKeyCopied(false);
+    } catch (err) {
+      setSshTabError(`重新生成密钥失败：${String(err)}`);
+    } finally {
+      setRegenerating(false);
+    }
+  }
+
+  async function removeKnownHost(endpoint: string) {
+    if (!window.confirm(`确定移除已知主机「${endpoint}」的指纹记录吗？下次连接该主机时需要重新确认指纹。`)) {
+      return;
+    }
+    setRemovingEndpoint(endpoint);
+    setSshTabError("");
+    try {
+      await invoke("remove_known_host", { endpoint });
+      setKnownHosts((prev) => prev.filter((item) => item.endpoint !== endpoint));
+    } catch (err) {
+      setSshTabError(`移除已知主机失败：${String(err)}`);
+    } finally {
+      setRemovingEndpoint(null);
+    }
+  }
+
+  async function updateSettings(patch: Partial<AppSettings>) {
+    const next: AppSettings = { ...props.settings, ...patch };
+    setSavingSettings(true);
+    setSettingsError("");
+    setSettingsSavedHint("");
+    try {
+      const saved = await invoke<AppSettings>("save_app_settings", { settings: next });
+      props.onSettingsSaved(saved);
+      setSettingsSavedHint("已保存");
+      setTimeout(() => setSettingsSavedHint(""), 1800);
+    } catch (err) {
+      setSettingsError(`保存设置失败：${String(err)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  function lsSummaryBadge(host: Host): { text: string; tone: "ok" | "warn" | "muted" } {
+    const cached = lsStatuses[hostKey(host.alias)];
+    if (cached) {
+      if (!cached.supported) return { text: "暂不支持 LS", tone: "warn" };
+      if (cached.customPath) return { text: "自定义 LS", tone: "ok" };
+      if (cached.activeVersion) return { text: `LS v${cached.activeVersion}`, tone: "ok" };
+      return { text: "LS 未安装", tone: "muted" };
+    }
+    const liveVer = props.sessions[hostKey(host.alias)]?.languageServerVersion;
+    if (liveVer) return { text: `LS v${liveVer}`, tone: "ok" };
+    return { text: "管理 LS", tone: "muted" };
+  }
+
+  return (
+    <div class="settings-shell">
+      <header class="settings-topbar">
+        <div class="settings-topbar-left">
+          <button type="button" class="secondary compact settings-back-btn" onClick={props.onBack}>
+            <ArrowLeft size={14} />
+            返回工作区
+          </button>
+          <div class="settings-title-group">
+            <h1>设置与客户端管理</h1>
+            <span>统一管理本机、WSL 与软件独立 SSH 客户端及语言服务器版本</span>
+          </div>
+        </div>
+      </header>
+
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="设置导航">
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "clients" }}
+            aria-current={activeTab() === "clients" ? "page" : undefined}
+            onClick={() => setActiveTab("clients")}
+          >
+            <Cpu size={15} />
+            <span>客户端管理</span>
+            <span class="settings-nav-count">{props.hosts.length}</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "ssh" }}
+            aria-current={activeTab() === "ssh" ? "page" : undefined}
+            onClick={() => setActiveTab("ssh")}
+          >
+            <KeyRound size={15} />
+            <span>SSH 密钥与指纹</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "general" }}
+            aria-current={activeTab() === "general" ? "page" : undefined}
+            onClick={() => setActiveTab("general")}
+          >
+            <Sliders size={15} />
+            <span>通用设置</span>
+          </button>
+        </nav>
+
+        <div class="settings-content">
+          {/* TAB 1: 客户端管理 */}
+          <Show when={activeTab() === "clients"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>客户端管理</h2>
+                  <p>支持零配置直连本机与 WSL，以及完全独立的软件内置 SSH 主机管理。</p>
+                </div>
+                <div class="settings-head-actions">
+                  <button
+                    type="button"
+                    class="secondary"
+                    disabled={scanning()}
+                    onClick={() => void scanLocalTargets()}
+                  >
+                    <RefreshCw size={13} classList={{ spin: scanning() }} />
+                    扫描本机 / WSL
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary"
+                    disabled={fetchingReleases()}
+                    onClick={() => void fetchOfficialReleases()}
+                  >
+                    <Download size={13} classList={{ spin: fetchingReleases() }} />
+                    检查官方 LS 版本
+                  </button>
+                  <button type="button" class="primary" onClick={props.onAddSshHost}>
+                    <Plus size={14} />
+                    添加 SSH 主机
+                  </button>
+                </div>
+              </div>
+
+              <Show when={banner()}>
+                {(item) => (
+                  <div class={`settings-banner ${item().kind}`}>
+                    <span>{item().text}</span>
+                    <button type="button" class="icon" aria-label="关闭提示" onClick={() => setBanner(null)}>
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
+              </Show>
+
+              <div class="filter-bar" role="tablist" aria-label="筛选客户端类型">
+                {(
+                  [
+                    { id: "all", label: "全部", count: hostCounts().all },
+                    { id: "local", label: "本机", count: hostCounts().local },
+                    { id: "wsl", label: "WSL", count: hostCounts().wsl },
+                    { id: "ssh", label: "SSH", count: hostCounts().ssh },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={filter() === item.id}
+                    class="filter-pill"
+                    classList={{ active: filter() === item.id }}
+                    onClick={() => setFilter(item.id)}
+                  >
+                    <span>{item.label}</span>
+                    <span class="filter-count">{item.count}</span>
+                  </button>
+                ))}
+              </div>
+
+              <Show
+                when={filteredHosts().length > 0}
+                fallback={
+                  <div class="settings-empty-card">
+                    <Server size={22} />
+                    <p>当前筛选下暂无客户端。</p>
+                    <Show when={filter() === "ssh"}>
+                      <button type="button" class="primary" onClick={props.onAddSshHost}>
+                        <Plus size={14} />
+                        添加 SSH 主机
+                      </button>
+                    </Show>
+                  </div>
+                }
+              >
+                <div class="client-card-grid">
+                  <For each={filteredHosts()}>
+                    {(host) => {
+                      const key = hostKey(host.alias);
+                      const sess = () => props.sessions[key] ?? { phase: "offline" as const };
+                      const phase = () => sess().phase;
+                      const isConnected = () => phase() !== "offline";
+                      const isBusyConnecting = () => phase() === "connecting" || phase() === "starting";
+                      const isDefault = () => props.settings.defaultTarget === host.alias;
+                      const isLsSelected = () => lsHostAlias() === host.alias;
+                      const testState = () => testStates[key];
+                      const badge = () => lsSummaryBadge(host);
+
+                      return (
+                        <article class="client-card" classList={{ "ls-selected": isLsSelected() }}>
+                          <div class="client-card-top">
+                            <div class={`client-kind-icon kind-${host.kind}`}>
+                              <HostKindIcon kind={host.kind} size={17} />
+                            </div>
+                            <div class="client-main-info">
+                              <div class="client-title-row">
+                                <strong>{host.label}</strong>
+                                <span class={`kind-pill kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
+                                <Show when={isDefault()}>
+                                  <span class="default-pill">默认启动</span>
+                                </Show>
+                              </div>
+                              <div class="client-meta-row">
+                                <span class="client-endpoint">{hostEndpointSummary(host)}</span>
+                                <Show when={host.kind === "ssh"}>
+                                  <span class="auth-pill">{authMethodLabel(host.authMethod)}</span>
+                                </Show>
+                                <span class={`ls-summary-pill tone-${badge().tone}`}>
+                                  <HardDrive size={11} />
+                                  {badge().text}
+                                </span>
+                              </div>
+                            </div>
+                            <div class="client-phase-badge">
+                              <i class={phase()} />
+                              <span>{t.phase[phase()]}</span>
+                            </div>
+                          </div>
+
+                          <Show when={sess().error}>
+                            <div class="client-inline-note error">{sess().error}</div>
+                          </Show>
+
+                          <Show when={testState()?.message}>
+                            <div
+                              class="client-inline-note"
+                              classList={{
+                                success: testState()?.ok === true,
+                                error: testState()?.ok === false,
+                              }}
+                            >
+                              {testState()?.message}
+                            </div>
+                          </Show>
+
+                          <div class="client-card-actions">
+                            <button
+                              type="button"
+                              class="secondary compact"
+                              onClick={() => props.onOpenWorkspace(host.alias)}
+                            >
+                              <ExternalLink size={12} />
+                              打开工作区
+                            </button>
+
+                            <Show
+                              when={!isConnected()}
+                              fallback={
+                                <button
+                                  type="button"
+                                  class="secondary compact"
+                                  disabled={isBusyConnecting()}
+                                  onClick={() => void props.onDisconnect(host.alias)}
+                                >
+                                  <Unplug size={12} />
+                                  断开
+                                </button>
+                              }
+                            >
+                              <button
+                                type="button"
+                                class="primary compact"
+                                disabled={isBusyConnecting()}
+                                onClick={() => void props.onConnect(host.alias)}
+                              >
+                                <Plug size={12} />
+                                连接
+                              </button>
+                            </Show>
+
+                            <Show when={host.kind === "ssh"}>
+                              <button
+                                type="button"
+                                class="secondary compact"
+                                disabled={!!testState()?.busy}
+                                onClick={() => void testSshHost(host)}
+                              >
+                                <RefreshCw size={12} classList={{ spin: !!testState()?.busy }} />
+                                测试连接
+                              </button>
+                            </Show>
+
+                            <button
+                              type="button"
+                              class="secondary compact"
+                              classList={{ "active-toggle": isLsSelected() }}
+                              onClick={() => void openLsManager(host.alias)}
+                            >
+                              <Wrench size={12} />
+                              管理 LS
+                            </button>
+
+                            <Show when={host.kind === "ssh"}>
+                              <div class="client-ssh-manage">
+                                <button
+                                  type="button"
+                                  class="icon"
+                                  title="编辑 SSH 主机"
+                                  aria-label="编辑 SSH 主机"
+                                  onClick={() => props.onEditSshHost(host)}
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  class="icon danger-icon"
+                                  title="删除 SSH 主机"
+                                  aria-label="删除 SSH 主机"
+                                  disabled={deletingAlias() === host.alias}
+                                  onClick={() => void deleteSshHost(host)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                            </Show>
+                          </div>
+                        </article>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+
+              {/* Inline Detail LS Version Management Panel */}
+              <Show when={selectedLsHost()}>
+                {(host) => {
+                  const alias = () => host().alias;
+                  const key = () => hostKey(alias());
+                  const status = () => selectedLsStatus();
+                  const loading = () => !!lsLoading[key()];
+                  const error = () => lsError[key()];
+                  const busy = () => lsActionBusy[key()];
+                  const progress = () => installProgress[key()];
+                  const installedVersions = createMemo(() => new Set(status()?.installed.map((i) => i.version) ?? []));
+
+                  return (
+                    <div class="ls-detail-panel" ref={lsPanelRef}>
+                      <div class="ls-panel-header">
+                        <div class="ls-panel-title">
+                          <div class={`client-kind-icon small kind-${host().kind}`}>
+                            <HostKindIcon kind={host().kind} size={14} />
+                          </div>
+                          <div>
+                            <h3>{host().label} · 语言服务器（LS）版本管理</h3>
+                            <span>按目标客户端独立下载、导入、切换或卸载语言服务器二进制</span>
+                          </div>
+                        </div>
+                        <div class="ls-panel-head-actions">
+                          <button
+                            type="button"
+                            class="secondary compact"
+                            disabled={loading()}
+                            onClick={() => void loadLsStatus(alias())}
+                          >
+                            <RefreshCw size={12} classList={{ spin: loading() }} />
+                            刷新状态
+                          </button>
+                          <button
+                            type="button"
+                            class="icon"
+                            title="收起面板"
+                            aria-label="收起面板"
+                            onClick={() => setLsHostAlias("")}
+                          >
+                            <X size={15} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <Show when={error()}>
+                        <div class="notice error">{error()}</div>
+                      </Show>
+
+                      <Show
+                        when={status()}
+                        fallback={
+                          <div class="ls-loading-state">
+                            <Show when={loading()} fallback={<span>尚未获取到该客户端的 LS 状态，请点击刷新。</span>}>
+                              <span class="spinner" />
+                              <span>正在检测 {host().label} 上的语言服务器环境…</span>
+                            </Show>
+                          </div>
+                        }
+                      >
+                        {(st) => (
+                          <div class="ls-panel-body">
+                            <div class="ls-overview-grid">
+                              <div class="ls-stat-box">
+                                <span class="ls-stat-label">目标平台</span>
+                                <code>{st().platform || "未知"}</code>
+                              </div>
+                              <div class="ls-stat-box">
+                                <span class="ls-stat-label">当前启用版本</span>
+                                <strong>{st().activeVersion ? `v${st().activeVersion}` : "未启用"}</strong>
+                              </div>
+                              <div class="ls-stat-box">
+                                <span class="ls-stat-label">自定义路径</span>
+                                <code title={st().customPath ?? undefined}>{st().customPath || "未配置"}</code>
+                              </div>
+                            </div>
+
+                            <Show when={!st().supported}>
+                              <div class="ls-unsupported-box">
+                                <AlertTriangle size={16} />
+                                <div>
+                                  <strong>当前平台暂不支持自动安装官方语言服务器</strong>
+                                  <p>
+                                    {st().unsupportedReason ||
+                                      "官方语言服务器二进制当前未覆盖此操作系统或架构，你仍可在下方配置自定义 LS 路径。"}
+                                  </p>
+                                </div>
+                              </div>
+                            </Show>
+
+                            {/* Live Install Progress */}
+                            <Show when={progress()}>
+                              {(p) => (
+                                <div class="ls-progress-card" role="status" aria-live="polite">
+                                  <div class="ls-progress-top">
+                                    <strong>
+                                      {stageLabel(p().stage)} · v{p().version}
+                                    </strong>
+                                    <span class="ls-progress-metrics">
+                                      {formatBytes(p().downloadedBytes)}
+                                      <Show when={p().totalBytes}>
+                                        {(total) => ` / ${formatBytes(total())}`}
+                                      </Show>
+                                      <Show when={p().percent != null}>
+                                        {` (${Math.round(p().percent!)}%)`}
+                                      </Show>
+                                    </span>
+                                  </div>
+                                  <div class="ls-progress-track">
+                                    <div
+                                      class="ls-progress-fill"
+                                      classList={{ indeterminate: p().percent == null && p().stage !== "done" }}
+                                      style={{
+                                        width:
+                                          p().stage === "done"
+                                            ? "100%"
+                                            : p().percent != null
+                                              ? `${Math.min(100, Math.max(2, p().percent!))}%`
+                                              : "35%",
+                                      }}
+                                    />
+                                  </div>
+                                  <Show when={p().message}>
+                                    <span class="ls-progress-msg">{p().message}</span>
+                                  </Show>
+                                </div>
+                              )}
+                            </Show>
+
+                            {/* Official Candidates: 1-Click No-Download Import */}
+                            <Show when={st().officialCandidates.length > 0}>
+                              <div class="ls-import-card">
+                                <div class="ls-import-head">
+                                  <FolderInput size={16} />
+                                  <div>
+                                    <h4>检测到官方已安装的语言服务器（可免下载导入）</h4>
+                                    <p>
+                                      直接复制到软件托管的 <code>versions/</code> 目录，无需重新从网络下载。
+                                    </p>
+                                  </div>
+                                </div>
+                                <div class="ls-candidate-list">
+                                  <For each={st().officialCandidates}>
+                                    {(cand) => (
+                                      <div class="ls-candidate-row">
+                                        <div class="ls-candidate-info">
+                                          <div class="ls-candidate-title">
+                                            <strong>{cand.label}</strong>
+                                            <Show when={cand.matchedVersion}>
+                                              {(ver) => <span class="pill-verified">匹配 v{ver()}</span>}
+                                            </Show>
+                                            <span class="ls-size-text">{formatBytes(cand.sizeBytes)}</span>
+                                          </div>
+                                          <code class="ls-path-text" title={cand.path}>
+                                            {cand.path}
+                                          </code>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          class="primary compact"
+                                          disabled={!!busy()}
+                                          onClick={() =>
+                                            void importOfficialLs(alias(), cand.path, cand.matchedVersion ?? null)
+                                          }
+                                        >
+                                          <FolderInput size={12} />
+                                          {busy() === `import:${cand.path}` ? "正在导入…" : "免下载导入"}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </For>
+                                </div>
+                              </div>
+                            </Show>
+
+                            {/* Installed Versions */}
+                            <div class="ls-subblock">
+                              <div class="ls-subblock-head">
+                                <h4>已安装版本</h4>
+                                <span class="count">{st().installed.length} 个版本</span>
+                              </div>
+                              <Show
+                                when={st().installed.length > 0}
+                                fallback={<p class="ls-muted-empty">该客户端暂未安装任何托管版本，可从下方目录下载安装。</p>}
+                              >
+                                <div class="ls-version-list">
+                                  <For each={st().installed}>
+                                    {(item) => (
+                                      <div class="ls-version-row" classList={{ active: item.active }}>
+                                        <div class="ls-version-info">
+                                          <div class="ls-version-title">
+                                            <strong>v{item.version}</strong>
+                                            <span class={`source-pill source-${item.source}`}>
+                                              {sourceLabel(item.source)}
+                                            </span>
+                                            <Show when={item.active}>
+                                              <span class="active-pill">
+                                                <CheckCircle2 size={11} />
+                                                当前启用
+                                              </span>
+                                            </Show>
+                                            <span class="ls-size-text">{formatBytes(item.sizeBytes)}</span>
+                                          </div>
+                                          <code class="ls-path-text" title={item.path}>
+                                            {item.path}
+                                          </code>
+                                        </div>
+                                        <div class="ls-version-actions">
+                                          <Show when={!item.active}>
+                                            <button
+                                              type="button"
+                                              class="secondary compact"
+                                              disabled={!!busy()}
+                                              onClick={() => void activateLsVersion(alias(), item.version)}
+                                            >
+                                              {busy() === `activate:${item.version}` ? "切换中…" : "设为启用"}
+                                            </button>
+                                          </Show>
+                                          <button
+                                            type="button"
+                                            class="secondary compact danger-text"
+                                            disabled={item.active || !!busy()}
+                                            title={
+                                              item.active
+                                                ? "当前启用中的版本不能删除，请先切换至其他版本"
+                                                : `删除 v${item.version}`
+                                            }
+                                            onClick={() => void uninstallLsVersion(alias(), item.version)}
+                                          >
+                                            <Trash2 size={12} />
+                                            {busy() === `uninstall:${item.version}` ? "删除中…" : "删除"}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
+
+                            {/* Available Releases Catalog */}
+                            <div class="ls-subblock">
+                              <div class="ls-subblock-head">
+                                <h4>可用版本目录 · 已验证稳定版</h4>
+                                <span class="count">{mergedReleases().verified.length} 个版本</span>
+                              </div>
+                              <div class="ls-release-list">
+                                <For each={mergedReleases().verified}>
+                                  {(rel) => {
+                                    const alreadyInstalled = () => installedVersions().has(rel.version);
+                                    return (
+                                      <div class="ls-release-row">
+                                        <div class="ls-release-info">
+                                          <div class="ls-release-title">
+                                            <strong>v{rel.version}</strong>
+                                            <Show when={rel.recommended}>
+                                              <span class="pill-recommended">推荐</span>
+                                            </Show>
+                                            <span class="pill-verified">SHA-256 校验</span>
+                                            <Show when={alreadyInstalled()}>
+                                              <span class="pill-installed">已安装</span>
+                                            </Show>
+                                          </div>
+                                          <code class="ls-exec-id">Build {rel.executionId}</code>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          class={alreadyInstalled() ? "secondary compact" : "primary compact"}
+                                          disabled={!st().supported || !!busy()}
+                                          onClick={() => void installLsRelease(alias(), rel)}
+                                        >
+                                          <Download size={12} />
+                                          {busy() === `install:${rel.version}`
+                                            ? "安装中…"
+                                            : alreadyInstalled()
+                                              ? "重新下载"
+                                              : "下载安装"}
+                                        </button>
+                                      </div>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </div>
+
+                            <div class="ls-subblock">
+                              <div class="ls-subblock-head">
+                                <div>
+                                  <h4>官方新版（实验）</h4>
+                                  <span class="ls-subblock-note">未内置 SHA-256 白名单校验，仅供尝鲜测试</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="secondary compact"
+                                  disabled={fetchingReleases()}
+                                  onClick={() => void fetchOfficialReleases()}
+                                >
+                                  <RefreshCw size={12} classList={{ spin: fetchingReleases() }} />
+                                  拉取官方新版
+                                </button>
+                              </div>
+                              <Show
+                                when={mergedReleases().experimental.length > 0}
+                                fallback={
+                                  <p class="ls-muted-empty">
+                                    暂无额外官方实验版本，可点击右上角“拉取官方新版”在线检查。
+                                  </p>
+                                }
+                              >
+                                <div class="ls-release-list">
+                                  <For each={mergedReleases().experimental}>
+                                    {(rel) => {
+                                      const alreadyInstalled = () => installedVersions().has(rel.version);
+                                      return (
+                                        <div class="ls-release-row">
+                                          <div class="ls-release-info">
+                                            <div class="ls-release-title">
+                                              <strong>v{rel.version}</strong>
+                                              <span class="pill-experimental">实验版</span>
+                                              <Show when={alreadyInstalled()}>
+                                                <span class="pill-installed">已安装</span>
+                                              </Show>
+                                            </div>
+                                            <code class="ls-exec-id">Build {rel.executionId}</code>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            class="secondary compact"
+                                            disabled={!st().supported || !!busy()}
+                                            onClick={() => void installLsRelease(alias(), rel)}
+                                          >
+                                            <Download size={12} />
+                                            {busy() === `install:${rel.version}`
+                                              ? "安装中…"
+                                              : alreadyInstalled()
+                                                ? "重新下载"
+                                                : "下载安装"}
+                                          </button>
+                                        </div>
+                                      );
+                                    }}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
+
+                            {/* Collapsible Advanced Custom Path */}
+                            <div class="ls-custom-section">
+                              <button
+                                type="button"
+                                class="ls-custom-toggle"
+                                aria-expanded={customPathOpen()}
+                                onClick={() => setCustomPathOpen(!customPathOpen())}
+                              >
+                                <Show when={customPathOpen()} fallback={<ChevronRight size={14} />}>
+                                  <ChevronDown size={14} />
+                                </Show>
+                                <span>高级：自定义 LS 路径</span>
+                                <Show when={st().customPath}>
+                                  <span class="pill-installed">已配置</span>
+                                </Show>
+                              </button>
+                              <Show when={customPathOpen()}>
+                                <div class="ls-custom-body">
+                                  <p>
+                                    指定该客户端上的 <code>language_server</code> 可执行文件绝对路径。留空或点击清除后恢复使用软件托管版本。
+                                  </p>
+                                  <div class="ls-custom-row">
+                                    <input
+                                      placeholder="/path/to/language_server"
+                                      value={customPathDraft()}
+                                      onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
+                                    />
+                                    <button
+                                      type="button"
+                                      class="primary compact"
+                                      disabled={busy() === "customPath"}
+                                      onClick={() =>
+                                        void saveCustomLsPath(alias(), customPathDraft().trim() || null)
+                                      }
+                                    >
+                                      保存
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="secondary compact"
+                                      disabled={busy() === "customPath" || !st().customPath}
+                                      onClick={() => void saveCustomLsPath(alias(), null)}
+                                    >
+                                      清除
+                                    </button>
+                                  </div>
+                                </div>
+                              </Show>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+                    </div>
+                  );
+                }}
+              </Show>
+            </section>
+          </Show>
+
+          {/* TAB 2: SSH 密钥与指纹 */}
+          <Show when={activeTab() === "ssh"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>SSH 密钥与指纹</h2>
+                  <p>Antigravity 独立保管软件专属 Ed25519 密钥与已知主机指纹，完全不读取或修改本机 ~/.ssh。</p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary"
+                  disabled={keyLoading() || knownLoading()}
+                  onClick={() => void loadSshSecurityData()}
+                >
+                  <RefreshCw size={13} classList={{ spin: keyLoading() || knownLoading() }} />
+                  刷新
+                </button>
+              </div>
+
+              <Show when={sshTabError()}>
+                <div class="notice error">{sshTabError()}</div>
+              </Show>
+
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <KeyRound size={16} />
+                    <div>
+                      <h3>软件专属 Ed25519 公钥</h3>
+                      <p>将此公钥添加到远端主机的 <code>~/.ssh/authorized_keys</code> 即可使用“软件专属密钥”认证。</p>
+                    </div>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      disabled={!publicKey()}
+                      onClick={() => void copyAppPublicKey()}
+                    >
+                      <Show when={keyCopied()} fallback={<><Copy size={12} /> 复制公钥</>}>
+                        <Check size={12} /> 已复制
+                      </Show>
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary compact danger-text"
+                      disabled={regenerating()}
+                      onClick={() => void regenerateAppKey()}
+                    >
+                      <RotateCcw size={12} classList={{ spin: regenerating() }} />
+                      {regenerating() ? "正在生成…" : "重新生成密钥"}
+                    </button>
+                  </div>
+                </div>
+                <pre class="pubkey-code large">
+                  {keyLoading() ? "正在读取软件专属公钥…" : publicKey() || "尚未生成公钥"}
+                </pre>
+                <div class="settings-card-footnote">
+                  <ShieldCheck size={13} />
+                  <span>私钥仅保存在应用配置目录中（0600 权限），与系统 ~/.ssh 密钥完全隔离。</span>
+                </div>
+              </div>
+
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <ShieldCheck size={16} />
+                    <div>
+                      <h3>已知主机指纹（应用独立 known_hosts）</h3>
+                      <p>已信任的 SSH 服务器公钥指纹列表；如服务器重装导致指纹变更，可在此移除旧记录。</p>
+                    </div>
+                  </div>
+                  <span class="count">{knownHosts().length} 条记录</span>
+                </div>
+
+                <Show
+                  when={knownHosts().length > 0}
+                  fallback={
+                    <p class="ls-muted-empty">
+                      {knownLoading() ? "正在加载已知主机记录…" : "暂无已信任的 SSH 主机指纹记录。"}
+                    </p>
+                  }
+                >
+                  <div class="known-hosts-table-wrap">
+                    <table class="known-hosts-table">
+                      <thead>
+                        <tr>
+                          <th>主机端点</th>
+                          <th>算法</th>
+                          <th>SHA-256 指纹</th>
+                          <th class="col-action">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={knownHosts()}>
+                          {(record) => (
+                            <tr>
+                              <td>
+                                <code>{record.endpoint}</code>
+                              </td>
+                              <td>
+                                <span class="algo-pill">{record.algorithm}</span>
+                              </td>
+                              <td>
+                                <code class="fp-cell" title={record.fingerprint}>
+                                  {record.fingerprint}
+                                </code>
+                              </td>
+                              <td class="col-action">
+                                <button
+                                  type="button"
+                                  class="secondary compact danger-text"
+                                  disabled={removingEndpoint() === record.endpoint}
+                                  onClick={() => void removeKnownHost(record.endpoint)}
+                                >
+                                  <Trash2 size={12} />
+                                  移除
+                                </button>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </div>
+            </section>
+          </Show>
+
+          {/* TAB 3: 通用设置 */}
+          <Show when={activeTab() === "general"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>通用设置</h2>
+                  <p>配置启动时的自动连接行为及桌面端软件更新。</p>
+                </div>
+                <Show when={settingsSavedHint()}>
+                  <span class="saved-indicator">
+                    <Check size={13} />
+                    {settingsSavedHint()}
+                  </span>
+                </Show>
+              </div>
+
+              <Show when={settingsError()}>
+                <div class="notice error">{settingsError()}</div>
+              </Show>
+
+              <div class="settings-card">
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>启动时自动连接默认客户端</strong>
+                    <p>打开应用时自动选中并连接下方的默认客户端（默认优先本机直连）。</p>
+                  </div>
+                  <label class="switch" aria-label="启动时自动连接默认客户端">
+                    <input
+                      type="checkbox"
+                      checked={props.settings.autoConnect}
+                      disabled={savingSettings()}
+                      onChange={(e) => void updateSettings({ autoConnect: e.currentTarget.checked })}
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>默认启动客户端</strong>
+                    <p>应用启动后默认打开与自动连接的目标客户端。</p>
+                  </div>
+                  <select
+                    class="settings-select"
+                    aria-label="默认启动客户端"
+                    value={props.settings.defaultTarget}
+                    disabled={savingSettings() || props.hosts.length === 0}
+                    onChange={(e) => void updateSettings({ defaultTarget: e.currentTarget.value })}
+                  >
+                    <For each={props.hosts}>
+                      {(host) => (
+                        <option value={host.alias}>
+                          {host.label}（{hostKindLabel(host.kind)}）
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                </div>
+              </div>
+
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Download size={16} />
+                    <div>
+                      <h3>应用版本与更新</h3>
+                      <p>检查 Antigravity 桌面端的新版本发布。</p>
+                    </div>
+                  </div>
+                </div>
+                <AppUpdater variant="panel" autoCheck={false} />
+              </div>
+            </section>
+          </Show>
+        </div>
+      </div>
+    </div>
+  );
+}

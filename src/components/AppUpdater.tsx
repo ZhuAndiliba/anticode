@@ -1,18 +1,20 @@
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { RefreshCw } from "lucide-solid";
+import { Download, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
-import { appUpdate as t } from "../locales/zh-CN";
+import { appUpdate as t, messages } from "../locales/zh-CN";
 
-export function AppUpdater() {
+export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;
   const [update, setUpdate] = createSignal<Update>();
   const [stage, setStage] = createSignal<"checking" | "downloading" | "installing">();
   const [message, setMessage] = createSignal("");
   const [percent, setPercent] = createSignal<number>();
 
+  const isPanel = () => props.variant === "panel";
+
   function open() {
-    if (!dialog.open) dialog.showModal();
+    if (!isPanel() && dialog && !dialog.open) dialog.showModal();
   }
 
   async function checkForUpdate(manual: boolean) {
@@ -25,11 +27,11 @@ export function AppUpdater() {
       if (candidate) {
         setUpdate(candidate);
         open();
-      } else if (dialog.open) {
+      } else if (isPanel() || dialog?.open) {
         setMessage(t.current);
       }
     } catch {
-      if (dialog.open) setMessage(t.checkError);
+      if (isPanel() || dialog?.open) setMessage(t.checkError);
     } finally {
       setStage(undefined);
     }
@@ -61,31 +63,97 @@ export function AppUpdater() {
   }
 
   const installing = () => stage() === "downloading" || stage() === "installing";
-  onMount(() => void checkForUpdate(false));
+  onMount(() => {
+    if (props.autoCheck !== false) {
+      void checkForUpdate(false);
+    }
+  });
+
   return (
-    <>
-      <button class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
-        <RefreshCw size={13} />
-      </button>
-      <dialog class="dialog" ref={dialog} onCancel={(event) => { if (installing()) event.preventDefault(); }}>
-        <h2>{update() ? t.available(update()!.version) : t.check}</h2>
-        <Show when={update()?.body}>{(body) => <p class="update-notes">{body()}</p>}</Show>
-        <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
-        <Show when={stage() === "downloading"}>
-          <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
-            <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
+    <Show
+      when={!isPanel()}
+      fallback={
+        <div class="updater-panel">
+          <div class="updater-panel-row">
+            <div class="updater-panel-info">
+              <strong>Antigravity 桌面端 {messages.brand.version}</strong>
+              <span class="updater-panel-sub">
+                {update()
+                  ? t.available(update()!.version)
+                  : stage()
+                    ? t[stage()!]
+                    : message() || "检查并安装最新桌面客户端版本。"}
+              </span>
+            </div>
+            <div class="updater-panel-actions">
+              <Show
+                when={update()}
+                fallback={
+                  <button
+                    type="button"
+                    class="secondary"
+                    disabled={!!stage()}
+                    onClick={() => void checkForUpdate(true)}
+                  >
+                    <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                    {stage() === "checking" ? t.checking : t.check}
+                  </button>
+                }
+              >
+                {(candidate) => (
+                  <button
+                    type="button"
+                    class="primary"
+                    disabled={installing()}
+                    onClick={() => void install(candidate())}
+                  >
+                    <Download size={13} />
+                    {installing() ? t[stage()!] : t.install}
+                  </button>
+                )}
+              </Show>
+            </div>
+          </div>
+          <Show when={stage() === "downloading"}>
+            <div class="updater-progress">
+              <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
+                <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
+              </Show>
+              <Show when={percent() !== undefined}>
+                <span>{percent()}%</span>
+              </Show>
+            </div>
           </Show>
-        </Show>
-        <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
-        <div class="dialog-buttons">
-          <button class="secondary" disabled={installing()} onClick={() => dialog.close()}>{t.close}</button>
-          <Show when={update()}>{(candidate) => (
-            <button class="primary" disabled={installing()} onClick={() => void install(candidate())}>
-              {t.install}
-            </button>
-          )}</Show>
+          <Show when={update()?.body}>
+            {(body) => <pre class="updater-notes">{body()}</pre>}
+          </Show>
         </div>
-      </dialog>
-    </>
+      }
+    >
+      <>
+        <button class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
+          <RefreshCw size={13} />
+        </button>
+        <dialog class="dialog" ref={dialog} onCancel={(event) => { if (installing()) event.preventDefault(); }}>
+          <h2>{update() ? t.available(update()!.version) : t.check}</h2>
+          <Show when={update()?.body}>{(body) => <p class="update-notes">{body()}</p>}</Show>
+          <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
+          <Show when={stage() === "downloading"}>
+            <Show when={percent() !== undefined} fallback={<progress max={100} aria-label={t.downloading} />}>
+              <progress max={100} value={percent() ?? 0} aria-label={t.downloading} />
+            </Show>
+          </Show>
+          <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
+          <div class="dialog-buttons">
+            <button class="secondary" disabled={installing()} onClick={() => dialog.close()}>{t.close}</button>
+            <Show when={update()}>{(candidate) => (
+              <button class="primary" disabled={installing()} onClick={() => void install(candidate())}>
+                {t.install}
+              </button>
+            )}</Show>
+          </div>
+        </dialog>
+      </>
+    </Show>
   );
 }
