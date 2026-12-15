@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   Check,
@@ -8,9 +9,11 @@ import {
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
+  History,
   Minus,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
   Undo2,
@@ -60,6 +63,28 @@ export type GitCommitResult = {
   summary: string;
 };
 
+export type GitCommitEntry = {
+  hash: string;
+  shortHash: string;
+  summary: string;
+  author: string;
+  relativeTime: string;
+  refs: string[];
+};
+
+export type GitCommitFile = {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+};
+
+export type GitStashEntry = {
+  index: string;
+  message: string;
+  branch: string;
+};
+
 export type GitPanelProps = {
   host: string;
   project: string;
@@ -70,7 +95,21 @@ export type GitPanelProps = {
   onDraftCommitMessage?: (diffSummary: string) => Promise<string> | string;
 };
 
-type SectionKey = "staged" | "unstaged" | "untracked";
+type SectionKey = "staged" | "unstaged" | "untracked" | "stashes" | "commits";
+
+function refBadgeMeta(rawRef: string): { label: string; tone: "head" | "branch" | "remote" | "tag" } {
+  const trimmed = rawRef.trim();
+  if (trimmed === "HEAD") {
+    return { label: "HEAD", tone: "head" };
+  }
+  if (trimmed.startsWith("tag:")) {
+    return { label: trimmed.slice(4).trim() || trimmed, tone: "tag" };
+  }
+  if (trimmed.includes("/")) {
+    return { label: trimmed, tone: "remote" };
+  }
+  return { label: trimmed, tone: "branch" };
+}
 
 function splitFilePath(raw: string): { name: string; dir: string } {
   const norm = raw.replace(/\\/g, "/");
@@ -129,21 +168,37 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   const [loadingBranches, setLoadingBranches] = createSignal(false);
 
   const [commitMessage, setCommitMessage] = createSignal("");
+  const [commitBoxOpen, setCommitBoxOpen] = createSignal(false);
   const [drafting, setDrafting] = createSignal(false);
 
   const [collapsed, setCollapsed] = createSignal<Record<SectionKey, boolean>>({
     staged: false,
     unstaged: false,
     untracked: false,
+    stashes: false,
+    commits: false,
   });
 
-  const [busyOp, setBusyOp] = createSignal<"" | "refresh" | "pull" | "push" | "commit" | "checkout" | "stage">("");
+  const [busyOp, setBusyOp] = createSignal<
+    "" | "refresh" | "pull" | "push" | "commit" | "checkout" | "stage" | "stash"
+  >("");
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
 
   const [selectedFile, setSelectedFile] = createSignal<{ path: string; staged: boolean } | null>(null);
-  const [inlineDiff, setInlineDiff] = createSignal<(GitFileDiff & { staged: boolean }) | null>(null);
+  const [selectedCommitFile, setSelectedCommitFile] = createSignal<{ hash: string; path: string } | null>(null);
+  const [inlineDiff, setInlineDiff] = createSignal<(GitFileDiff & { staged: boolean; tagLabel?: string }) | null>(null);
   const [loadingDiff, setLoadingDiff] = createSignal(false);
+
+  const [commits, setCommits] = createSignal<GitCommitEntry[]>([]);
+  const [loadingCommits, setLoadingCommits] = createSignal(false);
+  const [historyUnavailable, setHistoryUnavailable] = createSignal(false);
+  const [expandedCommits, setExpandedCommits] = createSignal<Record<string, boolean>>({});
+  const [commitFilesMap, setCommitFilesMap] = createSignal<Record<string, GitCommitFile[]>>({});
+  const [loadingCommitFiles, setLoadingCommitFiles] = createSignal<Record<string, boolean>>({});
+  const [commitFilesError, setCommitFilesError] = createSignal<Record<string, string>>({});
+
+  const [stashes, setStashes] = createSignal<GitStashEntry[]>([]);
 
   let statusSeq = 0;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,20 +219,54 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   async function refreshStatus(silent = false) {
     if (!props.host || !props.project || !isConnected()) return;
     const token = ++statusSeq;
-    if (!silent) setBusyOp("refresh");
+    const host = props.host;
+    const project = props.project;
+    if (!silent) {
+      setBusyOp("refresh");
+      setLoadingCommits(true);
+    }
     setError("");
     try {
-      const summary = await invoke<GitStatusSummary>("git_status", {
-        host: props.host,
-        project: props.project,
-      });
+      const [statusRes, logRes, stashRes] = await Promise.allSettled([
+        invoke<GitStatusSummary>("git_status", { host, project }),
+        invoke<GitCommitEntry[]>("git_log", { host, project, limit: 25 }),
+        invoke<GitStashEntry[]>("git_stash_list", { host, project }),
+      ]);
       if (token !== statusSeq) return;
+
+      if (statusRes.status === "rejected") {
+        setError(`读取 Git 状态失败：${String(statusRes.reason)}`);
+        return;
+      }
+
+      const summary = statusRes.value;
       setStatus(summary);
-    } catch (err) {
-      if (token !== statusSeq) return;
-      setError(`读取 Git 状态失败：${String(err)}`);
+
+      if (!summary.isRepo) {
+        setCommits([]);
+        setStashes([]);
+        setHistoryUnavailable(false);
+        return;
+      }
+
+      if (logRes.status === "fulfilled") {
+        setCommits(Array.isArray(logRes.value) ? logRes.value : []);
+        setHistoryUnavailable(false);
+      } else {
+        setCommits([]);
+        setHistoryUnavailable(true);
+      }
+
+      if (stashRes.status === "fulfilled") {
+        setStashes(Array.isArray(stashRes.value) ? stashRes.value : []);
+      } else {
+        setStashes([]);
+      }
     } finally {
-      if (token === statusSeq && !silent) setBusyOp("");
+      if (token === statusSeq) {
+        if (!silent) setBusyOp("");
+        setLoadingCommits(false);
+      }
     }
   }
 
@@ -190,7 +279,13 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     if (!visible || !connected || !host || !project) return;
     setInlineDiff(null);
     setSelectedFile(null);
+    setSelectedCommitFile(null);
     setBranchMenuOpen(false);
+    setCommitBoxOpen(false);
+    setExpandedCommits({});
+    setCommitFilesMap({});
+    setLoadingCommitFiles({});
+    setCommitFilesError({});
     void refreshStatus();
   });
 
@@ -391,6 +486,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
 
   async function openDiff(entry: GitFileEntry, staged: boolean) {
     setSelectedFile({ path: entry.path, staged });
+    setSelectedCommitFile(null);
     setLoadingDiff(true);
     setError("");
     try {
@@ -410,6 +506,111 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       setError(`无法加载文件差异：${String(err)}`);
     } finally {
       setLoadingDiff(false);
+    }
+  }
+
+  async function toggleCommitExpand(commit: GitCommitEntry) {
+    const hash = commit.hash;
+    const nextOpen = !expandedCommits()[hash];
+    setExpandedCommits((prev) => ({ ...prev, [hash]: nextOpen }));
+    if (!nextOpen) return;
+    if (commitFilesMap()[hash] !== undefined || loadingCommitFiles()[hash]) return;
+
+    const host = props.host;
+    const project = props.project;
+    setLoadingCommitFiles((prev) => ({ ...prev, [hash]: true }));
+    setCommitFilesError((prev) => ({ ...prev, [hash]: "" }));
+    try {
+      const files = await invoke<GitCommitFile[]>("git_commit_files", {
+        host,
+        project,
+        hash,
+      });
+      setCommitFilesMap((prev) => ({
+        ...prev,
+        [hash]: Array.isArray(files) ? files : [],
+      }));
+    } catch (err) {
+      setCommitFilesError((prev) => ({
+        ...prev,
+        [hash]: `读取提交文件失败：${String(err)}`,
+      }));
+    } finally {
+      setLoadingCommitFiles((prev) => ({ ...prev, [hash]: false }));
+    }
+  }
+
+  async function openCommitFileDiff(commit: GitCommitEntry, file: GitCommitFile) {
+    setSelectedFile(null);
+    setSelectedCommitFile({ hash: commit.hash, path: file.path });
+    setLoadingDiff(true);
+    setError("");
+    try {
+      const diff = await invoke<GitFileDiff>("git_commit_file_diff", {
+        host: props.host,
+        project: props.project,
+        hash: commit.hash,
+        path: file.path,
+      });
+      if (props.onOpenGitDiff) {
+        props.onOpenGitDiff({ ...diff, staged: false });
+      } else {
+        setInlineDiff({
+          ...diff,
+          staged: false,
+          tagLabel: `提交 ${commit.shortHash}`,
+        });
+      }
+    } catch (err) {
+      setError(`无法加载提交文件差异：${String(err)}`);
+    } finally {
+      setLoadingDiff(false);
+    }
+  }
+
+  async function applyStash(entry: GitStashEntry) {
+    if (busyOp()) return;
+    setBusyOp("stash");
+    setError("");
+    try {
+      await invoke("git_stash_apply", {
+        host: props.host,
+        project: props.project,
+        index: entry.index,
+      });
+      flashNotice(`已应用 ${entry.index}`);
+      await refreshStatus(true);
+    } catch (err) {
+      setError(`应用暂存失败：${String(err)}`);
+    } finally {
+      setBusyOp("");
+    }
+  }
+
+  async function dropStash(entry: GitStashEntry) {
+    if (busyOp()) return;
+    const confirmed = await askConfirm({
+      title: "删除暂存记录",
+      message: `确定永久删除暂存记录「${entry.index}」(${entry.message}) 吗？此操作无法恢复。`,
+      confirmLabel: "确认删除",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+
+    setBusyOp("stash");
+    setError("");
+    try {
+      await invoke("git_stash_drop", {
+        host: props.host,
+        project: props.project,
+        index: entry.index,
+      });
+      flashNotice(`已删除 ${entry.index}`);
+      await refreshStatus(true);
+    } catch (err) {
+      setError(`删除暂存失败：${String(err)}`);
+    } finally {
+      setBusyOp("");
     }
   }
 
@@ -719,56 +920,73 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                 </div>
               }
             >
-              <div class="git-commit-box">
-                <textarea
-                  class="git-commit-input"
-                  rows={3}
-                  placeholder="输入提交说明（Ctrl+Enter 快速提交）"
-                  aria-label="提交说明"
-                  value={commitMessage()}
-                  disabled={busyOp() === "commit"}
-                  onInput={(e) => setCommitMessage(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                      e.preventDefault();
-                      void submitCommit();
-                    }
-                  }}
-                />
-                <div class="git-commit-actions">
+              <Show when={totalChangedCount() === 0}>
+                <div class="git-clean-strip" role="status">
+                  <div class="git-clean-strip-main">
+                    <span class="git-clean-check" aria-hidden="true">
+                      <Check size={12} />
+                    </span>
+                    <span class="git-clean-text">
+                      工作区干净，当前分支 <strong>{summary().branch || "HEAD"}</strong>
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    class="git-draft-btn"
-                    title="根据当前变更生成提交说明"
-                    disabled={drafting() || totalChangedCount() === 0}
-                    onClick={() => void draftCommit()}
+                    class="git-clean-commit-toggle"
+                    aria-expanded={commitBoxOpen()}
+                    title={commitBoxOpen() ? "收起提交输入框" : "展开提交输入框"}
+                    onClick={() => setCommitBoxOpen((prev) => !prev)}
                   >
-                    <Sparkles size={13} classList={{ spin: drafting() }} />
-                    <span>{drafting() ? "生成中…" : "AI 生成提交说明"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="primary git-commit-btn"
-                    disabled={!commitMessage().trim() || summary().staged.length === 0 || !!busyOp()}
-                    title={summary().staged.length === 0 ? "请先暂存至少一个文件" : "提交暂存更改"}
-                    onClick={() => void submitCommit()}
-                  >
-                    <GitCommitHorizontal size={14} />
-                    <span>{busyOp() === "commit" ? "提交中…" : "提交"}</span>
+                    <GitCommitHorizontal size={12} />
+                    <span>{commitBoxOpen() ? "收起" : "提交"}</span>
                   </button>
                 </div>
-              </div>
+              </Show>
+
+              <Show when={totalChangedCount() > 0 || commitBoxOpen()}>
+                <div class="git-commit-box">
+                  <textarea
+                    class="git-commit-input"
+                    rows={3}
+                    placeholder="输入提交说明（Ctrl+Enter 快速提交）"
+                    aria-label="提交说明"
+                    value={commitMessage()}
+                    disabled={busyOp() === "commit"}
+                    onInput={(e) => setCommitMessage(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        void submitCommit();
+                      }
+                    }}
+                  />
+                  <div class="git-commit-actions">
+                    <button
+                      type="button"
+                      class="git-draft-btn"
+                      title="根据当前变更生成提交说明"
+                      disabled={drafting() || totalChangedCount() === 0}
+                      onClick={() => void draftCommit()}
+                    >
+                      <Sparkles size={13} classList={{ spin: drafting() }} />
+                      <span>{drafting() ? "生成中…" : "AI 生成提交说明"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="primary git-commit-btn"
+                      disabled={!commitMessage().trim() || summary().staged.length === 0 || !!busyOp()}
+                      title={summary().staged.length === 0 ? "请先暂存至少一个文件" : "提交暂存更改"}
+                      onClick={() => void submitCommit()}
+                    >
+                      <GitCommitHorizontal size={14} />
+                      <span>{busyOp() === "commit" ? "提交中…" : "提交"}</span>
+                    </button>
+                  </div>
+                </div>
+              </Show>
 
               <div class="git-sections">
-                <Show
-                  when={totalChangedCount() > 0}
-                  fallback={
-                    <div class="git-clean-state">
-                      <Check size={16} />
-                      <span>工作区干净，没有待提交的更改</span>
-                    </div>
-                  }
-                >
+                <Show when={totalChangedCount() > 0}>
                   {/* Staged Changes */}
                   <div class="git-section">
                     <div class="git-section-header">
@@ -874,6 +1092,221 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                     </div>
                   </Show>
                 </Show>
+
+                {/* Stash Stack */}
+                <Show when={stashes().length > 0}>
+                  <div class="git-section git-stash-section">
+                    <div class="git-section-header">
+                      <button
+                        type="button"
+                        class="git-section-toggle"
+                        aria-expanded={!collapsed().stashes}
+                        onClick={() => toggleSection("stashes")}
+                      >
+                        {collapsed().stashes ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                        <Archive size={12} />
+                        <span>暂存栈</span>
+                        <span class="git-section-count">{stashes().length}</span>
+                      </button>
+                    </div>
+                    <Show when={!collapsed().stashes}>
+                      <div class="git-section-list">
+                        <For each={stashes()}>
+                          {(stash) => (
+                            <div class="git-stash-row">
+                              <div class="git-stash-main">
+                                <div class="git-stash-top">
+                                  <span class="git-hash-pill">{stash.index}</span>
+                                  <Show when={stash.branch}>
+                                    <span class="git-ref-badge tone-branch" title={stash.branch}>
+                                      {stash.branch}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <div class="git-stash-msg" title={stash.message}>
+                                  {stash.message}
+                                </div>
+                              </div>
+                              <div class="git-stash-actions">
+                                <button
+                                  type="button"
+                                  class="git-stash-btn apply"
+                                  title={`应用 ${stash.index}`}
+                                  disabled={!!busyOp()}
+                                  onClick={() => void applyStash(stash)}
+                                >
+                                  <RotateCcw size={11} />
+                                  <span>应用</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="git-stash-btn danger"
+                                  title={`删除 ${stash.index}`}
+                                  disabled={!!busyOp()}
+                                  onClick={() => void dropStash(stash)}
+                                >
+                                  <Trash2 size={11} />
+                                  <span>删除</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
+
+                {/* Recent Commits */}
+                <div class="git-section git-commits-section">
+                  <div class="git-section-header">
+                    <button
+                      type="button"
+                      class="git-section-toggle"
+                      aria-expanded={!collapsed().commits}
+                      onClick={() => toggleSection("commits")}
+                    >
+                      {collapsed().commits ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                      <History size={12} />
+                      <span>最近提交</span>
+                      <span class="git-section-count">{commits().length}</span>
+                    </button>
+                  </div>
+                  <Show when={!collapsed().commits}>
+                    <div class="git-commits-list">
+                      <Show
+                        when={!loadingCommits() || commits().length > 0}
+                        fallback={<div class="git-commits-empty">正在读取提交记录…</div>}
+                      >
+                        <Show
+                          when={commits().length > 0}
+                          fallback={
+                            <div class="git-commits-empty">
+                              {historyUnavailable()
+                                ? "当前后端暂不支持提交历史查询"
+                                : "暂无提交记录"}
+                            </div>
+                          }
+                        >
+                          <For each={commits()}>
+                            {(commit) => {
+                              const isExpanded = () => !!expandedCommits()[commit.hash];
+                              const files = () => commitFilesMap()[commit.hash] ?? [];
+                              const isLoadingFiles = () => !!loadingCommitFiles()[commit.hash];
+                              const filesErr = () => commitFilesError()[commit.hash] ?? "";
+                              const visibleRefs = () => commit.refs.slice(0, 4);
+                              const hiddenRefCount = () => Math.max(0, commit.refs.length - 4);
+
+                              return (
+                                <div class="git-commit-item" classList={{ expanded: isExpanded() }}>
+                                  <button
+                                    type="button"
+                                    class="git-commit-row"
+                                    aria-expanded={isExpanded()}
+                                    onClick={() => void toggleCommitExpand(commit)}
+                                  >
+                                    <span class="git-commit-chevron" aria-hidden="true">
+                                      {isExpanded() ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                    </span>
+                                    <div class="git-commit-body">
+                                      <div class="git-commit-top">
+                                        <span class="git-hash-pill" title={commit.hash}>
+                                          {commit.shortHash}
+                                        </span>
+                                        <Show when={commit.refs.length > 0}>
+                                          <div class="git-commit-refs" title={commit.refs.join(", ")}>
+                                            <For each={visibleRefs()}>
+                                              {(refName) => {
+                                                const meta = refBadgeMeta(refName);
+                                                return (
+                                                  <span class={`git-ref-badge tone-${meta.tone}`}>
+                                                    {meta.label}
+                                                  </span>
+                                                );
+                                              }}
+                                            </For>
+                                            <Show when={hiddenRefCount() > 0}>
+                                              <span class="git-ref-badge tone-remote">
+                                                +{hiddenRefCount()}
+                                              </span>
+                                            </Show>
+                                          </div>
+                                        </Show>
+                                      </div>
+                                      <div class="git-commit-summary" title={commit.summary}>
+                                        {commit.summary || "(无提交说明)"}
+                                      </div>
+                                      <div class="git-commit-meta">
+                                        <span class="git-commit-author" title={commit.author}>
+                                          {commit.author}
+                                        </span>
+                                        <span class="git-commit-time">{commit.relativeTime}</span>
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  <Show when={isExpanded()}>
+                                    <div class="git-commit-files">
+                                      <Show
+                                        when={!isLoadingFiles()}
+                                        fallback={<div class="git-commit-files-state">正在读取变更文件…</div>}
+                                      >
+                                        <Show
+                                          when={!filesErr()}
+                                          fallback={<div class="git-commit-files-state error">{filesErr()}</div>}
+                                        >
+                                          <Show
+                                            when={files().length > 0}
+                                            fallback={<div class="git-commit-files-state">此提交无文件变更</div>}
+                                          >
+                                            <For each={files()}>
+                                              {(file) => {
+                                                const parts = splitFilePath(file.path);
+                                                const badge = statusBadgeInfo(file.status);
+                                                const isSelected = () =>
+                                                  selectedCommitFile()?.hash === commit.hash &&
+                                                  selectedCommitFile()?.path === file.path;
+                                                return (
+                                                  <button
+                                                    type="button"
+                                                    class="git-commit-file-row"
+                                                    classList={{ selected: isSelected() }}
+                                                    title={file.path}
+                                                    onClick={() => void openCommitFileDiff(commit, file)}
+                                                  >
+                                                    <FileTypeIcon name={parts.name} size={14} />
+                                                    <span class="git-file-name">{parts.name}</span>
+                                                    <Show when={parts.dir}>
+                                                      <span class="git-file-dir">{parts.dir}</span>
+                                                    </Show>
+                                                    <Show when={file.additions > 0 || file.deletions > 0}>
+                                                      <span class="git-file-stats">
+                                                        <span class="add">+{file.additions}</span>
+                                                        <span class="sep">/</span>
+                                                        <span class="del">-{file.deletions}</span>
+                                                      </span>
+                                                    </Show>
+                                                    <span class={`git-status-badge tone-${badge.tone}`}>
+                                                      {badge.code}
+                                                    </span>
+                                                  </button>
+                                                );
+                                              }}
+                                            </For>
+                                          </Show>
+                                        </Show>
+                                      </Show>
+                                    </div>
+                                  </Show>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </Show>
+                      </Show>
+                    </div>
+                  </Show>
+                </div>
               </div>
 
               {/* Built-in inline diff preview drawer when parent doesn't supply onOpenGitDiff */}
@@ -884,7 +1317,9 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                       <div class="git-inline-diff-title" title={diff().path}>
                         <FileTypeIcon name={splitFilePath(diff().path).name} size={14} />
                         <strong>{diff().path}</strong>
-                        <span class="git-inline-tag">{diff().staged ? "暂存区" : "工作区"}</span>
+                        <span class="git-inline-tag">
+                          {diff().tagLabel ?? (diff().staged ? "暂存区" : "工作区")}
+                        </span>
                       </div>
                       <div class="git-inline-diff-actions">
                         <span class="git-file-stats">
