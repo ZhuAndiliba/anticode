@@ -1700,9 +1700,42 @@ function App() {
           setTab("Terminal");
           setInspector(true);
         }
+        return;
+      }
+
+      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload, history back/forward)
+      if (
+        event.key === "F5" ||
+        (mod && !event.altKey && (lowerKey === "r" || lowerKey === "p")) ||
+        (event.altKey && !mod && (event.key === "ArrowLeft" || event.key === "ArrowRight"))
+      ) {
+        event.preventDefault();
       }
     };
     window.addEventListener("keydown", onKeyDown);
+
+    // Suppress default WebView2 browser context menu (Back / Reload / Save As / Print / More Tools)
+    // everywhere except native text inputs and Monaco editor.
+    const onContextMenu = (event: MouseEvent) => {
+      if (event.defaultPrevented) return;
+      const targetEl = event.target instanceof Element ? event.target : null;
+      if (targetEl) {
+        if (targetEl.closest(".monaco-editor")) return;
+        const editable = targetEl.closest('textarea, [contenteditable="true"], [contenteditable=""]');
+        if (editable) return;
+        const inputEl = targetEl.closest("input") as HTMLInputElement | null;
+        if (
+          inputEl &&
+          !["checkbox", "radio", "button", "submit", "reset", "range", "color"].includes(
+            (inputEl.type || "text").toLowerCase(),
+          )
+        ) {
+          return;
+        }
+      }
+      event.preventDefault();
+    };
+    window.addEventListener("contextmenu", onContextMenu);
 
     // Tauri close-guard & conversations:updated events
     let unlistenClose: UnlistenFn | undefined;
@@ -1757,6 +1790,7 @@ function App() {
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onContextMenu);
       unlistenClose?.();
       unlistenConvs?.();
     });
