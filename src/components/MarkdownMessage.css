@@ -227,6 +227,32 @@
   color: var(--text-secondary);
 }
 
+.message.you .md-blockquote {
+  position: relative;
+  margin: 0 0 8px 0;
+  padding: 6px 10px 6px 26px;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+  border-radius: var(--radius-sm);
+  color: var(--accent-hover, var(--accent));
+  font-size: var(--text-sm);
+}
+
+.message.you .md-blockquote::before {
+  content: "❝";
+  position: absolute;
+  left: 8px;
+  top: 5px;
+  color: var(--accent);
+  font-size: 14px;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+.message.you .md-blockquote > p {
+  color: inherit;
+}
+
 .md-blockquote > *:first-child {
   margin-top: 0;
 }

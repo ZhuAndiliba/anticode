@@ -2,7 +2,6 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowLeft,
-  Bell,
   Box,
   Check,
   CheckCircle2,
@@ -18,7 +17,9 @@ import {
   Flame,
   FolderInput,
   HardDrive,
+  Keyboard,
   KeyRound,
+  MessageSquare,
   Monitor,
   Palette,
   Pencil,
@@ -26,6 +27,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
   ShieldCheck,
   Sliders,
@@ -57,30 +59,68 @@ import {
   type TargetKind,
 } from "../types";
 import { AppUpdater } from "./AppUpdater";
+import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
+import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
+import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 
 export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
-export type ExtendedAppSettings = AppSettings & {
-  hiddenProjects?: Record<string, string[]>;
-  pinnedProjects?: Record<string, string[]>;
-  projectAliases?: Record<string, Record<string, string>>;
-  collapsedProjects?: Record<string, string[]>;
-  externalEditor?: ExternalEditor | string;
-  notificationsEnabled?: boolean;
-  minimizeToTray?: boolean;
-  cacheKeepaliveEnabled?: boolean;
-  autoCompactTokens?: number;
-  lowQuotaAlertPercent?: number;
-  stallHintMinutes?: number;
-  themePreset?: string;
+export type ExtendedAppSettings = AppSettings;
+
+type SettingsTab = "clients" | "ssh" | "workflow" | "extensions" | "shortcuts_data";
+type ClientFilter = "all" | TargetKind;
+
+type SettingsSearchItem = {
+  id: string;
+  tab: SettingsTab;
+  title: string;
+  keywords: string;
 };
 
-type SettingsTab = "clients" | "ssh" | "general";
-type ClientFilter = "all" | TargetKind;
+const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
+  { id: "clients", tab: "clients", title: "客户端与 LS 版本管理", keywords: "本机 wsl ssh language server ls 版本 安装 导入 目录" },
+  { id: "ssh", tab: "ssh", title: "SSH 密钥与主机指纹", keywords: "ssh 公钥 私钥 known_hosts 指纹 认证" },
+  { id: "workflow-chat", tab: "workflow", title: "对话与工作流偏好", keywords: "发送 enter ctrl 模型 推理 力度 建议 胶囊 审批 粘贴 折叠" },
+  { id: "workflow-theme", tab: "workflow", title: "外观主题与插件插槽", keywords: "浅色 暗色 跟随系统 主题 theme 壁纸" },
+  { id: "workflow-startup", tab: "workflow", title: "启动连接与数据目录", keywords: "自动连接 默认客户端 共享目录 独立隔离" },
+  { id: "workflow-editor", tab: "workflow", title: "外部编辑器与系统托盘", keywords: "cursor vscode zed windsurf 托盘 关闭" },
+  { id: "workflow-cache", tab: "workflow", title: "上下文与缓存保护", keywords: "cache keepalive 自动压缩 compact 配额 预警 卡顿" },
+  { id: "workflow-hidden", tab: "workflow", title: "已隐藏项目与更新", keywords: "隐藏 项目 恢复 版本 更新" },
+  { id: "ext-mcp", tab: "extensions", title: "MCP 服务器启停与探测", keywords: "mcp 服务器 连通 测试 mcp_config.json json" },
+  { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: "规则 rule skill workflow plugin gemini.md 扩展 自定义" },
+  { id: "shortcuts", tab: "shortcuts_data", title: "全局快捷键对照与录制", keywords: "快捷键 shortcut keybinding ctrl+k ctrl+p btw" },
+  { id: "data-export", tab: "shortcuts_data", title: "配置导出导入与缓存清理", keywords: "导出 导入 备份 日志 缓存 清理 storage" },
+];
+
+const SEND_SHORTCUT_OPTIONS = [
+  { value: "enter", label: "Enter 发送（Shift+Enter 换行）", description: "默认聊天输入习惯" },
+  { value: "ctrl_enter", label: "Ctrl+Enter 发送（Enter 换行）", description: "适合频繁多行输入代码与长提示词" },
+] as const;
+
+const DEFAULT_EFFORT_OPTIONS = [
+  { value: "", label: "自动（沿用模型默认）" },
+  { value: "low", label: "低（快速响应）" },
+  { value: "medium", label: "中（均衡）" },
+  { value: "high", label: "高（深度推理）" },
+  { value: "xhigh", label: "极高（复杂任务）" },
+] as const;
+
+const APPROVAL_POLICY_OPTIONS = [
+  { value: "ask", label: "逐次询问确认（推荐）", description: "所有写文件与命令审批均弹窗确认" },
+  { value: "auto_safe", label: "仅高危命令询问", description: "标记为自动放行的常规操作自动通过" },
+  { value: "auto_all", label: "全自动放行（谨慎）", description: "仅在受信任的隔离开发环境使用" },
+] as const;
+
+const PASTE_COLLAPSE_PRESETS = [
+  { label: "关闭", value: 0 },
+  { label: "600 字", value: 600 },
+  { label: "1200 字", value: 1200 },
+  { label: "2000 字", value: 2000 },
+] as const;
 
 const EXTERNAL_EDITOR_OPTIONS = [
   {
@@ -169,6 +209,8 @@ export type SettingsViewProps = {
   hosts: Host[];
   settings: ExtendedAppSettings;
   sessions: Record<string, HostSessionState>;
+  activeHost?: string;
+  availableModels?: readonly ComposerModel[];
   initialLsHost?: string;
   onBack: () => void;
   onOpenWorkspace: (alias: string) => void;
@@ -188,8 +230,33 @@ export type SettingsViewProps = {
 
 export function SettingsView(props: SettingsViewProps) {
   const [activeTab, setActiveTab] = createSignal<SettingsTab>("clients");
+  const [settingsSearch, setSettingsSearch] = createSignal("");
   const [filter, setFilter] = createSignal<ClientFilter>("all");
   const [banner, setBanner] = createSignal<{ kind: "info" | "success" | "error"; text: string } | null>(null);
+
+  const searchMatches = createMemo(() => {
+    const q = settingsSearch().trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_SEARCH_INDEX.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q),
+    );
+  });
+
+  const defaultModelOptions = createMemo(() => {
+    const base = [{ value: "", label: "自动（沿用语言服务默认）" }];
+    const seen = new Set<string>();
+    for (const m of props.availableModels ?? []) {
+      if (!m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      base.push({ value: m.id, label: m.label || m.id });
+    }
+    const saved = props.settings.defaultModel?.trim();
+    if (saved && !seen.has(saved)) {
+      base.push({ value: saved, label: `${saved}（已保存）` });
+    }
+    return base;
+  });
 
   // Client scan & official releases fetch
   const [scanning, setScanning] = createSignal(false);
@@ -760,11 +827,55 @@ export function SettingsView(props: SettingsViewProps) {
             返回工作区
           </button>
           <div class="settings-title-group">
-            <h1>设置与客户端管理</h1>
-            <span>统一管理本机、WSL 与软件独立 SSH 客户端及语言服务器版本</span>
+            <h1>配置中心</h1>
+            <span>客户端与 LS、工作流偏好、自定义扩展与快捷键数据管理</span>
           </div>
         </div>
+        <div class="settings-search-wrap">
+          <Search size={14} class="settings-search-icon" />
+          <input
+            type="search"
+            class="settings-search-input"
+            placeholder="搜索设置项、MCP、工作流、快捷键..."
+            aria-label="搜索配置项"
+            value={settingsSearch()}
+            onInput={(e) => setSettingsSearch(e.currentTarget.value)}
+          />
+          <Show when={settingsSearch().trim().length > 0}>
+            <button
+              type="button"
+              class="settings-search-clear"
+              aria-label="清空搜索"
+              onClick={() => setSettingsSearch("")}
+            >
+              <X size={12} />
+            </button>
+          </Show>
+        </div>
       </header>
+
+      <Show when={settingsSearch().trim().length > 0}>
+        <div class="settings-search-bar-results">
+          <Show
+            when={searchMatches().length > 0}
+            fallback={<span class="settings-search-empty">未找到与「{settingsSearch()}」匹配的设置项</span>}
+          >
+            <span class="settings-search-label">快速跳转：</span>
+            <For each={searchMatches()}>
+              {(hit) => (
+                <button
+                  type="button"
+                  class="settings-search-chip"
+                  classList={{ active: activeTab() === hit.tab }}
+                  onClick={() => setActiveTab(hit.tab)}
+                >
+                  {hit.title}
+                </button>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
 
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置导航">
@@ -776,7 +887,7 @@ export function SettingsView(props: SettingsViewProps) {
             onClick={() => setActiveTab("clients")}
           >
             <Cpu size={15} />
-            <span>客户端管理</span>
+            <span>客户端与 LS</span>
             <span class="settings-nav-count">{props.hosts.length}</span>
           </button>
           <button
@@ -792,12 +903,32 @@ export function SettingsView(props: SettingsViewProps) {
           <button
             type="button"
             class="settings-nav-item"
-            classList={{ active: activeTab() === "general" }}
-            aria-current={activeTab() === "general" ? "page" : undefined}
-            onClick={() => setActiveTab("general")}
+            classList={{ active: activeTab() === "workflow" }}
+            aria-current={activeTab() === "workflow" ? "page" : undefined}
+            onClick={() => setActiveTab("workflow")}
           >
             <Sliders size={15} />
-            <span>通用设置</span>
+            <span>对话与工作流</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "extensions" }}
+            aria-current={activeTab() === "extensions" ? "page" : undefined}
+            onClick={() => setActiveTab("extensions")}
+          >
+            <Plug size={15} />
+            <span>自定义扩展</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "shortcuts_data" }}
+            aria-current={activeTab() === "shortcuts_data" ? "page" : undefined}
+            onClick={() => setActiveTab("shortcuts_data")}
+          >
+            <Keyboard size={15} />
+            <span>快捷键与数据</span>
           </button>
         </nav>
 
@@ -1693,13 +1824,13 @@ export function SettingsView(props: SettingsViewProps) {
             </section>
           </Show>
 
-          {/* TAB 3: 通用设置 */}
-          <Show when={activeTab() === "general"}>
+          {/* TAB 3: 对话与工作流 */}
+          <Show when={activeTab() === "workflow"}>
             <section class="settings-section">
               <div class="settings-section-head">
                 <div>
-                  <h2>通用设置</h2>
-                  <p>配置外观主题、启动与数据目录、外部编辑器、通知托盘、上下文缓存保护及已隐藏项目。</p>
+                  <h2>对话与工作流</h2>
+                  <p>集中配置发送键、默认模型与推理力度、建议胶囊、审批策略、外观与缓存保护。</p>
                 </div>
                 <Show when={settingsSavedHint()}>
                   <span class="saved-indicator">
@@ -1712,6 +1843,135 @@ export function SettingsView(props: SettingsViewProps) {
               <Show when={settingsError()}>
                 <div class="notice error">{settingsError()}</div>
               </Show>
+
+              {/* 对话与工作流核心偏好 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <MessageSquare size={16} />
+                    <div>
+                      <h3>对话输入与默认行为</h3>
+                      <p>立即同步到主输入框与新建会话流程，跨重启自动保存。</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>消息发送快捷键</strong>
+                    <p>切换输入框中 Enter 与 Ctrl+Enter 的发送/换行行为。</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel="消息发送快捷键"
+                    value={props.settings.sendShortcut || "enter"}
+                    options={SEND_SHORTCUT_OPTIONS}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ sendShortcut: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>新对话默认模型</strong>
+                    <p>连接目标主机后优先选中的模型（该主机无此模型时自动回退默认模型）。</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel="新对话默认模型"
+                    value={props.settings.defaultModel || ""}
+                    options={defaultModelOptions()}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ defaultModel: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>默认推理力度</strong>
+                    <p>启动应用后默认应用的思考深度档位（仍可在输入框随时切换）。</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel="默认推理力度"
+                    value={props.settings.defaultEffort || ""}
+                    options={DEFAULT_EFFORT_OPTIONS}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ defaultEffort: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>显示回复建议胶囊</strong>
+                    <p>在输入框上方展示助手给出的快捷下一步按钮，点击即可发送或填入。</p>
+                  </div>
+                  <label class="switch" aria-label="显示回复建议胶囊">
+                    <input
+                      type="checkbox"
+                      checked={props.settings.showReplySuggestions ?? true}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({ showReplySuggestions: e.currentTarget.checked })
+                      }
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>工具审批策略</strong>
+                    <p>控制助手请求执行终端命令或敏感改动时的确认方式。</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel="工具审批策略"
+                    value={props.settings.approvalPolicy || "ask"}
+                    options={APPROVAL_POLICY_OPTIONS}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ approvalPolicy: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-row">
+                    <div class="general-setting-info">
+                      <strong>长粘贴文本自动折叠阈值</strong>
+                      <p>粘贴超过指定字数时自动收成紧凑文本胶囊，设为关闭则始终直接展开粘贴。</p>
+                    </div>
+                    <div class="general-preset-group" role="group" aria-label="长粘贴折叠阈值">
+                      <For each={PASTE_COLLAPSE_PRESETS}>
+                        {(preset) => (
+                          <button
+                            type="button"
+                            class="secondary compact"
+                            classList={{
+                              active: (props.settings.pasteCollapseThreshold ?? 600) === preset.value,
+                            }}
+                            disabled={savingSettings()}
+                            onClick={() =>
+                              void updateSettings({ pasteCollapseThreshold: preset.value })
+                            }
+                          >
+                            {preset.label}
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                </div>
+              </div>
 
               {/* 外观与插件扩展（预留） */}
               <div class="settings-card">
@@ -1859,29 +2119,6 @@ export function SettingsView(props: SettingsViewProps) {
                     disabled={savingSettings()}
                     onChange={(value) => void updateSettings({ externalEditor: value })}
                   />
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <div class="general-inline-title">
-                      <Bell size={14} />
-                      <strong>启用桌面通知</strong>
-                    </div>
-                    <p>当后台对话生成完毕、发生异常或需要工具审批确认时推送系统桌面通知。</p>
-                  </div>
-                  <label class="switch" aria-label="启用桌面通知">
-                    <input
-                      type="checkbox"
-                      checked={props.settings.notificationsEnabled ?? true}
-                      disabled={savingSettings()}
-                      onChange={(e) =>
-                        void updateSettings({ notificationsEnabled: e.currentTarget.checked })
-                      }
-                    />
-                    <span class="switch-slider" />
-                  </label>
                 </div>
 
                 <div class="general-divider" />
@@ -2138,6 +2375,25 @@ export function SettingsView(props: SettingsViewProps) {
                 <AppUpdater variant="panel" autoCheck={false} />
               </div>
             </section>
+          </Show>
+
+          {/* TAB 4: 自定义扩展 */}
+          <Show when={activeTab() === "extensions"}>
+            <SettingsExtensionsTab
+              hosts={props.hosts}
+              defaultHost={props.activeHost || props.settings.defaultTarget || "local"}
+              searchQuery={settingsSearch()}
+            />
+          </Show>
+
+          {/* TAB 5: 快捷键与数据 */}
+          <Show when={activeTab() === "shortcuts_data"}>
+            <SettingsShortcutsDataTab
+              settings={props.settings}
+              savingSettings={savingSettings()}
+              onUpdateSettings={updateSettings}
+              searchQuery={settingsSearch()}
+            />
           </Show>
         </div>
       </div>

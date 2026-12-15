@@ -2685,6 +2685,107 @@ async fn toggle_mcp_server(
 }
 
 #[tauri::command]
+async fn read_customization_file(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        diagnostics::read_customization_file(&target, data_dir_name, &path).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn write_customization_file(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+    content: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        diagnostics::write_customization_file(&target, data_dir_name, &path, &content).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn create_customization_item(
+    state: State<'_, AppState>,
+    host: String,
+    kind: String,
+    name: String,
+    content: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        diagnostics::create_customization_item(&target, data_dir_name, &kind, &name, &content).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn probe_mcp_server(
+    state: State<'_, AppState>,
+    host: String,
+    command: String,
+    args: Option<Vec<String>>,
+) -> CommandResult<diagnostics::McpProbeResult> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        diagnostics::probe_mcp_server(&target, &command, &args.unwrap_or_default()).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn get_storage_stats(app: AppHandle) -> CommandResult<diagnostics::StorageStats> {
+    Box::pin(async {
+        let app_data_dir = app.path().app_data_dir()?;
+        let log_path = logging::log_path();
+        diagnostics::get_storage_stats(&app_data_dir, log_path.as_deref()).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn clear_app_caches(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clear_logs: bool,
+    clear_conversation_cache: bool,
+    clear_snapshots: bool,
+) -> CommandResult<diagnostics::CacheClearResult> {
+    Box::pin(async {
+        let app_data_dir = app.path().app_data_dir()?;
+        let log_path = logging::log_path();
+        if clear_conversation_cache {
+            state.conversations.lock().await.clear();
+        }
+        diagnostics::clear_app_caches(
+            &app_data_dir,
+            log_path.as_deref(),
+            clear_logs,
+            clear_conversation_cache,
+            clear_snapshots,
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn scan_orphan_conversations(
     state: State<'_, AppState>,
     host: String,
@@ -3011,6 +3112,12 @@ fn main() {
             git_stash_drop,
             list_customizations,
             toggle_mcp_server,
+            read_customization_file,
+            write_customization_file,
+            create_customization_item,
+            probe_mcp_server,
+            get_storage_stats,
+            clear_app_caches,
             scan_orphan_conversations,
             snapshot_conversation_index,
             read_app_log_tail,

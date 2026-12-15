@@ -96,6 +96,14 @@ pub struct AppSettings {
     pub low_quota_alert_percent: u8,
     pub stall_hint_minutes: u32,
     pub theme_preset: String,
+    pub send_shortcut: String,
+    pub default_model: String,
+    pub default_effort: String,
+    pub show_reply_suggestions: bool,
+    pub approval_policy: String,
+    pub paste_collapse_threshold: u32,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_keybindings: BTreeMap<String, String>,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -374,6 +382,35 @@ impl AppSettings {
         } else {
             trimmed_theme.to_owned()
         };
+        let send_mode = self.send_shortcut.trim().to_ascii_lowercase();
+        self.send_shortcut = if send_mode == "ctrl_enter" {
+            "ctrl_enter".to_owned()
+        } else {
+            "enter".to_owned()
+        };
+        self.default_model = self.default_model.trim().to_owned();
+        let effort = self.default_effort.trim().to_ascii_lowercase();
+        self.default_effort = if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh") {
+            effort
+        } else {
+            String::new()
+        };
+        let policy = self.approval_policy.trim().to_ascii_lowercase();
+        self.approval_policy = if matches!(policy.as_str(), "ask" | "auto_safe" | "auto_all") {
+            policy
+        } else {
+            "ask".to_owned()
+        };
+        self.paste_collapse_threshold = self.paste_collapse_threshold.min(20_000);
+        self.custom_keybindings = std::mem::take(&mut self.custom_keybindings)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim();
+                let v = v.trim();
+                (!k.is_empty() && !v.is_empty() && k.len() <= 64 && v.len() <= 64)
+                    .then(|| (k.to_owned(), v.to_owned()))
+            })
+            .collect();
     }
 }
 
@@ -396,6 +433,13 @@ impl Default for AppSettings {
             low_quota_alert_percent: 15,
             stall_hint_minutes: 5,
             theme_preset: "default".to_owned(),
+            send_shortcut: "enter".to_owned(),
+            default_model: String::new(),
+            default_effort: String::new(),
+            show_reply_suggestions: true,
+            approval_policy: "ask".to_owned(),
+            paste_collapse_threshold: 600,
+            custom_keybindings: BTreeMap::new(),
         }
     }
 }
@@ -1842,8 +1886,21 @@ mod tests {
             low_quota_alert_percent: 25,
             stall_hint_minutes: 8,
             theme_preset: "nord-custom".into(),
+            send_shortcut: "ctrl_enter".into(),
+            default_model: "gemini-4-neon".into(),
+            default_effort: "high".into(),
+            show_reply_suggestions: false,
+            approval_policy: "auto_safe".into(),
+            paste_collapse_threshold: 1200,
+            custom_keybindings: BTreeMap::from([("openBtw".into(), "Ctrl+Shift+B".into())]),
         };
         let value = serde_json::to_value(&full).unwrap();
+        assert_eq!(value["sendShortcut"], "ctrl_enter");
+        assert_eq!(value["defaultEffort"], "high");
+        assert_eq!(value["showReplySuggestions"], false);
+        assert_eq!(value["approvalPolicy"], "auto_safe");
+        assert_eq!(value["pasteCollapseThreshold"], 1200);
+        assert_eq!(value["customKeybindings"]["openBtw"], "Ctrl+Shift+B");
         assert_eq!(value["externalEditor"], "cursor");
         assert_eq!(value["notificationsEnabled"], false);
         assert_eq!(value["minimizeToTray"], true);

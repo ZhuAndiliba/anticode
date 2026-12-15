@@ -68,6 +68,32 @@ pub struct SnapshotResult {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeResult {
+    pub ok: bool,
+    pub resolved_path: String,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub log_path: String,
+    pub log_bytes: u64,
+    pub cache_bytes: u64,
+    pub snapshots_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheClearResult {
+    pub cleared_bytes: u64,
+    pub stats: StorageStats,
+}
+
 pub(crate) fn validate_data_dir_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1342,6 +1368,481 @@ pub async fn read_app_log_tail(log_path: &Path, lines: usize) -> Result<String> 
         .context("read_app_log_tail worker panicked")?
 }
 
+fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\0'),
+        "Invalid customization path."
+    );
+    let normalized = trimmed.replace('\\', "/");
+    ensure!(
+        !normalized.split('/').any(|seg| seg == ".."),
+        "Path traversal is not allowed in customization path."
+    );
+    let in_gemini = normalized == "mcp_config"
+        || normalized == "gemini_md"
+        || normalized.starts_with("~/.gemini/")
+        || normalized.contains("/.gemini/");
+    ensure!(
+        in_gemini,
+        "Customization editing is restricted to files inside ~/.gemini/."
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_local_customization_path(home: &Path, data_dir: &str, raw: &str) -> Result<PathBuf> {
+    let valid = validate_customization_rel_or_abs(raw)?;
+    if valid == "mcp_config" {
+        let primary = home.join(".gemini").join(data_dir).join("mcp_config.json");
+        if primary.exists() {
+            return Ok(primary);
+        }
+        let fallback = home.join(".gemini").join("config").join("mcp_config.json");
+        if fallback.exists() {
+            return Ok(fallback);
+        }
+        return Ok(primary);
+    }
+    if valid == "gemini_md" {
+        return Ok(home.join(".gemini").join("GEMINI.md"));
+    }
+    if let Some(rest) = valid.strip_prefix("~/") {
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(valid))
+}
+
+fn remote_rel_or_abs_expr(data_dir: &str, raw: &str) -> Result<String> {
+    let valid = validate_customization_rel_or_abs(raw)?;
+    if valid == "mcp_config" {
+        return Ok(format!("~/.gemini/{data_dir}/mcp_config.json"));
+    }
+    if valid == "gemini_md" {
+        return Ok("~/.gemini/GEMINI.md".to_owned());
+    }
+    Ok(valid)
+}
+
+pub async fn read_customization_file(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    path: &str,
+) -> Result<String> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let validated = validate_customization_rel_or_abs(path)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            let resolved = resolve_local_customization_path(&home, &data_dir, &validated)?;
+            if !fs::try_exists(&resolved).await.unwrap_or(false) {
+                if validated == "mcp_config" {
+                    return Ok("{\n  \"mcpServers\": {}\n}\n".to_owned());
+                }
+                if validated == "gemini_md" {
+                    return Ok(String::new());
+                }
+                bail!("File does not exist: {}", resolved.display());
+            }
+            let meta = fs::metadata(&resolved).await?;
+            ensure!(
+                meta.len() <= MAX_CONFIG_BYTES,
+                "Customization file exceeds 4 MiB safety limit."
+            );
+            fs::read_to_string(&resolved)
+                .await
+                .with_context(|| format!("Reading {}", resolved.display()))
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let spec = remote_rel_or_abs_expr(&data_dir, &validated)?;
+            let script = r#"
+spec="$1"
+case "$spec" in
+  "~/"*) target="$HOME/${spec#~/}" ;;
+  *) target="$spec" ;;
+esac
+if [ "$spec" = "__MCP__" ]; then
+  if [ -f "$HOME/.gemini/$2/mcp_config.json" ]; then
+    target="$HOME/.gemini/$2/mcp_config.json"
+  elif [ -f "$HOME/.gemini/config/mcp_config.json" ]; then
+    target="$HOME/.gemini/config/mcp_config.json"
+  else
+    exit 3
+  fi
+fi
+if [ ! -f "$target" ]; then exit 3; fi
+base64 < "$target"
+"#;
+            let arg0 = if validated == "mcp_config" {
+                "__MCP__".to_owned()
+            } else {
+                spec
+            };
+            let (rc, out, err) = run_remote_shell(
+                &target.transport,
+                script,
+                &[arg0.as_str(), data_dir.as_str()],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if rc == 3 {
+                if validated == "mcp_config" {
+                    return Ok("{\n  \"mcpServers\": {}\n}\n".to_owned());
+                }
+                if validated == "gemini_md" {
+                    return Ok(String::new());
+                }
+                bail!("Remote file does not exist: {validated}");
+            }
+            if rc != 0 {
+                bail!("Failed reading remote customization file: {}", err.trim());
+            }
+            let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = STANDARD
+                .decode(&compact)
+                .context("Decoding remote customization file")?;
+            ensure!(
+                bytes.len() as u64 <= MAX_CONFIG_BYTES,
+                "Customization file exceeds 4 MiB safety limit."
+            );
+            String::from_utf8(bytes).context("Customization file is not valid UTF-8")
+        }
+    }
+}
+
+pub async fn write_customization_file(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    path: &str,
+    content: &str,
+) -> Result<String> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let validated = validate_customization_rel_or_abs(path)?;
+    ensure!(
+        content.len() as u64 <= MAX_CONFIG_BYTES,
+        "Customization content exceeds 4 MiB safety limit."
+    );
+    if validated == "mcp_config" || validated.to_ascii_lowercase().ends_with(".json") {
+        let _: Value =
+            serde_json::from_str(content).context("JSON 语法校验失败，请检查括号与逗号")?;
+    }
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            let resolved = resolve_local_customization_path(&home, &data_dir, &validated)?;
+            write_atomic_local(&resolved, content).await?;
+            Ok(resolved.to_string_lossy().into_owned())
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let spec = remote_rel_or_abs_expr(&data_dir, &validated)?;
+            let script = r#"
+spec="$1"
+case "$spec" in
+  "~/"*) target="$HOME/${spec#~/}" ;;
+  *) target="$spec" ;;
+esac
+if [ "$spec" = "__MCP__" ]; then
+  if [ -f "$HOME/.gemini/$2/mcp_config.json" ]; then
+    target="$HOME/.gemini/$2/mcp_config.json"
+  elif [ -f "$HOME/.gemini/config/mcp_config.json" ]; then
+    target="$HOME/.gemini/config/mcp_config.json"
+  else
+    target="$HOME/.gemini/$2/mcp_config.json"
+  fi
+fi
+dir="$(dirname -- "$target")"
+mkdir -p -- "$dir"
+tmp="${target}.agd-tmp-$$"
+if base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
+  printf '%s' "$target"
+  exit 0
+fi
+rm -f -- "$tmp"
+exit 1
+"#;
+            let arg0 = if validated == "mcp_config" {
+                "__MCP__".to_owned()
+            } else {
+                spec
+            };
+            let encoded = STANDARD.encode(content.as_bytes());
+            let (rc, out, err) = run_remote_shell(
+                &target.transport,
+                script,
+                &[arg0.as_str(), data_dir.as_str()],
+                Some(encoded.as_bytes()),
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if rc != 0 {
+                bail!("Failed writing remote customization file: {}", err.trim());
+            }
+            Ok(out.trim().to_owned())
+        }
+    }
+}
+
+fn validate_item_slug(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && !trimmed.starts_with('.')
+            && !trimmed.contains("..")
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "名称仅支持字母、数字、点、短横线和下划线（不超过 64 字符）。"
+    );
+    Ok(trimmed.to_owned())
+}
+
+pub async fn create_customization_item(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    kind: &str,
+    name: &str,
+    content: &str,
+) -> Result<String> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let slug = validate_item_slug(name)?;
+    let stem = slug.strip_suffix(".md").unwrap_or(&slug);
+    let rel_path = match kind.trim().to_ascii_lowercase().as_str() {
+        "rule" => format!("~/.gemini/{data_dir}/rules/{stem}.md"),
+        "workflow" => format!("~/.gemini/{data_dir}/workflows/{stem}.md"),
+        "skill" => format!("~/.gemini/{data_dir}/skills/{stem}/SKILL.md"),
+        other => bail!("Unsupported customization kind '{other}'."),
+    };
+    write_customization_file(target, &data_dir, &rel_path, content).await
+}
+
+pub async fn probe_mcp_server(
+    target: &ResolvedTarget,
+    command: &str,
+    _args: &[String],
+) -> Result<McpProbeResult> {
+    let started = std::time::Instant::now();
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return Ok(McpProbeResult {
+            ok: false,
+            resolved_path: String::new(),
+            message: "未配置启动命令或服务地址".into(),
+            latency_ms: 0,
+        });
+    }
+
+    if cmd.starts_with("http://") || cmd.starts_with("https://") {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .context("Creating HTTP probe client")?;
+        let resp = client.head(cmd).send().await;
+        let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        return match resp {
+            Ok(r) => Ok(McpProbeResult {
+                ok: r.status().as_u16() < 500,
+                resolved_path: cmd.to_owned(),
+                message: format!("HTTP 端点可达（状态码 {}）", r.status().as_u16()),
+                latency_ms,
+            }),
+            Err(err) => Ok(McpProbeResult {
+                ok: false,
+                resolved_path: cmd.to_owned(),
+                message: format!("HTTP 端点不可达：{err}"),
+                latency_ms,
+            }),
+        };
+    }
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let direct = Path::new(cmd);
+            if direct.is_absolute() || cmd.contains('/') || cmd.contains('\\') {
+                let exists = fs::try_exists(direct).await.unwrap_or(false);
+                let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return Ok(McpProbeResult {
+                    ok: exists,
+                    resolved_path: if exists { cmd.to_owned() } else { String::new() },
+                    message: if exists {
+                        "可执行文件存在".into()
+                    } else {
+                        "未找到指定路径的可执行文件".into()
+                    },
+                    latency_ms,
+                });
+            }
+
+            #[cfg(windows)]
+            let lookup = hidden_command("where.exe").arg(cmd).output().await;
+            #[cfg(not(windows))]
+            let lookup = hidden_command("sh")
+                .args(["-lc", "command -v -- \"$1\"", "sh", cmd])
+                .output()
+                .await;
+
+            let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            match lookup {
+                Ok(out) if out.status.success() => {
+                    let first = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    Ok(McpProbeResult {
+                        ok: !first.is_empty(),
+                        resolved_path: first.clone(),
+                        message: if first.is_empty() {
+                            "命令已响应但未返回路径".into()
+                        } else {
+                            "命令在 PATH 中可用".into()
+                        },
+                        latency_ms,
+                    })
+                }
+                Ok(_) => Ok(McpProbeResult {
+                    ok: false,
+                    resolved_path: String::new(),
+                    message: format!("本机 PATH 中未找到命令 '{cmd}'"),
+                    latency_ms,
+                }),
+                Err(err) => Ok(McpProbeResult {
+                    ok: false,
+                    resolved_path: String::new(),
+                    message: format!("探测命令失败：{err}"),
+                    latency_ms,
+                }),
+            }
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+cmd="$1"
+if [ -x "$cmd" ] || [ -f "$cmd" ]; then
+  printf '%s' "$cmd"
+  exit 0
+fi
+if resolved="$(command -v -- "$cmd" 2>/dev/null)"; then
+  printf '%s' "$resolved"
+  exit 0
+fi
+exit 1
+"#;
+            let (rc, out, _) = run_remote_shell(
+                &target.transport,
+                script,
+                &[cmd],
+                None,
+                Duration::from_secs(10),
+            )
+            .await?;
+            let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let resolved = out.lines().next().unwrap_or_default().trim().to_owned();
+            Ok(McpProbeResult {
+                ok: rc == 0 && !resolved.is_empty(),
+                resolved_path: resolved,
+                message: if rc == 0 {
+                    "远端命令可执行".into()
+                } else {
+                    format!("目标主机未找到命令 '{cmd}'")
+                },
+                latency_ms,
+            })
+        }
+    }
+}
+
+fn dir_size_sync(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_sync(&entry.path()));
+        }
+    }
+    total
+}
+
+pub async fn get_storage_stats(
+    app_data_dir: &Path,
+    log_path: Option<&Path>,
+) -> Result<StorageStats> {
+    let dir = app_data_dir.to_path_buf();
+    let log_owned = log_path.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        let log_bytes = log_owned
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let cache_bytes = std::fs::metadata(dir.join("conversations.json"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let snapshots_bytes = dir_size_sync(&dir.join("snapshots"));
+        let total_bytes = log_bytes
+            .saturating_add(cache_bytes)
+            .saturating_add(snapshots_bytes);
+        StorageStats {
+            log_path: log_owned
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            log_bytes,
+            cache_bytes,
+            snapshots_bytes,
+            total_bytes,
+        }
+    })
+    .await
+    .context("get_storage_stats worker panicked")
+}
+
+pub async fn clear_app_caches(
+    app_data_dir: &Path,
+    log_path: Option<&Path>,
+    clear_logs: bool,
+    clear_conversation_cache: bool,
+    clear_snapshots: bool,
+) -> Result<CacheClearResult> {
+    let before = get_storage_stats(app_data_dir, log_path).await?;
+    let dir = app_data_dir.to_path_buf();
+    let log_owned = log_path.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if clear_logs && let Some(lp) = log_owned.as_deref() && lp.exists() {
+            let _ = std::fs::write(lp, b"");
+        }
+        if clear_conversation_cache {
+            let cache_file = dir.join("conversations.json");
+            if cache_file.exists() {
+                let _ = std::fs::remove_file(&cache_file);
+            }
+        }
+        if clear_snapshots {
+            let snap_dir = dir.join("snapshots");
+            if snap_dir.exists() {
+                let _ = std::fs::remove_dir_all(&snap_dir);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .context("clear_app_caches worker panicked")??;
+
+    let after = get_storage_stats(app_data_dir, log_path).await?;
+    let cleared_bytes = before.total_bytes.saturating_sub(after.total_bytes);
+    Ok(CacheClearResult {
+        cleared_bytes,
+        stats: after,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,5 +2073,33 @@ mod tests {
         assert!(val.get("mcpServers").is_some());
         assert!(val["mcpServers"][0].get("sourcePath").is_some());
         assert!(val["mcpServers"][0].get("statusNote").is_some());
+    }
+
+    #[tokio::test]
+    async fn validates_customization_paths_and_clears_caches() {
+        assert!(validate_customization_rel_or_abs("mcp_config").is_ok());
+        assert!(validate_customization_rel_or_abs("~/.gemini/antigravity/rules/a.md").is_ok());
+        assert!(validate_customization_rel_or_abs("/etc/passwd").is_err());
+        assert!(validate_customization_rel_or_abs("~/.gemini/../.ssh/id_rsa").is_err());
+
+        let dir = std::env::temp_dir().join(format!("agd-storage-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        let log_file = dir.join("app.log");
+        std::fs::write(&log_file, b"hello log\n").unwrap();
+        std::fs::write(dir.join("conversations.json"), b"{}").unwrap();
+        std::fs::write(dir.join("snapshots/2026-12-15.json"), b"[1,2,3]").unwrap();
+
+        let stats = get_storage_stats(&dir, Some(&log_file)).await.unwrap();
+        assert_eq!(stats.log_bytes, 10);
+        assert_eq!(stats.cache_bytes, 2);
+        assert_eq!(stats.snapshots_bytes, 7);
+        assert_eq!(stats.total_bytes, 19);
+
+        let cleared = clear_app_caches(&dir, Some(&log_file), true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(cleared.cleared_bytes, 19);
+        assert_eq!(cleared.stats.total_bytes, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

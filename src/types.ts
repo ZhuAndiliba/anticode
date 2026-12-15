@@ -18,6 +18,9 @@ export type Host = {
 
 export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
+export type SendShortcut = "enter" | "ctrl_enter";
+export type ApprovalPolicy = "ask" | "auto_safe" | "auto_all";
+
 export type AppSettings = {
   autoConnect: boolean;
   defaultTarget: string;
@@ -35,6 +38,13 @@ export type AppSettings = {
   lowQuotaAlertPercent?: number;
   stallHintMinutes?: number;
   themePreset?: string;
+  sendShortcut?: SendShortcut | string;
+  defaultModel?: string;
+  defaultEffort?: string;
+  showReplySuggestions?: boolean;
+  approvalPolicy?: ApprovalPolicy | string;
+  pasteCollapseThreshold?: number;
+  customKeybindings?: Record<string, string>;
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -54,6 +64,13 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   lowQuotaAlertPercent: 15,
   stallHintMinutes: 5,
   themePreset: "default",
+  sendShortcut: "enter",
+  defaultModel: "",
+  defaultEffort: "",
+  showReplySuggestions: true,
+  approvalPolicy: "ask",
+  pasteCollapseThreshold: 600,
+  customKeybindings: {},
 };
 
 export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
@@ -65,8 +82,29 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
     projectAliases: { ...(raw?.projectAliases ?? {}) },
     collapsedProjects: { ...(raw?.collapsedProjects ?? {}) },
+    customKeybindings: { ...(raw?.customKeybindings ?? {}) },
   };
 }
+
+export type McpProbeResult = {
+  ok: boolean;
+  resolvedPath: string;
+  message: string;
+  latencyMs: number;
+};
+
+export type StorageStats = {
+  logPath: string;
+  logBytes: number;
+  cacheBytes: number;
+  snapshotsBytes: number;
+  totalBytes: number;
+};
+
+export type CacheClearResult = {
+  clearedBytes: number;
+  stats: StorageStats;
+};
 
 export function effectiveDataDirMode(settings: AppSettings, hostAlias: string): DataDirMode {
   return settings.hostDataDirModes?.[hostAlias] ?? settings.dataDirMode;

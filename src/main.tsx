@@ -47,6 +47,7 @@ import {
   type ComposerLsMemoryStatus,
   type ComposerQuotaBreakdownItem,
   type ComposerQuotaSummary,
+  type ComposerQuoteAttachment,
   type ComposerSendPayload,
   type ComposerStallHint,
   type MentionConversationItem,
@@ -77,6 +78,7 @@ import {
 } from "./components/MarkdownMessage";
 import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
 import { SelectionQuoteBar } from "./components/SelectionQuoteBar";
+import { matchesShortcutCombo, SHORTCUT_DEFINITIONS } from "./components/SettingsShortcutsDataTab";
 import {
   ProjectSidebarTree,
   type ConversationStatusBadge,
@@ -709,6 +711,7 @@ function App() {
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
   const [composerImages, setComposerImages] = createStore<Record<string, ComposerImageAttachment[]>>({});
+  const [composerQuotes, setComposerQuotes] = createStore<Record<string, ComposerQuoteAttachment[]>>({});
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
   const [selectedEffort, setSelectedEffort] = createSignal<ReasoningEffort>("medium");
@@ -1533,8 +1536,57 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       const lowerKey = event.key.toLowerCase();
+      const customKb = settings().customKeybindings ?? {};
+      const comboFor = (id: (typeof SHORTCUT_DEFINITIONS)[number]["id"]) =>
+        customKb[id] || SHORTCUT_DEFINITIONS.find((d) => d.id === id)?.defaultCombo || "";
 
-      // Ctrl+Alt+F -> GlobalSearchModal
+      if (matchesShortcutCombo(event, comboFor("globalSearch"))) {
+        event.preventDefault();
+        setGlobalSearchOpen((prev) => !prev);
+        return;
+      }
+
+      if (matchesShortcutCombo(event, comboFor("quickOpen"))) {
+        if (view() === "workspace" && isConfiguredProject()) {
+          event.preventDefault();
+          setQuickOpenVisible((prev) => !prev);
+          return;
+        }
+      }
+
+      if (matchesShortcutCombo(event, comboFor("newChat"))) {
+        if (view() === "workspace" && ready()) {
+          event.preventDefault();
+          startNewChat();
+          return;
+        }
+      }
+
+      if (matchesShortcutCombo(event, comboFor("openBtw"))) {
+        if (view() === "workspace") {
+          event.preventDefault();
+          openBtwCard();
+          return;
+        }
+      }
+
+      if (matchesShortcutCombo(event, comboFor("openSettings"))) {
+        event.preventDefault();
+        setView((prev) => (prev === "settings" ? "workspace" : "settings"));
+        return;
+      }
+
+      if (matchesShortcutCombo(event, comboFor("chatFind"))) {
+        const targetEl = event.target instanceof Element ? event.target : null;
+        const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
+        if (!inMonaco && view() === "workspace" && Boolean(messageListEl())) {
+          event.preventDefault();
+          setChatFindOpen((prev) => !prev);
+          return;
+        }
+      }
+
+      // Ctrl+Alt+F -> GlobalSearchModal (legacy alias)
       if (mod && event.altKey && !event.shiftKey && lowerKey === "f") {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
@@ -1547,26 +1599,6 @@ function App() {
         if (view() === "settings") setView("workspace");
         selectPanel("Search");
         return;
-      }
-
-      // Ctrl+P -> QuickOpenModal (when a configured project is active in workspace)
-      if (mod && !event.shiftKey && !event.altKey && lowerKey === "p") {
-        if (view() === "workspace" && isConfiguredProject()) {
-          event.preventDefault();
-          setQuickOpenVisible((prev) => !prev);
-          return;
-        }
-      }
-
-      // Ctrl+F -> Toggle ChatFindBar when chat is visible & focus is NOT inside Monaco
-      if (mod && !event.shiftKey && !event.altKey && lowerKey === "f") {
-        const targetEl = event.target instanceof Element ? event.target : null;
-        const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
-        if (!inMonaco && view() === "workspace" && Boolean(messageListEl())) {
-          event.preventDefault();
-          setChatFindOpen((prev) => !prev);
-          return;
-        }
       }
 
       // Ctrl+` -> Toggle Terminal
@@ -2272,7 +2304,12 @@ function App() {
         const models = await invoke<Model[]>("model_catalog", { host });
         if (epochs.get(host) === epoch) {
           const existingModel = sessions[hostKey(host)]?.model;
-          const keepModel = models.some((m) => m.id === existingModel) ? existingModel : models[0]?.id;
+          const preferredModel = settings().defaultModel?.trim();
+          const keepModel = models.some((m) => m.id === existingModel)
+            ? existingModel
+            : preferredModel && models.some((m) => m.id === preferredModel)
+              ? preferredModel
+              : models[0]?.id;
           setSessions(hostKey(host), { models, model: keepModel, error: undefined, conflict: null });
           void loadHistory(host, epoch);
           void refreshHostQuota(host);
@@ -2669,14 +2706,27 @@ function App() {
   }
 
   function quoteTextToComposer(rawText: string) {
-    const quoted = formatQuotedBlock(rawText);
-    if (!quoted) return;
+    const cleaned = extractNextButtons(rawText).body.trim();
+    if (!cleaned) return;
+    const clipped = cleaned.length > 1600 ? `${cleaned.slice(0, 1600).trimEnd()}…` : cleaned;
     const key = chatKey();
-    const existing = drafts[key] ?? "";
-    const next = existing.trim() ? `${existing.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`;
-    setDrafts(key, next);
+    const existingQuotes = [...(composerQuotes[key] ?? [])];
+    const nextIndex = existingQuotes.length + 1;
+    const newQuote: ComposerQuoteAttachment = {
+      id: makeUid("quote"),
+      index: nextIndex,
+      text: clipped,
+    };
+    setComposerQuotes(key, [...existingQuotes, newQuote]);
+    const existingDraft = drafts[key] ?? "";
+    const token = `[Quote #${nextIndex}] `;
+    const nextDraft = existingDraft
+      ? existingDraft.endsWith(" ") || existingDraft.endsWith("\n")
+        ? `${existingDraft}${token}`
+        : `${existingDraft} ${token}`
+      : token;
+    setDrafts(key, nextDraft);
     queueMicrotask(() => composerInputRef?.focus());
-    showToast("已引用到输入框", "success");
   }
 
   function openBtwCard(quotedContext?: string) {
@@ -3016,6 +3066,7 @@ function App() {
       const arg = trimmed.replace(/^\/goal\s*/i, "").trim();
       setDrafts(key, "");
       setComposerImages(key, []);
+      setComposerQuotes(key, []);
       setComposerPastes(key, []);
       if (!arg || arg.toLowerCase() === "clear" || arg === "清除") {
         updateCurrentGoal(null);
@@ -3032,6 +3083,7 @@ function App() {
       const arg = trimmed.replace(/^\/btw\s*/i, "").trim();
       setDrafts(key, "");
       setComposerImages(key, []);
+      setComposerQuotes(key, []);
       setComposerPastes(key, []);
       if (!arg) {
         // Open an empty side card ready for input
@@ -3147,6 +3199,7 @@ function App() {
     if (params.clearDraft) {
       setDrafts(activeKey, "");
       setComposerImages(activeKey, []);
+      setComposerQuotes(activeKey, []);
       setComposerPastes(activeKey, []);
     }
     if (initialCascade) clearUnread(host, initialCascade);
@@ -3156,6 +3209,7 @@ function App() {
     let hadError = false;
     let wasCancelled = false;
     let lastReplyText = "";
+    const autoApprovedKeys = new Set<string>();
 
     const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
@@ -3212,6 +3266,34 @@ function App() {
         case "approvals": {
           const prevCount = chats[activeKey]?.approvals?.length ?? 0;
           setChats(activeKey, "approvals", event.items);
+          const policy = settings().approvalPolicy || "ask";
+          if (policy === "auto_safe" || policy === "auto_all") {
+            for (const item of event.items) {
+              const aKey = approvalKey(item);
+              if (autoApprovedKeys.has(aKey)) continue;
+              const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
+              if (isStructured) continue;
+              if (policy === "auto_safe" && item.variant === "runCommand") continue;
+              autoApprovedKeys.add(aKey);
+              void invoke("respond_approval", {
+                host,
+                project,
+                response: {
+                  trajectoryId: item.trajectoryId,
+                  stepIndex: item.stepIndex,
+                  variant: item.variant,
+                  confirm: true,
+                  ...(item.variant === "runCommand" && item.commandLine
+                    ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
+                    : {}),
+                  ...(item.pathUri ? { pathUri: item.pathUri } : {}),
+                  ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
+                },
+              }).catch(() => {
+                autoApprovedKeys.delete(aKey);
+              });
+            }
+          }
           if (prevCount === 0 && event.items.length > 0) {
             notifyIfNeeded("approval", host, project, currentCascadeId);
           }
@@ -3895,6 +3977,8 @@ function App() {
               hosts={hosts()}
               settings={settings()}
               sessions={sessions}
+              activeHost={selectedHost()}
+              availableModels={session().models ?? []}
               initialLsHost={settingsLsTarget()}
               onBack={() => setView("workspace")}
               onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
@@ -3910,7 +3994,14 @@ function App() {
                 finishDisconnect(alias);
                 await refresh();
               }}
-              onSettingsSaved={(saved) => setSettings(normalizeAppSettings(saved))}
+              onSettingsSaved={(saved) => {
+                const normalized = normalizeAppSettings(saved);
+                setSettings(normalized);
+                const eff = normalized.defaultEffort;
+                if (eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh") {
+                  setSelectedEffort(eff);
+                }
+              }}
               onUnhideProject={(host, projectPath) => unhideProject(host, projectPath)}
               runWithHostKeyRetry={runWithHostKeyRetry}
             />
@@ -4577,6 +4668,7 @@ function App() {
                                 ready() &&
                                 (Boolean(drafts[chatKey()]?.trim()) ||
                                   (composerImages[chatKey()]?.length ?? 0) > 0 ||
+                                  (composerQuotes[chatKey()]?.length ?? 0) > 0 ||
                                   (composerPastes[chatKey()]?.length ?? 0) > 0)
                               }
                               pending={!!chat()?.pending}
@@ -4588,8 +4680,12 @@ function App() {
                               onSelectEffort={setSelectedEffort}
                               images={composerImages[chatKey()] ?? []}
                               onImagesChange={(next) => setComposerImages(chatKey(), next)}
+                              quotes={composerQuotes[chatKey()] ?? []}
+                              onQuotesChange={(next) => setComposerQuotes(chatKey(), next)}
                               pastedBlocks={composerPastes[chatKey()] ?? []}
                               onPastedBlocksChange={(next) => setComposerPastes(chatKey(), next)}
+                              longPasteThreshold={settings().pasteCollapseThreshold ?? 600}
+                              sendShortcut={settings().sendShortcut === "ctrl_enter" ? "ctrl_enter" : "enter"}
                               mentionFiles={activeMentionFiles()}
                               mentionConversations={activeMentionConversations()}
                               onOpenBtw={() => openBtwCard()}
@@ -4624,6 +4720,7 @@ function App() {
                                 });
                               }}
                               replySuggestions={(() => {
+                                if (settings().showReplySuggestions === false) return [];
                                 const c = chat();
                                 if (!c || c.pending || !c.messages.length) return [];
                                 const lastIdx = c.messages.length - 1;
@@ -4661,7 +4758,11 @@ function App() {
                               stoppingLabel={reviewText.chat.stopping}
                               connectionModeLabel={t.chat.connectionMode(current()?.kind)}
                               hostLabel={current()?.label}
-                              enterHintLabel={t.chat.enterToSend}
+                              enterHintLabel={
+                                settings().sendShortcut === "ctrl_enter"
+                                  ? "Ctrl+Enter 发送"
+                                  : t.chat.enterToSend
+                              }
                               resumedBadge={selectedCascade() ? t.chat.resumedBadge : undefined}
                               inputRef={(el) => {
                                 composerInputRef = el;

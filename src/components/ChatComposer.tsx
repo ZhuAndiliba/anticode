@@ -68,6 +68,12 @@ export type ComposerImageAttachment = {
   previewUrl: string;
 };
 
+export type ComposerQuoteAttachment = {
+  id: string;
+  index: number;
+  text: string;
+};
+
 export type PastedTextCapsule = {
   id: string;
   index: number;
@@ -150,6 +156,7 @@ export type ComposerSendPayload = {
   text: string;
   rawText: string;
   images: ComposerImageAttachment[];
+  quotes: ComposerQuoteAttachment[];
   pastedBlocks: PastedTextCapsule[];
   effort: ReasoningEffort;
 };
@@ -186,9 +193,12 @@ export type ChatComposerProps = {
   // Phase 2 optional multimodal, autocomplete, PowerSlider, queue & status pills
   images?: readonly ComposerImageAttachment[];
   onImagesChange?: (images: ComposerImageAttachment[]) => void;
+  quotes?: readonly ComposerQuoteAttachment[];
+  onQuotesChange?: (quotes: ComposerQuoteAttachment[]) => void;
   pastedBlocks?: readonly PastedTextCapsule[];
   onPastedBlocksChange?: (blocks: PastedTextCapsule[]) => void;
   longPasteThreshold?: number;
+  sendShortcut?: "enter" | "ctrl_enter";
   onSendPayload?: (payload: ComposerSendPayload) => void;
 
   mentionFiles?: readonly string[];
@@ -467,6 +477,25 @@ function reindexImages(list: readonly ComposerImageAttachment[]): ComposerImageA
   return list.map((item, idx) => ({ ...item, index: idx + 1 }));
 }
 
+function reindexQuotes(list: readonly ComposerQuoteAttachment[]): ComposerQuoteAttachment[] {
+  return list.map((item, idx) => ({ ...item, index: idx + 1 }));
+}
+
+function formatQuotePreview(text: string, maxChars = 42): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, maxChars).trimEnd()}...`;
+}
+
+function quoteToMarkdownBlock(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => (line.trim() ? `> ${line}` : ">"))
+    .join("\n");
+}
+
 function reindexPastes(list: readonly PastedTextCapsule[]): PastedTextCapsule[] {
   return list.map((item, idx) => ({ ...item, index: idx + 1 }));
 }
@@ -564,11 +593,39 @@ function normalizeSlashName(name: string): string {
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
 
-function composeFinalText(raw: string, pastes: readonly PastedTextCapsule[]): string {
-  if (pastes.length === 0) return raw;
+function composeFinalText(
+  raw: string,
+  pastes: readonly PastedTextCapsule[],
+  quotes: readonly ComposerQuoteAttachment[] = [],
+): string {
+  let out = raw;
+  if (quotes.length > 0) {
+    const byIndex = new Map(quotes.map((q) => [q.index, q]));
+    const usedIds = new Set<string>();
+    out = out.replace(/\[Quote #(\d+)\]/g, (full, numStr: string, offset: number, src: string) => {
+      const q = byIndex.get(Number.parseInt(numStr, 10));
+      if (!q) return full;
+      usedIds.add(q.id);
+      const md = quoteToMarkdownBlock(q.text);
+      if (!md) return "";
+      const before = src.slice(0, offset);
+      const after = src.slice(offset + full.length);
+      const prefix = before.trim().length > 0 && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : "";
+      const suffix = after.trim().length > 0 && !after.startsWith("\n\n") ? (after.startsWith("\n") ? "\n" : "\n\n") : "";
+      return `${prefix}${md}${suffix}`;
+    });
+    const unplaced = quotes.filter((q) => !usedIds.has(q.id));
+    if (unplaced.length > 0) {
+      const prefixBlock = unplaced.map((q) => quoteToMarkdownBlock(q.text)).filter(Boolean).join("\n\n");
+      if (prefixBlock) {
+        out = out.trim() ? `${prefixBlock}\n\n${out.trimStart()}` : prefixBlock;
+      }
+    }
+  }
+  if (pastes.length === 0) return out;
   const pasteBody = pastes.map((p) => p.text).join("\n\n");
-  if (!raw.trim()) return pasteBody;
-  return `${raw.trimEnd()}\n\n${pasteBody}`;
+  if (!out.trim()) return pasteBody;
+  return `${out.trimEnd()}\n\n${pasteBody}`;
 }
 
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
@@ -584,10 +641,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let isComposing = false;
   let lastSyncedText = "";
   let lastSyncedImgSig = "";
+  let lastSyncedQuoteSig = "";
   let savedRange: Range | null = null;
 
   // Local fallbacks for uncontrolled usage
   const [localImages, setLocalImages] = createSignal<ComposerImageAttachment[]>([]);
+  const [localQuotes, setLocalQuotes] = createSignal<ComposerQuoteAttachment[]>([]);
   const [localPastes, setLocalPastes] = createSignal<PastedTextCapsule[]>([]);
   const [localQueue, setLocalQueue] = createSignal<QueuedMessage[]>([]);
   const [localEffort, setLocalEffort] = createSignal<ReasoningEffort>("medium");
@@ -597,6 +656,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [draggingConversation, setDraggingConversation] = createSignal(false);
   const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
     img: ComposerImageAttachment;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [hoveredInlineQuote, setHoveredInlineQuote] = createSignal<{
+    quote: ComposerQuoteAttachment;
     left: number;
     top: number;
   } | null>(null);
@@ -639,6 +703,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   const activeImages = createMemo<readonly ComposerImageAttachment[]>(() =>
     props.images !== undefined ? props.images : localImages(),
+  );
+  const activeQuotes = createMemo<readonly ComposerQuoteAttachment[]>(() =>
+    props.quotes !== undefined ? props.quotes : localQuotes(),
   );
   const activePastes = createMemo<readonly PastedTextCapsule[]>(() =>
     props.pastedBlocks !== undefined ? props.pastedBlocks : localPastes(),
@@ -721,7 +788,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const longPasteThreshold = () => props.longPasteThreshold ?? DEFAULT_LONG_PASTE_THRESHOLD;
 
   const hasAttachments = createMemo(
-    () => activeImages().length > 0 || activePastes().length > 0,
+    () => activeImages().length > 0 || activeQuotes().length > 0 || activePastes().length > 0,
   );
 
   const hasDraftOrAttachments = createMemo(
@@ -770,6 +837,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setLocalImages(indexed);
     }
     props.onImagesChange?.(indexed);
+  }
+
+  function updateQuotes(next: ComposerQuoteAttachment[]) {
+    const indexed = reindexQuotes(next);
+    if (props.quotes === undefined) {
+      setLocalQuotes(indexed);
+    }
+    props.onQuotesChange?.(indexed);
   }
 
   function updatePastes(next: PastedTextCapsule[]) {
@@ -822,6 +897,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return list.map((img) => `${img.id}:${img.index}`).join("|");
   }
 
+  function quoteListSignature(list: readonly ComposerQuoteAttachment[]): string {
+    return list.map((q) => `${q.id}:${q.index}:${q.text.length}`).join("|");
+  }
+
   function syncEditorHeight() {
     if (!editorEl) return;
     editorEl.style.height = "auto";
@@ -831,8 +910,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     editorEl.style.overflowY = scrollH > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
   }
 
-  function serializeEditor(root: HTMLElement): { text: string; presentIds: Set<string> } {
-    const presentIds = new Set<string>();
+  function serializeEditor(root: HTMLElement): {
+    text: string;
+    presentImgIds: Set<string>;
+    presentQuoteIds: Set<string>;
+  } {
+    const presentImgIds = new Set<string>();
+    const presentQuoteIds = new Set<string>();
     const walk = (node: Node): string => {
       if (node.nodeType === Node.TEXT_NODE) {
         return (node.textContent ?? "").replace(/\u200b/g, "");
@@ -841,9 +925,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       const el = node as HTMLElement;
       const imgId = el.dataset.inlineImgId;
       if (imgId) {
-        presentIds.add(imgId);
+        presentImgIds.add(imgId);
         const idx = el.dataset.inlineImgIndex || "1";
         return `[Image #${idx}]`;
+      }
+      const quoteId = el.dataset.inlineQuoteId;
+      if (quoteId) {
+        presentQuoteIds.add(quoteId);
+        const idx = el.dataset.inlineQuoteIndex || "1";
+        return `[Quote #${idx}]`;
       }
       if (el.tagName === "BR") {
         return "\n";
@@ -864,10 +954,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     };
     let text = walk(root);
     // Strip single trailing browser sentinel newline when editor otherwise ends on a blank line
-    if (text === "\n" && presentIds.size === 0) {
+    if (text === "\n" && presentImgIds.size === 0 && presentQuoteIds.size === 0) {
       text = "";
     }
-    return { text, presentIds };
+    return { text, presentImgIds, presentQuoteIds };
   }
 
   function getEditorCaretOffset(root: HTMLElement): number {
@@ -893,6 +983,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               const el = child as HTMLElement;
               if (el.dataset.inlineImgId) {
                 offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+              } else if (el.dataset.inlineQuoteId) {
+                offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
               } else if (el.tagName === "BR") {
                 offset += 1;
               } else {
@@ -912,6 +1004,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const el = node as HTMLElement;
         if (el.dataset.inlineImgId) {
           offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+          return;
+        }
+        if (el.dataset.inlineQuoteId) {
+          offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
           return;
         }
         if (el.tagName === "BR") {
@@ -951,8 +1047,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           remaining -= text.length;
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const el = child as HTMLElement;
-          if (el.dataset.inlineImgId) {
-            const tokenLen = `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+          if (el.dataset.inlineImgId || el.dataset.inlineQuoteId) {
+            const tokenLen = el.dataset.inlineImgId
+              ? `[Image #${el.dataset.inlineImgIndex || "1"}]`.length
+              : `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
             if (remaining <= tokenLen) {
               range.setStart(parent, remaining === 0 ? i : i + 1);
               range.collapse(true);
@@ -1046,6 +1144,57 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return chip;
   }
 
+  function createInlineQuoteChipEl(quote: ComposerQuoteAttachment): HTMLSpanElement {
+    const chip = document.createElement("span");
+    chip.className = "chat-composer-inline-quote";
+    chip.contentEditable = "false";
+    chip.dataset.inlineQuoteId = quote.id;
+    chip.dataset.inlineQuoteIndex = String(quote.index);
+
+    const mark = document.createElement("span");
+    mark.className = "chat-composer-inline-quote-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = "❝";
+
+    const textEl = document.createElement("span");
+    textEl.className = "chat-composer-inline-quote-text";
+    textEl.textContent = formatQuotePreview(quote.text);
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "chat-composer-inline-quote-del";
+    del.setAttribute("aria-label", `移除引用 ${quote.index}`);
+    del.title = "移除此引用";
+    del.textContent = "×";
+    del.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    del.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setHoveredInlineQuote(null);
+      chip.remove();
+      syncFromEditor();
+      editorEl?.focus();
+    });
+
+    chip.addEventListener("mouseenter", () => {
+      const rect = chip.getBoundingClientRect();
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - 360));
+      const top = Math.max(12, rect.top - 10);
+      setHoveredInlineQuote({ quote, left, top });
+    });
+    chip.addEventListener("mouseleave", () => {
+      if (hoveredInlineQuote()?.quote.id === quote.id) {
+        setHoveredInlineQuote(null);
+      }
+    });
+
+    chip.append(mark, textEl, del);
+    return chip;
+  }
+
   function appendTextNodesWithBreaks(parent: Node, text: string) {
     const parts = text.split("\n");
     for (let i = 0; i < parts.length; i++) {
@@ -1062,27 +1211,44 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     root: HTMLElement,
     text: string,
     images: readonly ComposerImageAttachment[],
+    quotes: readonly ComposerQuoteAttachment[] = [],
   ) {
     const frag = document.createDocumentFragment();
     const imgByIndex = new Map<number, ComposerImageAttachment>();
     for (const img of images) {
       imgByIndex.set(img.index, img);
     }
-    const usedIds = new Set<string>();
-    const tokenRe = /\[Image #(\d+)\]/g;
+    const quoteByIndex = new Map<number, ComposerQuoteAttachment>();
+    for (const q of quotes) {
+      quoteByIndex.set(q.index, q);
+    }
+    const usedImgIds = new Set<string>();
+    const usedQuoteIds = new Set<string>();
+    const tokenRe = /\[(Image|Quote) #(\d+)\]/g;
     let lastPos = 0;
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(text)) !== null) {
       if (match.index > lastPos) {
         appendTextNodesWithBreaks(frag, text.slice(lastPos, match.index));
       }
-      const num = Number.parseInt(match[1], 10);
-      const matched = imgByIndex.get(num);
-      if (matched) {
-        usedIds.add(matched.id);
-        frag.appendChild(createInlineImageChipEl(matched));
+      const kind = match[1];
+      const num = Number.parseInt(match[2], 10);
+      if (kind === "Image") {
+        const matched = imgByIndex.get(num);
+        if (matched) {
+          usedImgIds.add(matched.id);
+          frag.appendChild(createInlineImageChipEl(matched));
+        } else {
+          appendTextNodesWithBreaks(frag, match[0]);
+        }
       } else {
-        appendTextNodesWithBreaks(frag, match[0]);
+        const matchedQ = quoteByIndex.get(num);
+        if (matchedQ) {
+          usedQuoteIds.add(matchedQ.id);
+          frag.appendChild(createInlineQuoteChipEl(matchedQ));
+        } else {
+          appendTextNodesWithBreaks(frag, match[0]);
+        }
       }
       lastPos = match.index + match[0].length;
     }
@@ -1090,13 +1256,23 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       appendTextNodesWithBreaks(frag, text.slice(lastPos));
     }
 
-    // Ensure any externally attached images without inline markers still appear inside the box
-    const unplaced = images.filter((img) => !usedIds.has(img.id));
-    if (unplaced.length > 0) {
+    // Ensure any externally attached quotes/images without inline markers still appear inside the box
+    const unplacedQuotes = quotes.filter((q) => !usedQuoteIds.has(q.id));
+    if (unplacedQuotes.length > 0) {
+      const prefixFrag = document.createDocumentFragment();
+      for (const q of unplacedQuotes) {
+        prefixFrag.appendChild(createInlineQuoteChipEl(q));
+        prefixFrag.appendChild(document.createTextNode(" "));
+      }
+      frag.insertBefore(prefixFrag, frag.firstChild);
+    }
+
+    const unplacedImgs = images.filter((img) => !usedImgIds.has(img.id));
+    if (unplacedImgs.length > 0) {
       if (text.length > 0 && !text.endsWith(" ") && !text.endsWith("\n")) {
         frag.appendChild(document.createTextNode(" "));
       }
-      for (const img of unplaced) {
+      for (const img of unplacedImgs) {
         frag.appendChild(createInlineImageChipEl(img));
         frag.appendChild(document.createTextNode(" "));
       }
@@ -1106,7 +1282,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const { text: serialized } = serializeEditor(root);
     lastSyncedText = serialized;
     lastSyncedImgSig = imageListSignature(images);
-    setIsEditorEmpty(serialized.length === 0 && images.length === 0);
+    lastSyncedQuoteSig = quoteListSignature(quotes);
+    setIsEditorEmpty(serialized.length === 0 && images.length === 0 && quotes.length === 0);
     syncEditorHeight();
   }
 
@@ -1129,14 +1306,31 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
   }
 
+  function reindexInlineQuotesInDom(root: HTMLElement, nextQuotes: readonly ComposerQuoteAttachment[]) {
+    const byId = new Map(nextQuotes.map((q) => [q.id, q]));
+    const chips = root.querySelectorAll<HTMLElement>("[data-inline-quote-id]");
+    chips.forEach((chip) => {
+      const id = chip.dataset.inlineQuoteId;
+      if (!id) return;
+      const quote = byId.get(id);
+      if (!quote) {
+        chip.remove();
+        return;
+      }
+      chip.dataset.inlineQuoteIndex = String(quote.index);
+      const del = chip.querySelector<HTMLButtonElement>(".chat-composer-inline-quote-del");
+      if (del) del.setAttribute("aria-label", `移除引用 ${quote.index}`);
+    });
+  }
+
   function syncFromEditor() {
     if (!editorEl) return;
-    const { presentIds } = serializeEditor(editorEl);
+    const { presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
     const currentImages = activeImages();
-    const surviving = currentImages.filter((img) => presentIds.has(img.id));
+    const survivingImgs = currentImages.filter((img) => presentImgIds.has(img.id));
     let finalImages = currentImages;
-    if (surviving.length !== currentImages.length) {
-      const reindexed = reindexImages(surviving);
+    if (survivingImgs.length !== currentImages.length) {
+      const reindexed = reindexImages(survivingImgs);
       finalImages = reindexed;
       reindexInlineChipsInDom(editorEl, reindexed);
       lastSyncedImgSig = imageListSignature(reindexed);
@@ -1144,14 +1338,31 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalImages(reindexed);
       }
       props.onImagesChange?.(reindexed);
-      if (hoveredInlineImg() && !presentIds.has(hoveredInlineImg()!.img.id)) {
+      if (hoveredInlineImg() && !presentImgIds.has(hoveredInlineImg()!.img.id)) {
         setHoveredInlineImg(null);
+      }
+    }
+
+    const currentQuotes = activeQuotes();
+    const survivingQuotes = currentQuotes.filter((q) => presentQuoteIds.has(q.id));
+    let finalQuotes = currentQuotes;
+    if (survivingQuotes.length !== currentQuotes.length) {
+      const reindexed = reindexQuotes(survivingQuotes);
+      finalQuotes = reindexed;
+      reindexInlineQuotesInDom(editorEl, reindexed);
+      lastSyncedQuoteSig = quoteListSignature(reindexed);
+      if (props.quotes === undefined) {
+        setLocalQuotes(reindexed);
+      }
+      props.onQuotesChange?.(reindexed);
+      if (hoveredInlineQuote() && !presentQuoteIds.has(hoveredInlineQuote()!.quote.id)) {
+        setHoveredInlineQuote(null);
       }
     }
 
     const { text } = serializeEditor(editorEl);
     lastSyncedText = text;
-    setIsEditorEmpty(text.length === 0 && finalImages.length === 0);
+    setIsEditorEmpty(text.length === 0 && finalImages.length === 0 && finalQuotes.length === 0);
     setAcDismissed(false);
     setCaretPos(getEditorCaretOffset(editorEl));
     saveCurrentSelection();
@@ -1191,20 +1402,22 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   onMount(() => {
     if (editorEl) {
-      renderEditorFromState(editorEl, props.value ?? "", activeImages());
+      renderEditorFromState(editorEl, props.value ?? "", activeImages(), activeQuotes());
     }
   });
 
   createEffect(() => {
     const val = props.value ?? "";
     const imgs = activeImages();
-    const sig = imageListSignature(imgs);
+    const quotes = activeQuotes();
+    const imgSig = imageListSignature(imgs);
+    const quoteSig = quoteListSignature(quotes);
     if (!editorEl || isComposing) return;
-    if (val !== lastSyncedText || sig !== lastSyncedImgSig) {
+    if (val !== lastSyncedText || imgSig !== lastSyncedImgSig || quoteSig !== lastSyncedQuoteSig) {
       const hadFocus = document.activeElement === editorEl;
-      renderEditorFromState(editorEl, val, imgs);
+      renderEditorFromState(editorEl, val, imgs, quotes);
       if (hadFocus) {
-        setEditorCaretOffset(editorEl, val.length);
+        setEditorCaretOffset(editorEl, lastSyncedText.length);
       }
     }
   });
@@ -1320,7 +1533,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const pastedText = cd.getData("text/plain");
     event.preventDefault();
     if (!pastedText) return;
-    if (pastedText.length > longPasteThreshold()) {
+    if (longPasteThreshold() > 0 && pastedText.length > longPasteThreshold()) {
       const lineCount = pastedText.split(/\r?\n/).length;
       const capsule: PastedTextCapsule = {
         id: uid("paste"),
@@ -1937,7 +2150,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // ---------------------------------------------------------------------------
   function enqueueCurrentDraft() {
     if (!canQueueNow()) return;
-    const finalText = composeFinalText(props.value, activePastes()).trim();
+    const finalText = composeFinalText(props.value, activePastes(), activeQuotes()).trim();
     const imgs = [...activeImages()];
     if (!finalText && imgs.length === 0) return;
 
@@ -1954,6 +2167,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     props.onEnqueueMessage?.(item);
     props.onInput("");
     if (activeImages().length > 0) updateImages([]);
+    if (activeQuotes().length > 0) updateQuotes([]);
     if (activePastes().length > 0) updatePastes([]);
     setAcDismissed(false);
     requestAnimationFrame(() => syncEditorHeight());
@@ -1970,24 +2184,28 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const rawText = props.value;
     const pastes = [...activePastes()];
     const images = [...activeImages()];
-    const mergedText = composeFinalText(rawText, pastes);
+    const quotes = [...activeQuotes()];
+    const mergedText = composeFinalText(rawText, pastes, quotes);
 
     if (props.onSendPayload) {
       props.onSendPayload({
         text: mergedText,
         rawText,
         images,
+        quotes,
         pastedBlocks: pastes,
         effort: effectiveEffort(),
       });
       if (props.images === undefined && images.length > 0) setLocalImages([]);
+      if (props.quotes === undefined && quotes.length > 0) setLocalQuotes([]);
       if (props.pastedBlocks === undefined && pastes.length > 0) setLocalPastes([]);
       return;
     }
 
-    if (pastes.length > 0) {
+    if (pastes.length > 0 || quotes.length > 0) {
       props.onInput(mergedText);
-      updatePastes([]);
+      if (pastes.length > 0) updatePastes([]);
+      if (quotes.length > 0) updateQuotes([]);
     }
     props.onSend();
     if (props.images === undefined && images.length > 0) {
@@ -2034,14 +2252,17 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         if (range.startContainer === editorEl) {
           const idx = event.key === "Backspace" ? range.startOffset - 1 : range.startOffset;
           const candidate = editorEl.childNodes[idx];
-          if (candidate instanceof HTMLElement && candidate.dataset.inlineImgId) {
+          if (
+            candidate instanceof HTMLElement &&
+            (candidate.dataset.inlineImgId || candidate.dataset.inlineQuoteId)
+          ) {
             targetChip = candidate;
           }
         } else if (range.startContainer.nodeType === Node.TEXT_NODE) {
           const textNode = range.startContainer;
           if (event.key === "Backspace" && range.startOffset === 0) {
             const prev = textNode.previousSibling;
-            if (prev instanceof HTMLElement && prev.dataset.inlineImgId) {
+            if (prev instanceof HTMLElement && (prev.dataset.inlineImgId || prev.dataset.inlineQuoteId)) {
               targetChip = prev;
             }
           } else if (
@@ -2049,7 +2270,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             range.startOffset === (textNode.textContent?.length ?? 0)
           ) {
             const next = textNode.nextSibling;
-            if (next instanceof HTMLElement && next.dataset.inlineImgId) {
+            if (next instanceof HTMLElement && (next.dataset.inlineImgId || next.dataset.inlineQuoteId)) {
               targetChip = next;
             }
           }
@@ -2063,13 +2284,23 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
 
-    if (event.key === "Enter" && event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
-      insertPlainTextAtCaret("\n");
-      return;
-    }
-
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+      const ctrlSend = props.sendShortcut === "ctrl_enter";
+      if (ctrlSend) {
+        if (event.ctrlKey || event.metaKey) {
+          event.preventDefault();
+          performSend();
+          return;
+        }
+        event.preventDefault();
+        insertPlainTextAtCaret("\n");
+        return;
+      }
+      if (event.shiftKey) {
+        event.preventDefault();
+        insertPlainTextAtCaret("\n");
+        return;
+      }
       event.preventDefault();
       performSend();
     }
@@ -2597,6 +2828,28 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   </span>
                   <span>{hovered().img.mimeType}</span>
                 </div>
+              </div>
+            </Portal>
+          )}
+        </Show>
+
+        {/* Portal hover preview for inline quote chips */}
+        <Show when={hoveredInlineQuote()}>
+          {(hovered) => (
+            <Portal>
+              <div
+                class="chat-composer-quote-preview-popover is-portal"
+                role="tooltip"
+                style={{
+                  left: `${hovered().left}px`,
+                  top: `${hovered().top}px`,
+                }}
+              >
+                <div class="chat-composer-quote-preview-head">
+                  <span class="chat-composer-inline-quote-mark" aria-hidden="true">❝</span>
+                  <span>引用片段 {hovered().quote.index}</span>
+                </div>
+                <div class="chat-composer-quote-preview-body">{hovered().quote.text}</div>
               </div>
             </Portal>
           )}

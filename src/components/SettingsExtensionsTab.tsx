@@ -1,0 +1,680 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Activity,
+  BookOpen,
+  CheckCircle2,
+  Code2,
+  FileCode2,
+  FileText,
+  Layers,
+  Plug,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Wrench,
+  X,
+  XCircle,
+} from "lucide-solid";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import type { Host, McpProbeResult } from "../types";
+import { CustomSelect } from "./CustomSelect";
+
+type McpServerItem = {
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  sourcePath: string;
+  statusNote: string;
+};
+
+type CustomItem = {
+  name: string;
+  kind: string;
+  path: string;
+  description: string;
+  enabled: boolean;
+};
+
+type CustomizationInventory = {
+  mcpServers: McpServerItem[];
+  skills: CustomItem[];
+  rules: CustomItem[];
+  workflows: CustomItem[];
+  plugins: CustomItem[];
+};
+
+export type SettingsExtensionsTabProps = {
+  hosts: readonly Host[];
+  defaultHost: string;
+  searchQuery?: string;
+};
+
+type SubFilter = "mcp" | "rules" | "skills" | "workflows" | "plugins";
+
+const DEFAULT_TEMPLATES: Record<"rule" | "workflow" | "skill", string> = {
+  rule: `---
+trigger: always_on
+---
+
+# 自定义规则
+
+- 在此编写需要助手始终遵守的约定。
+`,
+  workflow: `---
+description: 自定义工作流说明
+---
+
+1. 描述第一步操作
+2. 描述验证方式
+`,
+  skill: `---
+name: my-skill
+description: 简述该技能的适用场景与核心能力
+---
+
+# 技能指南
+
+在此编写详细步骤与注意事项。
+`,
+};
+
+export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
+  const [selectedHost, setSelectedHost] = createSignal(props.defaultHost || props.hosts[0]?.alias || "local");
+  const [subTab, setSubTab] = createSignal<SubFilter>("mcp");
+  const [inventory, setInventory] = createSignal<CustomizationInventory | null>(null);
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const [notice, setNotice] = createSignal<string | null>(null);
+  const [togglingName, setTogglingName] = createSignal<string | null>(null);
+  const [probingName, setProbingName] = createSignal<string | null>(null);
+  const [probeResults, setProbeResults] = createSignal<Record<string, McpProbeResult>>({});
+
+  // Inline file editor state (for mcp_config.json, GEMINI.md, rules, skills, workflows)
+  const [editingPath, setEditingPath] = createSignal<string | null>(null);
+  const [editingTitle, setEditingTitle] = createSignal("");
+  const [editingContent, setEditingContent] = createSignal("");
+  const [loadingFile, setLoadingFile] = createSignal(false);
+  const [savingFile, setSavingFile] = createSignal(false);
+
+  // Create new item state
+  const [creatingKind, setCreatingKind] = createSignal<"rule" | "workflow" | "skill" | null>(null);
+  const [createName, setCreateName] = createSignal("");
+  const [createContent, setCreateContent] = createSignal("");
+  const [creatingBusy, setCreatingBusy] = createSignal(false);
+
+  createEffect(() => {
+    const valid = props.hosts.some((h) => h.alias === selectedHost());
+    if (!valid && props.hosts.length > 0) {
+      setSelectedHost(props.defaultHost || props.hosts[0].alias);
+    }
+  });
+
+  const hostOptions = createMemo(() =>
+    props.hosts.map((h) => ({
+      value: h.alias,
+      label: h.label,
+      description: h.alias,
+    })),
+  );
+
+  async function refreshInventory(host = selectedHost()) {
+    if (!host) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await invoke<CustomizationInventory>("list_customizations", { host });
+      setInventory(data);
+    } catch (err) {
+      setError(`读取自定义扩展失败：${String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  createEffect(() => {
+    const h = selectedHost();
+    if (h) {
+      setProbeResults({});
+      setEditingPath(null);
+      void refreshInventory(h);
+    }
+  });
+
+  function showBriefNotice(msg: string) {
+    setNotice(msg);
+    window.setTimeout(() => {
+      if (notice() === msg) setNotice(null);
+    }, 3200);
+  }
+
+  async function handleToggleMcp(server: McpServerItem, enabled: boolean) {
+    setTogglingName(server.name);
+    setError(null);
+    try {
+      await invoke("toggle_mcp_server", {
+        host: selectedHost(),
+        name: server.name,
+        enabled,
+      });
+      showBriefNotice(`已${enabled ? "启用" : "停用"} MCP 服务 ${server.name}`);
+      await refreshInventory();
+    } catch (err) {
+      setError(`切换 MCP 状态失败：${String(err)}`);
+    } finally {
+      setTogglingName(null);
+    }
+  }
+
+  async function handleProbeMcp(server: McpServerItem) {
+    setProbingName(server.name);
+    setError(null);
+    try {
+      const res = await invoke<McpProbeResult>("probe_mcp_server", {
+        host: selectedHost(),
+        command: server.command,
+        args: server.args,
+      });
+      setProbeResults((prev) => ({ ...prev, [server.name]: res }));
+    } catch (err) {
+      setProbeResults((prev) => ({
+        ...prev,
+        [server.name]: {
+          ok: false,
+          resolvedPath: "",
+          message: String(err),
+          latencyMs: 0,
+        },
+      }));
+    } finally {
+      setProbingName(null);
+    }
+  }
+
+  async function openFileEditor(path: string, title: string) {
+    setLoadingFile(true);
+    setError(null);
+    setCreatingKind(null);
+    try {
+      const content = await invoke<string>("read_customization_file", {
+        host: selectedHost(),
+        path,
+      });
+      setEditingPath(path);
+      setEditingTitle(title);
+      setEditingContent(content);
+    } catch (err) {
+      setError(`读取文件失败：${String(err)}`);
+    } finally {
+      setLoadingFile(false);
+    }
+  }
+
+  async function saveFileEditor() {
+    const path = editingPath();
+    if (!path) return;
+    setSavingFile(true);
+    setError(null);
+    try {
+      const written = await invoke<string>("write_customization_file", {
+        host: selectedHost(),
+        path,
+        content: editingContent(),
+      });
+      showBriefNotice(`已保存：${written}`);
+      await refreshInventory();
+    } catch (err) {
+      setError(`保存失败：${String(err)}`);
+    } finally {
+      setSavingFile(false);
+    }
+  }
+
+  function startCreateItem(kind: "rule" | "workflow" | "skill") {
+    setEditingPath(null);
+    setCreatingKind(kind);
+    setCreateName("");
+    setCreateContent(DEFAULT_TEMPLATES[kind]);
+    setError(null);
+  }
+
+  async function submitCreateItem() {
+    const kind = creatingKind();
+    const name = createName().trim();
+    if (!kind || !name) {
+      setError("请填写名称（仅支持字母、数字、点、短横线与下划线）。");
+      return;
+    }
+    setCreatingBusy(true);
+    setError(null);
+    try {
+      const written = await invoke<string>("create_customization_item", {
+        host: selectedHost(),
+        kind,
+        name,
+        content: createContent(),
+      });
+      setCreatingKind(null);
+      showBriefNotice(`已创建：${written}`);
+      await refreshInventory();
+    } catch (err) {
+      setError(`创建失败：${String(err)}`);
+    } finally {
+      setCreatingBusy(false);
+    }
+  }
+
+  const query = () => (props.searchQuery ?? "").trim().toLowerCase();
+
+  const filteredMcp = createMemo(() => {
+    const list = inventory()?.mcpServers ?? [];
+    const q = query();
+    if (!q) return list;
+    return list.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.command.toLowerCase().includes(q) ||
+        s.sourcePath.toLowerCase().includes(q),
+    );
+  });
+
+  function filterCustomItems(list: readonly CustomItem[]): CustomItem[] {
+    const q = query();
+    if (!q) return [...list];
+    return list.filter(
+      (it) =>
+        it.name.toLowerCase().includes(q) ||
+        it.description.toLowerCase().includes(q) ||
+        it.path.toLowerCase().includes(q),
+    );
+  }
+
+  const currentItems = createMemo<CustomItem[]>(() => {
+    const inv = inventory();
+    if (!inv) return [];
+    switch (subTab()) {
+      case "rules":
+        return filterCustomItems(inv.rules);
+      case "skills":
+        return filterCustomItems(inv.skills);
+      case "workflows":
+        return filterCustomItems(inv.workflows);
+      case "plugins":
+        return filterCustomItems(inv.plugins);
+      default:
+        return [];
+    }
+  });
+
+  return (
+    <section class="settings-section">
+      <div class="settings-section-head">
+        <div>
+          <h2>自定义扩展管理</h2>
+          <p>直接管理目标主机上的 MCP 服务器、全局规则 GEMINI.md、Rules、Skills 与 Workflows，支持启停、探测连通性与在线编辑。</p>
+        </div>
+        <div class="settings-head-actions">
+          <CustomSelect
+            class="settings-select compact"
+            ariaLabel="选择目标主机"
+            value={selectedHost()}
+            options={hostOptions()}
+            disabled={props.hosts.length === 0}
+            onChange={(val) => setSelectedHost(val)}
+          />
+          <button
+            type="button"
+            class="secondary compact"
+            disabled={loading()}
+            onClick={() => void refreshInventory()}
+          >
+            <RefreshCw size={13} classList={{ spin: loading() }} />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      <Show when={error()}>
+        <div class="notice error">{error()}</div>
+      </Show>
+      <Show when={notice()}>
+        <div class="notice ok">{notice()}</div>
+      </Show>
+
+      {/* Quick actions bar */}
+      <div class="ext-toolbar">
+        <div class="ext-subtabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab() === "mcp"}
+            class="ext-subtab"
+            classList={{ active: subTab() === "mcp" }}
+            onClick={() => setSubTab("mcp")}
+          >
+            <Plug size={13} />
+            <span>MCP 服务器</span>
+            <span class="ext-count">{inventory()?.mcpServers.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab() === "rules"}
+            class="ext-subtab"
+            classList={{ active: subTab() === "rules" }}
+            onClick={() => setSubTab("rules")}
+          >
+            <BookOpen size={13} />
+            <span>Rules</span>
+            <span class="ext-count">{inventory()?.rules.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab() === "skills"}
+            class="ext-subtab"
+            classList={{ active: subTab() === "skills" }}
+            onClick={() => setSubTab("skills")}
+          >
+            <Sparkles size={13} />
+            <span>Skills</span>
+            <span class="ext-count">{inventory()?.skills.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab() === "workflows"}
+            class="ext-subtab"
+            classList={{ active: subTab() === "workflows" }}
+            onClick={() => setSubTab("workflows")}
+          >
+            <Layers size={13} />
+            <span>Workflows</span>
+            <span class="ext-count">{inventory()?.workflows.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab() === "plugins"}
+            class="ext-subtab"
+            classList={{ active: subTab() === "plugins" }}
+            onClick={() => setSubTab("plugins")}
+          >
+            <Wrench size={13} />
+            <span>Plugins</span>
+            <span class="ext-count">{inventory()?.plugins.length ?? 0}</span>
+          </button>
+        </div>
+
+        <div class="ext-quick-actions">
+          <button
+            type="button"
+            class="secondary compact"
+            disabled={loadingFile()}
+            onClick={() => void openFileEditor("mcp_config", "编辑 mcp_config.json")}
+          >
+            <Code2 size={13} />
+            编辑 mcp_config.json
+          </button>
+          <button
+            type="button"
+            class="secondary compact"
+            disabled={loadingFile()}
+            onClick={() => void openFileEditor("gemini_md", "编辑全局 GEMINI.md")}
+          >
+            <FileText size={13} />
+            编辑 GEMINI.md
+          </button>
+          <Show when={subTab() === "rules" || subTab() === "skills" || subTab() === "workflows"}>
+            <button
+              type="button"
+              class="primary compact"
+              onClick={() =>
+                startCreateItem(
+                  subTab() === "skills" ? "skill" : subTab() === "workflows" ? "workflow" : "rule",
+                )
+              }
+            >
+              <Plus size={13} />
+              新建{subTab() === "skills" ? " Skill" : subTab() === "workflows" ? " Workflow" : " Rule"}
+            </button>
+          </Show>
+        </div>
+      </div>
+
+      {/* Inline File Editor Card */}
+      <Show when={editingPath()}>
+        <div class="settings-card ext-editor-card">
+          <div class="ext-editor-head">
+            <div>
+              <strong>{editingTitle()}</strong>
+              <code class="ext-editor-path">{editingPath()}</code>
+            </div>
+            <div class="ext-editor-actions">
+              <button
+                type="button"
+                class="primary compact"
+                disabled={savingFile()}
+                onClick={() => void saveFileEditor()}
+              >
+                <Save size={13} />
+                {savingFile() ? "保存中..." : "保存"}
+              </button>
+              <button
+                type="button"
+                class="secondary compact"
+                onClick={() => setEditingPath(null)}
+              >
+                <X size={13} />
+                关闭
+              </button>
+            </div>
+          </div>
+          <textarea
+            class="ext-editor-textarea"
+            spellcheck={false}
+            value={editingContent()}
+            onInput={(e) => setEditingContent(e.currentTarget.value)}
+          />
+        </div>
+      </Show>
+
+      {/* Inline Create Item Form */}
+      <Show when={creatingKind()}>
+        {(kind) => (
+          <div class="settings-card ext-editor-card">
+            <div class="ext-editor-head">
+              <div>
+                <strong>
+                  新建 {kind() === "skill" ? "Skill" : kind() === "workflow" ? "Workflow" : "Rule"}
+                </strong>
+                <span class="ext-editor-hint">
+                  将写入目标主机的 <code>~/.gemini/</code> 对应目录
+                </span>
+              </div>
+              <div class="ext-editor-actions">
+                <button
+                  type="button"
+                  class="primary compact"
+                  disabled={creatingBusy() || !createName().trim()}
+                  onClick={() => void submitCreateItem()}
+                >
+                  <Save size={13} />
+                  {creatingBusy() ? "创建中..." : "创建并保存"}
+                </button>
+                <button
+                  type="button"
+                  class="secondary compact"
+                  onClick={() => setCreatingKind(null)}
+                >
+                  <X size={13} />
+                  取消
+                </button>
+              </div>
+            </div>
+            <label class="ext-create-name-row">
+              <span>名称（Slug）</span>
+              <input
+                type="text"
+                placeholder={kind() === "skill" ? "例如：code-audit" : "例如：team-conventions"}
+                value={createName()}
+                onInput={(e) => setCreateName(e.currentTarget.value)}
+              />
+            </label>
+            <textarea
+              class="ext-editor-textarea"
+              spellcheck={false}
+              value={createContent()}
+              onInput={(e) => setCreateContent(e.currentTarget.value)}
+            />
+          </div>
+        )}
+      </Show>
+
+      {/* MCP Servers List */}
+      <Show when={subTab() === "mcp"}>
+        <div class="settings-card">
+          <Show
+            when={filteredMcp().length > 0}
+            fallback={
+              <div class="ext-empty">
+                <Plug size={20} />
+                <p>{loading() ? "正在扫描 MCP 配置..." : "当前主机尚未配置 MCP 服务器"}</p>
+                <button
+                  type="button"
+                  class="secondary compact"
+                  onClick={() => void openFileEditor("mcp_config", "编辑 mcp_config.json")}
+                >
+                  <Code2 size={13} />
+                  打开 mcp_config.json 添加服务
+                </button>
+              </div>
+            }
+          >
+            <div class="ext-list">
+              <For each={filteredMcp()}>
+                {(srv) => {
+                  const probe = () => probeResults()[srv.name];
+                  return (
+                    <div class="ext-row">
+                      <div class="ext-row-main">
+                        <div class="ext-row-title">
+                          <strong>{srv.name}</strong>
+                          <span class="ext-pill" classList={{ ok: srv.enabled, muted: !srv.enabled }}>
+                            {srv.enabled ? "已启用" : "已停用"}
+                          </span>
+                          <Show when={srv.statusNote}>
+                            <span class="ext-note">{srv.statusNote}</span>
+                          </Show>
+                        </div>
+                        <div class="ext-row-cmd">
+                          <code>
+                            {srv.command}
+                            {srv.args.length > 0 ? ` ${srv.args.join(" ")}` : ""}
+                          </code>
+                        </div>
+                        <Show when={srv.sourcePath}>
+                          <div class="ext-row-path">{srv.sourcePath}</div>
+                        </Show>
+                        <Show when={probe()}>
+                          {(res) => (
+                            <div class="ext-probe-banner" classList={{ ok: res().ok, bad: !res().ok }}>
+                              <Show when={res().ok} fallback={<XCircle size={13} />}>
+                                <CheckCircle2 size={13} />
+                              </Show>
+                              <span>{res().message}</span>
+                              <Show when={res().resolvedPath}>
+                                <code>{res().resolvedPath}</code>
+                              </Show>
+                              <span class="ext-probe-ms">{res().latencyMs} ms</span>
+                            </div>
+                          )}
+                        </Show>
+                      </div>
+                      <div class="ext-row-actions">
+                        <button
+                          type="button"
+                          class="secondary compact"
+                          disabled={probingName() === srv.name}
+                          onClick={() => void handleProbeMcp(srv)}
+                        >
+                          <Activity size={13} classList={{ spin: probingName() === srv.name }} />
+                          {probingName() === srv.name ? "探测中..." : "测试连通"}
+                        </button>
+                        <label class="switch" aria-label={`切换 ${srv.name}`}>
+                          <input
+                            type="checkbox"
+                            checked={srv.enabled}
+                            disabled={togglingName() === srv.name}
+                            onChange={(e) => void handleToggleMcp(srv, e.currentTarget.checked)}
+                          />
+                          <span class="switch-slider" />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Rules / Skills / Workflows / Plugins List */}
+      <Show when={subTab() !== "mcp"}>
+        <div class="settings-card">
+          <Show
+            when={currentItems().length > 0}
+            fallback={
+              <div class="ext-empty">
+                <FileCode2 size={20} />
+                <p>{loading() ? "正在扫描扩展目录..." : "暂无匹配项"}</p>
+              </div>
+            }
+          >
+            <div class="ext-list">
+              <For each={currentItems()}>
+                {(item) => {
+                  const canEdit = () =>
+                    item.path.toLowerCase().endsWith(".md") ||
+                    item.path.toLowerCase().endsWith(".json") ||
+                    item.path.toLowerCase().endsWith(".txt");
+                  return (
+                    <div class="ext-row">
+                      <div class="ext-row-main">
+                        <div class="ext-row-title">
+                          <strong>{item.name}</strong>
+                          <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
+                            {item.enabled ? "生效中" : "已停用"}
+                          </span>
+                        </div>
+                        <Show when={item.description}>
+                          <p class="ext-row-desc">{item.description}</p>
+                        </Show>
+                        <div class="ext-row-path">{item.path}</div>
+                      </div>
+                      <div class="ext-row-actions">
+                        <Show when={canEdit()}>
+                          <button
+                            type="button"
+                            class="secondary compact"
+                            disabled={loadingFile()}
+                            onClick={() => void openFileEditor(item.path, `编辑 ${item.name}`)}
+                          >
+                            <FileText size={13} />
+                            编辑
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </section>
+  );
+}
