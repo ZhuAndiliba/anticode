@@ -3,11 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f5f6f1" />
+    <meta name="theme-color" content="#fafaf8" />
     <title>Antigravity Desktop — 远程开发，回到桌面</title>
     <meta
       name="description"
-      content="非官方 Antigravity 桌面客户端。通过 SSH 连接远程项目，在同一个窗口里对话、编辑代码、使用终端与原生 Swarm。支持 macOS、Windows 和 Linux。"
+      content="非官方 Antigravity 桌面客户端。通过 SSH 连接远程项目，把 AI 对话、代码编辑、终端与原生 Swarm 放进一个工作区。支持 macOS、Windows 和 Linux。"
     />
     <meta property="og:type" content="website" />
     <meta
@@ -16,7 +16,7 @@
     />
     <meta
       property="og:description"
-      content="代码留在远端，心流回到桌面。一个通过 SSH 连接 Antigravity 的轻量工作区。"
+      content="远程的算力，本地的专注。通过 SSH 连接 Antigravity 的开源桌面工作区。"
     />
     <meta
       property="og:url"
@@ -36,207 +36,272 @@
   <body>
     <a class="skip-link" href="#main">跳到正文</a>
     <header class="header wrap">
-      <a class="brand" href="./" aria-label="Antigravity Desktop 首页"
-        ><img src="assets/icon.svg" width="32" height="32" alt="" /><span
-          >Antigravity <span class="brand-light">Desktop</span></span
-        ></a
-      >
+      <a class="brand" href="./" aria-label="Antigravity Desktop 首页">
+        <img src="assets/icon.svg" width="30" height="30" alt="" />
+        <span>Antigravity <span class="brand-light">Desktop</span></span>
+      </a>
       <nav aria-label="主导航">
-        <a href="#features">功能</a>
-        <a href="#start">快速开始</a>
+        <a class="section-nav" href="#features">工作区</a>
+        <a class="section-nav" href="#start">快速开始</a>
         <a
-          class="nav-github"
+          class="section-nav"
           href="https://github.com/ZhuAndiliba/antigravity-desktop"
-          >GitHub <span aria-hidden="true">↗</span></a
+          >GitHub ↗</a
+        >
+        <a class="nav-download" href="#download"
+          >下载 <span aria-hidden="true">↓</span></a
         >
       </nav>
     </header>
 
     <main id="main">
       <section class="hero wrap" aria-labelledby="hero-title">
-        <a
-          class="eyebrow"
-          href="https://github.com/ZhuAndiliba/antigravity-desktop/releases"
-          ><span class="status-dot" aria-hidden="true"></span> 独立开发 ·
-          GPL-3.0 开源 <span aria-hidden="true">↗</span></a
-        >
-        <h1 id="hero-title">
-          代码留在远端。<br />心流<span class="accent">回到桌面。</span>
-        </h1>
-        <p class="hero-description">
-          给远程开发，一个专注的桌面。<br class="desktop-break" />通过 SSH 连接
-          Antigravity，把对话、代码和终端放进同一个工作区。
+        <p class="eyebrow">
+          <span class="status-dot" aria-hidden="true"></span> 独立开源 /
+          为远程开发而做
         </p>
-        <div class="hero-actions">
-          <a class="button button-primary" href="#download"
-            >下载客户端 <span aria-hidden="true">↓</span></a
-          >
-          <a
-            class="button button-secondary"
-            href="https://github.com/ZhuAndiliba/antigravity-desktop"
-            >查看源代码 <span aria-hidden="true">↗</span></a
-          >
-        </div>
-        <p class="hero-note">
-          macOS · Windows · Linux
-          <span aria-hidden="true">/</span> 非官方客户端，持续开发中
-        </p>
-
-        <figure class="workspace">
-          <div class="workspace-label">
-            <span
-              ><span class="status-dot" aria-hidden="true"></span> 你的桌面 ↔
-              你的 SSH 主机</span
-            ><span>一个窗口，专注项目</span>
+        <div class="hero-heading">
+          <h1 id="hero-title">远程的算力。<br /><span>本地的专注。</span></h1>
+          <div class="hero-intro">
+            <p>
+              通过 SSH 连接 Antigravity。<br />把对话、代码与终端，<br />放回同一个桌面工作区。
+            </p>
+            <div class="hero-actions">
+              <a class="button button-primary" href="#download"
+                >下载客户端 <span aria-hidden="true">↓</span></a
+              >
+              <a
+                class="text-link"
+                href="https://github.com/ZhuAndiliba/antigravity-desktop"
+                >查看源码 <span aria-hidden="true">↗</span></a
+              >
+            </div>
+            <p class="hero-note">macOS · Windows · Linux</p>
           </div>
-          <img
-            src="assets/workspace.svg"
-            alt="工作区界面示意：左侧集中管理 SSH 项目，中间与 Antigravity 对话，右侧查看代码、终端与协作看板"
-            width="1280"
-            height="736"
-            fetchpriority="high"
-          />
-          <figcaption>工作区界面示意 · 实际功能与界面以当前版本为准</figcaption>
+        </div>
+        <figure class="workspace">
+          <div class="workspace-stage">
+            <div class="stage-label">
+              <span>YOUR PROJECT. YOUR SERVER.</span
+              ><span
+                >SSH CONNECTED <i class="status-dot" aria-hidden="true"></i
+              ></span>
+            </div>
+            <img
+              src="assets/workspace.svg"
+              alt="工作区界面示意：左侧管理 SSH 项目，中间是 Antigravity 对话，右侧是代码编辑器和远程终端"
+              width="1280"
+              height="736"
+              fetchpriority="high"
+            />
+          </div>
+          <figcaption>
+            <span>一个窗口，从想法到代码。</span
+            ><span>界面示意，非运行截图 · 以当前版本为准</span>
+          </figcaption>
         </figure>
+        <div class="principles" aria-label="项目特性">
+          <span>SSH 直连</span><i aria-hidden="true"></i
+          ><span>官方 language_server</span><i aria-hidden="true"></i
+          ><span>Tauri + Rust</span><i aria-hidden="true"></i
+          ><span>GPL-3.0 开源</span>
+        </div>
       </section>
-
-      <div class="principles wrap" aria-label="项目特性">
-        <span><span aria-hidden="true">↗</span> SSH 直连远程主机</span
-        ><span><span aria-hidden="true">⌘</span> Tauri + Rust 原生桌面</span
-        ><span
-          ><span aria-hidden="true">◇</span> 官方 language server 驱动</span
-        >
-      </div>
 
       <section
         id="features"
-        class="section wrap"
+        class="features section wrap"
         aria-labelledby="features-title"
       >
         <div class="section-heading">
-          <p class="kicker">LESS SWITCHING. MORE BUILDING.</p>
-          <h2 id="features-title">少切几个窗口，<br />多做一点真正的开发。</h2>
+          <p class="kicker">01 / THE WORKSPACE</p>
+          <h2 id="features-title">
+            不换上下文。<br /><span class="muted">继续把事情做完。</span>
+          </h2>
           <p>
-            项目在服务器上，工作流在你手边。<br />从第一条消息，到下一次代码修改。
+            不用来回切换终端、编辑器和聊天窗口。<br />围绕远程项目组织你的工作，而不是反过来。
           </p>
         </div>
-        <div class="feature-grid">
-          <article class="feature feature-wide">
-            <span class="feature-icon" aria-hidden="true">⌁</span>
-            <h3>一处管理所有远程项目</h3>
+        <article class="feature-row">
+          <div class="feature-copy">
+            <span class="feature-index">01.1 / CONNECT</span>
+            <h3>所有远程项目，<br />一个侧边栏。</h3>
             <p>
               读取已有 SSH
-              配置，按主机组织项目目录。切换项目，不必重新寻找终端和对话。
+              配置，按主机收好项目目录。切换项目时，对话、文件和终端都在手边。
             </p>
-            <div class="host-demo" aria-hidden="true">
-              <div>
-                <span class="status-dot"></span> dev-server
-                <span class="demo-tag">SSH</span>
+          </div>
+          <div class="host-visual visual" aria-label="远程项目管理示意">
+            <div class="mini-window host-window">
+              <div class="mini-title">
+                <span>项目</span><span aria-hidden="true">＋</span>
               </div>
-              <div class="demo-project selected">
-                ↳ &nbsp; ~/projects/your-next-idea <span>已连接</span>
+              <div class="host-name">
+                <span class="status-dot" aria-hidden="true"></span> dev-server
+                <small>SSH</small>
               </div>
-              <div class="demo-project">↳ &nbsp; ~/projects/api-service</div>
-              <div class="demo-host">◌ &nbsp; staging</div>
+              <div class="project-item selected">
+                <span aria-hidden="true">▱</span> antigravity-desktop
+                <span class="project-status">已连接</span>
+              </div>
+              <div class="project-item">
+                <span aria-hidden="true">▱</span> api-service
+              </div>
+              <div class="project-item">
+                <span aria-hidden="true">▱</span> next-idea
+              </div>
+              <div class="host-name second-host">
+                <span class="offline-dot" aria-hidden="true"></span> staging
+                <small>SSH</small>
+              </div>
+              <div class="project-item">
+                <span aria-hidden="true">▱</span> playground
+              </div>
+              <div class="mini-bottom">
+                <span class="status-dot" aria-hidden="true"></span>
+                远程项目，本地工作区
+              </div>
             </div>
-          </article>
-          <article class="feature">
-            <span class="feature-icon" aria-hidden="true">✳</span>
-            <h3>在项目上下文里对话</h3>
-            <p>
-              直接与 Antigravity language server
-              交互，选择可用模型、接收流式回复，并读取服务端会话历史。
-            </p>
-            <span class="feature-footnote">不是 agy CLI 的包装</span>
-          </article>
-          <article class="feature">
-            <span class="feature-icon" aria-hidden="true">&lt;/&gt;</span>
-            <h3>文件和终端，就在旁边</h3>
-            <p>
-              浏览远程目录、用 Monaco 编辑代码，或打开 SSH
-              终端执行命令。不用把项目同步到本地。
-            </p>
-            <span class="feature-footnote">文件编辑 · 差异查看 · 多终端</span>
-          </article>
-          <article class="feature feature-wide swarm-feature">
-            <div>
-              <span class="feature-icon" aria-hidden="true">⠿</span>
-              <h3>让原生 Swarm 一起工作</h3>
+          </div>
+        </article>
+        <div class="feature-pair">
+          <article class="feature-card">
+            <div class="chat-visual visual" aria-label="项目对话示意">
+              <div class="mini-window chat-window">
+                <div class="mini-title">
+                  <span>Antigravity</span
+                  ><span class="mini-badge">项目对话</span>
+                </div>
+                <div class="user-message">梳理这个项目的 SSH 连接流程</div>
+                <div class="agent-message">
+                  <span class="agent-mark" aria-hidden="true">A</span>
+                  <div>
+                    先从连接入口开始，查看配置解析与主机密钥校验。
+                    <div class="tool-call">
+                      <span aria-hidden="true">↳</span> 读取
+                      src-tauri/src/ssh.rs <span aria-hidden="true">✓</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="mock-input">
+                  继续这个项目的工作 <span aria-hidden="true">↑</span>
+                </div>
+              </div>
+            </div>
+            <div class="feature-card-copy">
+              <span class="feature-index">01.2 / BUILD</span>
+              <h3>对话、文件、终端。就在一起。</h3>
               <p>
-                描述任务，由 Antigravity
-                协调员组织成员。查看运行状态、成员对话和从运行记录读取的看板消息。
+                与官方 language_server 直接交互。查看流式回复，用 Monaco
+                编辑远程文件，再到 SSH 终端运行命令。
               </p>
-              <span class="feature-footnote">当前项目会话内的协作视图</span>
             </div>
-            <div class="swarm-demo" aria-hidden="true">
-              <div>
-                <span class="agent-dot"></span
-                ><span>协调员<small>分配任务，汇总进展</small></span
-                ><b>运行中</b>
+          </article>
+          <article class="feature-card">
+            <div class="swarm-visual visual" aria-label="原生 Swarm 协作示意">
+              <div class="mini-window swarm-window">
+                <div class="mini-title">
+                  <span>原生 Swarm</span><span class="mini-badge">运行中</span>
+                </div>
+                <div class="coordinator">
+                  <span class="agent-avatar" aria-hidden="true">A</span
+                  ><span>协调员<small>分配任务，汇总进展</small></span
+                  ><span class="pulse-dot" aria-hidden="true"></span>
+                </div>
+                <div class="agent-branch">
+                  <div>
+                    <span class="agent-avatar secondary" aria-hidden="true"
+                      >1</span
+                    ><span>代码检查<small>查看成员对话</small></span
+                    ><span class="agent-state">运行中</span>
+                  </div>
+                  <div>
+                    <span class="agent-avatar secondary" aria-hidden="true"
+                      >2</span
+                    ><span>测试检查<small>查看成员对话</small></span
+                    ><span class="agent-state idle">空闲</span>
+                  </div>
+                </div>
               </div>
-              <div>
-                <span class="agent-dot muted"></span
-                ><span>代码检查<small>查看成员对话</small></span
-                ><b>空闲</b>
-              </div>
-              <div>
-                <span class="agent-dot"></span
-                ><span>测试检查<small>查看成员对话</small></span
-                ><b>运行中</b>
-              </div>
+            </div>
+            <div class="feature-card-copy">
+              <span class="feature-index">01.3 / COLLABORATE</span>
+              <h3>一个任务，不止一个视角。</h3>
+              <p>
+                由 Antigravity 原生 Swarm
+                协调成员。查看运行状态、成员对话，以及当前会话运行记录中的看板消息。
+              </p>
             </div>
           </article>
         </div>
+        <p class="visual-note">以上为功能示意，非运行截图。</p>
       </section>
 
       <section class="remote-section" aria-labelledby="remote-title">
         <div class="wrap remote-inner">
-          <div>
-            <p class="kicker">REMOTE BY DESIGN</p>
-            <h2 id="remote-title">远程运行，<br />边界清晰。</h2>
+          <div class="remote-copy">
+            <p class="kicker">02 / REMOTE BY DESIGN</p>
+            <h2 id="remote-title">
+              项目不搬家。<br /><span>工作不用绕路。</span>
+            </h2>
             <p>
-              语言服务器和账号令牌保存在 SSH 主机。<br />桌面通过验证主机密钥的
-              SSH 隧道与远端通信。
+              语言服务器和账号令牌保存在 SSH 主机。<br />桌面通过校验主机密钥的
+              SSH 隧道连接远端，<br />不需要把项目同步到本地。
             </p>
             <a
               class="text-link"
               href="https://github.com/ZhuAndiliba/antigravity-desktop#连接与安全"
-              >了解连接方式 <span aria-hidden="true">↗</span></a
+              >了解连接与安全 <span aria-hidden="true">↗</span></a
             >
           </div>
           <div
             class="connection"
             role="img"
-            aria-label="桌面客户端通过验证主机密钥的 SSH 隧道，连接远程 Linux 主机上的项目和 Antigravity language server"
+            aria-label="桌面客户端通过校验主机密钥的 SSH 隧道，连接远程 Linux 主机上的项目和官方 Antigravity language_server"
           >
             <div class="connection-node">
-              <span aria-hidden="true">▱</span><strong>你的桌面</strong
-              ><small>Antigravity Desktop</small>
+              <svg viewBox="0 0 56 48" aria-hidden="true">
+                <rect x="8" y="5" width="40" height="28" rx="2" />
+                <path d="M2 40h52M22 33v7m12-7v7" /></svg
+              ><strong>你的桌面</strong><small>Antigravity Desktop</small>
             </div>
             <div class="connection-line">
-              <span>SSH 隧道</span><i></i><small>主机密钥校验</small>
+              <span>SSH</span><i></i><small>主机密钥校验</small>
             </div>
-            <div class="connection-node server-node">
-              <span aria-hidden="true">▤</span><strong>你的服务器</strong
-              ><small>项目 + language server</small>
+            <div class="connection-node">
+              <svg viewBox="0 0 56 48" aria-hidden="true">
+                <rect x="11" y="3" width="34" height="18" rx="2" />
+                <rect x="11" y="27" width="34" height="18" rx="2" />
+                <path d="M17 12h3m-3 24h3m8-24h11M28 36h11" /></svg
+              ><strong>你的服务器</strong><small>项目 + language_server</small>
             </div>
           </div>
         </div>
+        <div class="wrap remote-foot">
+          <span>OFFICIAL LANGUAGE SERVER. UNOFFICIAL CLIENT.</span
+          ><span>远程主机目前支持 Linux x86-64</span>
+        </div>
       </section>
 
-      <section id="start" class="section wrap" aria-labelledby="start-title">
+      <section
+        id="start"
+        class="start section wrap"
+        aria-labelledby="start-title"
+      >
         <div class="section-heading">
-          <p class="kicker">FROM ZERO TO CONNECTED</p>
-          <h2 id="start-title">从已有的 SSH 配置开始。</h2>
-          <p>远端需要 Linux x86-64，以及可用的 Antigravity 账号。</p>
+          <p class="kicker">03 / GET CONNECTED</p>
+          <h2 id="start-title">从你熟悉的 SSH 开始。</h2>
+          <p>
+            一台 Linux x86-64 服务器。一个可用的 Antigravity 账号。<br />然后，把你的项目接进来。
+          </p>
         </div>
         <div class="steps">
           <article>
             <span class="step-number">01</span>
-            <h3>准备 SSH 主机</h3>
+            <h3>准备主机</h3>
             <p>
-              在 <code>~/.ssh/config</code> 添加主机别名，先用 OpenSSH
-              连接一次并核实主机密钥。
+              在 <code>~/.ssh/config</code> 添加主机，先用 OpenSSH
+              连接并核实主机密钥。
             </p>
             <pre><code>Host dev-box
   HostName your-server
@@ -245,26 +310,25 @@
           </article>
           <article>
             <span class="step-number">02</span>
-            <h3>添加远程项目</h3>
+            <h3>接入项目</h3>
             <p>
-              启动客户端，在侧边栏选择主机、添加远端绝对路径并连接。首次连接自动下载并校验语言服务器。
+              选择主机，添加远端绝对路径。首次连接时，客户端会下载并校验支持的官方语言服务器。
             </p>
             <div class="path-example">
-              <span aria-hidden="true">↳</span
-              ><code>/home/developer/projects/demo</code>
+              <span aria-hidden="true">↳</span> /home/dev/projects/demo
             </div>
           </article>
           <article>
             <span class="step-number">03</span>
-            <h3>登录，然后开工</h3>
+            <h3>登录，开始开发</h3>
             <p>
               打开 Google
-              登录，将完整回调链接粘回客户端。选择模型，开始处理项目。
+              登录，将完整回调链接粘回客户端。选择可用模型，开始项目对话。
             </p>
             <a
               class="text-link"
               href="https://github.com/ZhuAndiliba/antigravity-desktop#快速开始"
-              >查看完整安装指南 <span aria-hidden="true">↗</span></a
+              >完整安装指南 <span aria-hidden="true">↗</span></a
             >
           </article>
         </div>
@@ -272,43 +336,48 @@
 
       <section
         id="download"
-        class="download-section wrap"
+        class="download-section"
         aria-labelledby="download-title"
       >
-        <div class="download-intro">
-          <p class="kicker">YOUR NEXT WORKSPACE</p>
-          <h2 id="download-title">远程项目，桌面见。</h2>
-          <p>选择你的系统。从最新发布页下载安装包。</p>
+        <div class="wrap">
+          <div class="download-intro">
+            <p class="kicker">YOUR NEXT WORKSPACE</p>
+            <h2 id="download-title">下一次开发，<br />在这里开始。</h2>
+            <p>开源，免费。为你的桌面选择一个版本。</p>
+          </div>
+          <div class="downloads">
+            <a
+              href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
+              ><span class="platform-icon" aria-hidden="true">⌘</span
+              ><strong>macOS</strong><span>Apple Silicon · .dmg</span
+              ><span class="download-arrow" aria-hidden="true">↗</span></a
+            >
+            <a
+              href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
+              ><span class="platform-icon" aria-hidden="true">⊞</span
+              ><strong>Windows</strong><span>x64 · 安装程序</span
+              ><span class="download-arrow" aria-hidden="true">↗</span></a
+            >
+            <a
+              href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
+              ><span class="platform-icon terminal-icon" aria-hidden="true"
+                >&gt;_</span
+              ><strong>Linux</strong><span>x86-64 · .deb / AppImage</span
+              ><span class="download-arrow" aria-hidden="true">↗</span></a
+            >
+          </div>
+          <p class="download-note">
+            前往 GitHub 最新发布页选择安装包。早期版本，仍在持续完善。<a
+              href="https://github.com/ZhuAndiliba/antigravity-desktop#当前边界"
+              >查看当前边界 ↗</a
+            >
+          </p>
         </div>
-        <div class="downloads">
-          <a
-            href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
-            ><span class="platform-icon" aria-hidden="true">⌘</span
-            ><strong>macOS</strong><span>Apple Silicon · .dmg</span
-            ><span class="download-arrow" aria-hidden="true">↗</span></a
-          ><a
-            href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
-            ><span class="platform-icon" aria-hidden="true">⊞</span
-            ><strong>Windows</strong><span>x64 · 安装程序</span
-            ><span class="download-arrow" aria-hidden="true">↗</span></a
-          ><a
-            href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest"
-            ><span class="platform-icon" aria-hidden="true">&gt;_</span
-            ><strong>Linux</strong><span>x86-64 · .deb / AppImage</span
-            ><span class="download-arrow" aria-hidden="true">↗</span></a
-          >
-        </div>
-        <p class="download-note">
-          早期版本，功能仍在完善。远程主机目前仅支持 Linux x86-64。<a
-            href="https://github.com/ZhuAndiliba/antigravity-desktop#当前边界"
-            >查看当前边界 ↗</a
-          >
-        </p>
       </section>
 
       <section class="faq section wrap" aria-labelledby="faq-title">
         <div>
-          <p class="kicker">A FEW THINGS TO KNOW</p>
+          <p class="kicker">GOOD TO KNOW</p>
           <h2 id="faq-title">开始之前。</h2>
         </div>
         <div class="faq-list">
@@ -323,9 +392,10 @@
           <details>
             <summary>需要在本地运行模型吗？</summary>
             <p>
-              不需要。客户端通过 SSH 与远程主机上的官方 Antigravity language
-              server 通信，模型服务由 Antigravity
-              提供，需要有效账号和可用额度。远端必须能访问官方下载地址与相关服务。
+              不需要。客户端通过 SSH 与远程主机上的官方 Antigravity
+              language_server 通信，而不是包装 agy CLI 或 ACP。模型服务由
+              Antigravity
+              提供，需要有效账号和可用额度，远端必须能访问官方下载地址与相关服务。
             </p>
           </details>
           <details>
@@ -367,25 +437,23 @@
     </main>
 
     <footer class="footer wrap">
-      <div>
-        <a class="brand" href="./"
-          ><img src="assets/icon.svg" width="26" height="26" alt="" /><span
-            >Antigravity Desktop</span
-          ></a
-        >
-        <p>为远程开发，留一个专注的桌面。</p>
-      </div>
+      <a class="brand" href="./"
+        ><img src="assets/icon.svg" width="26" height="26" alt="" /><span
+          >Antigravity <span class="brand-light">Desktop</span></span
+        ></a
+      >
       <div class="footer-links">
         <a href="https://github.com/ZhuAndiliba/antigravity-desktop"
-          >源代码 ↗</a
+          >GitHub ↗</a
         ><a href="https://github.com/ZhuAndiliba/antigravity-desktop/issues"
           >反馈问题 ↗</a
         ><a
           href="https://github.com/ZhuAndiliba/antigravity-desktop/blob/main/LICENSE"
-          >GPL-3.0 License ↗</a
+          >GPL-3.0 ↗</a
         >
       </div>
       <p class="disclaimer">独立开源项目 · 非 Google 官方产品</p>
+      <p class="footer-tagline">Remote projects. Local focus.</p>
     </footer>
   </body>
 </html>
