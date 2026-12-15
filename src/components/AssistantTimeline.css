@@ -116,3 +116,217 @@
   word-break: break-word;
   line-height: 1.45;
 }
+
+/* Live background task card with expandable terminal log */
+.ag-tl-task {
+  margin: 4px 0;
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.ag-tl-task[data-status="running"] {
+  border-left-color: var(--accent);
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--bg-surface));
+}
+
+.ag-tl-task[data-status="done"] {
+  border-left-color: var(--success);
+}
+
+.ag-tl-task[data-status="failed"] {
+  border-left-color: var(--danger);
+}
+
+.ag-tl-task-head {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-tl-task-head:hover {
+  background: var(--bg-hover);
+}
+
+.ag-tl-task-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.ag-tl-task-badge[data-status="running"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ag-tl-task-badge[data-status="done"] {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.ag-tl-task-badge[data-status="failed"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ag-tl-task-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-tl-task-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ag-tl-task-chip {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.ag-tl-task-chip[data-err="true"] {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.ag-tl-task-toggle-hint {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ag-tl-task-body {
+  border-top: 1px solid var(--border-subtle);
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-surface);
+}
+
+.ag-tl-task-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ag-tl-task-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.ag-tl-task-cmd code {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.ag-tl-task-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.ag-tl-task-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ag-tl-task-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ag-tl-task-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ag-tl-task-err {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+.ag-tl-task-log {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ag-tl-spin {
+  animation: ag-tl-spin 1s linear infinite;
+}
+
+@keyframes ag-tl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}

@@ -4820,6 +4820,7 @@ function App() {
                                                     }
                                                   >
                                                     <AssistantTimeline
+                                                      host={selectedHost()}
                                                       segments={message.segments!}
                                                       streaming={isStreamingThis()}
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}

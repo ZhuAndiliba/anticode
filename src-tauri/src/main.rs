@@ -3108,6 +3108,21 @@ async fn read_app_log_tail(lines: Option<usize>) -> CommandResult<String> {
 }
 
 #[tauri::command]
+async fn read_task_log_tail(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+    max_bytes: Option<usize>,
+) -> CommandResult<diagnostics::TaskLogTail> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        diagnostics::read_task_log_tail(&target, &path, max_bytes.unwrap_or(32_768)).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 fn get_active_stream_count(state: State<'_, AppState>) -> usize {
     state.active_streams.load(Ordering::SeqCst)
 }
@@ -3383,6 +3398,7 @@ fn main() {
             scan_orphan_conversations,
             snapshot_conversation_index,
             read_app_log_tail,
+            read_task_log_tail,
             get_active_stream_count,
             confirm_force_close,
             cancel_chat,

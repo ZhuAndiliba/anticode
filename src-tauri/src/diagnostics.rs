@@ -1378,6 +1378,160 @@ pub async fn read_app_log_tail(log_path: &Path, lines: usize) -> Result<String> 
         .context("read_app_log_tail worker panicked")?
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLogTail {
+    pub content: String,
+    pub truncated: bool,
+    pub size_bytes: u64,
+    pub exists: bool,
+}
+
+fn normalize_and_validate_task_log_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\0'),
+        "Invalid task log path."
+    );
+    let stripped = if let Some(rest) = trimmed.strip_prefix("file://") {
+        // Handle file:///C:/... on Windows and file:///root/... on Linux
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+            rest[1..].to_owned()
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    let normalized = stripped.replace('\\', "/");
+    ensure!(
+        !normalized.split('/').any(|seg| seg == ".."),
+        "Path traversal is not allowed in task log path."
+    );
+    let allowed_dir = normalized.contains("/.gemini/")
+        && normalized.contains("/.system_generated/")
+        && (normalized.contains("/tasks/") || normalized.contains("/steps/"));
+    let allowed_ext = normalized.ends_with(".log") || normalized.ends_with("/output.txt");
+    ensure!(
+        allowed_dir && allowed_ext,
+        "Task log access is restricted to Antigravity task/step log files."
+    );
+    Ok(stripped)
+}
+
+fn read_local_task_log_tail_sync(path: &Path, max_bytes: usize) -> Result<TaskLogTail> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !path.is_file() {
+        return Ok(TaskLogTail {
+            content: String::new(),
+            truncated: false,
+            size_bytes: 0,
+            exists: false,
+        });
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open task log {}", path.display()))?;
+    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let cap = max_bytes.clamp(1024, 65_536) as u64;
+    let truncated = size_bytes > cap;
+    if truncated {
+        let _ = file.seek(SeekFrom::Start(size_bytes - cap));
+    }
+    let mut buf = Vec::with_capacity(size_bytes.min(cap) as usize);
+    file.read_to_end(&mut buf)?;
+    let raw = String::from_utf8_lossy(&buf);
+    let content = if truncated {
+        // Skip potentially partial first line when seeking mid-file
+        match raw.find('\n') {
+            Some(idx) if idx + 1 < raw.len() => raw[idx + 1..].to_owned(),
+            _ => raw.into_owned(),
+        }
+    } else {
+        raw.into_owned()
+    };
+    Ok(TaskLogTail {
+        content,
+        truncated,
+        size_bytes,
+        exists: true,
+    })
+}
+
+pub async fn read_task_log_tail(
+    target: &ResolvedTarget,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<TaskLogTail> {
+    let valid_path = normalize_and_validate_task_log_path(raw_path)?;
+    let cap = max_bytes.clamp(1024, 65_536);
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let path = PathBuf::from(valid_path);
+            tokio::task::spawn_blocking(move || read_local_task_log_tail_sync(&path, cap))
+                .await
+                .context("read_task_log_tail worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let cap_str = cap.to_string();
+            let script = r#"
+p="$1"
+cap="$2"
+if [ ! -f "$p" ]; then
+  printf 'MISSING\n'
+  exit 0
+fi
+sz=$(stat -c '%s' -- "$p" 2>/dev/null || stat -f '%z' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
+printf 'SIZE:%s\n' "${sz:-0}"
+tail -c "$cap" -- "$p" 2>/dev/null || true
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&valid_path, &cap_str],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("Failed to read remote task log: {}", stderr.trim());
+            }
+            if stdout.starts_with("MISSING") {
+                return Ok(TaskLogTail {
+                    content: String::new(),
+                    truncated: false,
+                    size_bytes: 0,
+                    exists: false,
+                });
+            }
+            let (header, rest) = match stdout.split_once('\n') {
+                Some((h, r)) => (h, r),
+                None => (stdout.as_str(), ""),
+            };
+            let size_bytes = header
+                .strip_prefix("SIZE:")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(rest.len() as u64);
+            let truncated = size_bytes > cap as u64;
+            let content = if truncated {
+                match rest.find('\n') {
+                    Some(idx) if idx + 1 < rest.len() => rest[idx + 1..].to_owned(),
+                    _ => rest.to_owned(),
+                }
+            } else {
+                rest.to_owned()
+            };
+            Ok(TaskLogTail {
+                content,
+                truncated,
+                size_bytes,
+                exists: true,
+            })
+        }
+    }
+}
+
 fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(

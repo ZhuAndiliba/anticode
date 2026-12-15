@@ -80,6 +80,21 @@ pub enum HistorySegment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    Task {
+        task_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -763,10 +778,312 @@ fn describe_tool_step(step: &Value) -> Option<String> {
     Some(format!("执行步骤：{nice}"))
 }
 
+#[derive(Clone, Debug)]
+struct TaskChunkData {
+    task_id: String,
+    title: String,
+    command: Option<String>,
+    status: String,
+    duration: Option<String>,
+    exit_code: Option<i32>,
+    log_path: Option<String>,
+    output: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TaskCompletion {
+    status: String,
+    duration: Option<String>,
+    exit_code: Option<i32>,
+    log_path: Option<String>,
+    output: Option<String>,
+}
+
 enum TurnChunk {
     Text(String),
     Tool(String),
     Event { label: String, detail: Option<String> },
+    Task(TaskChunkData),
+}
+
+fn truncate_tail_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let skip = trimmed.chars().count().saturating_sub(max_chars);
+    let tail: String = trimmed.chars().skip(skip).collect();
+    format!("…\n{}", tail.trim_start())
+}
+
+fn extract_raw_system_text(step: &Value) -> Option<String> {
+    if let Some(txt) = step
+        .pointer("/systemMessage/message")
+        .or_else(|| step.pointer("/systemMessage/content"))
+        .or_else(|| step.pointer("/ephemeralMessage/content"))
+        .or_else(|| step.pointer("/ephemeralMessage/message"))
+        .or_else(|| step.pointer("/subagentMessage/message"))
+        .or_else(|| step.pointer("/subagentMessage/content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(txt.to_owned());
+    }
+    if let Some(user_txt) = user_input_text(step)
+        && user_input_images(step).is_empty()
+        && user_txt.contains("<SYSTEM_MESSAGE>")
+    {
+        return Some(user_txt);
+    }
+    None
+}
+
+fn extract_quoted_task_id(text: &str) -> Option<String> {
+    let marker = "Task id \"";
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find('"')?;
+    let id = text[start..start + end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+fn extract_log_uri_from_text(text: &str) -> Option<String> {
+    for prefix in ["Task logs are available at:", "Log:"] {
+        if let Some(idx) = text.rfind(prefix) {
+            let line = text[idx + prefix.len()..].lines().next().unwrap_or("").trim();
+            if !line.is_empty() {
+                return Some(line.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_task_completions(
+    indexed: &[(usize, &Value)],
+) -> (BTreeMap<String, TaskCompletion>, Option<usize>) {
+    let mut map: BTreeMap<String, TaskCompletion> = BTreeMap::new();
+    let mut last_restart_step: Option<usize> = None;
+
+    for &(step_idx, step) in indexed {
+        let Some(txt) = extract_raw_system_text(step) else {
+            continue;
+        };
+        if txt.contains("All your subagents and background tasks have been stopped") {
+            last_restart_step = Some(step_idx);
+        }
+        let Some(task_id) = extract_quoted_task_id(&txt) else {
+            continue;
+        };
+        if txt.contains("finished with result") {
+            let duration = txt.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("Duration:")
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+            let exit_code = txt.lines().find_map(|l| {
+                let t = l.trim();
+                let rest = t.strip_prefix("Command exited with code ")?;
+                rest.trim_end_matches('.').trim().parse::<i32>().ok()
+            });
+            let log_path = extract_log_uri_from_text(&txt);
+            let output = txt
+                .find("Command output:")
+                .map(|idx| {
+                    let body = &txt[idx + "Command output:".len()..];
+                    let body = body.split("\nLog:").next().unwrap_or(body);
+                    let body = body.split("</SYSTEM_MESSAGE>").next().unwrap_or(body);
+                    truncate_tail_chars(body, 6000)
+                })
+                .filter(|s| !s.is_empty());
+            let status = if exit_code.is_some_and(|c| c != 0) {
+                "failed".to_owned()
+            } else {
+                "done".to_owned()
+            };
+            map.insert(
+                task_id,
+                TaskCompletion {
+                    status,
+                    duration,
+                    exit_code,
+                    log_path,
+                    output,
+                },
+            );
+        } else if txt.contains("was canceled") || txt.contains("was cancelled") {
+            map.insert(
+                task_id,
+                TaskCompletion {
+                    status: "canceled".to_owned(),
+                    duration: None,
+                    exit_code: None,
+                    log_path: extract_log_uri_from_text(&txt),
+                    output: None,
+                },
+            );
+        }
+    }
+
+    (map, last_restart_step)
+}
+
+fn extract_step_output_text(step: &Value) -> Option<String> {
+    for ptr in [
+        "/generic/result/result",
+        "/generic/result",
+        "/generic/output",
+        "/runCommand/combinedOutput/full",
+        "/runCommand/output",
+        "/metadata/toolCallOutput",
+    ] {
+        if let Some(s) = step
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_background_task_step(
+    step_idx: usize,
+    step: &Value,
+    completions: &BTreeMap<String, TaskCompletion>,
+    last_restart_step: Option<usize>,
+) -> Option<TaskChunkData> {
+    let output_text = extract_step_output_text(step).unwrap_or_default();
+    let bg_marker = "Tool is running as a background task with task id:";
+    let step_status_upper = step["status"].as_str().unwrap_or_default().to_ascii_uppercase();
+    let is_live_run_cmd = step.get("runCommand").is_some()
+        && (step_status_upper.contains("RUNNING") || step_status_upper.contains("WAITING"));
+
+    let task_id = if let Some(idx) = output_text.find(bg_marker) {
+        let id = output_text[idx + bg_marker.len()..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if id.is_empty() {
+            return None;
+        }
+        id.to_owned()
+    } else if is_live_run_cmd {
+        format!("run-cmd-step-{step_idx}")
+    } else {
+        return None;
+    };
+
+    let args_val = [
+        "/metadata/toolCall/argumentsJson",
+        "/generic/toolCall/argumentsJson",
+        "/generic/argumentsJson",
+        "/generic/arguments",
+        "/generic/args",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        let v = step.pointer(ptr)?;
+        if let Some(s) = v.as_str() {
+            serde_json::from_str::<Value>(s).ok()
+        } else if v.is_object() {
+            Some(v.clone())
+        } else {
+            None
+        }
+    });
+
+    let command = step
+        .pointer("/runCommand/commandLine")
+        .or_else(|| step.pointer("/runCommand/command"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            args_val.as_ref().and_then(|v| {
+                v.get("CommandLine")
+                    .or_else(|| v.get("commandLine"))
+                    .or_else(|| v.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+
+    let title = args_val
+        .as_ref()
+        .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            step.pointer("/metadata/toolCallSummary")
+                .or_else(|| step.pointer("/generic/summary"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| truncate_activity(s, 72))
+        .or_else(|| command.as_deref().map(|c| truncate_activity(c, 72)))
+        .unwrap_or_else(|| "后台命令任务".to_owned());
+
+    let initial_log_path = extract_log_uri_from_text(&output_text).or_else(|| {
+        step.pointer("/generic/result/fullOutputUri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let initial_output = output_text
+        .find("Log output:")
+        .map(|idx| truncate_tail_chars(&output_text[idx + "Log output:".len()..], 4000))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if is_live_run_cmd && !output_text.trim().is_empty() {
+                Some(truncate_tail_chars(&output_text, 4000))
+            } else {
+                None
+            }
+        });
+
+    if let Some(done) = completions.get(&task_id) {
+        return Some(TaskChunkData {
+            task_id,
+            title,
+            command,
+            status: done.status.clone(),
+            duration: done.duration.clone(),
+            exit_code: done.exit_code,
+            log_path: done.log_path.clone().or(initial_log_path),
+            output: done.output.clone().or(initial_output),
+        });
+    }
+
+    let status = if last_restart_step.is_some_and(|r| r > step_idx) {
+        "canceled".to_owned()
+    } else {
+        "running".to_owned()
+    };
+
+    Some(TaskChunkData {
+        task_id,
+        title,
+        command,
+        status,
+        duration: None,
+        exit_code: None,
+        log_path: initial_log_path,
+        output: initial_output,
+    })
 }
 
 fn describe_system_event_step(step: &Value) -> Option<(String, Option<String>)> {
@@ -887,6 +1204,19 @@ fn build_chronological_segments(chunks: &[TurnChunk]) -> Vec<HistorySegment> {
                     detail: detail.clone(),
                 });
             }
+            TurnChunk::Task(task) => {
+                flush_tools(&mut pending_tools, &mut segments);
+                segments.push(HistorySegment::Task {
+                    task_id: task.task_id.clone(),
+                    title: task.title.clone(),
+                    command: task.command.clone(),
+                    status: task.status.clone(),
+                    duration: task.duration.clone(),
+                    exit_code: task.exit_code,
+                    log_path: task.log_path.clone(),
+                    output: task.output.clone(),
+                });
+            }
             TurnChunk::Text(text) => {
                 flush_tools(&mut pending_tools, &mut segments);
                 if let Some(HistorySegment::Text { text: prev }) = segments.last_mut() {
@@ -912,7 +1242,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
     let last_text_idx = taken.iter().rposition(|c| matches!(c, TurnChunk::Text(_)));
     let has_tool_or_event = taken
         .iter()
-        .any(|c| matches!(c, TurnChunk::Tool(_) | TurnChunk::Event { .. }));
+        .any(|c| matches!(c, TurnChunk::Tool(_) | TurnChunk::Event { .. } | TurnChunk::Task(_)));
 
     let Some(last_text_idx) = last_text_idx else {
         let segments = build_chronological_segments(&taken);
@@ -931,6 +1261,13 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
                     activities.push(HistoryActivityItem {
                         kind: "tool".into(),
                         text: label,
+                    });
+                }
+                TurnChunk::Task(task) => {
+                    tool_count += 1;
+                    activities.push(HistoryActivityItem {
+                        kind: "tool".into(),
+                        text: format!("后台任务：{}", task.title),
                     });
                 }
                 TurnChunk::Text(_) => {}
@@ -1012,6 +1349,13 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
                         text: label,
                     });
                 }
+                TurnChunk::Task(task) => {
+                    tool_count += 1;
+                    activities.push(HistoryActivityItem {
+                        kind: "tool".into(),
+                        text: format!("后台任务：{}", task.title),
+                    });
+                }
             }
         }
     }
@@ -1034,6 +1378,7 @@ fn parse_indexed_steps(
 ) -> Vec<HistoryMessage> {
     let mut messages: Vec<HistoryMessage> = Vec::new();
     let mut current_turn: Vec<TurnChunk> = Vec::new();
+    let (task_completions, last_restart_step) = extract_task_completions(indexed);
 
     for &(step_idx, step) in indexed {
         if let Some((label, detail)) = describe_system_event_step(step) {
@@ -1099,6 +1444,12 @@ fn parse_indexed_steps(
                 tool_count: 0,
                 segments: Vec::new(),
             });
+            continue;
+        }
+        if let Some(task) =
+            extract_background_task_step(step_idx, step, &task_completions, last_restart_step)
+        {
+            current_turn.push(TurnChunk::Task(task));
             continue;
         }
         if let Some(tool_label) = describe_tool_step(step) {
@@ -5718,5 +6069,59 @@ mod tests {
         }
         // Dropping guard while active must release active_streams count
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn extracts_running_and_completed_background_tasks_into_timeline_segments() {
+        let launch_step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "toolCall": {
+                    "name": "run_command",
+                    "argumentsJson": "{\"CommandLine\":\"npm run tauri -- build\",\"toolSummary\":\"Build Windows x64 bundle\"}"
+                }
+            },
+            "generic": {
+                "result": {
+                    "result": "Tool is running as a background task with task id: conv-1/task-99\nTask logs are available at: file:///root/.gemini/antigravity/brain/conv-1/.system_generated/tasks/task-99.log\nLog output:\ncompiling..."
+                }
+            }
+        });
+        let running_msgs = parse_history_steps(&[launch_step.clone()]);
+        assert_eq!(running_msgs.len(), 1);
+        assert!(matches!(
+            &running_msgs[0].segments[0],
+            HistorySegment::Task {
+                task_id,
+                title,
+                status,
+                log_path: Some(lp),
+                output: Some(out),
+                ..
+            } if task_id == "conv-1/task-99"
+                && title == "Build Windows x64 bundle"
+                && status == "running"
+                && lp.ends_with("task-99.log")
+                && out.contains("compiling...")
+        ));
+
+        let done_event = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "systemMessage": {
+                "content": "<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv-1/task-99\" finished with result:\nDuration: 1m20s\nCommand exited with code 0.\nCommand output:\nPE_OK\nLog: file:///root/.gemini/antigravity/brain/conv-1/.system_generated/tasks/task-99.log\n</SYSTEM_MESSAGE>"
+            }
+        });
+        let completed_msgs = parse_history_steps(&[launch_step, done_event]);
+        assert!(matches!(
+            &completed_msgs[0].segments[0],
+            HistorySegment::Task {
+                status,
+                duration: Some(dur),
+                exit_code: Some(0),
+                output: Some(out),
+                ..
+            } if status == "done" && dur == "1m20s" && out.contains("PE_OK")
+        ));
     }
 }
