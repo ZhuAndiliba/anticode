@@ -1091,6 +1091,54 @@ function parseMarkdown(source: string): BlockNode[] {
   return parseBlocks(lines, 0);
 }
 
+function structurallyEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!structurallyEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = Object.keys(ao);
+  if (keys.length !== Object.keys(bo).length) return false;
+  for (const key of keys) {
+    if (!structurallyEqual(ao[key], bo[key])) return false;
+  }
+  return true;
+}
+
+// Streaming re-parses the whole reply on every chunk. Reusing the previous
+// node objects for unchanged blocks keeps <Index> from re-rendering them.
+function reuseUnchangedBlocks(prev: BlockNode[] | undefined, next: BlockNode[]): BlockNode[] {
+  if (!prev || prev.length === 0) return next;
+  let allSame = prev.length === next.length;
+  const out = next.map((block, i) => {
+    const old = prev[i];
+    if (old && old.type === block.type) {
+      if (structurallyEqual(old, block)) return old;
+      if (block.type === "blockquote" && old.type === "blockquote") {
+        block.blocks = reuseUnchangedBlocks(old.blocks, block.blocks);
+      } else if (block.type === "list" && old.type === "list") {
+        block.items = block.items.map((item, j) => {
+          const oldItem = old.items[j];
+          if (!oldItem) return item;
+          if (structurallyEqual(oldItem, item)) return oldItem;
+          item.children = reuseUnchangedBlocks(oldItem.children, item.children);
+          return item;
+        });
+      }
+    }
+    allSame = false;
+    return block;
+  });
+  return allSame ? prev : out;
+}
+
 function parseBlocks(lines: string[], depth: number): BlockNode[] {
   const blocks: BlockNode[] = [];
   let i = 0;
@@ -2214,7 +2262,9 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
       ? extractSkillTags(parsed().body)
       : { skills: [] as ExtractedSkillTag[], cleanBody: parsed().body, plainCopy: parsed().body },
   );
-  const blocks = createMemo(() => parseMarkdown(skillExtract().cleanBody));
+  const blocks = createMemo<BlockNode[]>((prev) =>
+    reuseUnchangedBlocks(prev, parseMarkdown(skillExtract().cleanBody)),
+  );
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 

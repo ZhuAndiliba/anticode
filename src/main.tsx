@@ -32,7 +32,7 @@ import {
   Wrench,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
@@ -65,9 +65,8 @@ import { ChatFindBar } from "./components/ChatFindBar";
 import { ChatMinimap, type MinimapItem } from "./components/ChatMinimap";
 import { ConfirmDialogHost, askConfirm } from "./components/ConfirmDialog";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./components/ContextMenu";
-import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
-import { DiffReview, type FileDiffItem } from "./components/DiffReview";
-import { GitPanel, type GitFileDiff } from "./components/GitPanel";
+import { type FileDiffItem } from "./components/DiffReview";
+import { type GitFileDiff } from "./components/GitPanel";
 import {
   GlobalSearchModal,
   type GlobalSearchResultItem,
@@ -94,11 +93,9 @@ import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { HostKindIcon, SettingsView } from "./components/SettingsView";
 import { SshHostModal } from "./components/SshHostModal";
-import { TerminalPanel } from "./components/TerminalPanel";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { MessageCopyButton, ThinkingDots } from "./components/ThinkingDots";
 import {
-  UsageOverview,
   type OverviewEventFilter,
   type OverviewModelsMode,
   type OverviewSubTab,
@@ -109,11 +106,9 @@ import {
   defaultModelCacheWindowMs,
   type UsageDashboardData,
 } from "./lib/usageOverview";
-import { WorkspaceSearchPanel } from "./components/WorkspaceSearchPanel";
 import { locale, t as reviewText, ui } from "./i18n";
 import { closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
-import ProjectFiles, { type OpenFileRequest } from "./project-files";
-import { SwarmBoard } from "./SwarmBoard";
+import { type OpenFileRequest } from "./project-files";
 import { initTheme } from "./theme";
 import {
   DEFAULT_APP_SETTINGS,
@@ -150,6 +145,18 @@ import {
   type TargetKind,
   type UserQuotaSummary,
 } from "./types";
+
+// Heavy panels are split out of the startup bundle and loaded on first use.
+const DiagnosticsPanel = lazy(() => import("./components/DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })));
+const DiffReview = lazy(() => import("./components/DiffReview").then((m) => ({ default: m.DiffReview })));
+const GitPanel = lazy(() => import("./components/GitPanel").then((m) => ({ default: m.GitPanel })));
+const TerminalPanel = lazy(() => import("./components/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
+const UsageOverview = lazy(() => import("./components/UsageOverview").then((m) => ({ default: m.UsageOverview })));
+const WorkspaceSearchPanel = lazy(() =>
+  import("./components/WorkspaceSearchPanel").then((m) => ({ default: m.WorkspaceSearchPanel })),
+);
+const ProjectFiles = lazy(() => import("./project-files"));
+const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
 import "./style.css";
 
 type Model = { id: string; label: string };
@@ -3318,19 +3325,73 @@ function App() {
     });
   }
 
-  const minimapItems = createMemo<MinimapItem[]>(() => {
+  const minimapItems = createMemo<MinimapItem[]>((prev) => {
     const msgs = chat()?.messages ?? [];
     const items: MinimapItem[] = [];
+    let changed = false;
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (m.text || m.cancelled) {
-        items.push({ index: i, role: m.role, text: m.text });
+        // Keep the previous object for unchanged entries so the minimap does
+        // not rebuild every row on each streamed chunk.
+        const old = prev[items.length];
+        if (old && old.index === i && old.role === m.role && old.text === m.text) {
+          items.push(old);
+        } else {
+          items.push({ index: i, role: m.role, text: m.text });
+          changed = true;
+        }
       }
     }
-    return items;
+    return !changed && items.length === prev.length ? prev : items;
+  }, []);
+
+  // Opening a long conversation mounts only its newest messages first; older
+  // ones are filled in afterwards in small batches so the switch stays instant.
+  const INITIAL_RENDERED_MESSAGES = 30;
+  const BACKFILL_BATCH = 20;
+  let anchoredLen = 0;
+  const renderAnchor = createMemo<{ key: string; floor: number }>(
+    (prev) => {
+      const key = chatKey();
+      const len = chat()?.messages.length ?? 0;
+      const jumped = key !== prev.key || len - anchoredLen > INITIAL_RENDERED_MESSAGES;
+      anchoredLen = len;
+      if (jumped) return { key, floor: Math.max(0, len - INITIAL_RENDERED_MESSAGES) };
+      return prev.floor <= len ? prev : { key, floor: len };
+    },
+    { key: "", floor: 0 },
+  );
+  const [backfilledFloor, setBackfilledFloor] = createSignal<{ anchor: object; floor: number } | null>(null);
+  const renderFloor = createMemo(() => {
+    const anchor = renderAnchor();
+    const filled = backfilledFloor();
+    return filled && filled.anchor === anchor ? Math.min(filled.floor, anchor.floor) : anchor.floor;
+  });
+
+  function setRenderFloorKeepingScroll(floor: number) {
+    const anchor = untrack(renderAnchor);
+    const el = messageListEl();
+    const fromBottom = el ? el.scrollHeight - el.scrollTop : 0;
+    setBackfilledFloor({ anchor, floor });
+    if (el) el.scrollTop = el.scrollHeight - fromBottom;
+  }
+
+  createEffect(() => {
+    const anchor = renderAnchor();
+    if (anchor.floor <= 0) return;
+    let timer: number | undefined;
+    const step = () => {
+      const next = Math.max(0, untrack(renderFloor) - BACKFILL_BATCH);
+      setRenderFloorKeepingScroll(next);
+      if (next > 0) timer = window.setTimeout(step, 16);
+    };
+    timer = window.setTimeout(step, 60);
+    onCleanup(() => window.clearTimeout(timer));
   });
 
   function jumpToMessage(index: number) {
+    if (untrack(renderFloor) > index) setRenderFloorKeepingScroll(0);
     const target = messageListEl()?.querySelector(`[data-msg-index="${index}"]`);
     target?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
@@ -4028,7 +4089,7 @@ function App() {
     const c = chat();
     const msgs = c?.messages ?? [];
     const lastLen = msgs.length > 0 ? msgs[msgs.length - 1].text.length : 0;
-    return `${chatKey()}:${msgs.length}:${lastLen}`;
+    return `${chatKey()}:${msgs.length}:${lastLen}:${renderFloor()}`;
   });
 
   const matchingGitDiffPreview = createMemo(() => {
@@ -4793,12 +4854,13 @@ function App() {
                                       return (
                                         <Show
                                           when={
-                                            message.text ||
-                                            message.cancelled ||
-                                            (message.segments?.length ?? 0) > 0 ||
-                                            (message.activities?.length ?? 0) > 0 ||
-                                            isStreamingThis() ||
-                                            showLiveFeed()
+                                            index() >= renderFloor() &&
+                                            (message.text ||
+                                              message.cancelled ||
+                                              (message.segments?.length ?? 0) > 0 ||
+                                              (message.activities?.length ?? 0) > 0 ||
+                                              isStreamingThis() ||
+                                              showLiveFeed())
                                           }
                                         >
                                           <Show
