@@ -1106,71 +1106,105 @@ pub(crate) fn parse_remote_orphan_lines(
     list
 }
 
-async fn read_local_subagent_ids_from_summary_db(data_root: &Path) -> Vec<String> {
-    let db_path = data_root.join("conversation_summaries.db");
-    if !db_path.is_file() {
-        return Vec::new();
-    }
-    let db_str = db_path.to_string_lossy().into_owned();
-    let py_code = r#"
+const SUMMARY_QUERY_PYTHON: &str = r#"
 import sqlite3, sys
-p = sys.argv[1]
-try:
-    c = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
-except Exception:
-    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-seen = set()
-for sql in (
-    "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0",
-    "SELECT conversation_id FROM conversation_parents",
-    "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0",
-):
-    try:
-        for (cid,) in c.execute(sql):
-            if cid:
-                seen.add(str(cid).strip())
-    except Exception:
-        pass
-for cid in seen:
-    print(cid)
+from pathlib import Path
+
+with sqlite3.connect(Path(sys.argv[1]).absolute().as_uri() + "?mode=ro", uri=True) as conn:
+    rows = conn.execute(sys.argv[2]).fetchall()
+for (value,) in rows:
+    if value is not None:
+        print(value)
 "#;
-    for prog in ["python3", "python"] {
-        if let Ok(Ok(out)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            hidden_command(prog).args(["-c", py_code, &db_str]).output(),
-        )
-        .await
-            && out.status.success()
-        {
-            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if !ids.is_empty() {
-                return ids;
+
+async fn query_summary_db(
+    transport: &TargetTransport,
+    data_dir: &str,
+    sql: &str,
+) -> Result<Option<String>> {
+    match transport {
+        TargetTransport::Local => {
+            let db = std::env::home_dir()
+                .context("Could not find home directory")?
+                .join(".gemini")
+                .join(data_dir)
+                .join("conversation_summaries.db");
+            query_local_summary_db(&db, sql).await
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+db="$HOME/.gemini/$1/conversation_summaries.db"
+[ -e "$db" ] || exit 3
+if command -v python3 >/dev/null 2>&1 && python3 -c "$2" "$db" "$3"; then
+  exit 0
+fi
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 -readonly "$db" "$3" || exit 1
+else
+  echo 'Could not read the conversation summary database with Python or SQLite.' >&2
+  exit 1
+fi
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                transport,
+                script,
+                &[data_dir, SUMMARY_QUERY_PYTHON, sql],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            match code {
+                0 => Ok(Some(stdout)),
+                3 => Ok(None),
+                _ => bail!("Could not read the conversation summary database: {}", stderr.trim()),
             }
         }
     }
-    let sql = "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0 UNION SELECT conversation_id FROM conversation_parents;";
-    if let Ok(Ok(out)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        hidden_command("sqlite3")
-            .args(["-readonly", &db_str, sql])
-            .output(),
-    )
-    .await
-        && out.status.success()
-    {
-        return String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+}
+
+async fn query_local_summary_db(db: &Path, sql: &str) -> Result<Option<String>> {
+    match fs::metadata(db).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("Accessing the conversation summary database"),
     }
-    Vec::new()
+    let mut errors = Vec::new();
+    for program in ["python3", "python", "sqlite3"] {
+        let mut cmd = hidden_command(program);
+        if program == "sqlite3" {
+            cmd.arg("-readonly");
+        } else {
+            cmd.args(["-c", SUMMARY_QUERY_PYTHON]);
+        }
+        cmd.arg(db).arg(sql).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                return Ok(Some(String::from_utf8(out.stdout)?))
+            }
+            Ok(Ok(out)) => errors.push(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(Err(err)) => errors.push(format!("{program}: {err}")),
+            Err(err) => errors.push(format!("{program}: {err}")),
+        }
+    }
+    bail!("Could not read the conversation summary database: {}", errors.join("; "))
+}
+
+const SUMMARY_TABLES_QUERY: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
+
+fn subagent_query(tables: &str) -> Result<String> {
+    let tables: HashSet<&str> = tables.lines().map(str::trim).collect();
+    let mut queries = Vec::new();
+    if tables.contains("conversation_summaries") {
+        queries.push("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0");
+    }
+    if tables.contains("conversation_parents") {
+        queries.push("SELECT conversation_id FROM conversation_parents");
+    }
+    ensure!(!queries.is_empty(), "Unrecognized conversation summary database schema.");
+    if tables.contains("conversations_fts") {
+        queries.push("SELECT conversation_id FROM conversations_fts WHERE archived != 0");
+    }
+    Ok(queries.join(" UNION "))
 }
 
 pub async fn scan_orphan_conversations(
@@ -1179,16 +1213,21 @@ pub async fn scan_orphan_conversations(
     known_ids: &[String],
 ) -> Result<Vec<OrphanConversation>> {
     let data_dir = validate_data_dir_name(data_dir_name)?;
+    let mut known_ids = known_ids.to_vec();
+    if let Some(tables) = query_summary_db(&target.transport, &data_dir, SUMMARY_TABLES_QUERY).await? {
+        let sql = subagent_query(&tables)?;
+        let subagents = query_summary_db(&target.transport, &data_dir, &sql)
+            .await?
+            .context("The conversation summary database disappeared during the scan")?;
+        known_ids.extend(subagents.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned));
+    }
 
     match &target.transport {
         TargetTransport::Local => {
             let home = std::env::home_dir().context("Could not find home directory")?;
-            let data_root = home.join(".gemini").join(&data_dir);
-            let conv_dir = data_root.join("conversations");
-            let mut merged = known_ids.to_vec();
-            merged.extend(read_local_subagent_ids_from_summary_db(&data_root).await);
+            let conv_dir = home.join(".gemini").join(&data_dir).join("conversations");
             tokio::task::spawn_blocking(move || {
-                scan_orphan_conversations_in_dir(&conv_dir, &merged)
+                scan_orphan_conversations_in_dir(&conv_dir, &known_ids)
             })
             .await
             .context("scan_orphan_conversations worker panicked")?
@@ -1197,35 +1236,6 @@ pub async fn scan_orphan_conversations(
             let script = r#"
 root="$HOME/.gemini/$1"
 dir="$root/conversations"
-db="$root/conversation_summaries.db"
-if [ -f "$db" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$db" <<'PY' 2>/dev/null || true
-import sqlite3, sys
-p = sys.argv[1]
-try:
-    c = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
-except Exception:
-    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-seen = set()
-for sql in (
-    "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0",
-    "SELECT conversation_id FROM conversation_parents",
-    "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0",
-):
-    try:
-        for (cid,) in c.execute(sql):
-            if cid:
-                seen.add(str(cid).strip())
-    except Exception:
-        pass
-for cid in seen:
-    print("SUBAGENT\t" + cid)
-PY
-  elif command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 -readonly "$db" "SELECT 'SUBAGENT' || char(9) || conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0 UNION SELECT 'SUBAGENT' || char(9) || conversation_id FROM conversation_parents;" 2>/dev/null || true
-  fi
-fi
 if [ ! -d "$dir" ]; then
   exit 0
 fi
@@ -1252,7 +1262,7 @@ done
             if code != 0 {
                 bail!("Failed scanning remote conversations: {}", stderr.trim());
             }
-            Ok(parse_remote_orphan_lines(&stdout, known_ids))
+            Ok(parse_remote_orphan_lines(&stdout, &known_ids))
         }
     }
 }
@@ -2004,6 +2014,50 @@ mod tests {
         assert_eq!(remote[0].size_bytes, 2048);
         assert_eq!(remote[1].cascade_id, "r1");
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_children_from_a_live_wal_summary_and_propagates_sql_errors() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let Ok(available) = hidden_command("python3").args(["-c", "import sqlite3"]).output().await else {
+            return;
+        };
+        if !available.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("agd-wal-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("conversation_summaries.db");
+        let mut writer = hidden_command("python3")
+            .args(["-c", r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode = WAL")
+c.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)")
+c.execute("INSERT INTO conversation_summaries VALUES ('child', 'parent', 1), ('parent', '', 0)")
+c.commit()
+print("ready", flush=True)
+sys.stdin.read()
+"#])
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(writer.stdout.take().unwrap()).lines();
+        assert_eq!(stdout.next_line().await.unwrap().as_deref(), Some("ready"));
+        let tables = query_local_summary_db(&db, SUMMARY_TABLES_QUERY).await.unwrap().unwrap();
+        let sql = subagent_query(&tables).unwrap();
+        let ids = query_local_summary_db(&db, &sql).await.unwrap().unwrap();
+        assert_eq!(ids.trim(), "child");
+        assert!(query_local_summary_db(&db, "SELECT id FROM missing_table").await.is_err());
+        assert!(subagent_query("unrecognized_table").is_err());
+        drop(writer.stdin.take());
+        assert!(writer.wait().await.unwrap().success());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
