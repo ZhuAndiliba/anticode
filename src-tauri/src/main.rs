@@ -3,7 +3,7 @@
 use antigravity_desktop::{
     chat, chat_ops, diagnostics, files, git_ops, logging, ls,
     remote::{self, Remote, latest_version},
-    ssh, swarm, terminal,
+    ssh, swarm, terminal, usage_analytics,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -73,6 +73,20 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+struct ActiveSubscription {
+    id: u64,
+    host: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveSubscription {
+    fn stop(self) {
+        let _ = self.cancel.send(true);
+        self.handle.abort();
+    }
+}
+
 struct AppState {
     ssh: ssh::SshStore,
     ls: ls::LsManager,
@@ -81,7 +95,7 @@ struct AppState {
     conversations: Mutex<ConversationCache>,
     terminals: terminal::TerminalManager,
     active_streams: Arc<AtomicUsize>,
-    active_subscription: Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    active_subscription: Mutex<Option<ActiveSubscription>>,
     next_subscription_id: std::sync::atomic::AtomicU64,
     last_restart_ms: Mutex<HashMap<String, u64>>,
     minimize_to_tray: AtomicBool,
@@ -279,7 +293,17 @@ fn fallback_title_from_input(text: &str) -> String {
     title
 }
 
+async fn stop_subscription_for_host(state: &AppState, host: &str) {
+    let mut active = state.active_subscription.lock().await;
+    if active.as_ref().is_some_and(|sub| sub.host == host)
+        && let Some(sub) = active.take()
+    {
+        sub.stop();
+    }
+}
+
 async fn disconnect_host_internal(state: &AppState, host: &str, close_terminals: bool) -> Result<()> {
+    stop_subscription_for_host(state, host).await;
     let session = {
         let mut hosts = state.hosts.lock().await;
         if matches!(
@@ -324,6 +348,7 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
             (hosts, invalidated)
         };
         for alias in &invalidated {
+            stop_subscription_for_host(&state, alias).await;
             state.terminals.close_host(alias).await;
         }
         let settings = state.ssh.get_settings().await.map_err(error)?;
@@ -1273,6 +1298,27 @@ async fn get_user_quota(
 }
 
 #[tauri::command]
+async fn get_usage_dashboard(
+    state: State<'_, AppState>,
+    host: String,
+    force_refresh: Option<bool>,
+) -> CommandResult<usage_analytics::UsageDashboardData> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        usage_analytics::get_usage_dashboard(
+            &target,
+            &host,
+            data_dir_name,
+            force_refresh.unwrap_or(false),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn list_conversations(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1736,16 +1782,28 @@ async fn subscribe_conversation(
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         let (tx, rx) = tokio::sync::watch::channel(false);
-        {
-            let mut active = state.active_subscription.lock().await;
-            if let Some((_, prev_tx)) = active.take() {
-                let _ = prev_tx.send(true);
-            }
-            *active = Some((sub_id, tx));
-        }
         let active_streams = Arc::clone(&state.active_streams);
-        tokio::spawn(async move {
-            chat::subscribe_conversation(&session.remote, cascade_id, project_trimmed, active_streams, rx, on_update).await;
+        let host_name = host.clone();
+        let mut active = state.active_subscription.lock().await;
+        if let Some(prev) = active.take() {
+            prev.stop();
+        }
+        let handle = tokio::spawn(async move {
+            chat::subscribe_conversation(
+                &session.remote,
+                cascade_id,
+                project_trimmed,
+                active_streams,
+                rx,
+                on_update,
+            )
+            .await;
+        });
+        *active = Some(ActiveSubscription {
+            id: sub_id,
+            host: host_name,
+            cancel: tx,
+            handle,
         });
         Ok(sub_id)
     })
@@ -1759,11 +1817,12 @@ async fn unsubscribe_conversation(
     subscription_id: Option<u64>,
 ) -> CommandResult<()> {
     let mut active = state.active_subscription.lock().await;
-    if let Some((current_id, tx)) = active.as_ref()
-        && subscription_id.is_none_or(|id| id == *current_id)
+    if active
+        .as_ref()
+        .is_some_and(|sub| subscription_id.is_none_or(|id| id == sub.id))
+        && let Some(sub) = active.take()
     {
-        let _ = tx.send(true);
-        *active = None;
+        sub.stop();
     }
     Ok(())
 }
@@ -3252,6 +3311,7 @@ fn main() {
             submit_login,
             model_catalog,
             get_user_quota,
+            get_usage_dashboard,
             list_conversations,
             load_conversation,
             update_conversation,

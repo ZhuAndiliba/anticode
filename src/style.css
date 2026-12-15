@@ -999,15 +999,15 @@ code {
 .rail-settings-btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 9px;
+  gap: 5px;
+  padding: 6px 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   font-weight: 500;
-  flex: 1;
-  min-width: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
   text-align: left;
   border-radius: var(--radius-md);
 }

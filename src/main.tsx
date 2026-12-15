@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
+  BarChart3,
   Bug,
   ChevronRight,
   CircleHelp,
@@ -92,6 +93,12 @@ import { SshHostModal } from "./components/SshHostModal";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { MessageCopyButton, ThinkingDots } from "./components/ThinkingDots";
+import {
+  UsageOverview,
+  type OverviewEventFilter,
+  type OverviewModelsMode,
+  type OverviewSubTab,
+} from "./components/UsageOverview";
 import {
   UsagePanel,
   type ErrorDiagnosis as UiErrorDiagnosis,
@@ -722,8 +729,13 @@ function App() {
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
-  const [view, setView] = createSignal<"workspace" | "settings">("workspace");
+  const [view, setView] = createSignal<"workspace" | "overview" | "settings">("workspace");
   const [settingsLsTarget, setSettingsLsTarget] = createSignal("");
+  const [overviewInit, setOverviewInit] = createSignal<{
+    subTab?: OverviewSubTab;
+    eventFilter?: OverviewEventFilter;
+    modelsMode?: OverviewModelsMode;
+  }>({});
 
   const [sshModalOpen, setSshModalOpen] = createSignal(false);
   const [editingHost, setEditingHost] = createSignal<Host | null>(null);
@@ -1142,6 +1154,15 @@ function App() {
   function openSettings(lsTarget = "") {
     setSettingsLsTarget(lsTarget);
     setView("settings");
+  }
+
+  function openOverview(opts?: {
+    subTab?: OverviewSubTab;
+    eventFilter?: OverviewEventFilter;
+    modelsMode?: OverviewModelsMode;
+  }) {
+    setOverviewInit(opts ?? {});
+    setView("overview");
   }
 
   function selectPanel(name: WorkbenchTab) {
@@ -1633,7 +1654,7 @@ function App() {
       // Ctrl+Shift+F -> Workspace Search panel
       if (mod && event.shiftKey && !event.altKey && lowerKey === "f") {
         event.preventDefault();
-        if (view() === "settings") setView("workspace");
+        if (view() !== "workspace") setView("workspace");
         selectPanel("Search");
         return;
       }
@@ -1641,7 +1662,7 @@ function App() {
       // Ctrl+` -> Toggle Terminal
       if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
         event.preventDefault();
-        if (view() === "settings") {
+        if (view() !== "workspace") {
           setView("workspace");
           setTab("Terminal");
           setInspector(true);
@@ -4055,6 +4076,23 @@ function App() {
             <button
               type="button"
               class="rail-settings-btn"
+              classList={{ active: view() === "overview" }}
+              aria-current={view() === "overview" ? "page" : undefined}
+              title="用量与配额概览"
+              onClick={() => {
+                if (view() === "overview") {
+                  setView("workspace");
+                } else {
+                  openOverview({ subTab: "charts" });
+                }
+              }}
+            >
+              <BarChart3 size={14} />
+              <span>概览</span>
+            </button>
+            <button
+              type="button"
+              class="rail-settings-btn"
               classList={{ active: view() === "settings" }}
               aria-current={view() === "settings" ? "page" : undefined}
               onClick={() => {
@@ -4084,38 +4122,55 @@ function App() {
         <Show
           when={view() === "workspace"}
           fallback={
-            <SettingsView
-              hosts={hosts()}
-              settings={settings()}
-              sessions={sessions}
-              activeHost={selectedHost()}
-              availableModels={session().models ?? []}
-              initialLsHost={settingsLsTarget()}
-              onBack={() => setView("workspace")}
-              onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
-              onConnect={(alias, opts) => connect(alias, opts)}
-              onDisconnect={(alias) => disconnect(alias)}
-              onStopConflict={(alias, conflict) => stopOfficialConflictAndConnect(alias, conflict)}
-              onSetHostMode={(alias, mode, connectNow) => setHostDataDirMode(alias, mode, connectNow)}
-              stoppingConflictHost={stoppingConflictHost()}
-              onRefreshHosts={refresh}
-              onAddSshHost={openAddSshModal}
-              onEditSshHost={openEditSshModal}
-              onDeletedHost={async (alias) => {
-                finishDisconnect(alias);
-                await refresh();
-              }}
-              onSettingsSaved={(saved) => {
-                const normalized = normalizeAppSettings(saved);
-                setSettings(normalized);
-                const eff = normalized.defaultEffort;
-                if (eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh") {
-                  setSelectedEffort(eff);
-                }
-              }}
-              onUnhideProject={(host, projectPath) => unhideProject(host, projectPath)}
-              runWithHostKeyRetry={runWithHostKeyRetry}
-            />
+            <Show
+              when={view() === "overview"}
+              fallback={
+                <SettingsView
+                  hosts={hosts()}
+                  settings={settings()}
+                  sessions={sessions}
+                  activeHost={selectedHost()}
+                  availableModels={session().models ?? []}
+                  initialLsHost={settingsLsTarget()}
+                  onBack={() => setView("workspace")}
+                  onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
+                  onConnect={(alias, opts) => connect(alias, opts)}
+                  onDisconnect={(alias) => disconnect(alias)}
+                  onStopConflict={(alias, conflict) => stopOfficialConflictAndConnect(alias, conflict)}
+                  onSetHostMode={(alias, mode, connectNow) => setHostDataDirMode(alias, mode, connectNow)}
+                  stoppingConflictHost={stoppingConflictHost()}
+                  onRefreshHosts={refresh}
+                  onAddSshHost={openAddSshModal}
+                  onEditSshHost={openEditSshModal}
+                  onDeletedHost={async (alias) => {
+                    finishDisconnect(alias);
+                    await refresh();
+                  }}
+                  onSettingsSaved={(saved) => {
+                    const normalized = normalizeAppSettings(saved);
+                    setSettings(normalized);
+                    const eff = normalized.defaultEffort;
+                    if (eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh") {
+                      setSelectedEffort(eff);
+                    }
+                  }}
+                  onUnhideProject={(host, projectPath) => unhideProject(host, projectPath)}
+                  runWithHostKeyRetry={runWithHostKeyRetry}
+                />
+              }
+            >
+              <UsageOverview
+                hosts={hosts()}
+                sessions={sessions}
+                initialHost={selectedHost() || hosts()[0]?.alias || "local"}
+                activeConversationId={selectedCascade() || null}
+                initialSubTab={overviewInit().subTab}
+                initialEventFilter={overviewInit().eventFilter}
+                initialModelsMode={overviewInit().modelsMode}
+                onBack={() => setView("workspace")}
+                onConnect={(alias) => void connect(alias)}
+              />
+            </Show>
           }
         >
           <div class="workspace-shell">
@@ -5093,6 +5148,7 @@ function App() {
                     onChangeAutoCompactTokens={(tokens) => void patchAppSettings({ autoCompactTokens: tokens })}
                     onOpenSettings={() => openSettings()}
                     onOpenDiagnostics={() => selectPanel("Diagnostics")}
+                    onOpenOverview={(opts) => openOverview(opts)}
                     onDismissErrorDiagnosis={() => {
                       const k = chatKey();
                       if (chats[k]) setChats(k, "lastErrorDiagnosis", null);

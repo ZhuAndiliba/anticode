@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -78,6 +79,11 @@ export type UsagePanelProps = {
   onChangeAutoCompactTokens?: (tokens: number) => void;
   onOpenSettings?: () => void;
   onOpenDiagnostics?: () => void;
+  onOpenOverview?: (opts?: {
+    subTab?: "charts" | "events" | "models";
+    eventFilter?: "all" | "error" | "cache-drop";
+    modelsMode?: "both" | "stats" | "pricing";
+  }) => void;
   onDismissErrorDiagnosis?: () => void;
 };
 
@@ -825,6 +831,17 @@ export function UsagePanel(props: UsagePanelProps) {
           </Show>
         </div>
         <div class="usage-header-actions">
+          <Show when={props.onOpenOverview}>
+            <button
+              type="button"
+              class="usage-chip-btn"
+              title="打开完整用量概览（热力图、请求流水与单价统计）"
+              onClick={() => props.onOpenOverview?.({ subTab: "charts" })}
+            >
+              <BarChart3 size={12} />
+              <span>完整概览</span>
+            </button>
+          </Show>
           <Show when={props.onOpenDiagnostics}>
             <button
               type="button"
@@ -922,10 +939,22 @@ export function UsagePanel(props: UsagePanelProps) {
               <h2>客户端未连接</h2>
               <p>连接到目标语言服务器后，即可实时查看各模型配额池、上下文 Token 构成与缓存热度。</p>
               <Show when={props.host}>
-                <button type="button" class="primary compact" onClick={props.onConnect}>
-                  <Plug size={13} />
-                  立即连接
-                </button>
+                <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "justify-content": "center" }}>
+                  <button type="button" class="primary compact" onClick={props.onConnect}>
+                    <Plug size={13} />
+                    立即连接
+                  </button>
+                  <Show when={props.onOpenOverview}>
+                    <button
+                      type="button"
+                      class="usage-chip-btn"
+                      onClick={() => props.onOpenOverview?.({ subTab: "charts" })}
+                    >
+                      <BarChart3 size={13} />
+                      <span>查看历史概览</span>
+                    </button>
+                  </Show>
+                </div>
               </Show>
             </div>
           }
