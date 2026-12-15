@@ -77,14 +77,220 @@ impl DataDirMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub auto_connect: bool,
     pub default_target: String,
-    #[serde(default)]
     pub data_dir_mode: DataDirMode,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub host_data_dir_modes: BTreeMap<String, DataDirMode>,
+    pub hidden_projects: BTreeMap<String, Vec<String>>,
+    pub pinned_projects: BTreeMap<String, Vec<String>>,
+    pub project_aliases: BTreeMap<String, BTreeMap<String, String>>,
+    pub collapsed_projects: BTreeMap<String, Vec<String>>,
+    pub external_editor: String,
+    pub notifications_enabled: bool,
+    pub minimize_to_tray: bool,
+    pub cache_keepalive_enabled: bool,
+    pub auto_compact_tokens: u64,
+    pub low_quota_alert_percent: u8,
+    pub stall_hint_minutes: u32,
+    pub theme_preset: String,
+}
+
+const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
+
+fn strip_windows_extended_prefix(path: &str) -> Cow<'_, str> {
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+        .or_else(|| path.strip_prefix("//?/UNC/"))
+        .or_else(|| path.strip_prefix("//?/unc/"))
+    {
+        return Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Cow::Borrowed(rest);
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_unc_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix(r"\\") {
+        return rest.chars().next().is_some_and(|c| c != '\\' && c != '/');
+    }
+    if let Some(rest) = path.strip_prefix("//") {
+        return rest.chars().next().is_some_and(|c| c != '/' && c != '\\');
+    }
+    false
+}
+
+fn collapse_slashes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_slash = false;
+    for ch in input.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+/// Normalizes a project path into a canonical comparison key.
+/// - Strips redundant trailing slashes while keeping root paths (`/` or `C:/`).
+/// - Normalizes separators and folds case on Windows drive and UNC paths (including `\\wsl.localhost\...`).
+/// - Preserves case sensitivity on POSIX paths.
+pub fn normalize_project_path_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = strip_windows_extended_prefix(trimmed);
+    let raw = stripped.as_ref();
+
+    if is_windows_drive_path(raw) {
+        let mut normalized = collapse_slashes(&raw.replace('\\', "/"));
+        if normalized.len() == 2 {
+            normalized.push('/');
+        } else {
+            while normalized.len() > 3 && normalized.ends_with('/') {
+                normalized.pop();
+            }
+        }
+        return normalized.to_lowercase();
+    }
+
+    if is_unc_path(raw) {
+        let rest = raw.trim_start_matches(['\\', '/']);
+        let collapsed = collapse_slashes(&rest.replace('\\', "/"));
+        let trimmed_rest = collapsed.trim_end_matches('/');
+        if trimmed_rest.is_empty() {
+            return "//".to_owned();
+        }
+        return format!("//{}", trimmed_rest.to_lowercase());
+    }
+
+    if !raw.starts_with('/') && raw.contains('\\') {
+        let mut normalized = collapse_slashes(&raw.replace('\\', "/"));
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        return normalized.to_lowercase();
+    }
+
+    let mut normalized = collapse_slashes(raw);
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn clean_project_path_for_storage(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = strip_windows_extended_prefix(trimmed);
+    let raw = stripped.as_ref();
+
+    if is_windows_drive_path(raw) {
+        let mut cleaned = raw.to_owned();
+        while cleaned.len() > 3 && (cleaned.ends_with('\\') || cleaned.ends_with('/')) {
+            cleaned.pop();
+        }
+        return cleaned;
+    }
+
+    if is_unc_path(raw) {
+        let mut cleaned = raw.to_owned();
+        while cleaned.len() > 2 && (cleaned.ends_with('\\') || cleaned.ends_with('/')) {
+            cleaned.pop();
+        }
+        return cleaned;
+    }
+
+    let mut cleaned = raw.to_owned();
+    while cleaned.len() > 1 && cleaned.ends_with('/') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+fn sanitize_project_list_map(
+    map: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (host, paths) in map {
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let mut seen = Vec::new();
+        let mut cleaned_paths = Vec::new();
+        for path in paths {
+            let key = normalize_project_path_key(&path);
+            if key.is_empty() || seen.iter().any(|existing| existing == &key) {
+                continue;
+            }
+            seen.push(key);
+            cleaned_paths.push(clean_project_path_for_storage(&path));
+        }
+        if !cleaned_paths.is_empty() {
+            out.insert(host.to_owned(), cleaned_paths);
+        }
+    }
+    out
+}
+
+fn sanitize_project_aliases_map(
+    map: BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (host, aliases) in map {
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let mut cleaned_inner = BTreeMap::new();
+        for (path, alias) in aliases {
+            let cleaned_path = clean_project_path_for_storage(&path);
+            let alias = alias.trim();
+            if cleaned_path.is_empty() || alias.is_empty() {
+                continue;
+            }
+            cleaned_inner.insert(cleaned_path, alias.to_owned());
+        }
+        if !cleaned_inner.is_empty() {
+            out.insert(host.to_owned(), cleaned_inner);
+        }
+    }
+    out
+}
+
+fn sanitize_external_editor(editor: &str) -> String {
+    let lowered = editor.trim().to_ascii_lowercase();
+    if VALID_EXTERNAL_EDITORS.contains(&lowered.as_str()) {
+        lowered
+    } else {
+        "auto".to_owned()
+    }
 }
 
 impl AppSettings {
@@ -93,6 +299,81 @@ impl AppSettings {
             .get(host)
             .copied()
             .unwrap_or(self.data_dir_mode)
+    }
+
+    pub fn is_project_hidden(&self, host: &str, path: &str) -> bool {
+        let host = host.trim();
+        let target_key = normalize_project_path_key(path);
+        if host.is_empty() || target_key.is_empty() {
+            return false;
+        }
+        self.hidden_projects.get(host).is_some_and(|list| {
+            list.iter()
+                .any(|entry| normalize_project_path_key(entry) == target_key)
+        })
+    }
+
+    pub fn hide_project(&mut self, host: &str, path: &str) {
+        let host = host.trim();
+        let target_key = normalize_project_path_key(path);
+        if host.is_empty() || target_key.is_empty() {
+            return;
+        }
+        let cleaned = clean_project_path_for_storage(path);
+        let entries = self.hidden_projects.entry(host.to_owned()).or_default();
+        if !entries
+            .iter()
+            .any(|entry| normalize_project_path_key(entry) == target_key)
+        {
+            entries.push(cleaned);
+        }
+    }
+
+    pub fn unhide_project(&mut self, host: &str, path: &str) {
+        let host = host.trim();
+        let target_key = normalize_project_path_key(path);
+        if host.is_empty() || target_key.is_empty() {
+            return;
+        }
+        let should_remove_host = if let Some(entries) = self.hidden_projects.get_mut(host) {
+            entries.retain(|entry| normalize_project_path_key(entry) != target_key);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if should_remove_host {
+            self.hidden_projects.remove(host);
+        }
+    }
+
+    fn sanitize(&mut self) {
+        let trimmed_target = self.default_target.trim();
+        self.default_target = if trimmed_target.is_empty() {
+            LOCAL_ALIAS.to_owned()
+        } else {
+            trimmed_target.to_owned()
+        };
+        self.host_data_dir_modes = std::mem::take(&mut self.host_data_dir_modes)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim();
+                (!k.is_empty()).then(|| (k.to_owned(), v))
+            })
+            .collect();
+        self.hidden_projects = sanitize_project_list_map(std::mem::take(&mut self.hidden_projects));
+        self.pinned_projects = sanitize_project_list_map(std::mem::take(&mut self.pinned_projects));
+        self.collapsed_projects =
+            sanitize_project_list_map(std::mem::take(&mut self.collapsed_projects));
+        self.project_aliases =
+            sanitize_project_aliases_map(std::mem::take(&mut self.project_aliases));
+        self.external_editor = sanitize_external_editor(&self.external_editor);
+        self.low_quota_alert_percent = self.low_quota_alert_percent.min(100);
+        let trimmed_theme = self.theme_preset.trim();
+        self.theme_preset = if trimmed_theme.is_empty() {
+            "default".to_owned()
+        } else {
+            trimmed_theme.to_owned()
+        };
     }
 }
 
@@ -103,6 +384,18 @@ impl Default for AppSettings {
             default_target: LOCAL_ALIAS.to_owned(),
             data_dir_mode: DataDirMode::Shared,
             host_data_dir_modes: BTreeMap::new(),
+            hidden_projects: BTreeMap::new(),
+            pinned_projects: BTreeMap::new(),
+            project_aliases: BTreeMap::new(),
+            collapsed_projects: BTreeMap::new(),
+            external_editor: "auto".to_owned(),
+            notifications_enabled: true,
+            minimize_to_tray: false,
+            cache_keepalive_enabled: false,
+            auto_compact_tokens: 0,
+            low_quota_alert_percent: 15,
+            stall_hint_minutes: 5,
+            theme_preset: "default".to_owned(),
         }
     }
 }
@@ -561,9 +854,7 @@ impl SshStore {
             Ok(bytes) => {
                 let mut settings: AppSettings =
                     serde_json::from_slice(&bytes).context("Invalid settings.json")?;
-                if settings.default_target.trim().is_empty() {
-                    settings.default_target = LOCAL_ALIAS.to_owned();
-                }
+                settings.sanitize();
                 Ok(settings)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
@@ -573,20 +864,7 @@ impl SshStore {
 
     pub async fn save_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
         let _guard = self.io_lock.lock().await;
-        let trimmed = settings.default_target.trim();
-        settings.default_target = if trimmed.is_empty() {
-            LOCAL_ALIAS.to_owned()
-        } else {
-            trimmed.to_owned()
-        };
-        settings.host_data_dir_modes = settings
-            .host_data_dir_modes
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let k = k.trim();
-                (!k.is_empty()).then(|| (k.to_owned(), v))
-            })
-            .collect();
+        settings.sanitize();
         let bytes = serde_json::to_vec_pretty(&settings)?;
         write_atomic(&self.settings_path(), &bytes, 0o644, false).await?;
         Ok(settings)
@@ -1217,15 +1495,18 @@ mod tests {
     async fn settings_default_and_persist() {
         let (dir, store) = temp_store();
         let defaults = store.get_settings().await.unwrap();
-        assert_eq!(
-            defaults,
-            AppSettings {
-                auto_connect: true,
-                default_target: "local".into(),
-                data_dir_mode: DataDirMode::Shared,
-                host_data_dir_modes: BTreeMap::new(),
-            }
-        );
+        assert_eq!(defaults, AppSettings::default());
+        assert!(defaults.auto_connect);
+        assert_eq!(defaults.default_target, "local");
+        assert_eq!(defaults.data_dir_mode, DataDirMode::Shared);
+        assert_eq!(defaults.external_editor, "auto");
+        assert!(defaults.notifications_enabled);
+        assert!(!defaults.minimize_to_tray);
+        assert!(!defaults.cache_keepalive_enabled);
+        assert_eq!(defaults.auto_compact_tokens, 0);
+        assert_eq!(defaults.low_quota_alert_percent, 15);
+        assert_eq!(defaults.stall_hint_minutes, 5);
+        assert_eq!(defaults.theme_preset, "default");
 
         let updated = store
             .save_settings(AppSettings {
@@ -1236,6 +1517,7 @@ mod tests {
                     "wsl:Ubuntu-24.04".into(),
                     DataDirMode::Shared,
                 )]),
+                ..AppSettings::default()
             })
             .await
             .unwrap();
@@ -1501,5 +1783,214 @@ mod tests {
             custom.effective_data_dir_mode("wsl:Ubuntu-24.04"),
             DataDirMode::Isolated
         );
+    }
+
+    #[test]
+    fn app_settings_serde_roundtrip_and_backwards_compatibility() {
+        // Empty JSON object falls back cleanly to defaults
+        let from_empty: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, AppSettings::default());
+
+        // Legacy settings.json without any new keys stays 100% compatible
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"autoConnect":false,"defaultTarget":"dev-box","dataDirMode":"isolated","unknownFutureField":123}"#,
+        )
+        .unwrap();
+        assert!(!legacy.auto_connect);
+        assert_eq!(legacy.default_target, "dev-box");
+        assert_eq!(legacy.data_dir_mode, DataDirMode::Isolated);
+        assert!(legacy.hidden_projects.is_empty());
+        assert!(legacy.pinned_projects.is_empty());
+        assert!(legacy.project_aliases.is_empty());
+        assert!(legacy.collapsed_projects.is_empty());
+        assert_eq!(legacy.external_editor, "auto");
+        assert!(legacy.notifications_enabled);
+        assert!(!legacy.minimize_to_tray);
+        assert!(!legacy.cache_keepalive_enabled);
+        assert_eq!(legacy.auto_compact_tokens, 0);
+        assert_eq!(legacy.low_quota_alert_percent, 15);
+        assert_eq!(legacy.stall_hint_minutes, 5);
+        assert_eq!(legacy.theme_preset, "default");
+
+        // Full settings round-trip with camelCase JSON keys
+        let mut full = AppSettings {
+            auto_connect: false,
+            default_target: "wsl:Ubuntu-24.04".into(),
+            data_dir_mode: DataDirMode::Isolated,
+            host_data_dir_modes: BTreeMap::from([("local".into(), DataDirMode::Shared)]),
+            hidden_projects: BTreeMap::from([(
+                "local".into(),
+                vec![r"C:\Users\Alice\Secret".into()],
+            )]),
+            pinned_projects: BTreeMap::from([(
+                "wsl:Ubuntu-24.04".into(),
+                vec!["/home/alice/core".into()],
+            )]),
+            project_aliases: BTreeMap::from([(
+                "wsl:Ubuntu-24.04".into(),
+                BTreeMap::from([("/home/alice/core".into(), "Core Repo".into())]),
+            )]),
+            collapsed_projects: BTreeMap::from([(
+                "local".into(),
+                vec![r"C:\Users\Alice\Archive".into()],
+            )]),
+            external_editor: "cursor".into(),
+            notifications_enabled: false,
+            minimize_to_tray: true,
+            cache_keepalive_enabled: true,
+            auto_compact_tokens: 120_000,
+            low_quota_alert_percent: 25,
+            stall_hint_minutes: 8,
+            theme_preset: "nord-custom".into(),
+        };
+        let value = serde_json::to_value(&full).unwrap();
+        assert_eq!(value["externalEditor"], "cursor");
+        assert_eq!(value["notificationsEnabled"], false);
+        assert_eq!(value["minimizeToTray"], true);
+        assert_eq!(value["cacheKeepaliveEnabled"], true);
+        assert_eq!(value["autoCompactTokens"], 120_000);
+        assert_eq!(value["lowQuotaAlertPercent"], 25);
+        assert_eq!(value["stallHintMinutes"], 8);
+        assert_eq!(value["themePreset"], "nord-custom");
+        assert_eq!(
+            value["hiddenProjects"]["local"][0],
+            r"C:\Users\Alice\Secret"
+        );
+        assert_eq!(
+            value["pinnedProjects"]["wsl:Ubuntu-24.04"][0],
+            "/home/alice/core"
+        );
+        assert_eq!(
+            value["projectAliases"]["wsl:Ubuntu-24.04"]["/home/alice/core"],
+            "Core Repo"
+        );
+        assert_eq!(
+            value["collapsedProjects"]["local"][0],
+            r"C:\Users\Alice\Archive"
+        );
+
+        let decoded: AppSettings = serde_json::from_value(value).unwrap();
+        full.sanitize();
+        assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn app_settings_hide_and_unhide_project_normalizes_slashes_and_windows_case() {
+        let mut settings = AppSettings::default();
+
+        // POSIX paths: strip trailing slashes, preserve case, preserve root "/"
+        settings.hide_project("wsl:Ubuntu-24.04", "/home/alice/Repo///");
+        assert!(settings.is_project_hidden("wsl:Ubuntu-24.04", "/home/alice/Repo"));
+        assert!(settings.is_project_hidden("wsl:Ubuntu-24.04", "/home/alice/Repo/"));
+        assert!(!settings.is_project_hidden("wsl:Ubuntu-24.04", "/home/alice/repo"));
+        assert!(!settings.is_project_hidden("local", "/home/alice/Repo"));
+
+        // Duplicate hide with trailing slash does not create duplicates
+        settings.hide_project("wsl:Ubuntu-24.04", "/home/alice/Repo");
+        assert_eq!(settings.hidden_projects["wsl:Ubuntu-24.04"].len(), 1);
+        assert_eq!(
+            settings.hidden_projects["wsl:Ubuntu-24.04"][0],
+            "/home/alice/Repo"
+        );
+
+        // Root POSIX path stays "/"
+        settings.hide_project("wsl:Ubuntu-24.04", "///");
+        assert!(settings.is_project_hidden("wsl:Ubuntu-24.04", "/"));
+        settings.unhide_project("wsl:Ubuntu-24.04", "/");
+        assert!(!settings.is_project_hidden("wsl:Ubuntu-24.04", "/"));
+
+        // Windows drive paths: case-insensitive and slash-agnostic, including \\?\ prefix
+        settings.hide_project("local", r"C:\Users\Alice\MyApp\");
+        assert!(settings.is_project_hidden("local", "c:/users/alice/myapp"));
+        assert!(settings.is_project_hidden("local", r"C:\USERS\ALICE\MYAPP\\"));
+        assert!(settings.is_project_hidden("local", r"\\?\C:\Users\Alice\MyApp\"));
+        settings.hide_project("local", "c:/users/alice/myapp/");
+        assert_eq!(settings.hidden_projects["local"].len(), 1);
+
+        // Windows drive root
+        settings.hide_project("local", r"D:\\\");
+        assert!(settings.is_project_hidden("local", "d:/"));
+        assert!(settings.is_project_hidden("local", "D:"));
+        settings.unhide_project("local", "d:/");
+        assert!(!settings.is_project_hidden("local", r"D:\"));
+
+        // Windows WSL UNC paths
+        settings.hide_project("local", r"\\wsl.localhost\Ubuntu-24.04\home\dev\app\");
+        assert!(settings.is_project_hidden(
+            "local",
+            "//WSL.LOCALHOST/ubuntu-24.04/home/dev/app///"
+        ));
+        assert!(settings.is_project_hidden(
+            "local",
+            r"\\?\UNC\wsl.localhost\Ubuntu-24.04\home\dev\app"
+        ));
+
+        // Unhide removes matched entries and cleans up empty host maps
+        settings.unhide_project("local", "c:/users/alice/myapp/");
+        assert!(!settings.is_project_hidden("local", r"C:\Users\Alice\MyApp"));
+        settings.unhide_project("local", "//wsl.localhost/ubuntu-24.04/home/dev/app");
+        assert!(!settings.hidden_projects.contains_key("local"));
+
+        // Empty host or path are safe no-ops
+        settings.hide_project("", "/tmp/a");
+        settings.hide_project("local", "   ");
+        assert!(!settings.is_project_hidden("", "/tmp/a"));
+        assert!(!settings.is_project_hidden("local", "   "));
+    }
+
+    #[tokio::test]
+    async fn settings_store_sanitizes_extended_preferences_on_save() {
+        let (dir, store) = temp_store();
+        let saved = store
+            .save_settings(AppSettings {
+                default_target: "  ".into(),
+                hidden_projects: BTreeMap::from([
+                    (
+                        "local".into(),
+                        vec![
+                            r"C:\Work\App\".into(),
+                            "c:/work/app".into(),
+                            "  ".into(),
+                        ],
+                    ),
+                    ("  ".into(), vec!["/ignored".into()]),
+                ]),
+                project_aliases: BTreeMap::from([(
+                    "local".into(),
+                    BTreeMap::from([
+                        ("/home/dev/a/".into(), " Alpha ".into()),
+                        ("/home/dev/empty".into(), "   ".into()),
+                    ]),
+                )]),
+                external_editor: "VSCode".into(),
+                low_quota_alert_percent: 180,
+                theme_preset: "   ".into(),
+                ..AppSettings::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(saved.default_target, "local");
+        assert_eq!(saved.external_editor, "vscode");
+        assert_eq!(saved.low_quota_alert_percent, 100);
+        assert_eq!(saved.theme_preset, "default");
+        assert_eq!(saved.hidden_projects.len(), 1);
+        assert_eq!(saved.hidden_projects["local"], vec![r"C:\Work\App"]);
+        assert_eq!(
+            saved.project_aliases["local"],
+            BTreeMap::from([("/home/dev/a".into(), "Alpha".into())])
+        );
+
+        let fallback_editor = store
+            .save_settings(AppSettings {
+                external_editor: "not-a-supported-editor".into(),
+                ..saved
+            })
+            .await
+            .unwrap();
+        assert_eq!(fallback_editor.external_editor, "auto");
+        assert_eq!(store.get_settings().await.unwrap(), fallback_editor);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
