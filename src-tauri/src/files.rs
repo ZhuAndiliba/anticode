@@ -292,7 +292,8 @@ fn rename_command(source: &str, target: &str, directory: bool) -> String {
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 if [ -L "$1" ] || ! [ "$3" "$1" ]; then exit 3; fi
 if exists "$2"; then exit 4; fi
-mv -nT -- "$1" "$2"
+# -T is GNU-only; BSD/macOS mv rejects it. The exists check above already rules out moving into a directory.
+if mv --version >/dev/null 2>&1; then mv -nT -- "$1" "$2"; else mv -n -- "$1" "$2"; fi
 status=$?
 if exists "$1" && exists "$2"; then exit 4; fi
 if [ "$status" -eq 0 ] && ! exists "$1" && exists "$2"; then exit 0; fi
