@@ -2,19 +2,25 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowLeft,
+  Bell,
   Box,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   Cpu,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  Flame,
   FolderInput,
   HardDrive,
   KeyRound,
   Monitor,
+  Palette,
   Pencil,
   Plug,
   Plus,
@@ -23,6 +29,7 @@ import {
   Server,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   Unplug,
   Wrench,
@@ -55,8 +62,51 @@ import { CustomSelect } from "./CustomSelect";
 import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 
+export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
+
+export type ExtendedAppSettings = AppSettings & {
+  hiddenProjects?: Record<string, string[]>;
+  pinnedProjects?: Record<string, string[]>;
+  projectAliases?: Record<string, Record<string, string>>;
+  collapsedProjects?: Record<string, string[]>;
+  externalEditor?: ExternalEditor | string;
+  notificationsEnabled?: boolean;
+  minimizeToTray?: boolean;
+  cacheKeepaliveEnabled?: boolean;
+  autoCompactTokens?: number;
+  lowQuotaAlertPercent?: number;
+  stallHintMinutes?: number;
+  themePreset?: string;
+};
+
 type SettingsTab = "clients" | "ssh" | "general";
 type ClientFilter = "all" | TargetKind;
+
+const EXTERNAL_EDITOR_OPTIONS = [
+  {
+    value: "auto",
+    label: "自动检测（推荐）",
+    description: "按 Cursor / VS Code / Zed / Windsurf 顺序自动识别已安装编辑器",
+  },
+  { value: "cursor", label: "Cursor", description: "使用 cursor --goto 打开文件并定位行列" },
+  { value: "vscode", label: "VS Code", description: "使用 code --goto 打开文件并定位行列" },
+  { value: "zed", label: "Zed", description: "使用 zed 打开文件并定位行列" },
+  { value: "windsurf", label: "Windsurf", description: "使用 windsurf --goto 打开文件并定位行列" },
+] as const;
+
+const AUTO_COMPACT_PRESETS = [
+  { label: "关闭", value: 0 },
+  { label: "80K", value: 80_000 },
+  { label: "120K", value: 120_000 },
+  { label: "160K", value: 160_000 },
+] as const;
+
+const STALL_HINT_PRESETS = [
+  { label: "关闭", value: 0 },
+  { label: "3 分钟", value: 3 },
+  { label: "5 分钟", value: 5 },
+  { label: "10 分钟", value: 10 },
+] as const;
 
 type TestState = {
   busy?: boolean;
@@ -115,9 +165,9 @@ export function HostKindIcon(props: { kind: TargetKind; size?: number }) {
   );
 }
 
-export function SettingsView(props: {
+export type SettingsViewProps = {
   hosts: Host[];
-  settings: AppSettings;
+  settings: ExtendedAppSettings;
   sessions: Record<string, HostSessionState>;
   initialLsHost?: string;
   onBack: () => void;
@@ -131,9 +181,12 @@ export function SettingsView(props: {
   onAddSshHost: () => void;
   onEditSshHost: (host: Host) => void;
   onDeletedHost: (alias: string) => Promise<void>;
-  onSettingsSaved: (settings: AppSettings) => void;
+  onSettingsSaved: (settings: ExtendedAppSettings) => void;
   runWithHostKeyRetry: <T>(action: () => Promise<T>) => Promise<T>;
-}) {
+  onUnhideProject?: (host: string, projectPath: string) => Promise<void> | void;
+};
+
+export function SettingsView(props: SettingsViewProps) {
   const [activeTab, setActiveTab] = createSignal<SettingsTab>("clients");
   const [filter, setFilter] = createSignal<ClientFilter>("all");
   const [banner, setBanner] = createSignal<{ kind: "info" | "success" | "error"; text: string } | null>(null);
@@ -172,6 +225,39 @@ export function SettingsView(props: {
   const [savingSettings, setSavingSettings] = createSignal(false);
   const [settingsSavedHint, setSettingsSavedHint] = createSignal("");
   const [settingsError, setSettingsError] = createSignal("");
+  const [compactDraftK, setCompactDraftK] = createSignal("");
+  const [stallDraftMin, setStallDraftMin] = createSignal("");
+
+  createEffect(() => {
+    const tokens = props.settings.autoCompactTokens ?? 0;
+    setCompactDraftK(tokens > 0 ? String(Math.round(tokens / 1000)) : "0");
+  });
+
+  createEffect(() => {
+    const mins = props.settings.stallHintMinutes ?? 5;
+    setStallDraftMin(String(mins));
+  });
+
+  const hiddenProjectGroups = createMemo(() => {
+    const map = props.settings.hiddenProjects ?? {};
+    const hostLookup = new Map(props.hosts.map((h) => [h.alias, h]));
+    return Object.entries(map)
+      .filter(([, paths]) => Array.isArray(paths) && paths.length > 0)
+      .map(([alias, paths]) => {
+        const host = hostLookup.get(alias);
+        return {
+          alias,
+          label: host?.label ?? alias,
+          kind: host?.kind ?? ("ssh" as TargetKind),
+          knownHost: Boolean(host),
+          paths,
+        };
+      });
+  });
+
+  const totalHiddenProjects = createMemo(() =>
+    hiddenProjectGroups().reduce((acc, g) => acc + g.paths.length, 0),
+  );
 
   const hostCounts = createMemo(() => {
     const all = props.hosts.length;
@@ -586,13 +672,13 @@ export function SettingsView(props: {
     }
   }
 
-  async function updateSettings(patch: Partial<AppSettings>) {
-    const next: AppSettings = { ...props.settings, ...patch };
+  async function updateSettings(patch: Partial<ExtendedAppSettings>) {
+    const next: ExtendedAppSettings = { ...props.settings, ...patch };
     setSavingSettings(true);
     setSettingsError("");
     setSettingsSavedHint("");
     try {
-      const saved = await invoke<AppSettings>("save_app_settings", { settings: next });
+      const saved = await invoke<ExtendedAppSettings>("save_app_settings", { settings: next });
       props.onSettingsSaved(saved);
       setSettingsSavedHint("已保存");
       setTimeout(() => setSettingsSavedHint(""), 1800);
@@ -600,6 +686,55 @@ export function SettingsView(props: {
       setSettingsError(`保存设置失败：${String(err)}`);
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function restoreHiddenProject(hostAlias: string, projectPath: string) {
+    const current = props.settings.hiddenProjects ?? {};
+    const nextMap: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(current)) {
+      if (k === hostAlias) {
+        const filtered = list.filter((p) => p !== projectPath);
+        if (filtered.length > 0) nextMap[k] = filtered;
+      } else if (list.length > 0) {
+        nextMap[k] = list;
+      }
+    }
+    await updateSettings({ hiddenProjects: nextMap });
+    await props.onUnhideProject?.(hostAlias, projectPath);
+  }
+
+  async function restoreAllHiddenProjectsForHost(hostAlias: string) {
+    const current = props.settings.hiddenProjects ?? {};
+    const toRestore = current[hostAlias] ?? [];
+    const nextMap: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(current)) {
+      if (k !== hostAlias && list.length > 0) {
+        nextMap[k] = list;
+      }
+    }
+    await updateSettings({ hiddenProjects: nextMap });
+    for (const p of toRestore) {
+      await props.onUnhideProject?.(hostAlias, p);
+    }
+  }
+
+  function commitCompactDraft() {
+    const parsed = Number.parseInt(compactDraftK().trim(), 10);
+    const clampedK = Number.isFinite(parsed) && parsed > 0 ? Math.min(2000, parsed) : 0;
+    const nextTokens = clampedK * 1000;
+    setCompactDraftK(String(clampedK));
+    if (nextTokens !== (props.settings.autoCompactTokens ?? 0)) {
+      void updateSettings({ autoCompactTokens: nextTokens });
+    }
+  }
+
+  function commitStallDraft() {
+    const parsed = Number.parseInt(stallDraftMin().trim(), 10);
+    const clamped = Number.isFinite(parsed) && parsed > 0 ? Math.min(60, parsed) : 0;
+    setStallDraftMin(String(clamped));
+    if (clamped !== (props.settings.stallHintMinutes ?? 5)) {
+      void updateSettings({ stallHintMinutes: clamped });
     }
   }
 
@@ -1564,7 +1699,7 @@ export function SettingsView(props: {
               <div class="settings-section-head">
                 <div>
                   <h2>通用设置</h2>
-                  <p>配置界面外观主题、启动自动连接行为、数据目录模式及桌面端软件更新。</p>
+                  <p>配置外观主题、启动与数据目录、外部编辑器、通知托盘、上下文缓存保护及已隐藏项目。</p>
                 </div>
                 <Show when={settingsSavedHint()}>
                   <span class="saved-indicator">
@@ -1578,7 +1713,18 @@ export function SettingsView(props: {
                 <div class="notice error">{settingsError()}</div>
               </Show>
 
+              {/* 外观与插件扩展（预留） */}
               <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Palette size={16} />
+                    <div>
+                      <h3>外观与插件扩展</h3>
+                      <p>支持浅色、暗色与跟随系统三种内置模式，并已为后续插件体系预留主题扩展口子。</p>
+                    </div>
+                  </div>
+                </div>
+
                 <div class="general-setting-row">
                   <div class="general-setting-info">
                     <strong>外观主题</strong>
@@ -1587,8 +1733,27 @@ export function SettingsView(props: {
                   <ThemeToggle variant="segmented" />
                 </div>
 
-                <div class="general-divider" />
+                <div class="general-reserved-card">
+                  <div class="general-reserved-head">
+                    <div class="general-reserved-title">
+                      <Sparkles size={14} />
+                      <strong>主题与插件扩展口子已预留</strong>
+                    </div>
+                    <div class="general-reserved-pills">
+                      <span class="general-reserved-pill accent">Phase 4 预留</span>
+                      <span class="general-reserved-pill">
+                        当前预设：{props.settings.themePreset || "default"}
+                      </span>
+                    </div>
+                  </div>
+                  <p>
+                    当前版本专注于稳定内置的浅色、暗色与跟随系统主题；自定义视觉 Token（<code>--surface-alpha</code>、<code>--backdrop-blur</code>、<code>--user-bubble-bg</code>、<code>--ambient-gradient</code>、<code>--composer-beam</code>）与壁纸槽位 <code>.ag-wallpaper-slot</code> 及 <code>applyCustomThemeTokens()</code> 接口均已就绪，后续将随插件宿主统一接入。
+                  </p>
+                </div>
+              </div>
 
+              {/* 启动、连接与数据目录 */}
+              <div class="settings-card">
                 <div class="general-setting-row">
                   <div class="general-setting-info">
                     <strong>启动时自动连接默认客户端</strong>
@@ -1667,6 +1832,297 @@ export function SettingsView(props: {
                     </button>
                   </div>
                 </div>
+              </div>
+
+              {/* 外部编辑器、桌面通知与托盘 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Code2 size={16} />
+                    <div>
+                      <h3>外部编辑器与桌面交互</h3>
+                      <p>配置跳转打开代码的默认编辑器、后台任务桌面通知与系统托盘驻留行为。</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>外部编辑器选择</strong>
+                    <p>点击文件路径或在工作区菜单中选择「在外部编辑器打开」时优先调用的 IDE。</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel="外部编辑器选择"
+                    value={props.settings.externalEditor || "auto"}
+                    options={EXTERNAL_EDITOR_OPTIONS}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ externalEditor: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <div class="general-inline-title">
+                      <Bell size={14} />
+                      <strong>启用桌面通知</strong>
+                    </div>
+                    <p>当后台对话生成完毕、发生异常或需要工具审批确认时推送系统桌面通知。</p>
+                  </div>
+                  <label class="switch" aria-label="启用桌面通知">
+                    <input
+                      type="checkbox"
+                      checked={props.settings.notificationsEnabled ?? true}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({ notificationsEnabled: e.currentTarget.checked })
+                      }
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>关闭窗口时最小化到系统托盘</strong>
+                    <p>关闭主窗口时不立即退出进程，保持语言服务器在线以便后台任务持续执行。</p>
+                  </div>
+                  <label class="switch" aria-label="关闭窗口时最小化到系统托盘">
+                    <input
+                      type="checkbox"
+                      checked={props.settings.minimizeToTray ?? false}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({ minimizeToTray: e.currentTarget.checked })
+                      }
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+              </div>
+
+              {/* 上下文与缓存保护 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Flame size={16} />
+                    <div>
+                      <h3>上下文与缓存保护</h3>
+                      <p>优化长会话上下文体积与 Prompt 缓存命中率，并在配额偏低或卡顿时及时预警。</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>Prompt 缓存保活 (Cache Keepalive)</strong>
+                    <p>对话短暂停顿期间按需发送轻量保活，减少 5 分钟缓存冷却后的重复上下文开销。</p>
+                  </div>
+                  <label class="switch" aria-label="启用 Prompt 缓存保活">
+                    <input
+                      type="checkbox"
+                      checked={props.settings.cacheKeepaliveEnabled ?? false}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({ cacheKeepaliveEnabled: e.currentTarget.checked })
+                      }
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-row">
+                    <div class="general-setting-info">
+                      <strong>自动压缩阈值 (Auto-Compact)</strong>
+                      <p>上下文 Token 达到该阈值时提示或自动触发精简压缩，设为 0 表示关闭。</p>
+                    </div>
+                    <div class="general-number-field">
+                      <input
+                        type="number"
+                        min="0"
+                        max="2000"
+                        step="10"
+                        aria-label="自动压缩阈值（千 Token）"
+                        value={compactDraftK()}
+                        disabled={savingSettings()}
+                        onInput={(e) => setCompactDraftK(e.currentTarget.value)}
+                        onBlur={commitCompactDraft}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitCompactDraft();
+                        }}
+                      />
+                      <span class="general-number-unit">K tokens</span>
+                    </div>
+                  </div>
+                  <div class="general-preset-row" role="group" aria-label="自动压缩快捷预设">
+                    <For each={AUTO_COMPACT_PRESETS}>
+                      {(preset) => (
+                        <button
+                          type="button"
+                          class="general-preset-btn"
+                          classList={{ active: (props.settings.autoCompactTokens ?? 0) === preset.value }}
+                          disabled={savingSettings()}
+                          onClick={() => void updateSettings({ autoCompactTokens: preset.value })}
+                        >
+                          {preset.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>低配额预警阈值</strong>
+                    <p>任意活跃模型池剩余配额不高于此比例时，在额度面板与状态栏展示低配额预警。</p>
+                  </div>
+                  <div class="general-range-control">
+                    <input
+                      type="range"
+                      min="5"
+                      max="50"
+                      step="5"
+                      aria-label="低配额预警百分比"
+                      value={props.settings.lowQuotaAlertPercent ?? 15}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({
+                          lowQuotaAlertPercent: Number.parseInt(e.currentTarget.value, 10) || 15,
+                        })
+                      }
+                    />
+                    <span class="general-range-badge">
+                      {props.settings.lowQuotaAlertPercent ?? 15}%
+                    </span>
+                  </div>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-row">
+                    <div class="general-setting-info">
+                      <strong>长时无响应卡顿提示</strong>
+                      <p>流式输出超过设定分钟数没有任何新事件时展示排查与复制诊断提示，0 表示关闭。</p>
+                    </div>
+                    <div class="general-number-field">
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        step="1"
+                        aria-label="长时无响应提示分钟数"
+                        value={stallDraftMin()}
+                        disabled={savingSettings()}
+                        onInput={(e) => setStallDraftMin(e.currentTarget.value)}
+                        onBlur={commitStallDraft}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitStallDraft();
+                        }}
+                      />
+                      <span class="general-number-unit">分钟</span>
+                    </div>
+                  </div>
+                  <div class="general-preset-row" role="group" aria-label="卡顿提示快捷预设">
+                    <For each={STALL_HINT_PRESETS}>
+                      {(preset) => (
+                        <button
+                          type="button"
+                          class="general-preset-btn"
+                          classList={{ active: (props.settings.stallHintMinutes ?? 5) === preset.value }}
+                          disabled={savingSettings()}
+                          onClick={() => void updateSettings({ stallHintMinutes: preset.value })}
+                        >
+                          {preset.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </div>
+
+              {/* 已隐藏项目管理 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <EyeOff size={16} />
+                    <div>
+                      <h3>已隐藏项目管理</h3>
+                      <p>管理在左侧工作区列表中手动隐藏的项目目录，随时可一键恢复显示。</p>
+                    </div>
+                  </div>
+                  <span class="count">{totalHiddenProjects()} 个已隐藏</span>
+                </div>
+
+                <Show
+                  when={hiddenProjectGroups().length > 0}
+                  fallback={
+                    <p class="ls-muted-empty">
+                      暂无已隐藏项目。在左侧边栏项目右键菜单中点击「隐藏项目」后，可随时在此恢复显示。
+                    </p>
+                  }
+                >
+                  <div class="hidden-projects-groups">
+                    <For each={hiddenProjectGroups()}>
+                      {(group) => (
+                        <div class="hidden-project-group">
+                          <div class="hidden-project-group-head">
+                            <div class="hidden-project-host">
+                              <HostKindIcon kind={group.kind} size={14} />
+                              <strong>{group.label}</strong>
+                              <Show when={group.knownHost}>
+                                <span class={`kind-pill kind-${group.kind}`}>
+                                  {hostKindLabel(group.kind)}
+                                </span>
+                              </Show>
+                              <span class="count">{group.paths.length} 项</span>
+                            </div>
+                            <Show when={group.paths.length > 1}>
+                              <button
+                                type="button"
+                                class="secondary compact"
+                                disabled={savingSettings()}
+                                onClick={() => void restoreAllHiddenProjectsForHost(group.alias)}
+                              >
+                                <Eye size={12} />
+                                恢复该主机全部
+                              </button>
+                            </Show>
+                          </div>
+                          <div class="hidden-project-list">
+                            <For each={group.paths}>
+                              {(projectPath) => (
+                                <div class="hidden-project-row">
+                                  <code class="hidden-project-path" title={projectPath}>
+                                    {projectPath}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    disabled={savingSettings()}
+                                    onClick={() => void restoreHiddenProject(group.alias, projectPath)}
+                                  >
+                                    <Eye size={12} />
+                                    恢复显示
+                                  </button>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </div>
 
               <div class="settings-card">
