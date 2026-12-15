@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, files, logging, ls,
+    chat, chat_ops, diagnostics, files, git_ops, logging, ls,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal,
 };
@@ -11,10 +11,13 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State, ipc::Channel};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
 use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
@@ -55,6 +58,21 @@ enum ConnectionPhase {
     Open(Arc<HostSession>),
 }
 
+struct ActiveStreamGuard(Arc<AtomicUsize>);
+
+impl ActiveStreamGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct AppState {
     ssh: ssh::SshStore,
     ls: ls::LsManager,
@@ -62,6 +80,11 @@ struct AppState {
     projects: Mutex<Projects>,
     conversations: Mutex<ConversationCache>,
     terminals: terminal::TerminalManager,
+    active_streams: Arc<AtomicUsize>,
+    last_restart_ms: Mutex<HashMap<String, u64>>,
+    minimize_to_tray: AtomicBool,
+    tray_ready: AtomicBool,
+    force_closing: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -172,6 +195,75 @@ async fn save_conversations(path: &Path, cache: &ConversationCache) -> Result<()
     Ok(())
 }
 
+fn filter_visible_projects(projects: &Projects, settings: &ssh::AppSettings) -> Projects {
+    let mut filtered = Projects::new();
+    for (host, paths) in projects {
+        let visible: Vec<String> = paths
+            .iter()
+            .filter(|path| !settings.is_project_hidden(host, path))
+            .cloned()
+            .collect();
+        if !visible.is_empty() {
+            filtered.insert(host.clone(), visible);
+        }
+    }
+    filtered
+}
+
+fn sanitize_btw_cascade_id(cascade_id: &str) -> Result<String> {
+    let trimmed = cascade_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        bail!("Invalid conversation ID for /btw threads.");
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    let final_id = cleaned.trim_matches(['_', '.']);
+    if final_id.is_empty() {
+        bail!("Invalid conversation ID for /btw threads.");
+    }
+    Ok(final_id.to_owned())
+}
+
+async fn btw_threads_file(app: &AppHandle, cascade_id: &str) -> Result<PathBuf> {
+    let safe_id = sanitize_btw_cascade_id(cascade_id)?;
+    let dir = app.path().app_data_dir()?.join("btw");
+    fs::create_dir_all(&dir).await?;
+    Ok(dir.join(format!("{safe_id}.json")))
+}
+
+async fn effective_data_dir_name(state: &AppState, host: &str) -> Result<&'static str> {
+    if let Ok(sess) = session(state, host).await {
+        return Ok(sess.remote.app_data_dir());
+    }
+    Ok(state
+        .ssh
+        .get_settings()
+        .await?
+        .effective_data_dir_mode(host)
+        .app_data_dir_name())
+}
+
+fn normalize_optional_effort(effort: Option<String>) -> Option<String> {
+    effort.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 fn fallback_title_from_input(text: &str) -> String {
     let clean = text
         .split_whitespace()
@@ -246,9 +338,10 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
             }
             per_host
         };
+        let projects = filter_visible_projects(&*state.projects.lock().await, &settings);
         Ok(Sidebar {
             hosts,
-            projects: state.projects.lock().await.clone(),
+            projects,
             invalidated,
             settings,
             conversations,
@@ -275,7 +368,11 @@ async fn save_app_settings(
     state: State<'_, AppState>,
     settings: ssh::AppSettings,
 ) -> CommandResult<ssh::AppSettings> {
-    state.ssh.save_settings(settings).await.map_err(error)
+    let saved = state.ssh.save_settings(settings).await.map_err(error)?;
+    state
+        .minimize_to_tray
+        .store(saved.minimize_to_tray, Ordering::SeqCst);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -749,10 +846,19 @@ async fn add_project(
             }
         }
         chat::workspace_uri(&path)?;
+        let mut settings = state.ssh.get_settings().await?;
+        if settings.is_project_hidden(&host, &path) {
+            settings.unhide_project(&host, &path);
+            let _ = state.ssh.save_settings(settings).await?;
+        }
+        let target_key = ssh::normalize_project_path_key(&path);
         let mut projects = state.projects.lock().await;
         let mut next = projects.clone();
         let paths = next.entry(host).or_default();
-        if !paths.contains(&path) {
+        if !paths
+            .iter()
+            .any(|existing| ssh::normalize_project_path_key(existing) == target_key)
+        {
             paths.push(path);
             save_projects(&projects_file(&app).await?, &next).await?;
             *projects = next;
@@ -761,6 +867,133 @@ async fn add_project(
     })
     .await
     .map_err(error)
+}
+
+#[tauri::command]
+async fn hide_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+) -> CommandResult<ssh::AppSettings> {
+    Box::pin(async {
+        let host = host.trim().to_owned();
+        let path = path.trim().to_owned();
+        if host.is_empty() || path.is_empty() {
+            bail!("Host and project path cannot be empty.");
+        }
+        let mut settings = state.ssh.get_settings().await?;
+        settings.hide_project(&host, &path);
+        let saved = state.ssh.save_settings(settings).await?;
+
+        let target_key = ssh::normalize_project_path_key(&path);
+        let mut projects = state.projects.lock().await;
+        if let Some(existing_paths) = projects.get(&host)
+            && existing_paths
+                .iter()
+                .any(|entry| ssh::normalize_project_path_key(entry) == target_key)
+        {
+            let mut next = projects.clone();
+            if let Some(list) = next.get_mut(&host) {
+                list.retain(|entry| ssh::normalize_project_path_key(entry) != target_key);
+                if list.is_empty() {
+                    next.remove(&host);
+                }
+            }
+            save_projects(&projects_file(&app).await?, &next).await?;
+            *projects = next;
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn unhide_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+) -> CommandResult<ssh::AppSettings> {
+    Box::pin(async {
+        let host = host.trim().to_owned();
+        let path = path.trim().to_owned();
+        if host.is_empty() || path.is_empty() {
+            bail!("Host and project path cannot be empty.");
+        }
+        let mut settings = state.ssh.get_settings().await?;
+        settings.unhide_project(&host, &path);
+        let saved = state.ssh.save_settings(settings).await?;
+
+        let target_key = ssh::normalize_project_path_key(&path);
+        let mut projects = state.projects.lock().await;
+        let already_present = projects.get(&host).is_some_and(|list| {
+            list.iter()
+                .any(|entry| ssh::normalize_project_path_key(entry) == target_key)
+        });
+        if !already_present {
+            let mut next = projects.clone();
+            next.entry(host).or_default().push(path);
+            save_projects(&projects_file(&app).await?, &next).await?;
+            *projects = next;
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(error)
+}
+
+async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirMode) -> Result<()> {
+    logging::info(&format!("connect host={host} mode={mode:?}"));
+    let (target, endpoint) = {
+        let mut hosts = state.hosts.lock().await;
+        match hosts.get(host).map(|connection| &connection.phase) {
+            Some(ConnectionPhase::Connecting) => bail!("This host is already connecting."),
+            Some(ConnectionPhase::Open(session)) if !session.remote.closed() => return Ok(()),
+            _ => {}
+        }
+        let target = state.ssh.resolve_target(host).await?;
+        let endpoint = Arc::new(target.host.clone());
+        hosts.insert(
+            host.to_owned(),
+            Connection {
+                endpoint: endpoint.clone(),
+                phase: ConnectionPhase::Connecting,
+            },
+        );
+        (target, endpoint)
+    };
+    let custom_path = state.ls.custom_path(host).await.ok().flatten();
+    let result = Remote::connect_target(target, &state.ls, custom_path.as_deref(), mode).await;
+    let mut hosts = state.hosts.lock().await;
+    if !hosts
+        .get(host)
+        .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
+    {
+        bail!("Host settings changed during connection. Reconnect to start a new session.");
+    }
+    match result {
+        Ok(remote) => {
+            logging::info(&format!(
+                "connect ok host={host} ls_version={} mode={:?}",
+                remote.version(),
+                remote.data_dir_mode()
+            ));
+            hosts.insert(
+                host.to_owned(),
+                Connection {
+                    endpoint,
+                    phase: ConnectionPhase::Open(Arc::new(HostSession::new(remote, false))),
+                },
+            );
+            Ok(())
+        }
+        Err(err) => {
+            hosts.remove(host);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -779,55 +1012,70 @@ async fn connect(
                 .await?
                 .effective_data_dir_mode(&host)
         };
-        logging::info(&format!("connect host={host} mode={mode:?}"));
-        let (target, endpoint) = {
-            let mut hosts = state.hosts.lock().await;
-            match hosts.get(&host).map(|connection| &connection.phase) {
-                Some(ConnectionPhase::Connecting) => bail!("This host is already connecting."),
-                Some(ConnectionPhase::Open(session)) if !session.remote.closed() => return Ok(()),
-                _ => {}
-            }
-            let target = state.ssh.resolve_target(&host).await?;
-            let endpoint = Arc::new(target.host.clone());
-            hosts.insert(
-                host.clone(),
-                Connection {
-                    endpoint: endpoint.clone(),
-                    phase: ConnectionPhase::Connecting,
-                },
-            );
-            (target, endpoint)
-        };
-        let custom_path = state.ls.custom_path(&host).await.ok().flatten();
-        let result = Remote::connect_target(target, &state.ls, custom_path.as_deref(), mode).await;
-        let mut hosts = state.hosts.lock().await;
-        if !hosts
-            .get(&host)
-            .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
+        connect_host_internal(&state, &host, mode).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn get_ls_memory_usage(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<remote::LsMemoryInfo> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        session.remote.get_ls_memory_usage(&host).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn restart_ls_smoothly(
+    state: State<'_, AppState>,
+    host: String,
+    force: Option<bool>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let force = force.unwrap_or(false);
+        let active_streams = state.active_streams.load(Ordering::SeqCst);
+        let last_restart_ms = state.last_restart_ms.lock().await.get(&host).copied();
+        let now_ms = chat_ops::now_epoch_ms();
+        if let Err(reason) =
+            remote::can_smooth_restart(active_streams, last_restart_ms, now_ms, force)
         {
-            bail!("Host settings changed during connection. Reconnect to start a new session.");
+            bail!("{reason}");
         }
-        match result {
-            Ok(remote) => {
-                logging::info(&format!(
-                    "connect ok host={host} ls_version={} mode={:?}",
-                    remote.version(),
-                    remote.data_dir_mode()
-                ));
-                hosts.insert(
-                    host,
-                    Connection {
-                        endpoint,
-                        phase: ConnectionPhase::Open(Arc::new(HostSession::new(remote, false))),
-                    },
-                );
-                Ok(())
-            }
-            Err(err) => {
-                hosts.remove(&host);
-                Err(err)
+
+        {
+            let hosts = state.hosts.lock().await;
+            if matches!(
+                hosts.get(&host).map(|connection| &connection.phase),
+                Some(ConnectionPhase::Connecting)
+            ) {
+                bail!("Wait for host startup to finish before restarting.");
             }
         }
+
+        let mode = state
+            .ssh
+            .get_settings()
+            .await?
+            .effective_data_dir_mode(&host);
+        logging::info(&format!(
+            "restart_ls_smoothly host={host} force={force} mode={mode:?}"
+        ));
+        // Disconnect LS without closing independent PTY terminals, then reconnect cleanly.
+        disconnect_host_internal(&state, &host, false).await?;
+        connect_host_internal(&state, &host, mode).await?;
+        state
+            .last_restart_ms
+            .lock()
+            .await
+            .insert(host.clone(), chat_ops::now_epoch_ms());
+        logging::info(&format!("restart_ls_smoothly ok host={host}"));
+        Ok(())
     })
     .await
     .map_err(error)
@@ -1092,7 +1340,9 @@ async fn list_conversations(
             merged.len()
         ));
 
-        // Auto-sync official projects from LS and conversation workspace paths into the host's project list.
+        // Auto-sync official projects from LS and conversation workspace paths into the host's project list,
+        // while respecting settings.hidden_projects so hidden projects NEVER resurrect.
+        let settings = state.ssh.get_settings().await.unwrap_or_default();
         let mut discovered_paths: Vec<String> = chat::list_discovered_projects(&session.remote)
             .await
             .into_iter()
@@ -1113,6 +1363,9 @@ async fn list_conversations(
                 .collect();
             let mut changed = false;
             for path in discovered_paths {
+                if settings.is_project_hidden(&host, &path) {
+                    continue;
+                }
                 let Ok(uri) = chat::workspace_uri(&path) else {
                     continue;
                 };
@@ -1148,13 +1401,17 @@ async fn list_host_projects(
     state: State<'_, AppState>,
     host: String,
 ) -> CommandResult<Vec<String>> {
+    let settings = state.ssh.get_settings().await.map_err(error)?;
     Ok(state
         .projects
         .lock()
         .await
         .get(&host)
         .cloned()
-        .unwrap_or_default())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| !settings.is_project_hidden(&host, path))
+        .collect())
 }
 
 #[tauri::command]
@@ -1341,6 +1598,7 @@ async fn delete_conversation(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1349,6 +1607,8 @@ async fn send_message(
     model: String,
     text: String,
     cascade_id: Option<String>,
+    images: Option<Vec<chat::ImageAttachment>>,
+    effort: Option<String>,
     on_update: Channel<chat::ChatEvent>,
 ) -> CommandResult<String> {
     Box::pin(async {
@@ -1391,6 +1651,7 @@ async fn send_message(
         let _guard = lock
             .try_lock()
             .context("This conversation already has a message in progress")?;
+        let _stream_guard = ActiveStreamGuard::acquire(&state.active_streams);
         if !project_trimmed.is_empty() {
             session
                 .project_cascades
@@ -1449,16 +1710,300 @@ async fn send_message(
             }
         }
 
-        chat::send(
+        let opts = chat::SendOptions {
+            effort: normalize_optional_effort(effort),
+            images: images.unwrap_or_default(),
+        };
+        chat::send_message(
             &session.remote,
             &cascade_id,
             &project_trimmed,
             &model,
             text,
+            opts,
             on_update,
         )
         .await?;
         Ok(cascade_id)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn fork_conversation(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    step_index: Option<usize>,
+) -> CommandResult<chat::ForkResult> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        chat_ops::fork_conversation(&session.remote, &cascade_id, step_index).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn move_conversation_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    project_path: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let uri = chat_ops::move_conversation_project(&session.remote, &cascade_id, &project_path)
+            .await?;
+        let norm_path =
+            chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
+
+        session
+            .project_cascades
+            .lock()
+            .await
+            .retain(|_, active| active != &cascade_id);
+
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let updated_list = {
+            let mut guard = state.conversations.lock().await;
+            let list = guard.entry(cache_key).or_default();
+            if let Some(existing) = list.iter_mut().find(|item| item.cascade_id == cascade_id) {
+                existing.workspace_uris = vec![uri.clone()];
+                existing.workspace_paths = vec![norm_path];
+                existing.updated_at = Some(logging::now_utc_iso8601());
+            }
+            let snapshot = list.clone();
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+            snapshot
+        };
+        let _ = app.emit(
+            "conversations:updated",
+            json!({
+                "host": host,
+                "conversations": updated_list,
+            }),
+        );
+        Ok(uri)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn edit_and_resend(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    step_index: usize,
+    text: String,
+    model: String,
+    project: Option<String>,
+    images: Option<Vec<chat::ImageAttachment>>,
+    effort: Option<String>,
+    channel: Channel<chat::ChatEvent>,
+) -> CommandResult<chat::EditResendResult> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let lock = session
+            .active_cascades
+            .lock()
+            .await
+            .entry(cascade_id.clone())
+            .or_default()
+            .clone();
+        let _guard = lock
+            .try_lock()
+            .context("This conversation already has a message in progress")?;
+        let _stream_guard = ActiveStreamGuard::acquire(&state.active_streams);
+
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let resolved_project = match project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => p.to_owned(),
+            None => state
+                .conversations
+                .lock()
+                .await
+                .get(&cache_key)
+                .and_then(|list| list.iter().find(|item| item.cascade_id == cascade_id))
+                .and_then(|item| item.workspace_paths.first().cloned())
+                .unwrap_or_default(),
+        };
+
+        let opts = chat::SendOptions {
+            effort: normalize_optional_effort(effort),
+            images: images.unwrap_or_default(),
+        };
+        let result = chat_ops::edit_and_resend_streaming(
+            &session.remote,
+            &cascade_id,
+            &resolved_project,
+            step_index,
+            &text,
+            &model,
+            opts,
+            channel,
+        )
+        .await?;
+
+        if !resolved_project.is_empty() {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(resolved_project.clone(), result.cascade_id.clone());
+        }
+
+        let now = logging::now_utc_iso8601();
+        {
+            let mut guard = state.conversations.lock().await;
+            let list = guard.entry(cache_key).or_default();
+            if result.cascade_id == cascade_id {
+                if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
+                    existing.updated_at = Some(now);
+                }
+            } else {
+                let prev = list.iter().find(|c| c.cascade_id == cascade_id).cloned();
+                if result.strategy == "recreate" {
+                    list.retain(|c| c.cascade_id != cascade_id);
+                }
+                if !list.iter().any(|c| c.cascade_id == result.cascade_id) {
+                    let fallback_title = prev
+                        .as_ref()
+                        .map(|c| c.title.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| fallback_title_from_input(&text));
+                    let (workspace_uris, workspace_paths) = match prev {
+                        Some(p) => (p.workspace_uris, p.workspace_paths),
+                        None if !resolved_project.is_empty() => {
+                            let uris = chat::workspace_uri(&resolved_project)
+                                .map(|u| vec![u])
+                                .unwrap_or_default();
+                            (uris, vec![resolved_project])
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    list.insert(
+                        0,
+                        chat::ConversationSummary {
+                            cascade_id: result.cascade_id.clone(),
+                            title: fallback_title,
+                            step_count: 1,
+                            status: "idle".to_owned(),
+                            created_at: Some(now.clone()),
+                            updated_at: Some(now),
+                            workspace_uris,
+                            workspace_paths,
+                            project_id: None,
+                            archived: false,
+                            pinned: false,
+                        },
+                    );
+                    list.truncate(80);
+                }
+            }
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+        }
+
+        Ok(result)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn export_conversation_markdown(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    title: Option<String>,
+    include_tools: Option<bool>,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let loaded = chat::load_conversation(&session.remote, &cascade_id).await?;
+        let effective_title = match title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => t.to_owned(),
+            None => {
+                let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+                state
+                    .conversations
+                    .lock()
+                    .await
+                    .get(&cache_key)
+                    .and_then(|list| list.iter().find(|item| item.cascade_id == cascade_id))
+                    .map(|item| item.title.clone())
+                    .unwrap_or_default()
+            }
+        };
+        Ok(chat_ops::export_conversation_markdown(
+            &loaded,
+            &effective_title,
+            include_tools.unwrap_or(true),
+        ))
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn get_slash_commands(
+    state: State<'_, AppState>,
+    host: String,
+    project: Option<String>,
+) -> CommandResult<Vec<chat::SlashCommandItem>> {
+    Box::pin(async {
+        match session(&state, &host).await {
+            Ok(sess) => chat_ops::get_slash_commands(&sess.remote, project.as_deref()).await,
+            Err(_) => Ok(chat_ops::builtin_slash_commands()),
+        }
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+fn diagnose_error_zh(raw_error: String) -> chat::ErrorDiagnosis {
+    chat_ops::diagnose_error_zh(&raw_error)
+}
+
+#[tauri::command]
+async fn load_btw_threads(
+    app: AppHandle,
+    cascade_id: String,
+) -> CommandResult<Vec<chat::BtwSideThread>> {
+    Box::pin(async {
+        let path = btw_threads_file(&app, &cascade_id).await?;
+        chat_ops::load_btw_threads(&path).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn save_btw_threads(
+    app: AppHandle,
+    cascade_id: String,
+    threads: Vec<chat::BtwSideThread>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let path = btw_threads_file(&app, &cascade_id).await?;
+        chat_ops::save_btw_threads(&path, &threads).await
     })
     .await
     .map_err(error)
@@ -1750,6 +2295,448 @@ async fn terminal_close(state: State<'_, AppState>, id: String) -> CommandResult
     state.terminals.close(&id).await.map_err(error)
 }
 
+#[tauri::command]
+async fn list_all_files(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    limit: Option<usize>,
+) -> CommandResult<Vec<String>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        files::list_all_files(&target, &project, limit.unwrap_or(2000)).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn search_workspace(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    query: String,
+    case_sensitive: Option<bool>,
+    is_regex: Option<bool>,
+    max_results: Option<usize>,
+) -> CommandResult<Vec<files::WorkspaceSearchMatch>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        files::search_workspace(
+            &target,
+            &project,
+            &query,
+            case_sensitive.unwrap_or(false),
+            is_regex.unwrap_or(false),
+            max_results.unwrap_or(200),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn replace_in_workspace(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    query: String,
+    replacement: String,
+    paths: Option<Vec<String>>,
+    case_sensitive: Option<bool>,
+) -> CommandResult<files::ReplaceResult> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let active_session = session(&state, &host).await.ok();
+        let _mutation = match active_session.as_ref() {
+            Some(sess) => Some(sess.file_mutations.lock().await),
+            None => None,
+        };
+        files::replace_in_workspace(
+            &target,
+            &project,
+            &query,
+            &replacement,
+            paths,
+            case_sensitive.unwrap_or(false),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn reveal_in_explorer(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        files::reveal_in_explorer(&target, &path).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn open_in_external_editor(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+    line: Option<usize>,
+    column: Option<usize>,
+    editor: Option<String>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let effective_editor = match editor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ed) => ed.to_owned(),
+            None => state.ssh.get_settings().await?.external_editor,
+        };
+        files::open_in_external_editor(&target, &path, line, column, &effective_editor).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_status(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<git_ops::GitStatusSummary> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::status_summary(&target, &project).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_file_diff(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    staged: bool,
+) -> CommandResult<git_ops::GitFileDiff> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::file_diff(&target, &project, &path, staged).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_stage(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    paths: Vec<String>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::stage(&target, &project, &paths).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_unstage(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    paths: Vec<String>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::unstage(&target, &project, &paths).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_discard_file(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    untracked: Option<bool>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let active_session = session(&state, &host).await.ok();
+        let _mutation = match active_session.as_ref() {
+            Some(sess) => Some(sess.file_mutations.lock().await),
+            None => None,
+        };
+        let is_untracked = match untracked {
+            Some(flag) => flag,
+            None => git_ops::status_summary(&target, &project)
+                .await
+                .map(|summary| summary.untracked.iter().any(|entry| entry.path == path))
+                .unwrap_or(false),
+        };
+        git_ops::discard_file(&target, &project, &path, is_untracked).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_commit(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    message: String,
+) -> CommandResult<git_ops::GitCommitResult> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::commit(&target, &project, &message).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_branches(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<Vec<git_ops::GitBranchInfo>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::branches(&target, &project).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_checkout(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    branch: String,
+    create: Option<bool>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::checkout(&target, &project, &branch, create.unwrap_or(false)).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_push(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::push(&target, &project).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_pull(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::pull(&target, &project).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn list_customizations(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<diagnostics::CustomizationInventory> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        diagnostics::list_customizations(&target, data_dir_name).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn toggle_mcp_server(
+    state: State<'_, AppState>,
+    host: String,
+    name: String,
+    enabled: bool,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        diagnostics::toggle_mcp_server(&target, data_dir_name, &name, enabled).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn scan_orphan_conversations(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<Vec<diagnostics::OrphanConversation>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        let cache_key = conversation_cache_key(&host, data_dir_name);
+        let known_ids: Vec<String> = state
+            .conversations
+            .lock()
+            .await
+            .get(&cache_key)
+            .map(|list| list.iter().map(|c| c.cascade_id.clone()).collect())
+            .unwrap_or_default();
+        diagnostics::scan_orphan_conversations(&target, data_dir_name, &known_ids).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn snapshot_conversation_index(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<diagnostics::SnapshotResult> {
+    Box::pin(async {
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        let cache_key = conversation_cache_key(&host, data_dir_name);
+        let mut ids: Vec<String> = state
+            .conversations
+            .lock()
+            .await
+            .get(&cache_key)
+            .map(|list| list.iter().map(|c| c.cascade_id.clone()).collect())
+            .unwrap_or_default();
+        if ids.is_empty()
+            && let Ok(sess) = session(&state, &host).await
+        {
+            ids = sess.remote.list_disk_conversation_ids(500).await;
+        }
+        let app_data_dir = app.path().app_data_dir()?;
+        diagnostics::snapshot_conversation_index(&app_data_dir, &host, &ids).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn read_app_log_tail(lines: Option<usize>) -> CommandResult<String> {
+    Box::pin(async {
+        let Some(log_path) = logging::log_path() else {
+            return Ok(String::new());
+        };
+        diagnostics::read_app_log_tail(&log_path, lines.unwrap_or(200)).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+fn get_active_stream_count(state: State<'_, AppState>) -> usize {
+    state.active_streams.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn confirm_force_close(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
+    state.force_closing.store(true, Ordering::SeqCst);
+    app.exit(0);
+    Ok(())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn request_app_quit(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let active_streams = state.active_streams.load(Ordering::SeqCst);
+        if active_streams > 0 {
+            show_main_window(app);
+            let _ = app.emit(
+                "app:close-requested",
+                json!({ "activeStreams": active_streams }),
+            );
+            return;
+        }
+        state.force_closing.store(true, Ordering::SeqCst);
+    }
+    app.exit(0);
+}
+
+fn setup_system_tray(app: &tauri::App) -> Result<bool> {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    };
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "tray_quit",
+        "退出 Antigravity Desktop",
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("Antigravity Desktop")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_quit" => request_app_quit(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(true)
+}
+
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
@@ -1776,16 +2763,60 @@ fn main() {
                 Ok((projects, conversations))
             })
             .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
+            let ssh_store = ssh::SshStore::new(config_dir.clone());
+            let initial_minimize_to_tray =
+                tauri::async_runtime::block_on(ssh_store.get_settings())
+                    .map(|s| s.minimize_to_tray)
+                    .unwrap_or(false);
+            let tray_ready = match setup_system_tray(app) {
+                Ok(ready) => ready,
+                Err(err) => {
+                    logging::info(&format!(
+                        "system tray unavailable (falling back cleanly): {err:#}"
+                    ));
+                    false
+                }
+            };
             app.manage(AppState {
-                ssh: ssh::SshStore::new(config_dir.clone()),
+                ssh: ssh_store,
                 ls: ls::LsManager::new(config_dir),
                 hosts: Mutex::new(HashMap::new()),
                 projects: Mutex::new(projects),
                 conversations: Mutex::new(conversations),
                 terminals: terminal::TerminalManager::default(),
+                active_streams: Arc::new(AtomicUsize::new(0)),
+                last_restart_ms: Mutex::new(HashMap::new()),
+                minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+                tray_ready: AtomicBool::new(tray_ready),
+                force_closing: AtomicBool::new(false),
             });
             logging::info("setup completed");
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let Some(state) = window.try_state::<AppState>() else {
+                    return;
+                };
+                if state.force_closing.load(Ordering::SeqCst) {
+                    return;
+                }
+                if state.minimize_to_tray.load(Ordering::SeqCst)
+                    && state.tray_ready.load(Ordering::SeqCst)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
+                let active_streams = state.active_streams.load(Ordering::SeqCst);
+                if active_streams > 0 {
+                    api.prevent_close();
+                    let _ = window.emit(
+                        "app:close-requested",
+                        json!({ "activeStreams": active_streams }),
+                    );
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,
@@ -1810,8 +2841,12 @@ fn main() {
             ls_uninstall,
             ls_set_custom_path,
             add_project,
+            hide_project,
+            unhide_project,
             list_host_projects,
             connect,
+            get_ls_memory_usage,
+            restart_ls_smoothly,
             check_official_conflict,
             stop_official_conflict,
             disconnect,
@@ -1827,6 +2862,14 @@ fn main() {
             search_conversations,
             delete_conversation,
             send_message,
+            fork_conversation,
+            move_conversation_project,
+            edit_and_resend,
+            export_conversation_markdown,
+            get_slash_commands,
+            diagnose_error_zh,
+            load_btw_threads,
+            save_btw_threads,
             swarm_snapshot,
             swarm_transcript,
             swarm_stop,
@@ -1836,6 +2879,28 @@ fn main() {
             create_project_entry,
             rename_project_entry,
             delete_project_entry,
+            list_all_files,
+            search_workspace,
+            replace_in_workspace,
+            reveal_in_explorer,
+            open_in_external_editor,
+            git_status,
+            git_file_diff,
+            git_stage,
+            git_unstage,
+            git_discard_file,
+            git_commit,
+            git_branches,
+            git_checkout,
+            git_push,
+            git_pull,
+            list_customizations,
+            toggle_mcp_server,
+            scan_orphan_conversations,
+            snapshot_conversation_index,
+            read_app_log_tail,
+            get_active_stream_count,
+            confirm_force_close,
             cancel_chat,
             respond_approval,
             get_diffs,
@@ -1930,5 +2995,57 @@ mod tests {
             assert_eq!(stale_hosts(&connections, &[changed]), ["dev"]);
         }
         assert_eq!(stale_hosts(&connections, &[]), ["dev"]);
+    }
+
+    #[test]
+    fn active_stream_guard_decrements_on_drop_and_early_error() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let _g1 = ActiveStreamGuard::acquire(&counter);
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            let res: Result<()> = (|| {
+                let _g2 = ActiveStreamGuard::acquire(&counter);
+                assert_eq!(counter.load(Ordering::SeqCst), 2);
+                bail!("boom")
+            })();
+            assert!(res.is_err());
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sanitize_btw_cascade_id_rejects_traversal_and_accepts_safe_ids() {
+        assert_eq!(
+            sanitize_btw_cascade_id("abc-123_XYZ").unwrap(),
+            "abc-123_XYZ"
+        );
+        for bad in ["", "   ", "../secret", "a/b", r"a\b", "..", "id\nwith\nnewline"] {
+            assert!(sanitize_btw_cascade_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn filter_visible_projects_excludes_hidden_entries() {
+        let mut settings = ssh::AppSettings::default();
+        settings.hide_project("local", "/home/me/hidden/");
+        settings.hide_project("win", r"D:\Code\Hidden\");
+
+        let projects = Projects::from([
+            (
+                "local".to_owned(),
+                vec!["/home/me/hidden".to_owned(), "/home/me/visible".to_owned()],
+            ),
+            (
+                "win".to_owned(),
+                vec![r"d:\code\hidden".to_owned()],
+            ),
+        ]);
+        let visible = filter_visible_projects(&projects, &settings);
+        assert_eq!(
+            visible.get("local").cloned(),
+            Some(vec!["/home/me/visible".to_owned()])
+        );
+        assert!(!visible.contains_key("win"));
     }
 }
