@@ -669,6 +669,22 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     left: number;
     top: number;
   } | null>(null);
+  const [hoveredQueueItem, setHoveredQueueItem] = createSignal<{
+    id: string;
+    index: number;
+    text: string;
+    imageCount: number;
+    left: number;
+    top: number;
+  } | null>(null);
+
+  createEffect(() => {
+    const hovered = hoveredQueueItem();
+    if (!hovered) return;
+    if (!activeQueue().some((q) => q.id === hovered.id)) {
+      setHoveredQueueItem(null);
+    }
+  });
   const [isEditorEmpty, setIsEditorEmpty] = createSignal(true);
   const [editingPasteId, setEditingPasteId] = createSignal<string | null>(null);
   const [pasteModalDraft, setPasteModalDraft] = createSignal("");
@@ -2507,6 +2523,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     }}
                     draggable={!isEditing()}
                     onDragStart={(e) => {
+                      setHoveredQueueItem(null);
                       setDragQueueIndex(idx());
                       if (e.dataTransfer) {
                         e.dataTransfer.effectAllowed = "move";
@@ -2538,8 +2555,28 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       when={isEditing()}
                       fallback={
                         <div class="chat-composer-queue-content">
-                          <span class="chat-composer-queue-text" title={item.text}>
-                            {item.text || copy.imagesOnly}
+                          <span
+                            class="chat-composer-queue-text"
+                            onMouseEnter={(e) => {
+                              const raw = item.text ?? "";
+                              if (!raw) return;
+                              const el = e.currentTarget;
+                              const truncated =
+                                raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
+                              if (!truncated) return;
+                              const rect = el.getBoundingClientRect();
+                              setHoveredQueueItem({
+                                id: item.id,
+                                index: idx() + 1,
+                                text: raw,
+                                imageCount: item.images?.length ?? 0,
+                                left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
+                                top: Math.max(12, rect.top - 8),
+                              });
+                            }}
+                            onMouseLeave={() => setHoveredQueueItem(null)}
+                          >
+                            {item.text ? item.text.replace(/\s+/g, " ").trim() : copy.imagesOnly}
                           </span>
                           <Show when={item.images && item.images.length > 0}>
                             <span class="chat-composer-queue-img-tag">
@@ -2575,7 +2612,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                             class="chat-composer-queue-icon-btn"
                             title={copy.editQueued}
                             aria-label={copy.editQueued}
-                            onClick={() => startEditQueueItem(item)}
+                            onClick={() => {
+                              setHoveredQueueItem(null);
+                              startEditQueueItem(item);
+                            }}
                           >
                             <Pencil size={11} />
                           </button>
@@ -2596,7 +2636,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         class="chat-composer-queue-icon-btn is-danger"
                         title={copy.removeQueued}
                         aria-label={copy.removeQueued}
-                        onClick={() => removeQueueItem(item.id)}
+                        onClick={() => {
+                          setHoveredQueueItem(null);
+                          removeQueueItem(item.id);
+                        }}
                       >
                         <X size={12} />
                       </button>
@@ -2876,6 +2919,41 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               </div>
             </Portal>
           )}
+        </Show>
+
+        {/* Portal hover preview for truncated queued message items */}
+        <Show when={hoveredQueueItem()}>
+          {(hovered) => {
+            const previewText = () => {
+              const raw = hovered().text.trim();
+              return raw.length > 600 ? `${raw.slice(0, 600).trimEnd()}…` : raw;
+            };
+            const lineCount = () => hovered().text.split(/\r?\n/).length;
+            return (
+              <Portal>
+                <div
+                  class="chat-composer-queue-preview-popover is-portal"
+                  role="tooltip"
+                  style={{
+                    left: `${hovered().left}px`,
+                    top: `${hovered().top}px`,
+                  }}
+                >
+                  <div class="chat-composer-queue-preview-head">
+                    <span class="chat-composer-queue-preview-badge">#{hovered().index}</span>
+                    <span>待发送内容</span>
+                    <span class="chat-composer-queue-preview-meta">
+                      {hovered().text.length} 字 / {lineCount()} 行
+                      <Show when={hovered().imageCount > 0}>
+                        {` / ${hovered().imageCount} 张图`}
+                      </Show>
+                    </span>
+                  </div>
+                  <div class="chat-composer-queue-preview-body">{previewText()}</div>
+                </div>
+              </Portal>
+            );
+          }}
         </Show>
 
         {/* Hidden file input for toolbar attach-image button */}
