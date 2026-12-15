@@ -1685,6 +1685,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
 
   const collapseThreshold = () => props.codeCollapseLineThreshold ?? DEFAULT_CODE_COLLAPSE_LINES;
 
+  const isUserRole = () => props.role === "user";
+
   const canEditResend = createMemo(
     () => Boolean(props.onEditResend) && (props.role === undefined || props.role === "user"),
   );
@@ -1730,6 +1732,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     <div
       class="md-message"
       classList={{
+        "is-user": isUserRole(),
+        "is-assistant": props.role === "assistant",
         "is-streaming": Boolean(props.streaming),
         "has-action-bar": hasActionBar(),
         "is-editing": editing(),
@@ -1780,39 +1784,57 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           </div>
         }
       >
-        <Show
-          when={blocks().length > 0}
-          fallback={
-            <Show when={props.streaming}>
-              <StreamCursor />
-            </Show>
-          }
-        >
-          <BlockList
-            blocks={blocks()}
-            showTrailingCursor={Boolean(props.streaming)}
-            handlers={fileHandlers()}
-            codeCollapseThreshold={collapseThreshold()}
-          />
-        </Show>
+        <div class="md-message-content">
+          <Show
+            when={blocks().length > 0}
+            fallback={
+              <Show when={props.streaming}>
+                <StreamCursor />
+              </Show>
+            }
+          >
+            <BlockList
+              blocks={blocks()}
+              showTrailingCursor={Boolean(props.streaming)}
+              handlers={fileHandlers()}
+              codeCollapseThreshold={collapseThreshold()}
+            />
+          </Show>
 
-        <Show when={(props.images?.length ?? 0) > 0}>
-          <div class="md-image-gallery" aria-label="附带图片">
-            <For each={props.images ?? []}>
-              {(img) => (
-                <button
-                  type="button"
-                  class="md-image-card"
-                  title={`${img.name}（点击查看大图）`}
-                  onClick={() => setLightboxImg(img)}
-                >
-                  <img src={img.dataUrl} alt={img.name} />
-                  <span class="md-image-card-badge">图片 {img.index}</span>
-                </button>
-              )}
-            </For>
-          </div>
-        </Show>
+          <Show when={(props.images?.length ?? 0) > 0}>
+            <div class="md-image-gallery" aria-label="附带图片">
+              <For each={props.images ?? []}>
+                {(img) => (
+                  <button
+                    type="button"
+                    class="md-image-card"
+                    title={`${img.name}（点击查看大图）`}
+                    onClick={() => setLightboxImg(img)}
+                  >
+                    <img src={img.dataUrl} alt={img.name} />
+                    <span class="md-image-card-badge">图片 {img.index}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={suggestions().length > 0}>
+            <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
+              <Index each={suggestions()}>
+                {(label) => (
+                  <button
+                    type="button"
+                    class="md-next-button"
+                    onClick={() => props.onSelectSuggestion?.(label())}
+                  >
+                    {label()}
+                  </button>
+                )}
+              </Index>
+            </div>
+          </Show>
+        </div>
 
         <Show when={lightboxImg()}>
           {(img) => (
@@ -1845,61 +1867,102 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           )}
         </Show>
 
-        <Show when={suggestions().length > 0}>
-          <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
-            <Index each={suggestions()}>
-              {(label) => (
+        <Show when={hasActionBar()}>
+          <Show
+            when={isUserRole()}
+            fallback={
+              <div
+                class="md-message-actions"
+                classList={{ "is-visible": copiedMd() }}
+                role="toolbar"
+                aria-label="消息操作"
+              >
                 <button
                   type="button"
-                  class="md-next-button"
-                  onClick={() => props.onSelectSuggestion?.(label())}
+                  class="md-action-btn"
+                  classList={{ "is-copied": copiedMd() }}
+                  title={copiedMd() ? "已复制" : "复制 Markdown 原文"}
+                  aria-label={copiedMd() ? "已复制" : "复制 Markdown 原文"}
+                  onClick={() => void handleCopyMarkdown()}
                 >
-                  {label()}
+                  <Show when={copiedMd()} fallback={<Copy size={12} />}>
+                    <Check size={12} />
+                  </Show>
+                  <span>{copiedMd() ? "已复制" : "复制"}</span>
                 </button>
-              )}
-            </Index>
-          </div>
-        </Show>
 
-        <Show when={hasActionBar()}>
-          <div class="md-message-actions" role="toolbar" aria-label="消息操作">
-            <button
-              type="button"
-              class="md-action-btn"
-              classList={{ "is-copied": copiedMd() }}
-              title="复制 Markdown 原文"
-              onClick={() => void handleCopyMarkdown()}
+                <Show when={props.onForkHere}>
+                  <button
+                    type="button"
+                    class="md-action-btn"
+                    title="从此消息创建分支对话"
+                    aria-label="从此分支"
+                    onClick={() => props.onForkHere?.()}
+                  >
+                    <GitFork size={12} />
+                    <span>从此分支</span>
+                  </button>
+                </Show>
+
+                <Show when={canEditResend()}>
+                  <button
+                    type="button"
+                    class="md-action-btn"
+                    title="编辑此消息并重新发送"
+                    aria-label="编辑重发"
+                    onClick={startInlineEdit}
+                  >
+                    <Pencil size={12} />
+                    <span>编辑重发</span>
+                  </button>
+                </Show>
+              </div>
+            }
+          >
+            <div
+              class="md-message-actions is-user"
+              classList={{ "is-visible": copiedMd() }}
+              role="toolbar"
+              aria-label="消息操作"
             >
-              <Show when={copiedMd()} fallback={<Copy size={12} />}>
-                <Check size={12} />
+              <button
+                type="button"
+                class="md-action-icon-btn"
+                classList={{ "is-copied": copiedMd() }}
+                title={copiedMd() ? "已复制" : "复制"}
+                aria-label={copiedMd() ? "已复制" : "复制"}
+                onClick={() => void handleCopyMarkdown()}
+              >
+                <Show when={copiedMd()} fallback={<Copy size={13} strokeWidth={1.9} />}>
+                  <Check size={13} strokeWidth={2.1} />
+                </Show>
+              </button>
+
+              <Show when={canEditResend()}>
+                <button
+                  type="button"
+                  class="md-action-icon-btn"
+                  title="编辑重发"
+                  aria-label="编辑重发"
+                  onClick={startInlineEdit}
+                >
+                  <Pencil size={13} strokeWidth={1.9} />
+                </button>
               </Show>
-              <span>{copiedMd() ? "已复制" : "复制 Markdown"}</span>
-            </button>
 
-            <Show when={props.onForkHere}>
-              <button
-                type="button"
-                class="md-action-btn"
-                title="从此消息创建分支对话"
-                onClick={() => props.onForkHere?.()}
-              >
-                <GitFork size={12} />
-                <span>从此分支</span>
-              </button>
-            </Show>
-
-            <Show when={canEditResend()}>
-              <button
-                type="button"
-                class="md-action-btn"
-                title="编辑此消息并重新发送"
-                onClick={startInlineEdit}
-              >
-                <Pencil size={12} />
-                <span>编辑重发</span>
-              </button>
-            </Show>
-          </div>
+              <Show when={props.onForkHere}>
+                <button
+                  type="button"
+                  class="md-action-icon-btn"
+                  title="从此分支"
+                  aria-label="从此分支"
+                  onClick={() => props.onForkHere?.()}
+                >
+                  <GitFork size={13} strokeWidth={1.9} />
+                </button>
+              </Show>
+            </div>
+          </Show>
         </Show>
       </Show>
     </div>
