@@ -81,6 +81,8 @@ struct AppState {
     conversations: Mutex<ConversationCache>,
     terminals: terminal::TerminalManager,
     active_streams: Arc<AtomicUsize>,
+    active_subscription: Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    next_subscription_id: std::sync::atomic::AtomicU64,
     last_restart_ms: Mutex<HashMap<String, u64>>,
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
@@ -1600,6 +1602,174 @@ async fn delete_conversation(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+async fn dispatch_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    model: String,
+    text: String,
+    cascade_id: Option<String>,
+    images: Option<Vec<chat::ImageAttachment>>,
+    effort: Option<String>,
+) -> CommandResult<String> {
+    Box::pin(async {
+        let existing_cascade = cascade_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let project_trimmed = project.trim().to_owned();
+        if existing_cascade.is_none()
+            && !state
+                .projects
+                .lock()
+                .await
+                .get(&host)
+                .is_some_and(|paths| paths.contains(&project_trimmed))
+        {
+            bail!("This project is not configured for the selected host.");
+        }
+        let session = session(&state, &host).await?;
+        if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
+            session
+                .remote
+                .unary(
+                    "AddTrackedWorkspace",
+                    json!({"workspace": chat::workspace_uri(&project_trimmed)?}),
+                )
+                .await?;
+        }
+        let cascade_id = match existing_cascade {
+            Some(existing) => chat::validate_cascade_id(existing)?.to_owned(),
+            None => chat::start(&session.remote, &project_trimmed).await?,
+        };
+        if !project_trimmed.is_empty() {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(project_trimmed.clone(), cascade_id.clone());
+        }
+
+        let fallback_title = fallback_title_from_input(&text);
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let now = logging::now_utc_iso8601();
+        {
+            let uri_and_path = (!project_trimmed.is_empty())
+                .then(|| chat::workspace_uri(&project_trimmed).ok())
+                .flatten()
+                .map(|uri| {
+                    let norm_path = chat::workspace_path_from_uri(&uri)
+                        .unwrap_or_else(|| project_trimmed.clone());
+                    (uri, norm_path)
+                });
+            let mut guard = state.conversations.lock().await;
+            let list = guard.entry(cache_key.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
+                existing.updated_at = Some(now.clone());
+                existing.status = "running".to_owned();
+                if existing.title.is_empty() {
+                    existing.title = fallback_title;
+                }
+            } else {
+                let (workspace_uris, workspace_paths) = match uri_and_path {
+                    Some((uri, norm_path)) => (vec![uri], vec![norm_path]),
+                    None => (Vec::new(), Vec::new()),
+                };
+                list.insert(
+                    0,
+                    chat::ConversationSummary {
+                        cascade_id: cascade_id.clone(),
+                        title: fallback_title,
+                        step_count: 1,
+                        status: "running".to_owned(),
+                        created_at: Some(now.clone()),
+                        updated_at: Some(now),
+                        workspace_uris,
+                        workspace_paths,
+                        project_id: None,
+                        archived: false,
+                        pinned: false,
+                    },
+                );
+                list.truncate(80);
+            }
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+        }
+
+        let opts = chat::SendOptions {
+            images: images.unwrap_or_default(),
+            effort: effort
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        };
+        chat::dispatch_message(&session.remote, &cascade_id, &model, text, opts).await?;
+        Ok(cascade_id)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn subscribe_conversation(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    project: Option<String>,
+    on_update: Channel<chat::ConversationStreamEvent>,
+) -> CommandResult<u64> {
+    Box::pin(async {
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let project_trimmed = project.unwrap_or_default().trim().to_owned();
+        let session = session(&state, &host).await?;
+        if !project_trimmed.is_empty() {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(project_trimmed.clone(), cascade_id.clone());
+        }
+        let sub_id = state
+            .next_subscription_id
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        {
+            let mut active = state.active_subscription.lock().await;
+            if let Some((_, prev_tx)) = active.take() {
+                let _ = prev_tx.send(true);
+            }
+            *active = Some((sub_id, tx));
+        }
+        let active_streams = Arc::clone(&state.active_streams);
+        tokio::spawn(async move {
+            chat::subscribe_conversation(&session.remote, cascade_id, project_trimmed, active_streams, rx, on_update).await;
+        });
+        Ok(sub_id)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn unsubscribe_conversation(
+    state: State<'_, AppState>,
+    subscription_id: Option<u64>,
+) -> CommandResult<()> {
+    let mut active = state.active_subscription.lock().await;
+    if let Some((current_id, tx)) = active.as_ref()
+        && subscription_id.is_none_or(|id| id == *current_id)
+    {
+        let _ = tx.send(true);
+        *active = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2188,7 +2358,13 @@ async fn cancel_chat(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    cascade_id: Option<String>,
 ) -> CommandResult<()> {
+    if let Some(cid) = cascade_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sess = session(&state, &host).await.map_err(error)?;
+        let valid = chat::validate_cascade_id(cid).map_err(error)?;
+        return chat::cancel(&sess.remote, valid).await.map_err(error);
+    }
     let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
@@ -2200,8 +2376,16 @@ async fn respond_approval(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    cascade_id: Option<String>,
     response: chat::ApprovalResponse,
 ) -> CommandResult<()> {
+    if let Some(cid) = cascade_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sess = session(&state, &host).await.map_err(error)?;
+        let valid = chat::validate_cascade_id(cid).map_err(error)?;
+        return chat::respond_approval(&sess.remote, valid, response)
+            .await
+            .map_err(error);
+    }
     let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
@@ -2984,6 +3168,8 @@ fn main() {
                 conversations: Mutex::new(conversations),
                 terminals: terminal::TerminalManager::default(),
                 active_streams: Arc::new(AtomicUsize::new(0)),
+                active_subscription: Mutex::new(None),
+                next_subscription_id: std::sync::atomic::AtomicU64::new(0),
                 last_restart_ms: Mutex::new(HashMap::new()),
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
@@ -3072,6 +3258,9 @@ fn main() {
             search_conversations,
             delete_conversation,
             send_message,
+            dispatch_message,
+            subscribe_conversation,
+            unsubscribe_conversation,
             fork_conversation,
             move_conversation_project,
             edit_and_resend,

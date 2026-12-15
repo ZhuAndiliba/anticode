@@ -25,7 +25,12 @@ const scopeOptions = scopes.map((value) => ({
 export const approvalKey = (approval: PendingApproval) =>
   JSON.stringify([approval.trajectoryId, approval.stepIndex, approval.variant]);
 
-export function ApprovalCard(props: { host: string; project: string; approval: PendingApproval }) {
+export function ApprovalCard(props: {
+  host: string;
+  project: string;
+  cascadeId?: string;
+  approval: PendingApproval;
+}) {
   const [draft, setDraft] = createSignal<string>();
   const [scope, setScope] = createSignal<Scope>("PERMISSION_SCOPE_ONCE");
   const [state, setState] = createSignal<"idle" | "submitting" | "submitted">("idle");
@@ -42,6 +47,7 @@ export function ApprovalCard(props: { host: string; project: string; approval: P
       await invoke("respond_approval", {
         host: props.host,
         project: props.project,
+        cascadeId: props.cascadeId || null,
         response: {
           trajectoryId, stepIndex, variant, confirm,
           ...(variant === "runCommand" && commandLine && { proposedCommandLine: commandLine }),

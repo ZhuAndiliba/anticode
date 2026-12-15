@@ -2783,6 +2783,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           }
           onCompositionStart={() => {
             isComposing = true;
+            setIsEditorEmpty(false);
+          }}
+          onCompositionUpdate={() => {
+            setIsEditorEmpty(false);
           }}
           onCompositionEnd={() => {
             isComposing = false;

@@ -182,6 +182,26 @@ type ChatEvent =
   | { type: "telemetry"; telemetry: StreamTelemetry }
   | { type: "cancelled" };
 
+type ConversationStreamEvent =
+  | {
+      type: "snapshot";
+      cascadeId: string;
+      running: boolean;
+      messages: Message[];
+      liveActivities: LiveActivityEvent[];
+      planSteps: PlanStepItem[];
+      approvals: PendingApproval[];
+      diffs: FileDiffItem[];
+      telemetry: StreamTelemetry | null;
+      error: string | null;
+      workspacePaths: string[];
+    }
+  | {
+      type: "reconnecting";
+      cascadeId: string;
+      reason: string;
+    };
+
 type WorkbenchTab = "Files" | "Search" | "Git" | "Changes" | "Terminal" | "Usage" | "Diagnostics" | "Swarm";
 
 type HostKeyQueueItem = {
@@ -703,7 +723,7 @@ function App() {
     Record<string, { items: ConversationSummary[]; loading?: boolean; error?: string }>
   >({});
   const [chats, setChats] = createStore<Record<string, Chat>>({});
-  const [backgroundRunningCascade, setBackgroundRunningCascade] = createSignal("");
+  const [reconnectingCascade, setReconnectingCascade] = createSignal("");
   const [adding, setAdding] = createSignal("");
   const [newPath, setNewPath] = createSignal("");
   const [projectError, setProjectError] = createSignal("");
@@ -1685,98 +1705,208 @@ function App() {
     if (toastTimer) clearTimeout(toastTimer);
   });
 
-  // Watch the active open conversation for background task / subagent wakeups after IDLE.
+  // Official Antigravity architecture: persistent StreamAgentStateUpdates subscription
+  // as the single source of truth for the active open conversation.
   createEffect(() => {
     const host = selectedHost();
     const project = selectedPath();
     const cascadeId = selectedCascade();
     const phase = session().phase;
-    setBackgroundRunningCascade("");
-    if (!host || !cascadeId || phase !== "online") return;
+    setReconnectingCascade("");
+    if (!host || !cascadeId || phase !== "online") {
+      void invoke("unsubscribe_conversation", { subscriptionId: null }).catch(() => {});
+      return;
+    }
 
-    const key = makeChatKey(host, project, cascadeId);
     const epoch = epochs.get(host);
-    let stopped = false;
-    let inFlight = false;
-    const initialConv = hostHistory(host).items.find((it) => it.cascadeId === cascadeId);
-    let lastSig = initialConv ? `${initialConv.stepCount}:${initialConv.updatedAt ?? ""}:${initialConv.status}` : "";
-    let wasRunning = initialConv?.status === "running";
-    let lastLoadedStepCount = initialConv?.stepCount ?? -1;
+    let disposed = false;
+    let subscriptionId: number | null = null;
+    let hydrated = false;
+    let wasRunning = false;
+    const autoApprovedKeys = new Set<string>();
 
-    const tick = async () => {
-      if (stopped || inFlight || epochs.get(host) !== epoch) return;
-      if (chats[key]?.pending) {
-        setBackgroundRunningCascade("");
+    const initialKey = makeChatKey(host, project, cascadeId);
+    if ((chats[initialKey]?.messages?.length ?? 0) === 0) {
+      setChats(initialKey, {
+        cascadeId,
+        messages: [],
+        loading: true,
+        pending: chats[initialKey]?.pending ?? false,
+        stopping: false,
+        error: undefined,
+        approvals: chats[initialKey]?.approvals ?? [],
+        diffs: chats[initialKey]?.diffs ?? [],
+        liveActivities: chats[initialKey]?.liveActivities ?? [],
+        planSteps: chats[initialKey]?.planSteps ?? [],
+        telemetry: chats[initialKey]?.telemetry ?? null,
+        speedHistory: chats[initialKey]?.speedHistory ?? [],
+        lastErrorDiagnosis: chats[initialKey]?.lastErrorDiagnosis ?? null,
+      });
+    }
+
+    const channel = new Channel<ConversationStreamEvent>();
+    channel.onmessage = (event) => {
+      if (disposed || epochs.get(host) !== epoch) return;
+      if (event.type === "reconnecting") {
+        setReconnectingCascade(event.cascadeId);
         return;
       }
-      inFlight = true;
-      try {
-        const items = await invoke<ConversationSummary[]>("list_conversations", {
-          host,
-          forceRefresh: true,
-        });
-        if (stopped || epochs.get(host) !== epoch) return;
-        setHistory(hostKey(host), { items, loading: false, error: undefined });
-        const conv = items.find((it) => it.cascadeId === cascadeId);
-        if (!conv) return;
-        const isRunningNow = conv.status === "running";
-        setBackgroundRunningCascade(isRunningNow ? cascadeId : "");
-        const sig = `${conv.stepCount}:${conv.updatedAt ?? ""}:${conv.status}`;
-        const shouldReload =
-          !chats[key]?.pending &&
-          ((lastSig !== "" && sig !== lastSig) ||
-            (isRunningNow && conv.stepCount !== lastLoadedStepCount) ||
-            (wasRunning && !isRunningNow));
-        const transitionedToDone = wasRunning && !isRunningNow;
-        lastSig = sig;
-        wasRunning = isRunningNow;
-        if (shouldReload) {
-          const loaded = await invoke<LoadedConversation>("load_conversation", {
-            host,
-            cascadeId,
-            project: project || null,
-          });
-          if (stopped || epochs.get(host) !== epoch || chats[key]?.pending) return;
-          lastLoadedStepCount = conv.stepCount;
-          setChats(key, {
-            cascadeId: loaded.cascadeId,
-            messages: loaded.messages,
-            loading: false,
-            pending: false,
-            error: undefined,
-            approvals: chats[key]?.approvals ?? [],
-            diffs: chats[key]?.diffs ?? [],
-            liveActivities: [],
-            planSteps: chats[key]?.planSteps ?? [],
-            telemetry: chats[key]?.telemetry ?? null,
-            speedHistory: chats[key]?.speedHistory ?? [],
-            lastErrorDiagnosis: chats[key]?.lastErrorDiagnosis ?? null,
-          });
-          if (chatKey() === key) scroll(false);
-          if (transitionedToDone) {
-            const lastMsg = loaded.messages[loaded.messages.length - 1];
-            notifyIfNeeded(
-              "finished",
+
+      setReconnectingCascade("");
+      const resolvedProject = project || event.workspacePaths?.[0] || "";
+      const finalKey = makeChatKey(host, resolvedProject, event.cascadeId);
+      if (!project && resolvedProject && selectedHost() === host && selectedCascade() === event.cascadeId) {
+        selectPath(resolvedProject);
+      }
+
+      const prevApprovalsCount = chats[finalKey]?.approvals?.length ?? 0;
+      const prevError = chats[finalKey]?.error;
+
+      setChats(finalKey, {
+        cascadeId: event.cascadeId,
+        messages: event.messages,
+        loading: false,
+        pending: event.running,
+        stopping: event.running ? (chats[finalKey]?.stopping ?? false) : false,
+        approvals: event.approvals,
+        diffs: event.diffs,
+        liveActivities: event.liveActivities,
+        planSteps: event.planSteps,
+        telemetry: chats[finalKey]?.telemetry ?? null,
+        speedHistory: chats[finalKey]?.speedHistory ?? [],
+        lastErrorDiagnosis: event.running ? null : (chats[finalKey]?.lastErrorDiagnosis ?? null),
+        error: event.error ?? undefined,
+        lastActivityAt: Date.now(),
+      });
+
+      if (event.telemetry) {
+        applyTelemetryEvent(finalKey, event.telemetry);
+      }
+
+      if (event.error && event.error !== prevError) {
+        void diagnoseAndStoreError(finalKey, event.error);
+      } else if (!event.error && !event.running && prevError) {
+        setChats(finalKey, "lastErrorDiagnosis", null);
+      }
+
+      // Auto-approval policy (strictly never auto-approves askQuestion / deploy / elicitation)
+      if (event.approvals.length > 0) {
+        const policy = settings().approvalPolicy || "ask";
+        if (policy === "auto_safe" || policy === "auto_all") {
+          for (const item of event.approvals) {
+            const aKey = approvalKey(item);
+            if (autoApprovedKeys.has(aKey)) continue;
+            const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
+            if (isStructured) continue;
+            if (policy === "auto_safe" && item.variant === "runCommand") continue;
+            autoApprovedKeys.add(aKey);
+            void invoke("respond_approval", {
               host,
-              project,
-              cascadeId,
-              lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
-            );
+              project: resolvedProject,
+              cascadeId: event.cascadeId,
+              response: {
+                trajectoryId: item.trajectoryId,
+                stepIndex: item.stepIndex,
+                variant: item.variant,
+                confirm: true,
+                ...(item.variant === "runCommand" && item.commandLine
+                  ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
+                  : {}),
+                ...(item.pathUri ? { pathUri: item.pathUri } : {}),
+                ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
+              },
+            }).catch(() => {
+              autoApprovedKeys.delete(aKey);
+            });
           }
         }
-      } catch {
-        // Non-fatal background sync tick error
-      } finally {
-        inFlight = false;
+        if (prevApprovalsCount === 0) {
+          notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
+        }
+      }
+
+      if (!hydrated) {
+        hydrated = true;
+        if (chatKey() === finalKey) scroll(true);
+      } else if (chatKey() === finalKey) {
+        scroll(false);
+      }
+
+      const transitionedToIdle = wasRunning && !event.running;
+      wasRunning = event.running;
+
+      if (transitionedToIdle) {
+        void loadHistory(host, epoch);
+        void refreshHostQuota(host);
+        if (resolvedProject) {
+          void refreshGitStatus(host, resolvedProject);
+          if (event.diffs.length > 0) {
+            const scopeKey = makeProjectScopeKey(host, resolvedProject);
+            void invoke<string[]>("list_all_files", { host, project: resolvedProject, limit: 2000 })
+              .then((files) => setMentionFilesByProject(scopeKey, files))
+              .catch(() => {});
+          }
+        }
+        const lastMsg = event.messages[event.messages.length - 1];
+        if (!event.error && !lastMsg?.cancelled) {
+          notifyIfNeeded(
+            "finished",
+            host,
+            resolvedProject,
+            event.cascadeId,
+            lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
+          );
+          // Auto-dispatch next queued message cleanly once LS returns to IDLE
+          const pendingQueue = queues[finalKey];
+          if (pendingQueue && pendingQueue.length > 0) {
+            const [nextQueued, ...rest] = pendingQueue;
+            setQueues(finalKey, rest);
+            queueMicrotask(() => {
+              void sendMessageInternal({
+                host,
+                project: resolvedProject,
+                initialCascade: event.cascadeId,
+                text: nextQueued.text,
+                images: nextQueued.images ?? [],
+                effort: selectedEffort(),
+                clearDraft: false,
+              });
+            });
+          }
+        }
       }
     };
 
-    const timer = window.setInterval(() => {
-      void tick();
-    }, 3000);
+    void invoke<number>("subscribe_conversation", {
+      host,
+      cascadeId,
+      project: project || null,
+      onUpdate: channel,
+    })
+      .then((id) => {
+        if (disposed) {
+          void invoke("unsubscribe_conversation", { subscriptionId: id }).catch(() => {});
+        } else {
+          subscriptionId = id;
+        }
+      })
+      .catch((err) => {
+        if (disposed || epochs.get(host) !== epoch) return;
+        setChats(initialKey, {
+          cascadeId,
+          messages: chats[initialKey]?.messages ?? [],
+          loading: false,
+          pending: false,
+          error: String(err),
+        });
+      });
+
     onCleanup(() => {
-      stopped = true;
-      window.clearInterval(timer);
+      disposed = true;
+      setReconnectingCascade("");
+      if (subscriptionId !== null) {
+        void invoke("unsubscribe_conversation", { subscriptionId }).catch(() => {});
+      }
     });
   });
 
@@ -1946,66 +2076,12 @@ function App() {
     }
     pendingResume.delete(host);
     const key = makeChatKey(host, resolvedPath, conv.cascadeId);
-    const epoch = epochs.get(host);
-    const seq = ++loadSeq;
     const hadMessages = (chats[key]?.messages?.length ?? 0) > 0;
-    setChats(key, {
-      cascadeId: conv.cascadeId,
-      messages: chats[key]?.messages ?? [],
-      loading: !hadMessages,
-      pending: chats[key]?.pending ?? false,
-      error: undefined,
-      approvals: chats[key]?.approvals ?? [],
-      diffs: chats[key]?.diffs ?? [],
-      liveActivities: chats[key]?.liveActivities ?? [],
-      planSteps: chats[key]?.planSteps ?? [],
-      telemetry: chats[key]?.telemetry ?? null,
-      speedHistory: chats[key]?.speedHistory ?? [],
-      lastErrorDiagnosis: chats[key]?.lastErrorDiagnosis ?? null,
-    });
     if (hadMessages) {
       scroll(true);
     }
-    try {
-      const loaded = await invoke<LoadedConversation>("load_conversation", {
-        host,
-        cascadeId: conv.cascadeId,
-        project: resolvedPath || null,
-      });
-      if (epochs.get(host) !== epoch || seq !== loadSeq) return;
-      const finalPath = resolvedPath || loaded.workspacePaths?.[0] || "";
-      const finalKey = makeChatKey(host, finalPath, conv.cascadeId);
-      if (finalPath && finalPath !== resolvedPath) {
-        openInWorkspace(host, finalPath, conv.cascadeId);
-      }
-      const existingChat = chats[finalKey];
-      const keepLiveMessages =
-        Boolean(existingChat?.pending) && (existingChat?.messages?.length ?? 0) > 0;
-      setChats(finalKey, {
-        cascadeId: loaded.cascadeId,
-        messages: keepLiveMessages ? existingChat!.messages : loaded.messages,
-        loading: false,
-        pending: existingChat?.pending ?? false,
-        error: undefined,
-        approvals: existingChat?.approvals ?? [],
-        diffs: existingChat?.diffs ?? [],
-        liveActivities: existingChat?.liveActivities ?? [],
-        planSteps: existingChat?.planSteps ?? [],
-        telemetry: existingChat?.telemetry ?? null,
-        speedHistory: existingChat?.speedHistory ?? [],
-        lastErrorDiagnosis: existingChat?.lastErrorDiagnosis ?? null,
-      });
-      scroll(true);
-    } catch (error) {
-      if (epochs.get(host) !== epoch || seq !== loadSeq) return;
-      setChats(key, {
-        cascadeId: conv.cascadeId,
-        messages: chats[key]?.messages ?? [],
-        loading: false,
-        pending: false,
-        error: String(error),
-      });
-    }
+    // Switching selectedCascade above automatically activates the persistent
+    // subscribe_conversation stream, which immediately hydrates and tracks live updates.
   }
 
   function sortConversations(items: ConversationSummary[]): ConversationSummary[] {
@@ -3272,7 +3348,7 @@ function App() {
     clearDraft?: boolean;
   }): Promise<boolean> {
     const { host, project, initialCascade } = params;
-    let activeKey = makeChatKey(host, project, initialCascade);
+    const activeKey = makeChatKey(host, project, initialCascade);
     const text = params.text.trim();
     const imageList = params.images ?? [];
     const model = sessions[hostKey(host)]?.model;
@@ -3291,22 +3367,12 @@ function App() {
       mimeType: img.mimeType,
       base64: img.base64,
     }));
-    const messageImages: MessageImage[] = imageList.map((img, i) => ({
-      index: img.index || i + 1,
-      name: img.name,
-      mimeType: img.mimeType,
-      dataUrl: img.previewUrl || `data:${img.mimeType};base64,${img.base64}`,
-    }));
 
-    const nextMessages: Message[] = [
-      ...(chats[activeKey]?.messages ?? []),
-      { role: "you", text: displayText, images: messageImages.length > 0 ? messageImages : undefined },
-      { role: "assistant", text: "" },
-    ];
-
+    // Mark sending immediately; messages themselves come strictly from the persistent
+    // StreamAgentStateUpdates subscription so UI state can never diverge from LS.
     setChats(activeKey, {
       cascadeId: initialCascade || undefined,
-      messages: nextMessages,
+      messages: chats[activeKey]?.messages ?? [],
       loading: false,
       error: undefined,
       lastErrorDiagnosis: null,
@@ -3314,7 +3380,7 @@ function App() {
       stopping: false,
       approvals: [],
       diffs: chats[activeKey]?.diffs ?? [],
-      liveActivities: [],
+      liveActivities: chats[activeKey]?.liveActivities ?? [],
       planSteps: chats[activeKey]?.planSteps ?? [],
       telemetry: chats[activeKey]?.telemetry ?? null,
       speedHistory: chats[activeKey]?.speedHistory ?? [],
@@ -3329,121 +3395,8 @@ function App() {
     if (initialCascade) clearUnread(host, initialCascade);
     scroll(true);
 
-    let currentCascadeId = initialCascade;
-    let hadError = false;
-    let wasCancelled = false;
-    let lastReplyText = "";
-    const autoApprovedKeys = new Set<string>();
-
-    const channel = new Channel<ChatEvent>();
-    channel.onmessage = (event) => {
-      if (epochs.get(host) !== epoch) return;
-      if (event.type === "started" && event.cascadeId) {
-        currentCascadeId = event.cascadeId;
-        const nextKey = makeChatKey(host, project, event.cascadeId);
-        if (nextKey !== activeKey) {
-          const snapshot = chats[activeKey];
-          setChats(nextKey, {
-            cascadeId: event.cascadeId,
-            messages: [...(snapshot?.messages ?? nextMessages)],
-            loading: false,
-            pending: true,
-            stopping: snapshot?.stopping,
-            approvals: snapshot?.approvals ?? [],
-            diffs: snapshot?.diffs ?? [],
-            liveActivities: snapshot?.liveActivities ?? [],
-            planSteps: snapshot?.planSteps ?? [],
-            telemetry: snapshot?.telemetry ?? null,
-            speedHistory: snapshot?.speedHistory ?? [],
-            lastErrorDiagnosis: snapshot?.lastErrorDiagnosis ?? null,
-            lastActivityAt: Date.now(),
-            error: snapshot?.error,
-          });
-          setChats(activeKey, {
-            messages: [],
-            loading: false,
-            pending: false,
-            stopping: false,
-            approvals: [],
-            diffs: [],
-            liveActivities: [],
-            planSteps: [],
-            error: undefined,
-          });
-          migrateGoalAndSideState(host, project, initialCascade, event.cascadeId);
-          activeKey = nextKey;
-          if (selectedHost() === host && selectedPath() === project && selectedCascade() === initialCascade) {
-            selectCascade(event.cascadeId);
-          }
-          void loadHistory(host, epoch);
-        }
-        return;
-      }
-
-      setChats(activeKey, "lastActivityAt", Date.now());
-      switch (event.type) {
-        case "reply":
-          lastReplyText = event.text;
-          applyStreamingAssistantPatch(activeKey, { text: event.text });
-          break;
-        case "approvals": {
-          const prevCount = chats[activeKey]?.approvals?.length ?? 0;
-          setChats(activeKey, "approvals", event.items);
-          const policy = settings().approvalPolicy || "ask";
-          if (policy === "auto_safe" || policy === "auto_all") {
-            for (const item of event.items) {
-              const aKey = approvalKey(item);
-              if (autoApprovedKeys.has(aKey)) continue;
-              const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
-              if (isStructured) continue;
-              if (policy === "auto_safe" && item.variant === "runCommand") continue;
-              autoApprovedKeys.add(aKey);
-              void invoke("respond_approval", {
-                host,
-                project,
-                response: {
-                  trajectoryId: item.trajectoryId,
-                  stepIndex: item.stepIndex,
-                  variant: item.variant,
-                  confirm: true,
-                  ...(item.variant === "runCommand" && item.commandLine
-                    ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
-                    : {}),
-                  ...(item.pathUri ? { pathUri: item.pathUri } : {}),
-                  ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
-                },
-              }).catch(() => {
-                autoApprovedKeys.delete(aKey);
-              });
-            }
-          }
-          if (prevCount === 0 && event.items.length > 0) {
-            notifyIfNeeded("approval", host, project, currentCascadeId);
-          }
-          break;
-        }
-        case "diffs":
-          setChats(activeKey, "diffs", event.items);
-          return;
-        case "activity":
-          setChats(activeKey, "liveActivities", event.items);
-          break;
-        case "planSteps":
-          setChats(activeKey, "planSteps", event.steps);
-          break;
-        case "telemetry":
-          applyTelemetryEvent(activeKey, event.telemetry);
-          return;
-        case "cancelled":
-          wasCancelled = true;
-          applyStreamingAssistantPatch(activeKey, { cancelled: true });
-          break;
-      }
-      if (chatKey() === activeKey) scroll();
-    };
-
     try {
-      const returnedCascadeId = await invoke<string>("send_message", {
+      const returnedCascadeId = await invoke<string>("dispatch_message", {
         host,
         project,
         model,
@@ -3451,83 +3404,34 @@ function App() {
         cascadeId: initialCascade || null,
         images: wireImages.length > 0 ? wireImages : null,
         effort: params.effort ?? (selectedEffort() || null),
-        onUpdate: channel,
       });
-      if (epochs.get(host) === epoch && returnedCascadeId) {
-        currentCascadeId = returnedCascadeId;
-        const finalKey = makeChatKey(host, project, returnedCascadeId);
-        if (finalKey !== activeKey) {
-          const snapshot = chats[activeKey];
-          setChats(finalKey, {
-            cascadeId: returnedCascadeId,
-            messages: [...(snapshot?.messages ?? nextMessages)],
-            loading: false,
-            pending: false,
-            stopping: false,
-            approvals: [],
-            diffs: snapshot?.diffs ?? [],
-            liveActivities: snapshot?.liveActivities ?? [],
-            planSteps: snapshot?.planSteps ?? [],
-            telemetry: snapshot?.telemetry ?? null,
-            speedHistory: snapshot?.speedHistory ?? [],
-            lastErrorDiagnosis: snapshot?.lastErrorDiagnosis ?? null,
-            error: snapshot?.error,
-          });
-          migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
-          activeKey = finalKey;
-          if (selectedHost() === host && selectedPath() === project && !selectedCascade()) {
-            selectCascade(returnedCascadeId);
-          }
+      if (epochs.get(host) !== epoch) return false;
+      if (returnedCascadeId && returnedCascadeId !== initialCascade) {
+        migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
+        setChats(activeKey, {
+          messages: [],
+          loading: false,
+          pending: false,
+          stopping: false,
+          approvals: [],
+          diffs: [],
+          liveActivities: [],
+          planSteps: [],
+          error: undefined,
+        });
+        if (selectedHost() === host && selectedPath() === project && selectedCascade() === initialCascade) {
+          selectCascade(returnedCascadeId);
         }
-        void loadHistory(host, epoch);
       }
-      if (epochs.get(host) === epoch && !wasCancelled) {
-        notifyIfNeeded("finished", host, project, currentCascadeId, extractNextButtons(lastReplyText).body);
-      }
+      void loadHistory(host, epoch);
       return true;
     } catch (error) {
-      hadError = true;
       const errStr = String(error);
       if (epochs.get(host) === epoch) {
-        setChats(activeKey, "error", errStr);
+        setChats(activeKey, { pending: false, stopping: false, error: errStr });
         void diagnoseAndStoreError(activeKey, errStr);
       }
       return false;
-    } finally {
-      if (epochs.get(host) === epoch) {
-        setChats(activeKey, { pending: false, stopping: false, approvals: [] });
-        if (project) {
-          void refreshGitStatus(host, project);
-          if ((chats[activeKey]?.diffs?.length ?? 0) > 0) {
-            const scopeKey = makeProjectScopeKey(host, project);
-            void invoke<string[]>("list_all_files", { host, project, limit: 2000 })
-              .then((files) => setMentionFilesByProject(scopeKey, files))
-              .catch(() => {});
-          }
-        }
-        void refreshHostQuota(host);
-        if (chatKey() === activeKey) scroll();
-
-        // Auto-dispatch next queued message when turn completed cleanly
-        if (!hadError && !wasCancelled) {
-          const pendingQueue = queues[activeKey];
-          if (pendingQueue && pendingQueue.length > 0) {
-            const [nextQueued, ...rest] = pendingQueue;
-            setQueues(activeKey, rest);
-            queueMicrotask(() => {
-              void sendMessageInternal({
-                host,
-                project,
-                initialCascade: currentCascadeId,
-                text: nextQueued.text,
-                images: nextQueued.images ?? [],
-                effort: selectedEffort(),
-                clearDraft: false,
-              });
-            });
-          }
-        }
-      }
     }
   }
 
@@ -3678,7 +3582,7 @@ function App() {
     const messageCount = currentChat.messages.length;
     setChats(key, { stopping: true, error: undefined });
     try {
-      await invoke("cancel_chat", { host, project });
+      await invoke("cancel_chat", { host, project, cascadeId: selectedCascade() || null });
     } catch (error) {
       if (epochs.get(host) === epoch && chats[key]?.messages.length === messageCount && chats[key].pending) {
         setChats(key, { stopping: false, error: `${reviewText.chat.stopError}：${String(error)}` });
@@ -4698,6 +4602,7 @@ function App() {
                                         approval={approval()}
                                         host={selectedHost()}
                                         project={selectedPath()}
+                                        cascadeId={selectedCascade() || undefined}
                                       />
                                     )}
                                   </Show>
@@ -4745,14 +4650,13 @@ function App() {
                               </Show>
                               <Show
                                 when={
-                                  backgroundRunningCascade() &&
-                                  backgroundRunningCascade() === selectedCascade() &&
-                                  !chat()?.pending
+                                  reconnectingCascade() &&
+                                  reconnectingCascade() === selectedCascade()
                                 }
                               >
                                 <div class="chat-bg-wakeup-bar" role="status">
                                   <RefreshCw size={13} class="spin" />
-                                  <span>后台任务正在继续执行，完成后会自动刷新最新回复…</span>
+                                  <span>实时流正在重连语言服务，恢复后自动同步最新消息…</span>
                                 </div>
                               </Show>
                               <SelectionQuoteBar

@@ -3019,6 +3019,553 @@ fn cancellation_detected(update: &Value, offset: usize) -> bool {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
+pub enum ConversationStreamEvent {
+    Snapshot {
+        #[serde(rename = "cascadeId")]
+        cascade_id: String,
+        running: bool,
+        messages: Vec<HistoryMessage>,
+        #[serde(rename = "liveActivities")]
+        live_activities: Vec<LiveActivityEvent>,
+        #[serde(rename = "planSteps")]
+        plan_steps: Vec<PlanStepItem>,
+        approvals: Vec<PendingApproval>,
+        diffs: Vec<FileDiffItem>,
+        telemetry: Option<StreamTelemetry>,
+        error: Option<String>,
+        #[serde(rename = "workspacePaths")]
+        workspace_paths: Vec<String>,
+    },
+    Reconnecting {
+        #[serde(rename = "cascadeId")]
+        cascade_id: String,
+        reason: String,
+    },
+}
+
+fn is_active_run_status(status: &str) -> bool {
+    matches!(
+        status,
+        "CASCADE_RUN_STATUS_RUNNING"
+            | "CASCADE_RUN_STATUS_BUSY"
+            | "CASCADE_RUN_STATUS_WAITING"
+            | "CASCADE_RUN_STATUS_CANCELING"
+    )
+}
+
+fn latest_user_turn_offset(steps: &BTreeMap<usize, Value>) -> usize {
+    steps
+        .iter()
+        .rev()
+        .find_map(|(&idx, step)| {
+            (step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT")).then_some(idx)
+        })
+        .unwrap_or(0)
+}
+
+fn build_live_activities_for_turn(
+    steps: &BTreeMap<usize, Value>,
+    turn_offset: usize,
+) -> Vec<LiveActivityEvent> {
+    let mut map: BTreeMap<usize, LiveActivityEvent> = BTreeMap::new();
+    let mut highest_idx: Option<usize> = None;
+    for (&idx, step) in steps.range(turn_offset..) {
+        highest_idx = Some(highest_idx.map_or(idx, |prev| prev.max(idx)));
+        if let Some(ev) = chat_ops::extract_live_activity_step(idx, step) {
+            map.insert(idx, ev);
+        }
+    }
+    if let Some(highest) = highest_idx {
+        for (&idx, ev) in map.iter_mut() {
+            if idx < highest
+                && ev.kind == "thinking"
+                && (ev.status == "running" || ev.status == "pending")
+            {
+                ev.status = "done".into();
+                if ev.label == "思考中" {
+                    ev.label = "已思考".into();
+                }
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_conversation_snapshot(
+    cascade_id: &str,
+    steps: &BTreeMap<usize, Value>,
+    running: bool,
+    approvals: &BTreeMap<u32, PendingApproval>,
+    diffs: &BTreeMap<u32, FileDiffItem>,
+    telemetry: &StreamTelemetry,
+    error: Option<String>,
+    workspace_paths: &[String],
+) -> ConversationStreamEvent {
+    let ordered: Vec<Value> = steps.values().cloned().collect();
+    let mut messages = parse_history_steps(&ordered);
+
+    if running && messages.last().is_some_and(|m| m.role == "you") {
+        messages.push(HistoryMessage {
+            role: "assistant".into(),
+            text: String::new(),
+            images: Vec::new(),
+            activities: Vec::new(),
+            tool_count: 0,
+        });
+    }
+
+    let turn_offset = latest_user_turn_offset(steps);
+    let turn_steps: Vec<Value> = steps.range(turn_offset..).map(|(_, v)| v.clone()).collect();
+    let plan_steps = chat_ops::extract_plan_steps(&turn_steps);
+
+    let live_activities = if running {
+        build_live_activities_for_turn(steps, turn_offset)
+    } else {
+        Vec::new()
+    };
+
+    let approval_items: Vec<PendingApproval> = if running || !approvals.is_empty() {
+        approvals
+            .iter()
+            .filter(|(idx, _)| (**idx as usize) >= turn_offset)
+            .map(|(_, v)| v.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let has_telemetry = telemetry.context_tokens.is_some()
+        || telemetry.context_limit.is_some()
+        || telemetry.ttft_ms.is_some()
+        || telemetry.decode_tok_per_sec.is_some()
+        || telemetry.cache_hit_rate.is_some()
+        || !telemetry.token_groups.is_empty();
+
+    ConversationStreamEvent::Snapshot {
+        cascade_id: cascade_id.to_owned(),
+        running: running || !approval_items.is_empty(),
+        messages,
+        live_activities,
+        plan_steps,
+        approvals: approval_items,
+        diffs: diffs.values().cloned().collect(),
+        telemetry: has_telemetry.then(|| telemetry.clone()),
+        error,
+        workspace_paths: workspace_paths.to_vec(),
+    }
+}
+
+pub async fn dispatch_message(
+    remote: &Remote,
+    cascade: &str,
+    model: &str,
+    input: String,
+    opts: SendOptions,
+) -> Result<()> {
+    let cascade = validate_cascade_id(cascade)?;
+    let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
+    let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
+
+    if remote
+        .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
+        .await
+        .is_err()
+    {
+        let _ = load_trajectory(remote, cascade).await;
+    }
+
+    let input = if let Some(prompt) = input.trim().strip_prefix("/swarm ") {
+        let base_config = chat_ops::build_cascade_config(model, None)?;
+        let commands = remote
+            .unary(
+                "GetSlashCommands",
+                json!({"cascadeId": cascade, "cascadeConfig": base_config}),
+            )
+            .await?;
+        let instruction = commands["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.pointer("/info/name").and_then(Value::as_str) == Some("swarm"))
+            .and_then(|entry| entry.pointer("/info/modelFacingText"))
+            .and_then(Value::as_str)
+            .context("This language server did not expose the native /swarm skill.")?;
+        format!("/swarm {instruction}\n{prompt}")
+    } else {
+        input
+    };
+
+    let payload = chat_ops::build_send_user_message_payload(cascade, &input, config, &opts)?;
+    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
+        if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
+            crate::logging::info(&format!(
+                "SendUserCascadeMessage rejected effort config for {cascade}; retrying without reasoningConfig: {err:#}"
+            ));
+            let fallback_config = chat_ops::build_cascade_config(model, None)?;
+            let fallback_payload =
+                chat_ops::build_send_user_message_payload(cascade, &input, fallback_config, &opts)?;
+            remote
+                .unary("SendUserCascadeMessage", fallback_payload)
+                .await?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_trajectory_steps_map(remote: &Remote, cascade_id: &str) -> Result<BTreeMap<usize, Value>> {
+    let steps_resp = match remote
+        .unary(
+            "GetCascadeTrajectorySteps",
+            json!({"cascadeId": cascade_id}),
+        )
+        .await
+    {
+        Ok(resp)
+            if resp["steps"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()) =>
+        {
+            resp
+        }
+        first => match load_trajectory(remote, cascade_id).await {
+            Ok(()) => remote
+                .unary(
+                    "GetCascadeTrajectorySteps",
+                    json!({"cascadeId": cascade_id}),
+                )
+                .await?,
+            Err(_) => first?,
+        },
+    };
+    let mut map = BTreeMap::new();
+    if let Some(arr) = steps_resp["steps"].as_array() {
+        for (idx, step) in arr.iter().enumerate() {
+            map.insert(idx, step.clone());
+        }
+    }
+    Ok(map)
+}
+
+pub async fn subscribe_conversation(
+    remote: &Remote,
+    cascade_id: String,
+    project: String,
+    active_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    stream: Channel<ConversationStreamEvent>,
+) {
+    let Ok(valid_id) = validate_cascade_id(&cascade_id) else {
+        return;
+    };
+    let cascade = valid_id.to_owned();
+
+    let mut steps: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut trajectory_id = String::new();
+    let mut approvals: BTreeMap<u32, PendingApproval> = BTreeMap::new();
+    let mut diffs: BTreeMap<u32, FileDiffItem> = BTreeMap::new();
+    let mut telemetry = StreamTelemetry::default();
+    let mut running = false;
+    let mut counted_active = false;
+    let mut last_error: Option<String> = None;
+    let mut workspace_paths: Vec<String> = Vec::new();
+    let mut turn_started: Option<std::time::Instant> = None;
+    let mut first_token_ms: Option<u64> = None;
+
+    let set_active_count = |is_running: bool, counted: &mut bool| {
+        if is_running && !*counted {
+            active_streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *counted = true;
+        } else if !is_running && *counted {
+            active_streams.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            *counted = false;
+        }
+    };
+
+    if let Ok(initial_steps) = fetch_trajectory_steps_map(remote, &cascade).await {
+        steps = initial_steps;
+    }
+    if let Ok(meta) = remote
+        .unary("GetCascadeTrajectory", json!({"cascadeId": cascade}))
+        .await
+    {
+        let uris = collect_workspace_uris(&meta);
+        workspace_paths = uris
+            .iter()
+            .filter_map(|u| workspace_path_from_uri(u))
+            .collect();
+        if let Some(st) = meta["status"].as_str() {
+            running = is_active_run_status(st);
+        }
+        if let Some(tid) = string(&meta["trajectoryId"]) {
+            trajectory_id = tid.to_owned();
+        }
+    }
+    if !project.is_empty()
+        && let Ok(initial_diffs) = get_diffs(remote, &cascade, &project).await
+    {
+        for (i, item) in initial_diffs.into_iter().enumerate() {
+            diffs.insert(i as u32, item);
+        }
+    }
+    let ordered_init: Vec<Value> = steps.values().cloned().collect();
+    let init_offset = latest_user_turn_offset(&steps);
+    let _ = chat_ops::merge_stream_telemetry_from_steps(
+        &mut telemetry,
+        &ordered_init,
+        init_offset,
+        None,
+        None,
+        chat_ops::now_epoch_ms(),
+    );
+
+    set_active_count(running, &mut counted_active);
+    let initial_snap = build_conversation_snapshot(
+        &cascade,
+        &steps,
+        running,
+        &approvals,
+        &diffs,
+        &telemetry,
+        last_error.clone(),
+        &workspace_paths,
+    );
+    if stream.send(initial_snap).is_err() {
+        set_active_count(false, &mut counted_active);
+        return;
+    }
+
+    let mut backoff_ms: u64 = 500;
+    while !*cancel.borrow() {
+        let open_res = tokio::select! {
+            _ = cancel.changed() => break,
+            res = async {
+                let body = envelope(json!({
+                    "conversationId": cascade,
+                    "subscriberId": Uuid::new_v4().to_string(),
+                }))?;
+                remote.stream("StreamAgentStateUpdates", body).await
+            } => res,
+        };
+
+        let mut response = match open_res {
+            Ok(resp) => {
+                backoff_ms = 500;
+                resp
+            }
+            Err(err) => {
+                if *cancel.borrow() {
+                    break;
+                }
+                let _ = stream.send(ConversationStreamEvent::Reconnecting {
+                    cascade_id: cascade.clone(),
+                    reason: err.to_string(),
+                });
+                tokio::select! {
+                    _ = cancel.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(4000);
+                continue;
+            }
+        };
+
+        let mut buffer = Vec::new();
+        loop {
+            let chunk_res = tokio::select! {
+                _ = cancel.changed() => break,
+                res = response.chunk() => res,
+            };
+            let chunk = match chunk_res {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(err) => {
+                    if !*cancel.borrow() {
+                        let _ = stream.send(ConversationStreamEvent::Reconnecting {
+                            cascade_id: cascade.clone(),
+                            reason: err.to_string(),
+                        });
+                    }
+                    break;
+                }
+            };
+            buffer.extend_from_slice(&chunk);
+            let mut consumed = 0;
+            let mut stream_ended = false;
+            while let Ok(Some((size, flag, frame))) = next_frame(&buffer[consumed..]) {
+                consumed += size;
+                if flag == 2 {
+                    stream_ended = true;
+                    break;
+                }
+                let update = &frame["update"];
+                let trajectory = &update["mainTrajectoryUpdate"];
+                if let Some(id) = string(&update["trajectoryId"]) {
+                    trajectory_id = id.to_owned();
+                }
+
+                let mut state_changed = false;
+                for (index, step) in update_steps(trajectory) {
+                    if steps.get(&index) != Some(step) {
+                        if running && first_token_ms.is_none() && answer(step).is_some()
+                            && let Some(started) = turn_started
+                        {
+                            first_token_ms =
+                                Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                        }
+                        steps.insert(index, step.clone());
+                        state_changed = true;
+                    }
+                }
+
+                let turn_offset = latest_user_turn_offset(&steps);
+                if update_approvals(&mut approvals, trajectory, &trajectory_id, turn_offset) {
+                    state_changed = true;
+                }
+                if update_diffs(&mut diffs, &update["trajectoryFileDiffsUpdate"]) {
+                    state_changed = true;
+                }
+
+                let prev_running = running;
+                let mut transitioned_idle = false;
+                if let Some(status) = update["status"].as_str() {
+                    let next_running = is_active_run_status(status);
+                    if next_running != running {
+                        running = next_running;
+                        state_changed = true;
+                        if running {
+                            last_error = None;
+                            turn_started = Some(std::time::Instant::now());
+                            first_token_ms = None;
+                        } else {
+                            transitioned_idle = true;
+                        }
+                    }
+                    if status == "CASCADE_RUN_STATUS_ERROR" {
+                        if let Some(err) = error_message(&trajectory["lastStepError"]) {
+                            last_error = Some(err.to_owned());
+                            state_changed = true;
+                        }
+                    } else if status.ends_with("_IDLE") {
+                        approvals.clear();
+                    }
+                }
+
+                let elapsed_ms = turn_started
+                    .map(|s| s.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                if chat_ops::merge_stream_telemetry(
+                    &mut telemetry,
+                    update,
+                    turn_offset,
+                    elapsed_ms,
+                    first_token_ms,
+                    chat_ops::now_epoch_ms(),
+                ) {
+                    state_changed = true;
+                }
+
+                if transitioned_idle {
+                    if let Ok(fresh_steps) = fetch_trajectory_steps_map(remote, &cascade).await {
+                        steps = fresh_steps;
+                    }
+                    if !project.is_empty()
+                        && let Ok(fresh_diffs) = get_diffs(remote, &cascade, &project).await
+                    {
+                        diffs.clear();
+                        for (i, item) in fresh_diffs.into_iter().enumerate() {
+                            diffs.insert(i as u32, item);
+                        }
+                    }
+                    let final_offset = latest_user_turn_offset(&steps);
+                    let ordered_final: Vec<Value> = steps.values().cloned().collect();
+                    let _ = chat_ops::merge_stream_telemetry_from_steps(
+                        &mut telemetry,
+                        &ordered_final,
+                        final_offset,
+                        elapsed_ms,
+                        first_token_ms,
+                        chat_ops::now_epoch_ms(),
+                    );
+                    let mut fatal_after_reply: Option<String> = None;
+                    for (_, step) in steps.range(final_offset..) {
+                        if answer(step).is_some() {
+                            fatal_after_reply = None;
+                        } else if let Some(err) = fatal_step_error(step) {
+                            fatal_after_reply = Some(err.to_owned());
+                        }
+                    }
+                    if fatal_after_reply.is_some() {
+                        last_error = fatal_after_reply;
+                    }
+                    approvals.clear();
+                    turn_started = None;
+                    first_token_ms = None;
+                    state_changed = true;
+                }
+
+                if prev_running != running {
+                    set_active_count(running, &mut counted_active);
+                }
+
+                if state_changed {
+                    let snap = build_conversation_snapshot(
+                        &cascade,
+                        &steps,
+                        running,
+                        &approvals,
+                        &diffs,
+                        &telemetry,
+                        last_error.clone(),
+                        &workspace_paths,
+                    );
+                    if stream.send(snap).is_err() {
+                        set_active_count(false, &mut counted_active);
+                        return;
+                    }
+                }
+            }
+            buffer.drain(..consumed);
+            if stream_ended {
+                break;
+            }
+        }
+
+        if *cancel.borrow() {
+            break;
+        }
+        if let Ok(fresh_steps) = fetch_trajectory_steps_map(remote, &cascade).await
+            && fresh_steps != steps
+        {
+            steps = fresh_steps;
+            let snap = build_conversation_snapshot(
+                &cascade,
+                &steps,
+                running,
+                &approvals,
+                &diffs,
+                &telemetry,
+                last_error.clone(),
+                &workspace_paths,
+            );
+            if stream.send(snap).is_err() {
+                set_active_count(false, &mut counted_active);
+                return;
+            }
+        }
+        tokio::select! {
+            _ = cancel.changed() => break,
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
+        backoff_ms = (backoff_ms * 2).min(4000);
+    }
+
+    set_active_count(false, &mut counted_active);
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum ChatEvent {
     Started {
         #[serde(rename = "cascadeId")]
@@ -4363,5 +4910,75 @@ mod tests {
             claude.model_labels,
             vec!["Claude Opus 4.6", "Claude Sonnet 4.6", "GPT-5.2"]
         );
+    }
+
+    #[test]
+    fn builds_single_source_persistent_snapshots_for_running_and_idle_turns() {
+        let mut live_steps = BTreeMap::new();
+        live_steps.insert(
+            0,
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"userResponse": "Run build"}
+            }),
+        );
+        let snap_running = build_conversation_snapshot(
+            "cid-1",
+            &live_steps,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &StreamTelemetry::default(),
+            None,
+            &[],
+        );
+        match snap_running {
+            ConversationStreamEvent::Snapshot {
+                running,
+                messages,
+                live_activities,
+                ..
+            } => {
+                assert!(running);
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0].role, "you");
+                assert_eq!(messages[1].role, "assistant");
+                assert!(live_activities.is_empty());
+            }
+            _ => panic!("expected snapshot"),
+        }
+
+        live_steps.insert(
+            1,
+            json!({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "plannerResponse": {"thinking": "check", "response": "Build finished."}
+            }),
+        );
+        let snap_idle = build_conversation_snapshot(
+            "cid-1",
+            &live_steps,
+            false,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &StreamTelemetry::default(),
+            None,
+            &[],
+        );
+        match snap_idle {
+            ConversationStreamEvent::Snapshot {
+                running,
+                messages,
+                live_activities,
+                ..
+            } => {
+                assert!(!running);
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[1].text, "Build finished.");
+                assert!(live_activities.is_empty());
+            }
+            _ => panic!("expected snapshot"),
+        }
     }
 }
