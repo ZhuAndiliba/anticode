@@ -33,10 +33,12 @@ import { createStore } from "solid-js/store";
 import { messages as t } from "../locales/zh-CN";
 import {
   authMethodLabel,
+  effectiveDataDirMode,
   formatBytes,
   hostEndpointSummary,
   hostKindLabel,
   type AppSettings,
+  type DataDirMode,
   type Host,
   type HostSessionState,
   type InstalledLsVersion,
@@ -44,6 +46,7 @@ import {
   type LsInstallProgress,
   type LsReleaseItem,
   type LsStatus,
+  type OfficialConflict,
   type TargetKind,
 } from "../types";
 import { AppUpdater } from "./AppUpdater";
@@ -118,6 +121,9 @@ export function SettingsView(props: {
   onOpenWorkspace: (alias: string) => void;
   onConnect: (alias: string, options?: { isolated?: boolean }) => Promise<void>;
   onDisconnect: (alias: string) => Promise<void>;
+  onStopConflict: (alias: string, conflict: OfficialConflict) => Promise<void>;
+  onSetHostMode: (alias: string, mode: DataDirMode | "default", connectNow?: boolean) => Promise<void>;
+  stoppingConflictHost?: string;
   onRefreshHosts: () => Promise<void>;
   onAddSshHost: () => void;
   onEditSshHost: (host: Host) => void;
@@ -715,6 +721,9 @@ export function SettingsView(props: {
                       const isLsSelected = () => lsHostAlias() === host.alias;
                       const testState = () => testStates[key];
                       const badge = () => lsSummaryBadge(host);
+                      const overrideMode = () => props.settings.hostDataDirModes?.[host.alias];
+                      const activeMode = () => effectiveDataDirMode(props.settings, host.alias);
+                      const isStoppingConflict = () => props.stoppingConflictHost === host.alias;
 
                       return (
                         <article class="client-card" classList={{ "ls-selected": isLsSelected() }}>
@@ -750,21 +759,51 @@ export function SettingsView(props: {
                           <Show when={sess().conflict}>
                             {(conflict) => (
                               <div class="client-inline-note warn">
-                                <span>{conflict().reason}</span>
+                                <span>
+                                  {conflict().reason}
+                                  {conflict().pid ? `（PID ${conflict().pid}）` : ""}
+                                </span>
+                                <Show when={conflict().commandPreview}>
+                                  {(cmd) => (
+                                    <code class="client-conflict-cmd" title={cmd()}>
+                                      {cmd()}
+                                    </code>
+                                  )}
+                                </Show>
                                 <div class="client-conflict-actions">
                                   <button
                                     type="button"
                                     class="primary compact"
+                                    disabled={isStoppingConflict()}
                                     onClick={() => void props.onConnect(host.alias)}
                                   >
                                     已关闭官方，重试共享
                                   </button>
+                                  <Show when={conflict().canStopProcess && conflict().pid}>
+                                    <button
+                                      type="button"
+                                      class="secondary compact"
+                                      disabled={isStoppingConflict()}
+                                      onClick={() => void props.onStopConflict(host.alias, conflict())}
+                                    >
+                                      {isStoppingConflict() ? "正在停止…" : `停止后台 LS (PID ${conflict().pid})`}
+                                    </button>
+                                  </Show>
                                   <button
                                     type="button"
                                     class="secondary compact"
+                                    disabled={isStoppingConflict()}
+                                    onClick={() => void props.onSetHostMode(host.alias, "isolated", true)}
+                                  >
+                                    长期设为隔离
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    disabled={isStoppingConflict()}
                                     onClick={() => void props.onConnect(host.alias, { isolated: true })}
                                   >
-                                    临时用隔离目录启动
+                                    仅本次隔离
                                   </button>
                                 </div>
                               </div>
@@ -803,6 +842,34 @@ export function SettingsView(props: {
                               {testState()?.message}
                             </div>
                           </Show>
+
+                          <div class="client-mode-row">
+                            <span class="client-mode-label">数据目录</span>
+                            <select
+                              class="client-mode-select"
+                              aria-label={`${host.label} 数据目录模式`}
+                              value={overrideMode() ?? "default"}
+                              onChange={(e) =>
+                                void props.onSetHostMode(
+                                  host.alias,
+                                  e.currentTarget.value as DataDirMode | "default",
+                                  false,
+                                )
+                              }
+                            >
+                              <option value="default">
+                                跟随全局（当前：{props.settings.dataDirMode === "shared" ? "共享官方" : "独立隔离"}）
+                              </option>
+                              <option value="shared">共享官方目录（antigravity）</option>
+                              <option value="isolated">独立隔离目录（antigravity-desktop）</option>
+                            </select>
+                            <span
+                              class="client-mode-pill"
+                              classList={{ isolated: activeMode() === "isolated" }}
+                            >
+                              {activeMode() === "shared" ? "共享" : "隔离"}
+                            </span>
+                          </div>
 
                           <div class="client-card-actions">
                             <button
@@ -1519,9 +1586,9 @@ export function SettingsView(props: {
 
                 <div class="general-setting-block">
                   <div class="general-setting-info">
-                    <strong>历史记录与数据目录模式</strong>
+                    <strong>默认历史记录与数据目录模式</strong>
                     <p>
-                      控制启动语言服务器时使用的 <code>--app_data_dir</code>。切换后重新连接已在线的客户端即可生效。
+                      控制启动语言服务器时默认使用的 <code>--app_data_dir</code>。可在「客户端管理」里为单个客户端（如 WSL）单独覆盖，重连后生效。
                     </p>
                   </div>
                   <div class="data-dir-options" role="radiogroup" aria-label="历史记录与数据目录模式">

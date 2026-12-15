@@ -757,7 +757,11 @@ async fn connect(
         let mode = if isolated == Some(true) {
             ssh::DataDirMode::Isolated
         } else {
-            state.ssh.get_settings().await?.data_dir_mode
+            state
+                .ssh
+                .get_settings()
+                .await?
+                .effective_data_dir_mode(&host)
         };
         logging::info(&format!("connect host={host} mode={mode:?}"));
         let (target, endpoint) = {
@@ -821,6 +825,23 @@ async fn check_official_conflict(
     Box::pin(async {
         let session = session(&state, &host).await?;
         Ok(session.remote.check_official_conflict(&host).await)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn stop_official_conflict(
+    state: State<'_, AppState>,
+    host: String,
+    pid: u32,
+) -> CommandResult<()> {
+    Box::pin(async {
+        logging::info(&format!("stop_official_conflict host={host} pid={pid}"));
+        let target = state.ssh.resolve_target(&host).await?;
+        remote::stop_official_conflict(&target, pid).await?;
+        logging::info(&format!("stop_official_conflict ok host={host} pid={pid}"));
+        Ok(())
     })
     .await
     .map_err(error)
@@ -1582,6 +1603,7 @@ fn main() {
             add_project,
             connect,
             check_official_conflict,
+            stop_official_conflict,
             disconnect,
             host_status,
             upgrade_language_server,

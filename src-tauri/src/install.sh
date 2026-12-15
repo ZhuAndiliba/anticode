@@ -105,8 +105,12 @@ fi
 [ "$action" = launch ] || exit 0
 if [ "$record" = 1 ]; then record_version; fi
 printf 'AGD_VERSION: %s\n' "$version"
+case "$version" in
+    [0-9]*.*) ide_ver="$version" ;;
+    *) ide_ver="$latest" ;;
+esac
 exec python3 -c "$supervisor" "$launch_bin" --standalone --https_server_port=0 "--csrf_token=$csrf" \
     "--app_data_dir=$app_data_dir" --disable_telemetry --override_ide_name=antigravity \
-    --subclient_type=hub "--override_ide_version=$version" --override_user_agent_name=antigravity \
+    --subclient_type=hub "--override_ide_version=$ide_ver" --override_user_agent_name=antigravity \
     --api_server_url=https://generativelanguage.googleapis.com \
     --cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com
