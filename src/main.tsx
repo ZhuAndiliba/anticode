@@ -17,6 +17,8 @@ import {
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
+  Pin,
   Plus,
   RefreshCw,
   Search,
@@ -38,13 +40,14 @@ import { ChatMinimap, type MinimapItem } from "./components/ChatMinimap";
 import { ConfirmDialogHost, askConfirm } from "./components/ConfirmDialog";
 import { DiffReview, type FileDiffItem } from "./components/DiffReview";
 import { HostKeyModal, parseHostKeyError } from "./components/HostKeyModal";
-import { MarkdownMessage } from "./components/MarkdownMessage";
+import { extractNextButtons, MarkdownMessage } from "./components/MarkdownMessage";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { HostKindIcon, SettingsView } from "./components/SettingsView";
 import { SshHostModal } from "./components/SshHostModal";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { MessageCopyButton, ThinkingDots } from "./components/ThinkingDots";
+import { UsagePanel } from "./components/UsagePanel";
 import { locale, t as reviewText, ui } from "./i18n";
 import { editorText, formatRelativeTime, messages as t, serverUpdate } from "./locales/zh-CN";
 import ProjectFiles from "./project-files";
@@ -55,6 +58,7 @@ import {
   hostKindLabel,
   parseOfficialConflictError,
   type AppSettings,
+  type ConversationSummary,
   type DataDirMode,
   type Host,
   type HostReadiness,
@@ -78,18 +82,6 @@ type Chat = {
   error?: string;
   approvals?: PendingApproval[];
   diffs?: FileDiffItem[];
-};
-type ConversationSummary = {
-  cascadeId: string;
-  title: string;
-  stepCount: number;
-  status: string;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  workspaceUris: string[];
-  workspacePaths: string[];
-  archived: boolean;
-  pinned: boolean;
 };
 type LoadedConversation = {
   cascadeId: string;
@@ -208,6 +200,11 @@ function App() {
     hostDataDirModes: {},
   });
   const [stoppingConflictHost, setStoppingConflictHost] = createSignal("");
+  const [renaming, setRenaming] = createSignal<{ host: string; conv: ConversationSummary } | null>(null);
+  const [renameDraft, setRenameDraft] = createSignal("");
+  const [renameBusy, setRenameBusy] = createSignal(false);
+  const [renameError, setRenameError] = createSignal("");
+  const pendingResume = new Map<string, { projectPath: string; conv: ConversationSummary }>();
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
@@ -468,6 +465,18 @@ function App() {
       if (result.settings) {
         setSettings(result.settings);
       }
+      if (result.conversations) {
+        for (const host of result.hosts) {
+          const cached = result.conversations[host.alias];
+          if (
+            cached?.length &&
+            sessions[hostKey(host.alias)]?.phase !== "online" &&
+            !hostHistory(host.alias).items.length
+          ) {
+            setHistory(hostKey(host.alias), { items: cached, loading: false, error: undefined });
+          }
+        }
+      }
 
       const defaultAlias = result.settings?.defaultTarget ?? "local";
       const defaultHost = result.hosts.find((host) => host.alias === defaultAlias);
@@ -616,6 +625,7 @@ function App() {
 
   function finishDisconnect(host: string) {
     clearPoll(host);
+    pendingResume.delete(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
     setSessions(hostKey(host), {
       phase: "offline",
@@ -630,7 +640,7 @@ function App() {
       languageServerUpdate: null,
       upgrading: false,
     });
-    setHistory(hostKey(host), { items: [], loading: false, error: undefined });
+    setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: undefined });
     if (selectedHost() === host) {
       selectCascade("");
     }
@@ -667,6 +677,15 @@ function App() {
   async function resumeConversation(host: string, projectPath: string, conv: ConversationSummary) {
     const resolvedPath = projectPath || conv.workspacePaths[0] || "";
     openInWorkspace(host, resolvedPath, conv.cascadeId);
+    const currentPhase = sessions[hostKey(host)]?.phase ?? "offline";
+    if (currentPhase !== "online") {
+      pendingResume.set(host, { projectPath: resolvedPath, conv });
+      if (currentPhase === "offline" && !sessions[hostKey(host)]?.conflict) {
+        void connect(host);
+      }
+      return;
+    }
+    pendingResume.delete(host);
     const key = makeChatKey(host, resolvedPath, conv.cascadeId);
     const epoch = epochs.get(host);
     const seq = ++loadSeq;
@@ -701,6 +720,96 @@ function App() {
         pending: false,
         error: String(error),
       });
+    }
+  }
+
+  function sortConversations(items: ConversationSummary[]): ConversationSummary[] {
+    return [...items].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const ua = a.updatedAt ?? a.createdAt ?? "";
+      const ub = b.updatedAt ?? b.createdAt ?? "";
+      if (ua !== ub) return ub.localeCompare(ua);
+      return a.cascadeId.localeCompare(b.cascadeId);
+    });
+  }
+
+  async function togglePinConversation(event: MouseEvent, host: string, conv: ConversationSummary) {
+    event.stopPropagation();
+    const epoch = epochs.get(host);
+    const nextPinned = !conv.pinned;
+    try {
+      const updated = await invoke<ConversationSummary | null>("update_conversation", {
+        host,
+        cascadeId: conv.cascadeId,
+        pinned: nextPinned,
+      });
+      if (epochs.get(host) !== epoch) return;
+      const nextItems = hostHistory(host).items.map((item) =>
+        item.cascadeId === conv.cascadeId
+          ? {
+              ...item,
+              pinned: updated?.pinned ?? nextPinned,
+              title: updated?.title || item.title,
+              updatedAt: updated?.updatedAt ?? item.updatedAt,
+            }
+          : item,
+      );
+      setHistory(hostKey(host), "items", sortConversations(nextItems));
+    } catch (error) {
+      if (epochs.get(host) === epoch) {
+        setHistory(hostKey(host), "error", String(error));
+      }
+    }
+  }
+
+  function openRenameConversation(event: MouseEvent, host: string, conv: ConversationSummary) {
+    event.stopPropagation();
+    setRenaming({ host, conv });
+    setRenameDraft(conv.title || "");
+    setRenameError("");
+  }
+
+  function closeRenameConversation() {
+    setRenaming(null);
+    setRenameError("");
+  }
+
+  async function submitRenameConversation(event: SubmitEvent) {
+    event.preventDefault();
+    const target = renaming();
+    if (!target) return;
+    const title = renameDraft().trim();
+    if (!title) {
+      setRenameError("会话标题不能为空。");
+      return;
+    }
+    const { host, conv } = target;
+    const epoch = epochs.get(host);
+    setRenameBusy(true);
+    setRenameError("");
+    try {
+      const updated = await invoke<ConversationSummary | null>("update_conversation", {
+        host,
+        cascadeId: conv.cascadeId,
+        title,
+      });
+      if (epochs.get(host) === epoch) {
+        const nextItems = hostHistory(host).items.map((item) =>
+          item.cascadeId === conv.cascadeId
+            ? {
+                ...item,
+                title: updated?.title || title,
+                updatedAt: updated?.updatedAt ?? item.updatedAt,
+              }
+            : item,
+        );
+        setHistory(hostKey(host), "items", sortConversations(nextItems));
+      }
+      closeRenameConversation();
+    } catch (error) {
+      setRenameError(String(error));
+    } finally {
+      setRenameBusy(false);
     }
   }
 
@@ -748,6 +857,11 @@ function App() {
           if (status.dataDirMode === "shared") {
             startConflictWatcher(host, epoch);
           }
+          const queued = pendingResume.get(host);
+          if (queued) {
+            pendingResume.delete(host);
+            void resumeConversation(host, queued.projectPath, queued.conv);
+          }
         }
       } else if (phase !== "signIn" && attempt < 12) {
         timers.set(host, setTimeout(() => void poll(host, epoch, attempt + 1), 1100));
@@ -784,6 +898,7 @@ function App() {
       if (epochs.get(host) === epoch) await poll(host, epoch);
     } catch (error) {
       if (epochs.get(host) === epoch) {
+        pendingResume.delete(host);
         const conflict = parseOfficialConflictError(error);
         if (conflict) {
           setSessions(hostKey(host), { phase: "offline", conflict, error: undefined });
@@ -1169,15 +1284,13 @@ function App() {
                 {(host) => {
                   const hostOnline = () => sessions[hostKey(host.alias)]?.phase === "online";
                   const unmapped = () =>
-                    hostOnline()
-                      ? unmappedConversations(host.alias).filter(
-                          (conv) =>
-                            matches(host.label) ||
-                            matches(host.alias) ||
-                            matches(conv.title) ||
-                            conv.workspacePaths.some(matches),
-                        )
-                      : [];
+                    unmappedConversations(host.alias).filter(
+                      (conv) =>
+                        matches(host.label) ||
+                        matches(host.alias) ||
+                        matches(conv.title) ||
+                        conv.workspacePaths.some(matches),
+                    );
                   return (
                     <div class="host-group">
                       <div
@@ -1229,7 +1342,7 @@ function App() {
                             )}
                           >
                             {(path) => {
-                              const convs = () => (hostOnline() ? conversationsForProject(host.alias, path) : []);
+                              const convs = () => conversationsForProject(host.alias, path);
                               const projectActive = () =>
                                 view() === "workspace" &&
                                 selectedHost() === host.alias &&
@@ -1245,7 +1358,7 @@ function App() {
                                     >
                                       <Folder size={15} />
                                       <span>{basename(path)}</span>
-                                      <Show when={hostOnline() && convs().length > 0}>
+                                      <Show when={convs().length > 0}>
                                         <span class="conv-count">{convs().length}</span>
                                       </Show>
                                     </button>
@@ -1260,7 +1373,7 @@ function App() {
                                       </button>
                                     </Show>
                                   </div>
-                                  <Show when={hostOnline() && convs().length > 0}>
+                                  <Show when={convs().length > 0}>
                                     <div class="conv-list">
                                       <For each={convs()}>
                                         {(conv) => (
@@ -1271,7 +1384,14 @@ function App() {
                                                 view() === "workspace" &&
                                                 selectedHost() === host.alias &&
                                                 selectedCascade() === conv.cascadeId,
+                                              offline: !hostOnline(),
+                                              "has-actions": hostOnline(),
                                             }}
+                                            title={
+                                              hostOnline()
+                                                ? conv.title || t.sidebar.untitledConversation
+                                                : `${conv.title || t.sidebar.untitledConversation}（离线缓存，点击后连接查看）`
+                                            }
                                             onClick={() => void resumeConversation(host.alias, path, conv)}
                                             role="button"
                                             tabIndex={0}
@@ -1282,27 +1402,51 @@ function App() {
                                               }
                                             }}
                                           >
-                                            <Show when={conv.status === "running"}>
+                                            <Show when={conv.pinned}>
+                                              <Pin size={10} class="conv-pin-badge" />
+                                            </Show>
+                                            <Show when={hostOnline() && conv.status === "running"}>
                                               <span class="status-dot connecting conv-dot" />
                                             </Show>
-                                            <span
-                                              class="conv-title"
-                                              title={conv.title || t.sidebar.untitledConversation}
-                                            >
+                                            <span class="conv-title">
                                               {conv.title || t.sidebar.untitledConversation}
                                             </span>
                                             <span class="conv-trailing">
                                               <span class="conv-time">
                                                 {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
                                               </span>
-                                              <button
-                                                class="icon conv-delete"
-                                                title={t.sidebar.deleteConversation}
-                                                aria-label={t.sidebar.deleteConversation}
-                                                onClick={(e) => void deleteConversation(e, host.alias, conv)}
-                                              >
-                                                <Trash2 size={12} />
-                                              </button>
+                                              <Show when={hostOnline()}>
+                                                <span class="conv-actions">
+                                                  <button
+                                                    type="button"
+                                                    class="icon conv-action-btn"
+                                                    classList={{ pinned: conv.pinned }}
+                                                    title={conv.pinned ? "取消置顶" : "置顶会话"}
+                                                    aria-label={conv.pinned ? "取消置顶" : "置顶会话"}
+                                                    onClick={(e) => void togglePinConversation(e, host.alias, conv)}
+                                                  >
+                                                    <Pin size={11} />
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    class="icon conv-action-btn"
+                                                    title="重命名会话"
+                                                    aria-label="重命名会话"
+                                                    onClick={(e) => openRenameConversation(e, host.alias, conv)}
+                                                  >
+                                                    <Pencil size={11} />
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    class="icon conv-delete"
+                                                    title={t.sidebar.deleteConversation}
+                                                    aria-label={t.sidebar.deleteConversation}
+                                                    onClick={(e) => void deleteConversation(e, host.alias, conv)}
+                                                  >
+                                                    <Trash2 size={11} />
+                                                  </button>
+                                                </span>
+                                              </Show>
                                             </span>
                                           </div>
                                         )}
@@ -1330,7 +1474,14 @@ function App() {
                                           view() === "workspace" &&
                                           selectedHost() === host.alias &&
                                           selectedCascade() === conv.cascadeId,
+                                        offline: !hostOnline(),
+                                        "has-actions": hostOnline(),
                                       }}
+                                      title={
+                                        hostOnline()
+                                          ? conv.title || t.sidebar.untitledConversation
+                                          : `${conv.title || t.sidebar.untitledConversation}（离线缓存，点击后连接查看）`
+                                      }
                                       onClick={() =>
                                         void resumeConversation(host.alias, conv.workspacePaths[0] ?? "", conv)
                                       }
@@ -1343,24 +1494,51 @@ function App() {
                                         }
                                       }}
                                     >
-                                      <Show when={conv.status === "running"}>
+                                      <Show when={conv.pinned}>
+                                        <Pin size={10} class="conv-pin-badge" />
+                                      </Show>
+                                      <Show when={hostOnline() && conv.status === "running"}>
                                         <span class="status-dot connecting conv-dot" />
                                       </Show>
-                                      <span class="conv-title" title={conv.title || t.sidebar.untitledConversation}>
+                                      <span class="conv-title">
                                         {conv.title || t.sidebar.untitledConversation}
                                       </span>
                                       <span class="conv-trailing">
                                         <span class="conv-time">
                                           {formatRelativeTime(conv.updatedAt ?? conv.createdAt)}
                                         </span>
-                                        <button
-                                          class="icon conv-delete"
-                                          title={t.sidebar.deleteConversation}
-                                          aria-label={t.sidebar.deleteConversation}
-                                          onClick={(e) => void deleteConversation(e, host.alias, conv)}
-                                        >
-                                          <Trash2 size={12} />
-                                        </button>
+                                        <Show when={hostOnline()}>
+                                          <span class="conv-actions">
+                                            <button
+                                              type="button"
+                                              class="icon conv-action-btn"
+                                              classList={{ pinned: conv.pinned }}
+                                              title={conv.pinned ? "取消置顶" : "置顶会话"}
+                                              aria-label={conv.pinned ? "取消置顶" : "置顶会话"}
+                                              onClick={(e) => void togglePinConversation(e, host.alias, conv)}
+                                            >
+                                              <Pin size={11} />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="icon conv-action-btn"
+                                              title="重命名会话"
+                                              aria-label="重命名会话"
+                                              onClick={(e) => openRenameConversation(e, host.alias, conv)}
+                                            >
+                                              <Pencil size={11} />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="icon conv-delete"
+                                              title={t.sidebar.deleteConversation}
+                                              aria-label={t.sidebar.deleteConversation}
+                                              onClick={(e) => void deleteConversation(e, host.alias, conv)}
+                                            >
+                                              <Trash2 size={11} />
+                                            </button>
+                                          </span>
+                                        </Show>
                                       </span>
                                     </div>
                                   )}
@@ -1860,7 +2038,7 @@ function App() {
                                               </Show>
                                               <Show when={message.text}>
                                                 <div class="message-head-actions">
-                                                  <MessageCopyButton text={message.text} />
+                                                  <MessageCopyButton text={extractNextButtons(message.text).body} />
                                                 </div>
                                               </Show>
                                             </div>
@@ -1877,6 +2055,17 @@ function App() {
                                                 streaming={Boolean(
                                                   chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1,
                                                 )}
+                                                showSuggestions={
+                                                  !chat()?.pending && index() === (chat()?.messages.length ?? 0) - 1
+                                                }
+                                                onSelectSuggestion={(suggestion) => {
+                                                  if (ready() && isConfiguredProject() && !chat()?.pending) {
+                                                    void send(suggestion);
+                                                  } else {
+                                                    setDrafts(chatKey(), suggestion);
+                                                    queueMicrotask(() => composerInputRef?.focus());
+                                                  }
+                                                }}
                                               />
                                             </Show>
                                           </div>
@@ -2063,9 +2252,19 @@ function App() {
                 onCountChange={setTerminalCount}
                 onHostKeyPrompt={promptHostKeyTrust}
               />
+              <Show when={panelOpen() && tab() === "Usage"}>
+                <UsagePanel
+                  visible={panelOpen() && tab() === "Usage"}
+                  host={selectedHost()}
+                  hostLabel={current()?.label}
+                  online={session().phase === "online"}
+                  onConnect={() => {
+                    if (selectedHost()) void connect(selectedHost());
+                  }}
+                />
+              </Show>
               <Show
                 when={
-                  tab() === "Usage" ||
                   (tab() === "Files" && !isConfiguredProject()) ||
                   ((tab() === "Swarm" || tab() === "Changes") &&
                     (!isConfiguredProject() || session().phase !== "online"))
@@ -2196,6 +2395,64 @@ function App() {
         onConfirm={confirmHostKey}
         onCancel={cancelHostKey}
       />
+
+      {/* Rename Conversation Dialog */}
+      <Show when={renaming()}>
+        <dialog
+          class="dialog"
+          ref={(element) => queueMicrotask(() => element.showModal())}
+          aria-labelledby="rename-conv-title"
+          onClose={closeRenameConversation}
+          onCancel={(event) => {
+            event.preventDefault();
+            closeRenameConversation();
+          }}
+          onClick={(event) => {
+            if (!renameBusy() && isDialogBackdropClick(event)) {
+              closeRenameConversation();
+            }
+          }}
+        >
+          <form onSubmit={submitRenameConversation}>
+            <div class="dialog-top">
+              <div class="emblem">
+                <Pencil size={20} />
+              </div>
+              <button
+                class="icon"
+                type="button"
+                title={t.dialog.close}
+                aria-label={t.dialog.close}
+                onClick={closeRenameConversation}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <h1 id="rename-conv-title">重命名会话</h1>
+            <p>修改后将同步更新语言服务器和本地历史记录缓存。</p>
+            <label for="rename-conv-input">新标题</label>
+            <input
+              id="rename-conv-input"
+              autofocus
+              maxLength={200}
+              placeholder="输入会话标题…"
+              value={renameDraft()}
+              onInput={(e) => setRenameDraft(e.currentTarget.value)}
+            />
+            <Show when={renameError()}>
+              <div class="notice error">{renameError()}</div>
+            </Show>
+            <div class="dialog-buttons">
+              <button type="button" class="secondary" disabled={renameBusy()} onClick={closeRenameConversation}>
+                取消
+              </button>
+              <button type="submit" class="primary" disabled={renameBusy() || !renameDraft().trim()}>
+                {renameBusy() ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </form>
+        </dialog>
+      </Show>
 
       {/* Global Confirm Dialog Host */}
       <ConfirmDialogHost />

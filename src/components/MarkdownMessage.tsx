@@ -1244,10 +1244,80 @@ function BlockList(props: { blocks: BlockNode[]; showTrailingCursor?: boolean })
 }
 
 // ---------------------------------------------------------------------------
+// Next-button suggestion extraction ([next-button:TEXT])
+// ---------------------------------------------------------------------------
+const NEXT_BUTTON_RE = /\[next-button:([^\]\r\n]+)\]/g;
+const NEXT_BUTTON_LINE_RE = /^(?:\s*\[next-button:[^\]\r\n]+\])+\s*$/;
+const PARTIAL_NEXT_BUTTON_RE = /(?:\s*\[next-button:[^\]\r\n]*)$/;
+
+export function extractNextButtons(
+  raw: string,
+  streaming = false,
+): { body: string; suggestions: string[] } {
+  if (!raw) return { body: "", suggestions: [] };
+
+  // Check if we are currently inside an unclosed fenced code block
+  let inFence = false;
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  for (const line of lines) {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+    }
+  }
+  if (inFence) {
+    return { body: raw, suggestions: [] };
+  }
+
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") {
+    end -= 1;
+  }
+  if (end === 0) {
+    return { body: raw, suggestions: [] };
+  }
+
+  const lastLine = lines[end - 1];
+  const suggestions: string[] = [];
+  if (NEXT_BUTTON_LINE_RE.test(lastLine)) {
+    for (const match of lastLine.matchAll(NEXT_BUTTON_RE)) {
+      const text = match[1]?.trim();
+      if (text && !suggestions.includes(text)) {
+        suggestions.push(text);
+      }
+    }
+    let bodyEnd = end - 1;
+    while (bodyEnd > 0 && lines[bodyEnd - 1].trim() === "") {
+      bodyEnd -= 1;
+    }
+    return {
+      body: lines.slice(0, bodyEnd).join("\n"),
+      suggestions,
+    };
+  }
+
+  if (streaming && lastLine.includes("[next-button:")) {
+    const cleanedLast = lastLine.replace(NEXT_BUTTON_RE, "").replace(PARTIAL_NEXT_BUTTON_RE, "").trimEnd();
+    const nextLines = lines.slice(0, end - 1);
+    if (cleanedLast) nextLines.push(cleanedLast);
+    return { body: nextLines.join("\n"), suggestions: [] };
+  }
+
+  return { body: raw, suggestions: [] };
+}
+
+// ---------------------------------------------------------------------------
 // Public Component
 // ---------------------------------------------------------------------------
-export function MarkdownMessage(props: { text: string; streaming?: boolean }): JSX.Element {
-  const blocks = createMemo(() => parseMarkdown(props.text ?? ""));
+export function MarkdownMessage(props: {
+  text: string;
+  streaming?: boolean;
+  showSuggestions?: boolean;
+  onSelectSuggestion?: (text: string) => void;
+}): JSX.Element {
+  const parsed = createMemo(() => extractNextButtons(props.text ?? "", Boolean(props.streaming)));
+  const blocks = createMemo(() => parseMarkdown(parsed().body));
+  const suggestions = () =>
+    props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
   return (
     <div class="md-message" classList={{ "is-streaming": Boolean(props.streaming) }}>
@@ -1260,6 +1330,21 @@ export function MarkdownMessage(props: { text: string; streaming?: boolean }): J
         }
       >
         <BlockList blocks={blocks()} showTrailingCursor={Boolean(props.streaming)} />
+      </Show>
+      <Show when={suggestions().length > 0}>
+        <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
+          <Index each={suggestions()}>
+            {(label) => (
+              <button
+                type="button"
+                class="md-next-button"
+                onClick={() => props.onSelectSuggestion?.(label())}
+              >
+                {label()}
+              </button>
+            )}
+          </Index>
+        </div>
       </Show>
     </div>
   );

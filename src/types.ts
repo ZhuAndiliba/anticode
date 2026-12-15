@@ -63,11 +63,46 @@ export function parseOfficialConflictError(err: unknown): OfficialConflict | nul
   return null;
 }
 
+export type ConversationSummary = {
+  cascadeId: string;
+  title: string;
+  stepCount: number;
+  status: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  workspaceUris: string[];
+  workspacePaths: string[];
+  archived: boolean;
+  pinned: boolean;
+};
+
+export type ModelQuotaItem = {
+  id: string;
+  label: string;
+  remainingFraction?: number | null;
+  resetTime?: string | null;
+  disabled: boolean;
+};
+
+export type UserQuotaSummary = {
+  accountName?: string | null;
+  email?: string | null;
+  planName?: string | null;
+  tierName?: string | null;
+  promptCreditsRemaining?: number | null;
+  promptCreditsMonthly?: number | null;
+  flowCreditsRemaining?: number | null;
+  flowCreditsMonthly?: number | null;
+  models: ModelQuotaItem[];
+  rawQuotaSummary?: unknown;
+};
+
 export type Sidebar = {
   hosts: Host[];
   projects: Record<string, string[]>;
   invalidated: string[];
   settings: AppSettings;
+  conversations?: Record<string, ConversationSummary[]>;
 };
 
 export type SshHostInput = {

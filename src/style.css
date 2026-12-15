@@ -834,6 +834,20 @@ code {
   font-weight: 500;
 }
 
+.conv-row.offline {
+  opacity: 0.72;
+}
+
+.conv-row.offline:hover {
+  opacity: 0.96;
+}
+
+.conv-pin-badge {
+  flex: none;
+  color: var(--accent);
+  opacity: 0.85;
+}
+
 .conv-dot {
   width: 6px;
   height: 6px;
@@ -867,28 +881,48 @@ code {
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 
-.conv-delete {
+.conv-actions {
   position: absolute;
   right: 0;
   top: 50%;
   transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-left: 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-hover);
   opacity: 0;
   pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.conv-row.active .conv-actions {
+  background: var(--bg-active);
+}
+
+.conv-action-btn,
+.conv-delete {
   padding: 3px;
   color: var(--text-muted);
 }
 
-.conv-delete:active:not(:disabled) {
-  transform: translateY(-50%) scale(0.95);
+.conv-action-btn.pinned {
+  color: var(--accent);
 }
 
-.conv-row:hover .conv-time,
-.conv-row:focus-within .conv-time {
+.conv-action-btn:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.conv-row.has-actions:hover .conv-time,
+.conv-row.has-actions:focus-within .conv-time {
   opacity: 0;
 }
 
-.conv-row:hover .conv-delete,
-.conv-row:focus-within .conv-delete {
+.conv-row.has-actions:hover .conv-actions,
+.conv-row.has-actions:focus-within .conv-actions {
   opacity: 1;
   pointer-events: auto;
 }
