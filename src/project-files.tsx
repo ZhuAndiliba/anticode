@@ -20,7 +20,12 @@ type Props = { host: string; project: string; visible: boolean; connected: boole
 
 const editorModule = () => import("./monaco");
 const join = (parent: string, name: string) => parent ? parent + "/" + name : name;
-const filename = (path: string) => path.split("/").at(-1) ?? path;
+const toMonacoPath = (project: string, filePath: string) => {
+  const normalizedProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
+  const full = join(normalizedProject, filePath);
+  return full.startsWith("/") ? full : `/${full}`;
+};
+const filename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 const inEntry = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
 const actionTitle = (action: Action) => action.kind === "rename" ? t.rename : action.kind === "delete" ? t.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
@@ -150,7 +155,7 @@ export default function ProjectFiles(props: Props) {
   const value = (tab: Tab) => tab.model.getValue(editorTextPreference, true);
 
   function makeTab(monaco: Awaited<ReturnType<typeof startEditor>>, path: string, content: string, saved = content): Tab {
-    const uri = monaco.Uri.from({ scheme: "ssh", authority: encodeURIComponent(props.host), path: join(props.project, path) });
+    const uri = monaco.Uri.from({ scheme: "ssh", authority: encodeURIComponent(props.host), path: toMonacoPath(props.project, path) });
     const model = monaco.editor.createModel(content, undefined, uri);
     const tab: Tab = { path, model, saved, listener: model.onDidChangeContent(() => updateDirty(tab)) };
     return tab;
