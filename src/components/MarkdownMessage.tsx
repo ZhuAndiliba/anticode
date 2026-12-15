@@ -1875,151 +1875,73 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
         </Show>
 
         <Show when={hasActionBar()}>
-          <Show
-            when={isUserRole()}
-            fallback={
-              <div
-                class="md-message-actions"
-                classList={{ "is-visible": copiedMd() }}
-                role="toolbar"
-                aria-label="消息操作"
-              >
-                <button
-                  type="button"
-                  class="md-action-btn"
-                  classList={{ "is-copied": copiedMd() }}
-                  title={copiedMd() ? "已复制" : "复制 Markdown 原文"}
-                  aria-label={copiedMd() ? "已复制" : "复制 Markdown 原文"}
-                  onClick={() => void handleCopyMarkdown()}
-                >
-                  <Show when={copiedMd()} fallback={<Copy size={12} />}>
-                    <Check size={12} />
-                  </Show>
-                  <span>{copiedMd() ? "已复制" : "复制"}</span>
-                </button>
-
-                <Show when={props.onQuote}>
-                  <button
-                    type="button"
-                    class="md-action-btn"
-                    title="引用此消息到输入框"
-                    aria-label="引用此消息"
-                    onClick={() => props.onQuote?.(parsed().body)}
-                  >
-                    <Quote size={12} />
-                    <span>引用</span>
-                  </button>
-                </Show>
-
-                <Show when={props.onAskBtw}>
-                  <button
-                    type="button"
-                    class="md-action-btn"
-                    title="针对此消息发起 /btw 旁路追问"
-                    aria-label="旁路追问"
-                    onClick={() => props.onAskBtw?.(parsed().body)}
-                  >
-                    <CornerDownRight size={12} />
-                    <span>/btw</span>
-                  </button>
-                </Show>
-
-                <Show when={props.onForkHere}>
-                  <button
-                    type="button"
-                    class="md-action-btn"
-                    title="从此消息创建分支对话"
-                    aria-label="从此分支"
-                    onClick={() => props.onForkHere?.()}
-                  >
-                    <GitFork size={12} />
-                    <span>从此分支</span>
-                  </button>
-                </Show>
-
-                <Show when={canEditResend()}>
-                  <button
-                    type="button"
-                    class="md-action-btn"
-                    title="编辑此消息并重新发送"
-                    aria-label="编辑重发"
-                    onClick={startInlineEdit}
-                  >
-                    <Pencil size={12} />
-                    <span>编辑重发</span>
-                  </button>
-                </Show>
-              </div>
-            }
+          <div
+            class="md-message-actions"
+            classList={{ "is-user": isUserRole(), "is-visible": copiedMd() }}
+            role="toolbar"
+            aria-label="消息操作"
           >
-            <div
-              class="md-message-actions is-user"
-              classList={{ "is-visible": copiedMd() }}
-              role="toolbar"
-              aria-label="消息操作"
+            <button
+              type="button"
+              class="md-action-icon-btn"
+              classList={{ "is-copied": copiedMd() }}
+              title={copiedMd() ? "已复制" : "复制"}
+              aria-label={copiedMd() ? "已复制" : "复制"}
+              onClick={() => void handleCopyMarkdown()}
             >
+              <Show when={copiedMd()} fallback={<Copy size={13} strokeWidth={1.9} />}>
+                <Check size={13} strokeWidth={2.1} />
+              </Show>
+            </button>
+
+            <Show when={props.onQuote}>
               <button
                 type="button"
                 class="md-action-icon-btn"
-                classList={{ "is-copied": copiedMd() }}
-                title={copiedMd() ? "已复制" : "复制"}
-                aria-label={copiedMd() ? "已复制" : "复制"}
-                onClick={() => void handleCopyMarkdown()}
+                title="引用到输入框"
+                aria-label="引用到输入框"
+                onClick={() => props.onQuote?.(parsed().body)}
               >
-                <Show when={copiedMd()} fallback={<Copy size={13} strokeWidth={1.9} />}>
-                  <Check size={13} strokeWidth={2.1} />
-                </Show>
+                <Quote size={13} strokeWidth={1.9} />
               </button>
+            </Show>
 
-              <Show when={props.onQuote}>
-                <button
-                  type="button"
-                  class="md-action-icon-btn"
-                  title="引用到输入框"
-                  aria-label="引用到输入框"
-                  onClick={() => props.onQuote?.(parsed().body)}
-                >
-                  <Quote size={13} strokeWidth={1.9} />
-                </button>
-              </Show>
+            <Show when={props.onAskBtw}>
+              <button
+                type="button"
+                class="md-action-icon-btn"
+                title="发起 /btw 旁路追问"
+                aria-label="发起 /btw 旁路追问"
+                onClick={() => props.onAskBtw?.(parsed().body)}
+              >
+                <CornerDownRight size={13} strokeWidth={1.9} />
+              </button>
+            </Show>
 
-              <Show when={props.onAskBtw}>
-                <button
-                  type="button"
-                  class="md-action-icon-btn"
-                  title="发起 /btw 旁路追问"
-                  aria-label="发起 /btw 旁路追问"
-                  onClick={() => props.onAskBtw?.(parsed().body)}
-                >
-                  <CornerDownRight size={13} strokeWidth={1.9} />
-                </button>
-              </Show>
+            <Show when={canEditResend()}>
+              <button
+                type="button"
+                class="md-action-icon-btn"
+                title="编辑重发"
+                aria-label="编辑重发"
+                onClick={startInlineEdit}
+              >
+                <Pencil size={13} strokeWidth={1.9} />
+              </button>
+            </Show>
 
-              <Show when={canEditResend()}>
-                <button
-                  type="button"
-                  class="md-action-icon-btn"
-                  title="编辑重发"
-                  aria-label="编辑重发"
-                  onClick={startInlineEdit}
-                >
-                  <Pencil size={13} strokeWidth={1.9} />
-                </button>
-              </Show>
-
-              <Show when={props.onForkHere}>
-                <button
-                  type="button"
-                  class="md-action-icon-btn"
-                  title="从此分支"
-                  aria-label="从此分支"
-                  onClick={() => props.onForkHere?.()}
-                >
-                  <GitFork size={13} strokeWidth={1.9} />
-                </button>
-              </Show>
-            </div>
-          </Show>
+            <Show when={props.onForkHere}>
+              <button
+                type="button"
+                class="md-action-icon-btn"
+                title="从此分支"
+                aria-label="从此分支"
+                onClick={() => props.onForkHere?.()}
+              >
+                <GitFork size={13} strokeWidth={1.9} />
+              </button>
+            </Show>
+          </div>
         </Show>
       </Show>
     </div>
