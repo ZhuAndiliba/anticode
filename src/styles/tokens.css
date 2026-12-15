@@ -85,6 +85,15 @@
   --text-xl: 20px;
   --text-2xl: 24px;
 
+  /* Theme Extension Hooks (Reserved for future theme presets & optics) */
+  --surface-alpha: 1;
+  --backdrop-blur: 0px;
+  --user-bubble-bg: var(--bg-subtle);
+  --user-bubble-border: var(--border-default);
+  --ambient-gradient: none;
+  --composer-beam: transparent;
+  --code-ligatures: normal;
+
   /* Compatibility Aliases */
   --line: var(--border-default);
   --muted: var(--text-muted);
@@ -146,6 +155,15 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.26);
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.32);
   --shadow-dialog: 0 28px 72px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.04);
+
+  /* Theme Extension Hooks (Reserved for future theme presets & optics) */
+  --surface-alpha: 1;
+  --backdrop-blur: 0px;
+  --user-bubble-bg: var(--bg-subtle);
+  --user-bubble-border: var(--border-default);
+  --ambient-gradient: none;
+  --composer-beam: transparent;
+  --code-ligatures: normal;
 }
 
 /* System-preference fallback before JS sets data-theme */
@@ -198,6 +216,14 @@
     --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.26);
     --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.32);
     --shadow-dialog: 0 28px 72px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.04);
+
+    --surface-alpha: 1;
+    --backdrop-blur: 0px;
+    --user-bubble-bg: var(--bg-subtle);
+    --user-bubble-border: var(--border-default);
+    --ambient-gradient: none;
+    --composer-beam: transparent;
+    --code-ligatures: normal;
   }
 }
 
@@ -334,7 +360,21 @@
 }
 
 /* ==========================================================================
-   Reduced Motion Preference
+   Theme Extension Wallpaper Layer Slot
+   ========================================================================== */
+
+.ag-wallpaper-slot {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+/* ==========================================================================
+   Reduced Motion Preference & Explicit Motion Level Override
    ========================================================================== */
 
 @media (prefers-reduced-motion: reduce) {
@@ -346,4 +386,13 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+[data-motion-level="reduced"] *,
+[data-motion-level="reduced"] *::before,
+[data-motion-level="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
