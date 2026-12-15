@@ -14,6 +14,8 @@ export type AssistantTimelineProps = {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenSwarm?: (target?: string) => void;
+  onOpenConversation?: (conversationId: string) => void;
   onForkHere?: () => void;
   onQuote?: (text: string) => void;
   onAskBtw?: (text: string) => void;
@@ -109,6 +111,8 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                       onOpenFile={props.onOpenFile}
                       onOpenFileAtLine={props.onOpenFileAtLine}
                       onFileLinkContextMenu={props.onFileLinkContextMenu}
+                      onOpenSwarm={props.onOpenSwarm}
+                      onOpenConversation={props.onOpenConversation}
                       onForkHere={isLast() ? props.onForkHere : undefined}
                       onQuote={props.onQuote}
                       onAskBtw={props.onAskBtw}

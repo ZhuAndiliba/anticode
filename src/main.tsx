@@ -4766,6 +4766,8 @@ function App() {
                                                             onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                             onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                             onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                            onOpenSwarm={() => selectPanel("Swarm")}
+                                                            onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
                                                             onForkHere={
                                                               selectedCascade() && !chat()?.pending
                                                                 ? () =>
@@ -4789,6 +4791,8 @@ function App() {
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                       onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                       onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                      onOpenSwarm={() => selectPanel("Swarm")}
+                                                      onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
                                                       onForkHere={
                                                         selectedCascade() && !chat()?.pending
                                                           ? () =>

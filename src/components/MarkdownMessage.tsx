@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, Pencil, Quote, Send, X } from "lucide-solid";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, MessageSquare, Pencil, Quote, Send, Sparkles, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
@@ -30,6 +30,8 @@ export type MarkdownMessageProps = {
   codeCollapseLineThreshold?: number;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenSwarm?: (target?: string) => void;
+  onOpenConversation?: (conversationId: string) => void;
   showActions?: boolean;
   onCopyMarkdown?: (text: string) => void;
   onQuote?: (text: string) => void;
@@ -67,6 +69,87 @@ async function copyPlainText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+type ParsedActionLink = {
+  kind: "swarm" | "sidecar" | "conversation";
+  target: string;
+  rawUrl: string;
+};
+
+function parseActionHref(raw: string, label = ""): ParsedActionLink | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (/^swarm:\/\//i.test(trimmed) || /^antigravity:\/\/swarm/i.test(trimmed)) {
+    return { kind: "swarm", target: trimmed, rawUrl: trimmed };
+  }
+  if (/^sidecar:\/\//i.test(trimmed)) {
+    const isSwarm = /swarm/i.test(trimmed) || /swarm|蜂群/i.test(label);
+    return {
+      kind: isSwarm ? "swarm" : "sidecar",
+      target: trimmed.slice("sidecar://".length),
+      rawUrl: trimmed,
+    };
+  }
+  if (/^conversation:\/\//i.test(trimmed)) {
+    const id = trimmed.slice("conversation://".length).replace(/^\/+/, "").trim();
+    if (id) return { kind: "conversation", target: id, rawUrl: trimmed };
+  }
+  return null;
+}
+
+type ExtractedSkillTag = {
+  name: string;
+  path?: string;
+};
+
+function extractSkillTags(raw: string): {
+  skills: ExtractedSkillTag[];
+  cleanBody: string;
+  plainCopy: string;
+} {
+  if (!raw || !/<SKILL>/i.test(raw)) {
+    return { skills: [], cleanBody: raw, plainCopy: raw };
+  }
+  const skills: ExtractedSkillTag[] = [];
+  const seen = new Set<string>();
+  const cleanBody = raw
+    .replace(
+      /(?:^|\s)(\/[a-zA-Z0-9_-]+)?\s*<SKILL>([\s\S]*?)<\/SKILL>/gi,
+      (_match, slashPrefix: string | undefined, inner: string) => {
+        const quotedName = inner.match(/use the\s+"([^"]+)"\s+skill/i)?.[1]?.trim();
+        const pathMatch = inner.match(/path to the skill file is:\s*([^\s<]+)/i)?.[1]?.trim();
+        const folderFallback = pathMatch
+          ? pathMatch.replace(/\/SKILL\.md$/i, "").split(/[\\/]/).filter(Boolean).pop()
+          : undefined;
+        const slashName = slashPrefix ? slashPrefix.slice(1) : undefined;
+        const name = (slashName || quotedName || folderFallback || "skill").trim();
+        if (!seen.has(name.toLowerCase())) {
+          seen.add(name.toLowerCase());
+          skills.push({ name, path: pathMatch });
+        }
+        return "\n";
+      },
+    )
+    .replace(/^\s*\n+/, "")
+    .trim();
+
+  const prefixText = skills.map((s) => `/${s.name}`).join(" ");
+  const plainCopy = [prefixText, cleanBody].filter(Boolean).join(" ").trim();
+  return { skills, cleanBody, plainCopy };
+}
+
+function normalizeActionDirectives(raw: string): string {
+  if (!raw) return raw;
+  return raw
+    .replace(
+      /<(?:swarm-ui-pill|swarm-ui-button|open-swarm-ui|ui-plugin-pill)[^>]*>([\s\S]*?)<\/(?:swarm-ui-pill|swarm-ui-button|open-swarm-ui|ui-plugin-pill)>/gi,
+      (_m, inner: string) => {
+        const lbl = inner.trim() || "Open the Swarm UI";
+        return `[${lbl}](swarm://board)`;
+      },
+    )
+    .replace(/^([ \t]*)(Open the Swarm UI)[ \t]*$/gm, "$1[$2](swarm://board)");
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +551,13 @@ type InlineNode =
       startLine?: number;
       endLine?: number;
     }
+  | {
+      type: "actionLink";
+      kind: "swarm" | "sidecar" | "conversation";
+      label: string;
+      target: string;
+      rawUrl: string;
+    }
   | { type: "imageRef"; index: number }
   | { type: "br" };
 
@@ -750,6 +840,20 @@ function tryParseLink(
         lineRange: fileLink.lineRange,
         startLine: fileLink.startLine,
         endLine: fileLink.endLine,
+      },
+      nextIndex: closeParen + 1,
+    };
+  }
+
+  const actionLink = parseActionHref(urlRaw, label);
+  if (actionLink) {
+    return {
+      node: {
+        type: "actionLink",
+        kind: actionLink.kind,
+        label: label || (actionLink.kind === "swarm" ? "打开蜂群看板" : actionLink.target),
+        target: actionLink.target,
+        rawUrl: actionLink.rawUrl,
       },
       nextIndex: closeParen + 1,
     };
@@ -1094,6 +1198,8 @@ type FileLinkHandlers = {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenSwarm?: (target?: string) => void;
+  onOpenConversation?: (conversationId: string) => void;
   images?: readonly MessageImage[];
   onPreviewImage?: (img: MessageImage) => void;
 };
@@ -1270,6 +1376,37 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
                 handlers={handlers}
               />
             )}
+          </Match>
+          <Match when={node.type === "actionLink" && node}>
+            {(n) => {
+              const displayLabel = () => {
+                const raw = n().label.trim();
+                if (/^open the swarm ui$/i.test(raw)) return "打开蜂群看板";
+                return raw;
+              };
+              const isConv = () => n().kind === "conversation";
+              return (
+                <button
+                  type="button"
+                  class="md-action-pill"
+                  classList={{ "is-swarm": n().kind === "swarm", "is-conv": isConv() }}
+                  title={isConv() ? `跳转到会话 ${n().target}` : `打开 ${displayLabel()}`}
+                  onClick={() => {
+                    if (isConv()) {
+                      handlers?.onOpenConversation?.(n().target);
+                    } else {
+                      handlers?.onOpenSwarm?.(n().target);
+                    }
+                  }}
+                >
+                  <Show when={isConv()} fallback={<LayoutGrid size={13} />}>
+                    <MessageSquare size={13} />
+                  </Show>
+                  <span>{displayLabel()}</span>
+                  <ArrowUpRight size={12} class="md-action-pill-arrow" />
+                </button>
+              );
+            }}
           </Match>
           <Match when={node.type === "imageRef" && node}>
             {(n) => <InlineImageChip index={n().index} handlers={handlers} />}
@@ -1672,8 +1809,18 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     if (copyTimer !== undefined) clearTimeout(copyTimer);
   });
 
-  const parsed = createMemo(() => extractNextButtons(props.text ?? "", Boolean(props.streaming)));
-  const blocks = createMemo(() => parseMarkdown(parsed().body));
+  const parsed = createMemo(() => {
+    const raw = props.text ?? "";
+    const normalized =
+      props.role === "user" ? raw : normalizeActionDirectives(raw);
+    return extractNextButtons(normalized, Boolean(props.streaming));
+  });
+  const skillExtract = createMemo(() =>
+    props.role === "user"
+      ? extractSkillTags(parsed().body)
+      : { skills: [] as ExtractedSkillTag[], cleanBody: parsed().body, plainCopy: parsed().body },
+  );
+  const blocks = createMemo(() => parseMarkdown(skillExtract().cleanBody));
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
@@ -1681,6 +1828,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     onOpenFile: props.onOpenFile,
     onOpenFileAtLine: props.onOpenFileAtLine,
     onFileLinkContextMenu: props.onFileLinkContextMenu,
+    onOpenSwarm: props.onOpenSwarm,
+    onOpenConversation: props.onOpenConversation,
     images: props.images,
     onPreviewImage: (img) => setLightboxImg(img),
   }));
@@ -1718,7 +1867,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   );
 
   async function handleCopyMarkdown() {
-    const raw = props.text ?? "";
+    const raw = skillExtract().plainCopy;
     const ok = await copyPlainText(raw);
     if (ok) {
       setCopiedMd(true);
@@ -1729,7 +1878,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   }
 
   function startInlineEdit() {
-    setEditDraft(props.text ?? "");
+    setEditDraft(skillExtract().plainCopy);
     setEditing(true);
   }
 
@@ -1802,6 +1951,21 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
         }
       >
         <div class="md-message-content">
+          <Show when={skillExtract().skills.length > 0}>
+            <div class="md-user-skills">
+              <For each={skillExtract().skills}>
+                {(skill) => (
+                  <span
+                    class="md-skill-chip"
+                    title={skill.path ? `已加载技能：${skill.path}` : `技能 /${skill.name}`}
+                  >
+                    <Sparkles size={11} />
+                    <span>/{skill.name}</span>
+                  </span>
+                )}
+              </For>
+            </div>
+          </Show>
           <Show
             when={blocks().length > 0}
             fallback={
@@ -1900,7 +2064,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                 class="md-action-icon-btn"
                 title="引用到输入框"
                 aria-label="引用到输入框"
-                onClick={() => props.onQuote?.(parsed().body)}
+                onClick={() => props.onQuote?.(skillExtract().plainCopy)}
               >
                 <Quote size={13} strokeWidth={1.9} />
               </button>
@@ -1912,7 +2076,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                 class="md-action-icon-btn"
                 title="发起 /btw 旁路追问"
                 aria-label="发起 /btw 旁路追问"
-                onClick={() => props.onAskBtw?.(parsed().body)}
+                onClick={() => props.onAskBtw?.(skillExtract().plainCopy)}
               >
                 <CornerDownRight size={13} strokeWidth={1.9} />
               </button>

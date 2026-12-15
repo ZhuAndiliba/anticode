@@ -8,6 +8,24 @@
   min-width: 0;
 }
 
+/* Eliminate empty vertical gap from unhovered action bar on intermediate timeline segments */
+.ag-tl-text:not(:last-child) .md-message {
+  position: relative;
+}
+
+.ag-tl-text:not(:last-child) .md-message > .md-message-actions {
+  position: absolute;
+  right: 0;
+  bottom: -10px;
+  z-index: 4;
+  margin-top: 0;
+  padding: 1px 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+
 .ag-tl-group {
   display: flex;
   flex-direction: column;
