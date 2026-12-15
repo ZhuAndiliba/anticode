@@ -1054,6 +1054,103 @@ fn normalize_step_status(step: &Value) -> String {
     }
 }
 
+fn parse_tool_args_json(step: &Value) -> Option<Value> {
+    for ptr in [
+        "/metadata/toolCall/argumentsJson",
+        "/generic/toolCall/argumentsJson",
+        "/generic/argumentsJson",
+        "/mcpToolCall/argumentsJson",
+        "/mcpTool/toolCall/argumentsJson",
+    ] {
+        if let Some(raw) = step.pointer(ptr).and_then(Value::as_str)
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+        {
+            return Some(val);
+        }
+    }
+    for ptr in ["/generic/arguments", "/generic/args", "/mcpToolCall/arguments"] {
+        if let Some(val) = step.pointer(ptr)
+            && val.is_object()
+        {
+            return Some(val.clone());
+        }
+    }
+    None
+}
+
+fn friendly_tool_activity(tool: &str, args: Option<&Value>, meta_summary: Option<&str>) -> Option<(String, String, String)> {
+    let trimmed = tool.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "update_steps" {
+        return None;
+    }
+    if lower == "update_focus" {
+        let focus = args
+            .and_then(|v| v.get("focus").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(("focus".into(), chat::truncate_activity(focus, 96), String::new()));
+    }
+    let arg_summary = args
+        .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = arg_summary.or(meta_summary);
+    let path_arg = args
+        .and_then(|v| {
+            v.get("Path")
+                .or_else(|| v.get("path"))
+                .or_else(|| v.get("targetFile"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if lower.contains("read_file") || lower.contains("read_slices") || lower.contains("quick_outline") {
+        let detail = path_arg
+            .map(chat::short_path_label)
+            .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
+            .unwrap_or_default();
+        return Some(("read".into(), "读取文件".into(), detail));
+    }
+    if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits") {
+        let detail = path_arg
+            .map(chat::short_path_label)
+            .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
+            .unwrap_or_default();
+        return Some(("edit".into(), "编辑文件".into(), detail));
+    }
+    if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+        let detail = summary
+            .or_else(|| args.and_then(|v| v.get("query").and_then(Value::as_str)))
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("search".into(), "检索代码".into(), detail));
+    }
+    if lower.contains("run_command") || lower.contains("run_checks") {
+        let detail = summary
+            .or_else(|| args.and_then(|v| v.get("CommandLine").and_then(Value::as_str)))
+            .map(|s| chat::truncate_activity(s, 96))
+            .unwrap_or_default();
+        return Some(("command".into(), "运行命令".into(), detail));
+    }
+
+    let clean_name = trimmed
+        .strip_prefix("default_api:")
+        .unwrap_or(trimmed);
+    let label = if let Some(s) = summary {
+        chat::truncate_activity(s, 96)
+    } else {
+        clean_name.to_owned()
+    };
+    let detail = if summary.is_some() {
+        String::new()
+    } else {
+        path_arg.map(chat::short_path_label).unwrap_or_default()
+    };
+    Some(("tool".into(), label, detail))
+}
+
 pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<LiveActivityEvent> {
     let step_id = step["stepId"]
         .as_str()
@@ -1086,7 +1183,7 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         ("/readFile/absolutePathUri", "read", "读取文件", true),
         ("/readFile/path", "read", "读取文件", true),
         ("/writeToFile/targetFile", "edit", "写入文件", true),
-        ("/writeFile/path", "edit", "写入文件", true),
+        ("/writeToFile/path", "edit", "写入文件", true),
         ("/codeAction/targetFile", "edit", "编辑文件", true),
         ("/replaceFileContent/targetFile", "edit", "编辑文件", true),
         ("/multiReplaceFileContent/targetFile", "edit", "编辑文件", true),
@@ -1116,33 +1213,34 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         }
     }
 
+    let meta_summary = step
+        .pointer("/metadata/toolSummary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tool_args = parse_tool_args_json(step);
+
     if let Some(tool) = step
-        .pointer("/mcpToolCall/toolName")
+        .pointer("/metadata/toolCall/name")
+        .or_else(|| step.pointer("/mcpToolCall/toolName"))
         .or_else(|| step.pointer("/mcpTool/toolCall/name"))
+        .or_else(|| step.pointer("/generic/toolCall/name"))
         .or_else(|| step.pointer("/generic/toolName"))
         .or_else(|| step.pointer("/generic/name"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        let summary = step
-            .pointer("/metadata/toolSummary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let detail = match summary {
-            Some(s) => chat::truncate_activity(s, 120),
-            None => tool.trim().to_owned(),
-        };
+        let (kind, label, detail) = friendly_tool_activity(tool, tool_args.as_ref(), meta_summary)?;
         return Some(LiveActivityEvent {
             step_id,
-            kind: "tool".into(),
-            label: format!("调用工具 {tool}"),
+            kind,
+            label,
             detail,
             status,
         });
     }
 
-    // Planner thinking or intermediate commentary paired with tool calls.
+    // Planner thinking (skip duplicating commentary already streamed into message.text).
     if let Some(planner) = step.get("plannerResponse") {
         let thinking = planner["thinking"]
             .as_str()
@@ -1150,10 +1248,6 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let has_response = chat::answer(step).is_some();
-        let has_tool_calls = planner["toolCalls"]
-            .as_array()
-            .or_else(|| planner["tool_calls"].as_array())
-            .is_some_and(|calls| !calls.is_empty());
 
         if let Some(thought) = thinking
             && (!has_response || status == "running")
@@ -1163,17 +1257,6 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
                 kind: "thinking".into(),
                 label: "思考中".into(),
                 detail: chat::truncate_activity(thought, 120),
-                status,
-            });
-        }
-        if has_tool_calls
-            && let Some(commentary) = chat::answer(step)
-        {
-            return Some(LiveActivityEvent {
-                step_id,
-                kind: "commentary".into(),
-                label: "阶段说明".into(),
-                detail: chat::truncate_activity(commentary, 120),
                 status,
             });
         }
@@ -1199,26 +1282,35 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         return None;
     }
 
+    if let Some(s) = meta_summary {
+        return Some(LiveActivityEvent {
+            step_id,
+            kind: "step".into(),
+            label: chat::truncate_activity(s, 96),
+            detail: String::new(),
+            status,
+        });
+    }
+
     let nice = step_type
         .strip_prefix("CORTEX_STEP_TYPE_")
         .unwrap_or(step_type)
         .to_ascii_lowercase()
         .replace('_', " ");
-    if nice.is_empty() {
-        return None;
+    if nice.is_empty() || nice == "generic" {
+        return Some(LiveActivityEvent {
+            step_id,
+            kind: "tool".into(),
+            label: "调用工具".into(),
+            detail: String::new(),
+            status,
+        });
     }
-    let detail = step
-        .pointer("/metadata/toolSummary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| chat::truncate_activity(s, 120))
-        .unwrap_or_else(|| nice.clone());
     Some(LiveActivityEvent {
         step_id,
         kind: "step".into(),
-        label: "执行步骤".into(),
-        detail,
+        label: nice,
+        detail: String::new(),
         status,
     })
 }
@@ -2301,19 +2393,47 @@ mod tests {
         });
 
         let activities = extract_live_activities(&update, 1);
-        assert_eq!(activities.len(), 3);
-        assert_eq!(activities[0].step_id, "s-plan");
-        assert_eq!(activities[0].kind, "commentary");
-        assert_eq!(activities[0].status, "done");
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].step_id, "s-cmd");
+        assert_eq!(activities[0].kind, "command");
+        assert_eq!(activities[0].status, "running");
+        assert!(activities[0].detail.contains("cargo test"));
 
-        assert_eq!(activities[1].step_id, "s-cmd");
-        assert_eq!(activities[1].kind, "command");
-        assert_eq!(activities[1].status, "running");
-        assert!(activities[1].detail.contains("cargo test"));
+        assert_eq!(activities[1].step_id, "s-read");
+        assert_eq!(activities[1].kind, "read");
+        assert_eq!(activities[1].detail, "chat.rs");
 
-        assert_eq!(activities[2].step_id, "s-read");
-        assert_eq!(activities[2].kind, "read");
-        assert_eq!(activities[2].detail, "chat.rs");
+        // Generic tool with update_focus and toolSummary should map cleanly instead of raw "generic".
+        let focus_step = json!({
+            "stepId": "s-focus",
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "toolCall": {
+                    "name": "update_focus",
+                    "argumentsJson": "{\"focus\":\"Inspecting BaoCode settings\"}"
+                }
+            }
+        });
+        let focus_ev = extract_live_activity_step(4, &focus_step).unwrap();
+        assert_eq!(focus_ev.kind, "focus");
+        assert_eq!(focus_ev.label, "Inspecting BaoCode settings");
+
+        let mcp_step = json!({
+            "stepId": "s-mcp",
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_batch_search",
+                    "argumentsJson": "{\"toolSummary\":\"List BaoCode settings\"}"
+                }
+            }
+        });
+        let mcp_ev = extract_live_activity_step(5, &mcp_step).unwrap();
+        assert_eq!(mcp_ev.kind, "search");
+        assert_eq!(mcp_ev.label, "检索代码");
+        assert_eq!(mcp_ev.detail, "List BaoCode settings");
 
         let plan = extract_plan_steps_from_update(&update["mainTrajectoryUpdate"], 1).unwrap();
         assert_eq!(

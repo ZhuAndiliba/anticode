@@ -1,18 +1,15 @@
 import {
-  Activity,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  Check,
+  ChevronRight,
   FileCode,
   Loader2,
-  MessageSquareText,
   Search,
   Sparkles,
   Terminal,
   Wrench,
   XCircle,
 } from "lucide-solid";
-import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import "./LiveActivityFeed.css";
 
 export type ActivityStatus =
@@ -55,6 +52,14 @@ function isItemFailed(status: string): boolean {
   return s === "failed" || s === "error";
 }
 
+function formatElapsed(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+}
+
 function formatDuration(ms?: number): string | null {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return null;
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -79,10 +84,7 @@ function KindIcon(props: { kind: string }): JSX.Element {
       <Match when={norm() === "search" || norm() === "grep" || norm() === "find"}>
         <Search size={12} />
       </Match>
-      <Match when={norm() === "commentary"}>
-        <MessageSquareText size={12} />
-      </Match>
-      <Match when={norm() === "thinking" || norm() === "reasoning"}>
+      <Match when={norm() === "thinking" || norm() === "reasoning" || norm() === "focus"}>
         <Sparkles size={12} />
       </Match>
     </Switch>
@@ -91,52 +93,85 @@ function KindIcon(props: { kind: string }): JSX.Element {
 
 export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
   const [expanded, setExpanded] = createSignal(Boolean(props.defaultExpanded));
+  const [startedAtMs, setStartedAtMs] = createSignal<number | null>(null);
+  const [elapsedSec, setElapsedSec] = createSignal(0);
 
-  const commentaryItems = createMemo(() =>
-    props.items.filter((it) => it.kind.trim().toLowerCase() === "commentary"),
-  );
-
-  const toolItems = createMemo(() =>
-    props.items.filter((it) => it.kind.trim().toLowerCase() !== "commentary"),
-  );
-
-  const activeItems = createMemo(() => toolItems().filter((it) => isItemActive(it.status)));
-  const completedItems = createMemo(() => toolItems().filter((it) => !isItemActive(it.status)));
-
-  const latestCommentary = createMemo(() => {
-    if (props.commentary?.trim()) return props.commentary.trim();
-    const list = commentaryItems();
-    if (list.length === 0) return "";
-    const last = list[list.length - 1];
-    return (last.detail || last.label).trim();
+  createEffect(() => {
+    if (props.streaming) {
+      let start = startedAtMs();
+      if (start === null) {
+        start = Date.now();
+        setStartedAtMs(start);
+      }
+      const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - start!) / 1000)));
+      tick();
+      const id = window.setInterval(tick, 1000);
+      onCleanup(() => window.clearInterval(id));
+    }
   });
+
+  // Separate focus updates (used for quiet status title) from concrete step rows;
+  // omit commentary duplicates because the assistant message body renders them cleanly.
+  const latestFocus = createMemo(() => {
+    for (let i = props.items.length - 1; i >= 0; i--) {
+      const it = props.items[i];
+      if (it.kind.trim().toLowerCase() === "focus" && it.label.trim()) {
+        return it.label.trim();
+      }
+    }
+    return "";
+  });
+
+  const stepItems = createMemo(() =>
+    props.items.filter((it) => {
+      const k = it.kind.trim().toLowerCase();
+      return k !== "commentary" && k !== "focus";
+    }),
+  );
+
+  const activeItems = createMemo(() => stepItems().filter((it) => isItemActive(it.status)));
+  const completedItems = createMemo(() => stepItems().filter((it) => !isItemActive(it.status)));
 
   const totalDiff = createMemo(() => {
     let added = 0;
     let removed = 0;
-    for (const item of toolItems()) {
+    for (const item of stepItems()) {
       if (typeof item.diffAdded === "number" && item.diffAdded > 0) added += item.diffAdded;
       if (typeof item.diffRemoved === "number" && item.diffRemoved > 0) removed += item.diffRemoved;
     }
     return { added, removed, hasDiff: added > 0 || removed > 0 };
   });
 
-  const hasFailed = createMemo(() => completedItems().some((it) => isItemFailed(it.status)));
-
+  const isWorking = createMemo(() => Boolean(props.streaming) || activeItems().length > 0);
   const hasVisibleContent = createMemo(
-    () => props.items.length > 0 || Boolean(latestCommentary()),
+    () => stepItems().length > 0 || Boolean(latestFocus()),
   );
 
-  const headerTitle = createMemo(() => {
-    const active = activeItems();
-    if (active.length > 0) {
-      return active[active.length - 1].label;
+  const summaryText = createMemo(() => {
+    const elapsed = formatElapsed(elapsedSec());
+    const doneCount = completedItems().length;
+    const totalCount = stepItems().length;
+
+    if (isWorking()) {
+      const focus = latestFocus();
+      if (focus) {
+        return elapsed ? `${focus} (${elapsed})` : focus;
+      }
+      const active = activeItems();
+      if (active.length > 0) {
+        const cur = active[active.length - 1];
+        const phrase = cur.detail && cur.detail !== cur.label ? `${cur.label} ${cur.detail}` : cur.label;
+        return elapsed ? `${phrase} (${elapsed})` : phrase;
+      }
+      return elapsed ? `思考中 (${elapsed})` : "思考中";
     }
-    if (props.streaming && toolItems().length === 0) {
-      return "正在思考与准备工具调用";
-    }
-    const count = completedItems().length;
-    return count > 0 ? `已完成 ${count} 项操作` : "过程活动";
+
+    const parts: string[] = [];
+    if (elapsed) parts.push(`用时 ${elapsed}`);
+    if (doneCount > 0) parts.push(`完成 ${doneCount} 个步骤`);
+    else if (totalCount > 0) parts.push(`${totalCount} 个步骤`);
+    else if (latestFocus()) parts.push(latestFocus());
+    return parts.join("  ") || "已完成";
   });
 
   return (
@@ -144,168 +179,104 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
       <div
         class={props.class ? `live-activity-feed ${props.class}` : "live-activity-feed"}
         classList={{
-          "is-streaming": Boolean(props.streaming) || activeItems().length > 0,
+          "is-streaming": isWorking(),
           "is-expanded": expanded(),
         }}
       >
-        {/* Summary toggle header */}
+        {/* Official Antigravity style: quiet frameless single-line toggle */}
         <button
           type="button"
-          class="live-activity-header"
+          class="live-activity-toggle"
           aria-expanded={expanded()}
           onClick={() => setExpanded((prev) => !prev)}
         >
-          <span class="live-activity-header-lead">
-            <Switch fallback={<Activity size={13} class="live-activity-icon-neutral" />}>
-              <Match when={activeItems().length > 0 || props.streaming}>
-                <Loader2 size={13} class="live-activity-icon-spin" />
-              </Match>
-              <Match when={hasFailed()}>
-                <XCircle size={13} class="live-activity-icon-danger" />
-              </Match>
-              <Match when={completedItems().length > 0}>
-                <CheckCircle2 size={13} class="live-activity-icon-done" />
-              </Match>
-            </Switch>
-
-            <span class="live-activity-title">{headerTitle()}</span>
-          </span>
-
-          <span class="live-activity-header-meta">
-            <Show when={totalDiff().hasDiff}>
-              <span class="live-activity-diff-pill">
-                <span class="diff-add">+{totalDiff().added}</span>
-                <span class="diff-slash">/</span>
-                <span class="diff-del">-{totalDiff().removed}</span>
-              </span>
-            </Show>
-
-            <Show when={completedItems().length > 0}>
-              <span class="live-activity-count">
-                {activeItems().length > 0
-                  ? `已完成 ${completedItems().length} 步`
-                  : `${completedItems().length} 步`}
-              </span>
-            </Show>
-
-            <Show when={completedItems().length > 0 || commentaryItems().length > 0}>
-              <span class="live-activity-chevron" aria-hidden="true">
-                <Show when={expanded()} fallback={<ChevronDown size={13} />}>
-                  <ChevronUp size={13} />
-                </Show>
-              </span>
-            </Show>
-          </span>
+          <Show when={isWorking()}>
+            <Loader2 size={12} class="live-activity-icon-spin" />
+          </Show>
+          <span class="live-activity-summary">{summaryText()}</span>
+          <Show when={totalDiff().hasDiff}>
+            <span class="live-activity-diff-inline">
+              <span class="diff-add">+{totalDiff().added}</span>
+              <span class="diff-del">-{totalDiff().removed}</span>
+            </span>
+          </Show>
+          <Show when={stepItems().length > 0}>
+            <ChevronRight
+              size={13}
+              class="live-activity-chevron"
+              classList={{ "is-open": expanded() }}
+            />
+          </Show>
         </button>
 
-        {/* Active running step spotlight (always visible while running) */}
-        <Show when={activeItems().length > 0}>
-          <div class="live-activity-active-list">
-            <For each={activeItems()}>
-              {(item) => (
-                <div class="live-activity-active-row">
-                  <span class="live-activity-kind-badge is-active">
-                    <KindIcon kind={item.kind} />
-                  </span>
-                  <div class="live-activity-step-body">
-                    <div class="live-activity-step-top">
-                      <span class="live-activity-step-label">{item.label}</span>
-                      <Show when={item.filePath}>
-                        {(fp) => (
-                          <button
-                            type="button"
-                            class="live-activity-file-btn"
-                            title={fp()}
-                            onClick={() => props.onOpenFile?.(fp())}
-                          >
-                            {baseFileName(fp())}
-                          </button>
-                        )}
-                      </Show>
-                    </div>
-                    <Show when={item.detail}>
-                      <div class="live-activity-step-detail">{item.detail}</div>
-                    </Show>
-                  </div>
-                  <Loader2 size={12} class="live-activity-icon-spin" />
-                </div>
-              )}
-            </For>
-          </div>
-        </Show>
-
-        {/* Live intermediate commentary snippet */}
-        <Show when={latestCommentary()}>
-          {(note) => (
-            <div class="live-activity-commentary">
-              <MessageSquareText size={12} class="live-activity-commentary-icon" />
-              <span>{note()}</span>
-            </div>
-          )}
-        </Show>
-
-        {/* Collapsible completed steps timeline */}
-        <Show when={expanded() && completedItems().length > 0}>
-          <div class="live-activity-timeline">
-            <For each={completedItems()}>
+        {/* Quiet indented vertical rail when expanded */}
+        <Show when={expanded() && stepItems().length > 0}>
+          <div class="live-activity-rail">
+            <For each={stepItems()}>
               {(item) => {
+                const active = () => isItemActive(item.status);
                 const failed = () => isItemFailed(item.status);
-                const hasStepDiff = () =>
-                  (item.diffAdded !== undefined && item.diffAdded > 0) ||
-                  (item.diffRemoved !== undefined && item.diffRemoved > 0);
                 const dur = () => formatDuration(item.durationMs);
+                const showDetail = () => {
+                  const d = item.detail?.trim() ?? "";
+                  return Boolean(d) && d !== item.label.trim() && d.toLowerCase() !== "generic";
+                };
                 return (
                   <div
-                    class="live-activity-step"
-                    classList={{ "is-failed": failed() }}
+                    class="live-activity-row"
+                    classList={{ "is-active": active(), "is-failed": failed() }}
                   >
-                    <span class="live-activity-step-status" aria-hidden="true">
-                      <Show
-                        when={failed()}
-                        fallback={<CheckCircle2 size={12} class="live-activity-icon-done" />}
-                      >
-                        <XCircle size={12} class="live-activity-icon-danger" />
-                      </Show>
+                    <span class="live-activity-row-icon">
+                      <Switch fallback={<KindIcon kind={item.kind} />}>
+                        <Match when={active()}>
+                          <Loader2 size={11} class="live-activity-icon-spin" />
+                        </Match>
+                        <Match when={failed()}>
+                          <XCircle size={11} class="live-activity-icon-danger" />
+                        </Match>
+                      </Switch>
                     </span>
 
-                    <span class="live-activity-kind-badge">
-                      <KindIcon kind={item.kind} />
-                    </span>
+                    <span class="live-activity-row-label">{item.label}</span>
 
-                    <div class="live-activity-step-body">
-                      <div class="live-activity-step-top">
-                        <span class="live-activity-step-label">{item.label}</span>
+                    <Show when={item.filePath}>
+                      {(fp) => (
+                        <button
+                          type="button"
+                          class="live-activity-file-link"
+                          title={fp()}
+                          onClick={() => props.onOpenFile?.(fp())}
+                        >
+                          {baseFileName(fp())}
+                        </button>
+                      )}
+                    </Show>
 
-                        <Show when={item.filePath}>
-                          {(fp) => (
-                            <button
-                              type="button"
-                              class="live-activity-file-btn"
-                              title={fp()}
-                              onClick={() => props.onOpenFile?.(fp())}
-                            >
-                              {baseFileName(fp())}
-                            </button>
-                          )}
-                        </Show>
+                    <Show when={showDetail()}>
+                      <span class="live-activity-row-detail" title={item.detail}>
+                        {item.detail}
+                      </span>
+                    </Show>
 
-                        <Show when={hasStepDiff()}>
-                          <span class="live-activity-diff-pill is-inline">
-                            <span class="diff-add">+{item.diffAdded ?? 0}</span>
-                            <span class="diff-slash">/</span>
-                            <span class="diff-del">-{item.diffRemoved ?? 0}</span>
-                          </span>
-                        </Show>
+                    <Show
+                      when={
+                        (item.diffAdded !== undefined && item.diffAdded > 0) ||
+                        (item.diffRemoved !== undefined && item.diffRemoved > 0)
+                      }
+                    >
+                      <span class="live-activity-diff-inline">
+                        <span class="diff-add">+{item.diffAdded ?? 0}</span>
+                        <span class="diff-del">-{item.diffRemoved ?? 0}</span>
+                      </span>
+                    </Show>
 
-                        <Show when={dur()}>
-                          {(d) => <span class="live-activity-dur">{d()}</span>}
-                        </Show>
-                      </div>
+                    <Show when={dur()}>
+                      {(d) => <span class="live-activity-row-dur">{d()}</span>}
+                    </Show>
 
-                      <Show when={item.detail}>
-                        <div class="live-activity-step-detail">{item.detail}</div>
-                      </Show>
-                    </div>
+                    <Show when={!active() && !failed()}>
+                      <Check size={11} class="live-activity-row-check" />
+                    </Show>
                   </div>
                 );
               }}
