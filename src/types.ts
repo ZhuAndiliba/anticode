@@ -16,12 +16,57 @@ export type Host = {
   hasPassphrase: boolean;
 };
 
+export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
+
 export type AppSettings = {
   autoConnect: boolean;
   defaultTarget: string;
   dataDirMode: DataDirMode;
   hostDataDirModes?: Record<string, DataDirMode>;
+  hiddenProjects?: Record<string, string[]>;
+  pinnedProjects?: Record<string, string[]>;
+  projectAliases?: Record<string, Record<string, string>>;
+  collapsedProjects?: Record<string, string[]>;
+  externalEditor?: ExternalEditor | string;
+  notificationsEnabled?: boolean;
+  minimizeToTray?: boolean;
+  cacheKeepaliveEnabled?: boolean;
+  autoCompactTokens?: number;
+  lowQuotaAlertPercent?: number;
+  stallHintMinutes?: number;
+  themePreset?: string;
 };
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  autoConnect: true,
+  defaultTarget: "local",
+  dataDirMode: "shared",
+  hostDataDirModes: {},
+  hiddenProjects: {},
+  pinnedProjects: {},
+  projectAliases: {},
+  collapsedProjects: {},
+  externalEditor: "auto",
+  notificationsEnabled: true,
+  minimizeToTray: false,
+  cacheKeepaliveEnabled: false,
+  autoCompactTokens: 0,
+  lowQuotaAlertPercent: 15,
+  stallHintMinutes: 5,
+  themePreset: "default",
+};
+
+export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  return {
+    ...DEFAULT_APP_SETTINGS,
+    ...(raw ?? {}),
+    hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
+    hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
+    pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
+    projectAliases: { ...(raw?.projectAliases ?? {}) },
+    collapsedProjects: { ...(raw?.collapsedProjects ?? {}) },
+  };
+}
 
 export function effectiveDataDirMode(settings: AppSettings, hostAlias: string): DataDirMode {
   return settings.hostDataDirModes?.[hostAlias] ?? settings.dataDirMode;
@@ -234,6 +279,109 @@ export function hostEndpointSummary(host: Host): string {
   const userPart = host.user ? `${host.user}@` : "";
   return `${userPart}${host.hostname}:${host.port}`;
 }
+
+export type LiveActivityEvent = {
+  stepId: string;
+  kind: string;
+  label: string;
+  detail: string;
+  status: string;
+};
+
+export type PlanStepItem = {
+  title: string;
+  status: string;
+};
+
+export type TokenGroup = {
+  label: string;
+  tokens: number;
+};
+
+export type StreamTelemetry = {
+  ttftMs?: number | null;
+  decodeTokPerSec?: number | null;
+  contextTokens?: number | null;
+  contextLimit?: number | null;
+  tokenGroups: TokenGroup[];
+  cacheHitRate?: number | null;
+  cacheExpiresAt?: number | null;
+};
+
+export type ErrorDiagnosis = {
+  category: string;
+  title: string;
+  suggestion: string;
+  raw: string;
+};
+
+export type SlashCommandItem = {
+  name: string;
+  description: string;
+  source: string;
+};
+
+export type ImageAttachment = {
+  name: string;
+  mimeType: string;
+  base64: string;
+};
+
+export type BtwMessage = {
+  id: string;
+  role: string;
+  text: string;
+  createdAt: string;
+};
+
+export type BtwSideThread = {
+  id: string;
+  parentCascadeId: string;
+  sideCascadeId?: string | null;
+  title: string;
+  collapsed: boolean;
+  messages: BtwMessage[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ForkResult = {
+  cascadeId: string;
+};
+
+export type EditResendResult = {
+  cascadeId: string;
+  strategy: string;
+  revertedToStep?: number | null;
+};
+
+export type GitFileEntry = {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+};
+
+export type GitStatusSummary = {
+  isRepo: boolean;
+  branch: string;
+  ahead: number;
+  behind: number;
+  additions: number;
+  deletions: number;
+  staged: GitFileEntry[];
+  unstaged: GitFileEntry[];
+  untracked: GitFileEntry[];
+};
+
+export type LsMemoryInfo = {
+  pid?: number | null;
+  rssBytes: number;
+  host: string;
+  version: string;
+  processName: string;
+  sampledAtMs: number;
+};
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
