@@ -3,7 +3,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import {
+  Box,
   Eraser,
+  Monitor,
   Plus,
   RotateCw,
   Server,
@@ -13,6 +15,8 @@ import {
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { createStore } from "solid-js/store";
 import { terminal as terminalText } from "../locales/zh-CN";
+import type { ParsedHostKeyError, TargetKind } from "../types";
+import { parseHostKeyError } from "./HostKeyModal";
 import "./terminal.css";
 
 type TerminalEvent =
@@ -25,6 +29,8 @@ type TerminalTab = {
   localId: string;
   index: number;
   host: string;
+  hostLabel: string;
+  hostKind: TargetKind;
   cwd: string;
   status: TabStatus;
   backendId?: string;
@@ -43,8 +49,11 @@ type MountedTerm = {
 type Props = {
   visible: boolean;
   host: string;
+  hostLabel?: string;
+  hostKind?: TargetKind;
   cwd: string;
   onCountChange?: (count: number) => void;
+  onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
 };
 
 const XTERM_THEME = {
@@ -71,6 +80,22 @@ const XTERM_THEME = {
   brightWhite: "#f6f8fd",
 };
 
+function TargetIcon(props: { kind: TargetKind; size?: number }) {
+  const size = () => props.size ?? 11;
+  return (
+    <Show
+      when={props.kind === "local"}
+      fallback={
+        <Show when={props.kind === "wsl"} fallback={<Server size={size()} />}>
+          <Box size={size()} />
+        </Show>
+      }
+    >
+      <Monitor size={size()} />
+    </Show>
+  );
+}
+
 export function TerminalPanel(props: Props) {
   const [tabs, setTabs] = createStore<TerminalTab[]>([]);
   const [activeId, setActiveId] = createSignal<string>("");
@@ -78,6 +103,8 @@ export function TerminalPanel(props: Props) {
   let nextIndex = 1;
 
   const activeTab = createMemo(() => tabs.find((tab) => tab.localId === activeId()));
+  const currentKind = (): TargetKind => props.hostKind ?? "ssh";
+  const currentLabel = () => props.hostLabel || props.host;
 
   createEffect(() => {
     props.onCountChange?.(
@@ -85,10 +112,10 @@ export function TerminalPanel(props: Props) {
     );
   });
 
-  // Auto-open the first SSH terminal when the 终端 tab is shown and a host is selected
+  // Auto-open the first terminal when the 终端 tab is shown and a client is selected
   createEffect(() => {
     if (props.visible && props.host && tabs.length === 0) {
-      createTab(props.host, props.cwd);
+      createTab(props.host, currentLabel(), currentKind(), props.cwd);
     }
   });
 
@@ -118,7 +145,7 @@ export function TerminalPanel(props: Props) {
     setTabs((tab) => tab.localId === localId, patch);
   }
 
-  function createTab(host: string, cwd: string) {
+  function createTab(host: string, hostLabel: string, hostKind: TargetKind, cwd: string) {
     if (!host) return;
     const index = nextIndex++;
     const localId = `term-${index}-${Date.now()}`;
@@ -126,6 +153,8 @@ export function TerminalPanel(props: Props) {
       localId,
       index,
       host,
+      hostLabel,
+      hostKind,
       cwd,
       status: "connecting",
     };
@@ -151,7 +180,7 @@ export function TerminalPanel(props: Props) {
     }
   }
 
-  async function startSession(localId: string, host: string, cwd: string) {
+  async function startSession(localId: string, host: string, cwd: string, retryCount = 0) {
     const entry = mounted.get(localId);
     if (!entry) return;
     updateTab(localId, { status: "connecting", error: undefined, exitInfo: undefined });
@@ -198,6 +227,21 @@ export function TerminalPanel(props: Props) {
       updateTab(localId, { status: "online", backendId, error: undefined });
       requestAnimationFrame(() => fitAndFocus(localId, props.visible && activeId() === localId));
     } catch (error) {
+      const parsed = parseHostKeyError(error);
+      if (parsed && props.onHostKeyPrompt && retryCount < 2) {
+        const trusted = await props.onHostKeyPrompt(parsed);
+        if (!mounted.has(localId)) return;
+        if (trusted) {
+          await startSession(localId, host, cwd, retryCount + 1);
+          return;
+        }
+        updateTab(localId, {
+          status: "error",
+          backendId: undefined,
+          error: "已取消 SSH 主机指纹验证",
+        });
+        return;
+      }
       updateTab(localId, { status: "error", backendId: undefined, error: String(error) });
     }
   }
@@ -342,7 +386,7 @@ export function TerminalPanel(props: Props) {
                 role="tab"
                 tabIndex={0}
                 aria-selected={activeId() === tab.localId}
-                title={`${tab.host}${tab.cwd ? `:${tab.cwd}` : ""}`}
+                title={`${tab.hostLabel}${tab.cwd ? ` · ${tab.cwd}` : ""}`}
                 onClick={() => setActiveId(tab.localId)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
@@ -361,7 +405,7 @@ export function TerminalPanel(props: Props) {
                   }
                 />
                 <span class="term-tab-name">
-                  {terminalText.tabLabel(tab.index)} · {tab.host}
+                  {terminalText.tabLabel(tab.index)} · {tab.hostLabel}
                 </span>
                 <button
                   type="button"
@@ -381,7 +425,7 @@ export function TerminalPanel(props: Props) {
               class="icon"
               title={terminalText.newTab}
               aria-label={terminalText.newTab}
-              onClick={() => createTab(props.host, props.cwd)}
+              onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
             >
               <Plus size={14} />
             </button>
@@ -417,11 +461,11 @@ export function TerminalPanel(props: Props) {
           <div class="term-subbar">
             <div
               class="term-subbar-path"
-              title={`${tab().host}${tab().cwd ? `:${tab().cwd}` : ""}`}
+              title={`${tab().hostLabel}${tab().cwd ? ` · ${tab().cwd}` : ""}`}
             >
-              <Server size={11} />
+              <TargetIcon kind={tab().hostKind} size={11} />
               <span>
-                {tab().host}
+                {terminalText.emptyTitle(tab().hostKind)} · {tab().hostLabel}
                 {tab().cwd ? `:${tab().cwd}` : ""}
               </span>
             </div>
@@ -449,20 +493,20 @@ export function TerminalPanel(props: Props) {
               <div class="emblem">
                 <TerminalIcon size={22} />
               </div>
-              <h3>{props.host ? terminalText.emptyTitle : terminalText.noHostTitle}</h3>
+              <h3>{props.host ? terminalText.emptyTitle(currentKind()) : terminalText.noHostTitle}</h3>
               <p>
                 {props.host
-                  ? terminalText.emptyDesc(props.host, props.cwd || undefined)
+                  ? terminalText.emptyDesc(currentLabel(), currentKind(), props.cwd || undefined)
                   : terminalText.noHostDesc}
               </p>
               <Show when={props.host}>
                 <button
                   type="button"
                   class="primary"
-                  onClick={() => createTab(props.host, props.cwd)}
+                  onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
                 >
                   <TerminalIcon size={14} />
-                  {terminalText.openFirst}
+                  {terminalText.openFirst(currentKind())}
                 </button>
               </Show>
             </div>

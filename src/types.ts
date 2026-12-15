@@ -1,0 +1,164 @@
+export type TargetKind = "local" | "wsl" | "ssh";
+export type AuthMethod = "appKey" | "password" | "privateKey";
+
+export type Host = {
+  alias: string;
+  label: string;
+  kind: TargetKind;
+  hostname: string;
+  user: string;
+  port: number;
+  wslDistro?: string | null;
+  authMethod?: AuthMethod | null;
+  privateKeyPath?: string | null;
+  hasPassword: boolean;
+  hasPassphrase: boolean;
+};
+
+export type AppSettings = {
+  autoConnect: boolean;
+  defaultTarget: string;
+};
+
+export type Sidebar = {
+  hosts: Host[];
+  projects: Record<string, string[]>;
+  invalidated: string[];
+  settings: AppSettings;
+};
+
+export type SshHostInput = {
+  previousAlias?: string | null;
+  alias: string;
+  hostname: string;
+  port: number;
+  user: string;
+  authMethod: AuthMethod;
+  password?: string | null;
+  privateKeyPath?: string | null;
+  passphrase?: string | null;
+};
+
+export type KnownHostRecord = {
+  endpoint: string;
+  hostname: string;
+  port: number;
+  algorithm: string;
+  fingerprint: string;
+  publicKey: string;
+};
+
+export type HostKeyPrompt = {
+  hostname: string;
+  port: number;
+  algorithm: string;
+  fingerprint: string;
+  publicKey: string;
+  previousFingerprint?: string | null;
+};
+
+export type ParsedHostKeyError = {
+  kind: "unknown" | "changed";
+  prompt: HostKeyPrompt;
+};
+
+export type LsReleaseItem = {
+  version: string;
+  executionId: string;
+  verified: boolean;
+  sha256?: string | null;
+  recommended: boolean;
+};
+
+export type InstalledLsVersion = {
+  version: string;
+  path: string;
+  sizeBytes: number;
+  active: boolean;
+  source: "managed" | "imported" | "custom";
+};
+
+export type OfficialLsCandidate = {
+  path: string;
+  label: string;
+  matchedVersion?: string | null;
+  sizeBytes: number;
+};
+
+export type LsStatus = {
+  host: string;
+  platform: string;
+  supported: boolean;
+  unsupportedReason?: string | null;
+  activeVersion?: string | null;
+  customPath?: string | null;
+  installed: InstalledLsVersion[];
+  officialCandidates: OfficialLsCandidate[];
+  verifiedReleases: LsReleaseItem[];
+};
+
+export type LsInstallProgress = {
+  stage: "probing" | "downloading" | "extracting" | "verifying" | "activating" | "done";
+  version: string;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  message: string;
+};
+
+export type Phase = "offline" | "connecting" | "starting" | "signIn" | "authorizing" | "online";
+
+export type HostReadiness = {
+  phase: Phase;
+  filesReady: boolean;
+  languageServerVersion: string;
+  languageServerUpdate: string | null;
+};
+
+export type HostSessionState = Partial<HostReadiness> & {
+  phase: Phase;
+  models?: { id: string; label: string }[];
+  model?: string;
+  error?: string;
+  upgrading?: boolean;
+};
+
+export function hostKindLabel(kind: TargetKind): string {
+  switch (kind) {
+    case "local":
+      return "本机";
+    case "wsl":
+      return "WSL";
+    case "ssh":
+      return "SSH";
+  }
+}
+
+export function authMethodLabel(method?: AuthMethod | null): string {
+  switch (method) {
+    case "password":
+      return "密码";
+    case "privateKey":
+      return "私钥";
+    case "appKey":
+    default:
+      return "软件密钥";
+  }
+}
+
+export function hostEndpointSummary(host: Host): string {
+  if (host.kind === "local") return "本机直连";
+  if (host.kind === "wsl") return host.wslDistro ? `WSL · ${host.wslDistro}` : "WSL 直连";
+  const userPart = host.user ? `${host.user}@` : "";
+  return `${userPart}${host.hostname}:${host.port}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}

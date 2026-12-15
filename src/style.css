@@ -309,3 +309,53 @@ select { background: transparent; color: #626b83; border: 0; padding: 5px 3px; f
 .diff-line-removed { background: #fff0ec; color: #a65e55; }
 .diff-line-removed span { color: #ad675d; }
 .spin { animation: spin .9s linear infinite; }
+
+/* Sidebar client kinds, actions & settings entry */
+.rail-head-actions { display: flex; align-items: center; gap: 2px; }
+.rail-empty { padding: 4px 10px 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.rail-empty .rail-note { padding: 0; }
+.host-name { gap: 6px; }
+.host-kind-glyph { display: inline-grid; place-items: center; flex: none; color: #7b8399; }
+.host-kind-glyph.kind-local { color: #2b8e5f; }
+.host-kind-glyph.kind-wsl { color: #b56d1c; }
+.host-kind-glyph.kind-ssh { color: #4560f5; }
+.host-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.kind-pill.compact { font-size: 8px; font-weight: 600; padding: 1px 5px; border-radius: 3px; flex: none; margin-left: auto; }
+.rail-settings-btn { display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px; border: 1px solid transparent; background: transparent; color: #545c70; font-size: 11px; font-weight: 550; flex: 1; min-width: 0; text-align: left; }
+.rail-settings-btn:hover { background: #e8ecf8; color: #3146cc; }
+.rail-settings-btn.active { background: #e3e8ff; border-color: #d2dcfa; color: #364cd3; }
+.empty-actions { display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
+
+/* SSH Host Modal */
+.ssh-host-dialog { width: min(490px, 95vw); max-height: 90vh; overflow: auto; }
+.ssh-modal-subtitle { margin: 6px 0 14px; font-size: 11px; color: #8c94aa; }
+.ssh-form-grid { display: flex; flex-direction: column; gap: 11px; }
+.form-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.form-field label { margin-top: 0; font-size: 11px; font-weight: 550; color: #6c758c; }
+.ssh-host-dialog .form-field input { margin-top: 0; padding: 8px 10px; font-size: 12px; }
+.form-row-two { display: flex; gap: 10px; }
+.form-field.flex-2 { flex: 2; }
+.form-field.flex-1 { flex: 1; }
+.auth-segment { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.auth-seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 8px 6px; border: 1px solid #dce0ec; background: #fafbfe; color: #677087; font-size: 11px; font-weight: 500; }
+.auth-seg-btn:hover { border-color: #bcc7f5; color: #354cd2; }
+.auth-seg-btn.active { background: #eef1ff; border-color: #8ba0fb; color: #3349cf; font-weight: 600; }
+.appkey-box { padding: 11px 12px; border-radius: 8px; background: #f8f9fd; border: 1px solid #e4e8f4; display: flex; flex-direction: column; gap: 8px; }
+.appkey-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 600; color: #464f66; }
+.appkey-tip { margin: 0; font-size: 10px; line-height: 1.6; color: #828aa1; }
+
+/* Host Key Confirmation Modal */
+.host-key-dialog { width: min(470px, 95vw); }
+.host-key-dialog.danger { border-color: #efcdc7; }
+.emblem.emblem-warn { background: #fff7e8; border-color: #f4dfba; color: #c07419; }
+.emblem.emblem-danger { background: #fff1ef; border-color: #f3cbc5; color: #c73f33; }
+.host-key-desc { margin: 8px 0 14px; font-size: 12px; line-height: 1.65; color: #6e768c; }
+.host-key-meta { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 8px; background: #f8f9fd; border: 1px solid #e6e9f3; }
+.host-key-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #757e95; }
+.host-key-row code { color: #2a3142; font-size: 11px; }
+.host-key-row.column { flex-direction: column; align-items: stretch; gap: 4px; }
+.fp-box { display: block; padding: 8px 10px; border-radius: 6px; background: #fff; border: 1px solid #dfe4f0; word-break: break-all; user-select: all; font-size: 11px; }
+.fp-box.fp-old { background: #fff8f7; border-color: #f0d8d4; color: #9c5b53; }
+.fp-box.fp-new { background: #fff2f0; border-color: #efb8b0; color: #b73a2f; font-weight: 600; }
+.danger-btn { background: #d6453a; border-color: #c2372c; }
+.danger-btn:hover:not(:disabled) { background: #be362b; }
