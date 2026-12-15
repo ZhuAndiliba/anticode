@@ -1,0 +1,280 @@
+/* ==========================================================================
+   LiveActivityFeed — Real-time collapsible streaming tool activity & commentary
+   Uses semantic tokens from src/styles/tokens.css (Light & Dark safe)
+   ========================================================================== */
+
+.live-activity-feed {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.live-activity-feed.is-streaming {
+  border-color: var(--accent-border);
+}
+
+.live-activity-header {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.live-activity-header:hover {
+  background: var(--bg-hover);
+}
+
+.live-activity-header-lead {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.live-activity-title {
+  font-weight: 500;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-activity-feed.is-streaming .live-activity-title {
+  color: var(--text-primary);
+}
+
+.live-activity-header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.live-activity-count {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.live-activity-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.live-activity-icon-spin {
+  color: var(--accent);
+  flex-shrink: 0;
+  animation: ag-spin 1s linear infinite;
+}
+
+.live-activity-icon-done {
+  color: var(--success);
+  flex-shrink: 0;
+}
+
+.live-activity-icon-danger {
+  color: var(--danger);
+  flex-shrink: 0;
+}
+
+.live-activity-icon-neutral {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Diff summary pill (+X / -Y) */
+.live-activity-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.live-activity-diff-pill.is-inline {
+  padding: 0 5px;
+}
+
+.live-activity-diff-pill .diff-add {
+  color: var(--success);
+}
+
+.live-activity-diff-pill .diff-slash {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+
+.live-activity-diff-pill .diff-del {
+  color: var(--danger);
+}
+
+/* Active running step spotlight */
+.live-activity-active-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--accent-soft);
+}
+
+.live-activity-active-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+/* Intermediate commentary line */
+.live-activity-commentary {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.live-activity-commentary-icon {
+  margin-top: 2px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Collapsible completed timeline */
+.live-activity-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.live-activity-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.live-activity-step:hover {
+  background: var(--bg-subtle);
+}
+
+.live-activity-step.is-failed {
+  background: var(--danger-soft);
+}
+
+.live-activity-step-status {
+  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.live-activity-kind-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.live-activity-kind-badge.is-active {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.live-activity-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.live-activity-step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-activity-step-label {
+  font-weight: 500;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.live-activity-step-detail {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-activity-file-btn {
+  appearance: none;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.live-activity-file-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.live-activity-dur {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-faint);
+}
