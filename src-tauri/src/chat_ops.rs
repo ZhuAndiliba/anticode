@@ -2211,13 +2211,16 @@ mod tests {
                     role: "you".into(),
                     text: "请检查 [chat.rs](file:///code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20)".into(),
                     images: vec![],
+                    preserve_images: false,
                     activities: vec![],
                     tool_count: 0,
+                    segments: vec![],
                 },
                 HistoryMessage {
                     role: "assistant".into(),
                     text: "已完成审查，详见 file:///code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20。".into(),
                     images: vec![],
+                    preserve_images: false,
                     activities: vec![
                         HistoryActivityItem {
                             kind: "tool".into(),
@@ -2229,6 +2232,7 @@ mod tests {
                         },
                     ],
                     tool_count: 1,
+                    segments: vec![],
                 },
             ],
         };

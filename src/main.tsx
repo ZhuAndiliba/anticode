@@ -32,11 +32,12 @@ import {
   Wrench,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
+import { AssistantTimeline, type HistorySegment } from "./components/AssistantTimeline";
 import { BtwSideChat, type BtwSideThread as UiBtwSideThread, type BtwTurn } from "./components/BtwSideChat";
 import {
   ChatComposer,
@@ -145,9 +146,11 @@ type Message = {
   role: "you" | "assistant" | "error";
   text: string;
   images?: MessageImage[];
+  preserveImages?: boolean;
   cancelled?: boolean;
   activities?: HistoryActivityItem[];
   toolCount?: number;
+  segments?: HistorySegment[];
 };
 type Chat = {
   cascadeId?: string;
@@ -195,6 +198,19 @@ type ConversationStreamEvent =
       telemetry: StreamTelemetry | null;
       error: string | null;
       workspacePaths: string[];
+    }
+  | {
+      type: "turnDelta";
+      cascadeId: string;
+      running: boolean;
+      baseIndex: number;
+      tailMessages: Message[];
+      liveActivities: LiveActivityEvent[];
+      planSteps: PlanStepItem[];
+      approvals: PendingApproval[];
+      diffs?: FileDiffItem[] | null;
+      telemetry: StreamTelemetry | null;
+      error: string | null;
     }
   | {
       type: "reconnecting";
@@ -907,7 +923,7 @@ function App() {
     const browsable = canBrowse();
     if (!host || !project || !browsable) return;
     const scopeKey = makeProjectScopeKey(host, project);
-    if (mentionFilesByProject[scopeKey] || mentionFetchInflight.has(scopeKey)) return;
+    if (untrack(() => Boolean(mentionFilesByProject[scopeKey])) || mentionFetchInflight.has(scopeKey)) return;
     mentionFetchInflight.add(scopeKey);
     void invoke<string[]>("list_all_files", { host, project, limit: 2000 })
       .then((files) => {
@@ -928,7 +944,7 @@ function App() {
     const online = session().phase === "online";
     if (!host || !online) return;
     const scopeKey = makeProjectScopeKey(host, project || "");
-    if (slashCommandsByScope[scopeKey] || slashFetchInflight.has(scopeKey)) return;
+    if (untrack(() => Boolean(slashCommandsByScope[scopeKey])) || slashFetchInflight.has(scopeKey)) return;
     slashFetchInflight.add(scopeKey);
     void invoke<SlashCommandItem[]>("get_slash_commands", { host, project: project || null })
       .then((items) => {
@@ -1709,7 +1725,6 @@ function App() {
   // as the single source of truth for the active open conversation.
   createEffect(() => {
     const host = selectedHost();
-    const project = selectedPath();
     const cascadeId = selectedCascade();
     const phase = session().phase;
     setReconnectingCascade("");
@@ -1718,188 +1733,258 @@ function App() {
       return;
     }
 
-    const epoch = epochs.get(host);
     let disposed = false;
     let subscriptionId: number | null = null;
-    let hydrated = false;
-    let wasRunning = false;
-    const autoApprovedKeys = new Set<string>();
 
-    const initialKey = makeChatKey(host, project, cascadeId);
-    if ((chats[initialKey]?.messages?.length ?? 0) === 0) {
-      setChats(initialKey, {
-        cascadeId,
-        messages: [],
-        loading: true,
-        pending: chats[initialKey]?.pending ?? false,
-        stopping: false,
-        error: undefined,
-        approvals: chats[initialKey]?.approvals ?? [],
-        diffs: chats[initialKey]?.diffs ?? [],
-        liveActivities: chats[initialKey]?.liveActivities ?? [],
-        planSteps: chats[initialKey]?.planSteps ?? [],
-        telemetry: chats[initialKey]?.telemetry ?? null,
-        speedHistory: chats[initialKey]?.speedHistory ?? [],
-        lastErrorDiagnosis: chats[initialKey]?.lastErrorDiagnosis ?? null,
-      });
-    }
+    untrack(() => {
+      let activeProject = selectedPath();
+      const epoch = epochs.get(host);
+      let hydrated = false;
+      let wasRunning = false;
+      const autoApprovedKeys = new Set<string>();
 
-    const channel = new Channel<ConversationStreamEvent>();
-    channel.onmessage = (event) => {
-      if (disposed || epochs.get(host) !== epoch) return;
-      if (event.type === "reconnecting") {
-        setReconnectingCascade(event.cascadeId);
-        return;
-      }
-
-      setReconnectingCascade("");
-      const resolvedProject = project || event.workspacePaths?.[0] || "";
-      const finalKey = makeChatKey(host, resolvedProject, event.cascadeId);
-      if (!project && resolvedProject && selectedHost() === host && selectedCascade() === event.cascadeId) {
-        selectPath(resolvedProject);
-      }
-
-      const prevApprovalsCount = chats[finalKey]?.approvals?.length ?? 0;
-      const prevError = chats[finalKey]?.error;
-
-      setChats(finalKey, {
-        cascadeId: event.cascadeId,
-        messages: event.messages,
-        loading: false,
-        pending: event.running,
-        stopping: event.running ? (chats[finalKey]?.stopping ?? false) : false,
-        approvals: event.approvals,
-        diffs: event.diffs,
-        liveActivities: event.liveActivities,
-        planSteps: event.planSteps,
-        telemetry: chats[finalKey]?.telemetry ?? null,
-        speedHistory: chats[finalKey]?.speedHistory ?? [],
-        lastErrorDiagnosis: event.running ? null : (chats[finalKey]?.lastErrorDiagnosis ?? null),
-        error: event.error ?? undefined,
-        lastActivityAt: Date.now(),
-      });
-
-      if (event.telemetry) {
-        applyTelemetryEvent(finalKey, event.telemetry);
-      }
-
-      if (event.error && event.error !== prevError) {
-        void diagnoseAndStoreError(finalKey, event.error);
-      } else if (!event.error && !event.running && prevError) {
-        setChats(finalKey, "lastErrorDiagnosis", null);
-      }
-
-      // Auto-approval policy (strictly never auto-approves askQuestion / deploy / elicitation)
-      if (event.approvals.length > 0) {
-        const policy = settings().approvalPolicy || "ask";
-        if (policy === "auto_safe" || policy === "auto_all") {
-          for (const item of event.approvals) {
-            const aKey = approvalKey(item);
-            if (autoApprovedKeys.has(aKey)) continue;
-            const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
-            if (isStructured) continue;
-            if (policy === "auto_safe" && item.variant === "runCommand") continue;
-            autoApprovedKeys.add(aKey);
-            void invoke("respond_approval", {
-              host,
-              project: resolvedProject,
-              cascadeId: event.cascadeId,
-              response: {
-                trajectoryId: item.trajectoryId,
-                stepIndex: item.stepIndex,
-                variant: item.variant,
-                confirm: true,
-                ...(item.variant === "runCommand" && item.commandLine
-                  ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
-                  : {}),
-                ...(item.pathUri ? { pathUri: item.pathUri } : {}),
-                ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
-              },
-            }).catch(() => {
-              autoApprovedKeys.delete(aKey);
-            });
-          }
-        }
-        if (prevApprovalsCount === 0) {
-          notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
-        }
-      }
-
-      if (!hydrated) {
-        hydrated = true;
-        if (chatKey() === finalKey) scroll(true);
-      } else if (chatKey() === finalKey) {
-        scroll(false);
-      }
-
-      const transitionedToIdle = wasRunning && !event.running;
-      wasRunning = event.running;
-
-      if (transitionedToIdle) {
-        void loadHistory(host, epoch);
-        void refreshHostQuota(host);
-        if (resolvedProject) {
-          void refreshGitStatus(host, resolvedProject);
-          if (event.diffs.length > 0) {
-            const scopeKey = makeProjectScopeKey(host, resolvedProject);
-            void invoke<string[]>("list_all_files", { host, project: resolvedProject, limit: 2000 })
-              .then((files) => setMentionFilesByProject(scopeKey, files))
-              .catch(() => {});
-          }
-        }
-        const lastMsg = event.messages[event.messages.length - 1];
-        if (!event.error && !lastMsg?.cancelled) {
-          notifyIfNeeded(
-            "finished",
-            host,
-            resolvedProject,
-            event.cascadeId,
-            lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
-          );
-          // Auto-dispatch next queued message cleanly once LS returns to IDLE
-          const pendingQueue = queues[finalKey];
-          if (pendingQueue && pendingQueue.length > 0) {
-            const [nextQueued, ...rest] = pendingQueue;
-            setQueues(finalKey, rest);
-            queueMicrotask(() => {
-              void sendMessageInternal({
-                host,
-                project: resolvedProject,
-                initialCascade: event.cascadeId,
-                text: nextQueued.text,
-                images: nextQueued.images ?? [],
-                effort: selectedEffort(),
-                clearDraft: false,
-              });
-            });
-          }
-        }
-      }
-    };
-
-    void invoke<number>("subscribe_conversation", {
-      host,
-      cascadeId,
-      project: project || null,
-      onUpdate: channel,
-    })
-      .then((id) => {
-        if (disposed) {
-          void invoke("unsubscribe_conversation", { subscriptionId: id }).catch(() => {});
-        } else {
-          subscriptionId = id;
-        }
-      })
-      .catch((err) => {
-        if (disposed || epochs.get(host) !== epoch) return;
+      const initialKey = makeChatKey(host, activeProject, cascadeId);
+      const existingInitial = chats[initialKey];
+      if ((existingInitial?.messages?.length ?? 0) === 0) {
         setChats(initialKey, {
           cascadeId,
-          messages: chats[initialKey]?.messages ?? [],
-          loading: false,
-          pending: false,
-          error: String(err),
+          messages: [],
+          loading: true,
+          pending: existingInitial?.pending ?? false,
+          stopping: false,
+          error: undefined,
+          approvals: existingInitial?.approvals ?? [],
+          diffs: existingInitial?.diffs ?? [],
+          liveActivities: existingInitial?.liveActivities ?? [],
+          planSteps: existingInitial?.planSteps ?? [],
+          telemetry: existingInitial?.telemetry ?? null,
+          speedHistory: existingInitial?.speedHistory ?? [],
+          lastErrorDiagnosis: existingInitial?.lastErrorDiagnosis ?? null,
         });
-      });
+      }
+
+      const channel = new Channel<ConversationStreamEvent>();
+      channel.onmessage = (event) => {
+        if (disposed || epochs.get(host) !== epoch) return;
+        if (event.type === "reconnecting") {
+          setReconnectingCascade(event.cascadeId);
+          return;
+        }
+
+        setReconnectingCascade("");
+        const resolvedProject =
+          event.type === "snapshot"
+            ? activeProject || event.workspacePaths?.[0] || ""
+            : activeProject;
+        const finalKey = makeChatKey(host, resolvedProject, event.cascadeId);
+        if (event.type === "snapshot" && !activeProject && resolvedProject) {
+          activeProject = resolvedProject;
+          if (selectedHost() === host && selectedCascade() === event.cascadeId) {
+            selectPath(resolvedProject);
+          }
+        }
+
+        const prevChat = chats[finalKey];
+        const prevApprovalsCount = prevChat?.approvals?.length ?? 0;
+        const prevError = prevChat?.error;
+
+        if (event.type === "snapshot") {
+          setChats(finalKey, {
+            cascadeId: event.cascadeId,
+            messages: event.messages,
+            loading: false,
+            pending: event.running,
+            stopping: event.running ? (prevChat?.stopping ?? false) : false,
+            approvals: event.approvals,
+            diffs: event.diffs,
+            liveActivities: event.liveActivities,
+            planSteps: event.planSteps,
+            telemetry: prevChat?.telemetry ?? null,
+            speedHistory: prevChat?.speedHistory ?? [],
+            lastErrorDiagnosis: event.running ? null : (prevChat?.lastErrorDiagnosis ?? null),
+            error: event.error ?? undefined,
+            lastActivityAt: Date.now(),
+          });
+        } else {
+          // Fine-grained TurnDelta merge: preserves historical messages & base64 images in place!
+          const prevMsgs = prevChat?.messages ?? [];
+          const baseIdx = Math.min(event.baseIndex, prevMsgs.length);
+          const mergedTail = event.tailMessages.map((msg, i) => {
+            const existing = prevMsgs[baseIdx + i];
+            if (
+              msg.preserveImages &&
+              (!msg.images || msg.images.length === 0) &&
+              existing?.images?.length
+            ) {
+              return { ...msg, images: existing.images };
+            }
+            return msg;
+          });
+          if (!prevChat) {
+            setChats(finalKey, {
+              cascadeId: event.cascadeId,
+              messages: mergedTail,
+              loading: false,
+              pending: event.running,
+              stopping: false,
+              approvals: event.approvals,
+              diffs: event.diffs ?? [],
+              liveActivities: event.liveActivities,
+              planSteps: event.planSteps,
+              telemetry: null,
+              speedHistory: [],
+              lastErrorDiagnosis: null,
+              error: event.error ?? undefined,
+              lastActivityAt: Date.now(),
+            });
+          } else {
+            const nextLen = baseIdx + mergedTail.length;
+            if (prevMsgs.length === nextLen) {
+              for (let i = 0; i < mergedTail.length; i++) {
+                setChats(finalKey, "messages", baseIdx + i, mergedTail[i]);
+              }
+            } else {
+              setChats(finalKey, "messages", [...prevMsgs.slice(0, baseIdx), ...mergedTail]);
+            }
+            setChats(finalKey, {
+              cascadeId: event.cascadeId,
+              loading: false,
+              pending: event.running,
+              stopping: event.running ? (prevChat.stopping ?? false) : false,
+              approvals: event.approvals,
+              ...(event.diffs !== undefined && event.diffs !== null ? { diffs: event.diffs } : {}),
+              liveActivities: event.liveActivities,
+              planSteps: event.planSteps,
+              lastErrorDiagnosis: event.running ? null : (prevChat.lastErrorDiagnosis ?? null),
+              error: event.error ?? undefined,
+              lastActivityAt: Date.now(),
+            });
+          }
+        }
+
+        if (event.telemetry) {
+          applyTelemetryEvent(finalKey, event.telemetry);
+        }
+
+        if (event.error && event.error !== prevError) {
+          void diagnoseAndStoreError(finalKey, event.error);
+        } else if (!event.error && !event.running && prevError) {
+          setChats(finalKey, "lastErrorDiagnosis", null);
+        }
+
+        // Auto-approval policy (strictly never auto-approves askQuestion / deploy / elicitation)
+        if (event.approvals.length > 0) {
+          const policy = settings().approvalPolicy || "ask";
+          if (policy === "auto_safe" || policy === "auto_all") {
+            for (const item of event.approvals) {
+              const aKey = approvalKey(item);
+              if (autoApprovedKeys.has(aKey)) continue;
+              const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
+              if (isStructured) continue;
+              if (policy === "auto_safe" && item.variant === "runCommand") continue;
+              autoApprovedKeys.add(aKey);
+              void invoke("respond_approval", {
+                host,
+                project: resolvedProject,
+                cascadeId: event.cascadeId,
+                response: {
+                  trajectoryId: item.trajectoryId,
+                  stepIndex: item.stepIndex,
+                  variant: item.variant,
+                  confirm: true,
+                  ...(item.variant === "runCommand" && item.commandLine
+                    ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
+                    : {}),
+                  ...(item.pathUri ? { pathUri: item.pathUri } : {}),
+                  ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
+                },
+              }).catch(() => {
+                autoApprovedKeys.delete(aKey);
+              });
+            }
+          }
+          if (prevApprovalsCount === 0) {
+            notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
+          }
+        }
+
+        if (!hydrated) {
+          hydrated = true;
+          if (chatKey() === finalKey) scroll(true);
+        } else if (chatKey() === finalKey) {
+          scroll(false);
+        }
+
+        const transitionedToIdle = wasRunning && !event.running;
+        wasRunning = event.running;
+
+        if (transitionedToIdle) {
+          void loadHistory(host, epoch);
+          void refreshHostQuota(host);
+          const currentDiffs = chats[finalKey]?.diffs ?? [];
+          if (resolvedProject) {
+            void refreshGitStatus(host, resolvedProject);
+            if (currentDiffs.length > 0) {
+              const scopeKey = makeProjectScopeKey(host, resolvedProject);
+              void invoke<string[]>("list_all_files", { host, project: resolvedProject, limit: 2000 })
+                .then((files) => setMentionFilesByProject(scopeKey, files))
+                .catch(() => {});
+            }
+          }
+          const latestMessages = chats[finalKey]?.messages ?? [];
+          const lastMsg = latestMessages[latestMessages.length - 1];
+          if (!event.error && !lastMsg?.cancelled) {
+            notifyIfNeeded(
+              "finished",
+              host,
+              resolvedProject,
+              event.cascadeId,
+              lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
+            );
+            const pendingQueue = queues[finalKey];
+            if (pendingQueue && pendingQueue.length > 0) {
+              const [nextQueued, ...rest] = pendingQueue;
+              setQueues(finalKey, rest);
+              queueMicrotask(() => {
+                void sendMessageInternal({
+                  host,
+                  project: resolvedProject,
+                  initialCascade: event.cascadeId,
+                  text: nextQueued.text,
+                  images: nextQueued.images ?? [],
+                  effort: selectedEffort(),
+                  clearDraft: false,
+                });
+              });
+            }
+          }
+        }
+      };
+
+      void invoke<number>("subscribe_conversation", {
+        host,
+        cascadeId,
+        project: activeProject || null,
+        onUpdate: channel,
+      })
+        .then((id) => {
+          if (disposed) {
+            void invoke("unsubscribe_conversation", { subscriptionId: id }).catch(() => {});
+          } else {
+            subscriptionId = id;
+          }
+        })
+        .catch((err) => {
+          if (disposed || epochs.get(host) !== epoch) return;
+          setChats(initialKey, {
+            cascadeId,
+            messages: chats[initialKey]?.messages ?? [],
+            loading: false,
+            pending: false,
+            error: String(err),
+          });
+        });
+    });
 
     onCleanup(() => {
       disposed = true;
@@ -4462,6 +4547,7 @@ function App() {
                                           when={
                                             message.text ||
                                             message.cancelled ||
+                                            (message.segments?.length ?? 0) > 0 ||
                                             (message.activities?.length ?? 0) > 0 ||
                                             isStreamingThis() ||
                                             showLiveFeed()
@@ -4528,45 +4614,65 @@ function App() {
                                                       </div>
                                                     </Show>
                                                   </div>
-                                                  <Show when={showLiveFeed()}>
-                                                    <LiveActivityFeed
-                                                      items={chat()?.liveActivities ?? []}
-                                                      streaming={isStreamingThis()}
-                                                      onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
-                                                    />
-                                                  </Show>
                                                   <Show
-                                                    when={
-                                                      !showLiveFeed() &&
-                                                      message.activities &&
-                                                      message.activities.length > 0
-                                                    }
-                                                  >
-                                                    <AssistantActivityTrace
-                                                      activities={message.activities!}
-                                                      toolCount={message.toolCount ?? 0}
-                                                    />
-                                                  </Show>
-                                                  <Show
-                                                    when={message.text}
+                                                    when={(message.segments?.length ?? 0) > 0}
                                                     fallback={
-                                                      <Show
-                                                        when={
-                                                          !message.cancelled &&
-                                                          !showLiveFeed() &&
-                                                          !(message.activities?.length ?? 0)
-                                                        }
-                                                      >
-                                                        <ThinkingDots label={t.chat.thinking} />
-                                                      </Show>
+                                                      <>
+                                                        <Show
+                                                          when={
+                                                            !showLiveFeed() &&
+                                                            message.activities &&
+                                                            message.activities.length > 0
+                                                          }
+                                                        >
+                                                          <AssistantActivityTrace
+                                                            activities={message.activities!}
+                                                            toolCount={message.toolCount ?? 0}
+                                                          />
+                                                        </Show>
+                                                        <Show
+                                                          when={message.text}
+                                                          fallback={
+                                                            <Show
+                                                              when={
+                                                                !message.cancelled &&
+                                                                !showLiveFeed() &&
+                                                                !(message.activities?.length ?? 0)
+                                                              }
+                                                            >
+                                                              <ThinkingDots label={t.chat.thinking} />
+                                                            </Show>
+                                                          }
+                                                        >
+                                                          <MarkdownMessage
+                                                            role="assistant"
+                                                            text={message.text}
+                                                            streaming={isStreamingThis()}
+                                                            showSuggestions={false}
+                                                            showActions={!isStreamingThis() && Boolean(message.text)}
+                                                            onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                            onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                            onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                            onForkHere={
+                                                              selectedCascade() && !chat()?.pending
+                                                                ? () =>
+                                                                    void forkConversation(
+                                                                      selectedHost(),
+                                                                      selectedCascade(),
+                                                                      index(),
+                                                                    )
+                                                                : undefined
+                                                            }
+                                                            onQuote={(txt) => quoteTextToComposer(txt)}
+                                                            onAskBtw={(txt) => openBtwCard(txt)}
+                                                          />
+                                                        </Show>
+                                                      </>
                                                     }
                                                   >
-                                                    <MarkdownMessage
-                                                      role="assistant"
-                                                      text={message.text}
+                                                    <AssistantTimeline
+                                                      segments={message.segments!}
                                                       streaming={isStreamingThis()}
-                                                      showSuggestions={false}
-                                                      showActions={!isStreamingThis() && Boolean(message.text)}
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                       onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                       onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
@@ -4582,6 +4688,13 @@ function App() {
                                                       }
                                                       onQuote={(txt) => quoteTextToComposer(txt)}
                                                       onAskBtw={(txt) => openBtwCard(txt)}
+                                                    />
+                                                  </Show>
+                                                  <Show when={showLiveFeed()}>
+                                                    <LiveActivityFeed
+                                                      items={chat()?.liveActivities ?? []}
+                                                      streaming={isStreamingThis()}
+                                                      onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                     />
                                                   </Show>
                                                 </div>
