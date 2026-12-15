@@ -1,5 +1,5 @@
 use crate::{
-    chat::{workspace_path_from_uri, workspace_uri},
+    chat::{is_windows_drive_path, workspace_path_from_uri, workspace_uri},
     remote::Remote,
     ssh::{self, ResolvedTarget, TargetTransport, hidden_command},
 };
@@ -354,7 +354,14 @@ pub struct ReplaceResult {
 }
 
 pub(crate) fn normalize_project_root(project: &str) -> Result<String> {
-    let uri = workspace_uri(project)?;
+    let trimmed = project.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed.chars().any(char::is_control)
+            && !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
+        "invalidProjectPath"
+    );
+    let uri = workspace_uri(trimmed)?;
     workspace_path_from_uri(&uri).context("invalidProjectPath")
 }
 
@@ -1509,19 +1516,102 @@ pub fn wsl_path_to_windows_unc(distro: &str, linux_path: &str) -> Result<String>
     }
 }
 
+pub(crate) fn validate_local_absolute_path(path: &str) -> Result<String> {
+    let trimmed = path.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "Invalid path."
+    );
+    ensure!(
+        !trimmed.starts_with('-'),
+        "Path cannot start with '-'."
+    );
+    ensure!(
+        !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
+        "Path cannot contain parent traversal ('..')."
+    );
+    let is_unc = if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        parts.next().is_some() && parts.next().is_some()
+    } else {
+        false
+    };
+    let is_posix = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    ensure!(
+        is_posix || is_windows_drive_path(trimmed) || is_unc,
+        "Path must be an absolute local path."
+    );
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn normalize_windows_path(path: &str) -> String {
     path.trim().replace('/', r"\")
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn windows_explorer_select_arg(win_path: &str) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WindowsExplorerLaunch {
+    SelectRawArg(String),
+    OpenRootDir(String),
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_explorer_launch(win_path: &str) -> Result<WindowsExplorerLaunch> {
     let clean = normalize_windows_path(win_path);
     ensure!(
-        !clean.is_empty() && !clean.contains('"') && !clean.chars().any(char::is_control),
+        !clean.is_empty()
+            && !clean.contains('"')
+            && !clean.chars().any(char::is_control)
+            && !clean.split('\\').any(|seg| seg == ".."),
         "Invalid Windows path for Explorer."
     );
-    Ok(format!("/select,\"{clean}\""))
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && clean[2..].chars().all(|c| c == '\\')
+    {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return Ok(WindowsExplorerLaunch::OpenRootDir(format!(r"{drive}:\")));
+    }
+    if let Some(rest) = clean.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        ensure!(parts.len() >= 2, "Invalid UNC path for Explorer.");
+        if parts.len() == 2 {
+            return Ok(WindowsExplorerLaunch::OpenRootDir(format!(
+                r"\\{}\{}\",
+                parts[0], parts[1]
+            )));
+        }
+        return Ok(WindowsExplorerLaunch::SelectRawArg(format!(
+            r#"/select,"\\{}""#,
+            parts.join(r"\")
+        )));
+    }
+    let trimmed = clean.trim_end_matches('\\');
+    ensure!(!trimmed.is_empty(), "Invalid Windows path for Explorer.");
+    Ok(WindowsExplorerLaunch::SelectRawArg(format!(
+        r#"/select,"{trimmed}""#
+    )))
+}
+
+#[cfg(windows)]
+fn spawn_windows_explorer(path: &str) -> Result<()> {
+    match windows_explorer_launch(path)? {
+        WindowsExplorerLaunch::SelectRawArg(select_arg) => {
+            let mut cmd = hidden_command("explorer.exe");
+            cmd.raw_arg(select_arg);
+            cmd.spawn().context("Launching Windows Explorer")?;
+        }
+        WindowsExplorerLaunch::OpenRootDir(root_dir) => {
+            hidden_command("explorer.exe")
+                .arg(&root_dir)
+                .spawn()
+                .context("Launching Windows Explorer")?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn reveal_in_explorer(target: &ResolvedTarget, path: &str) -> Result<()> {
@@ -1539,11 +1629,7 @@ pub async fn reveal_in_explorer(target: &ResolvedTarget, path: &str) -> Result<(
             let unc = wsl_path_to_windows_unc(distro, trimmed)?;
             #[cfg(windows)]
             {
-                let select_arg = windows_explorer_select_arg(&unc)?;
-                let mut cmd = hidden_command("explorer.exe");
-                cmd.raw_arg(select_arg);
-                cmd.spawn().context("Launching Windows Explorer for WSL path")?;
-                return Ok(());
+                return spawn_windows_explorer(&unc);
             }
             #[cfg(not(windows))]
             {
@@ -1552,25 +1638,22 @@ pub async fn reveal_in_explorer(target: &ResolvedTarget, path: &str) -> Result<(
             }
         }
         TargetTransport::Local => {
+            let clean = validate_local_absolute_path(trimmed)?;
             #[cfg(target_os = "windows")]
             {
-                let select_arg = windows_explorer_select_arg(trimmed)?;
-                let mut cmd = hidden_command("explorer.exe");
-                cmd.raw_arg(select_arg);
-                cmd.spawn().context("Launching Windows Explorer")?;
-                return Ok(());
+                return spawn_windows_explorer(&clean);
             }
             #[cfg(target_os = "macos")]
             {
                 hidden_command("open")
-                    .args(["-R", trimmed])
+                    .args(["-R", &clean])
                     .spawn()
                     .context("Launching Finder")?;
                 return Ok(());
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
-                let p = Path::new(trimmed);
+                let p = Path::new(&clean);
                 let dir = if p.is_dir() {
                     p
                 } else {
@@ -1706,27 +1789,26 @@ pub(crate) fn build_editor_plan(
     line: Option<usize>,
     column: Option<usize>,
 ) -> Result<ExternalEditorPlan> {
-    let trimmed = path.trim();
-    ensure!(
-        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
-        "Invalid path."
-    );
+    let trimmed = if let Some(distro) = wsl_distro {
+        let _ = wsl_path_to_windows_unc(distro, path)?;
+        path.trim().to_owned()
+    } else {
+        validate_local_absolute_path(path)?
+    };
     let has_line = line.is_some_and(|l| l > 0);
 
     match kind {
         EditorKind::Cursor | EditorKind::VsCode | EditorKind::Windsurf => {
             let mut args = Vec::new();
             if let Some(distro) = wsl_distro {
-                // Validate WSL distro & linux path even when launching via --remote
-                let _ = wsl_path_to_windows_unc(distro, trimmed)?;
                 args.push("--remote".to_owned());
                 args.push(format!("wsl+{distro}"));
             }
             if has_line {
                 args.push("--goto".to_owned());
-                args.push(format_path_with_location(trimmed, line, column));
+                args.push(format_path_with_location(&trimmed, line, column));
             } else {
-                args.push(trimmed.to_owned());
+                args.push(trimmed);
             }
             Ok(ExternalEditorPlan {
                 program: binary.to_owned(),
@@ -1735,9 +1817,9 @@ pub(crate) fn build_editor_plan(
         }
         EditorKind::Zed => {
             let effective_path = if let Some(distro) = wsl_distro {
-                wsl_path_to_windows_unc(distro, trimmed)?
+                wsl_path_to_windows_unc(distro, &trimmed)?
             } else {
-                trimmed.to_owned()
+                trimmed
             };
             Ok(ExternalEditorPlan {
                 program: binary.to_owned(),
@@ -1786,24 +1868,19 @@ pub async fn open_in_external_editor(
     column: Option<usize>,
     editor: &str,
 ) -> Result<()> {
-    let trimmed = path.trim();
-    ensure!(
-        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
-        "Invalid path."
-    );
     let preferences = parse_editor_preference(editor)?;
 
-    let wsl_distro = match &target.transport {
-        TargetTransport::Local => None,
+    let (validated_path, wsl_distro) = match &target.transport {
+        TargetTransport::Local => (validate_local_absolute_path(path)?, None),
         TargetTransport::Wsl { distro } => {
+            let _ = wsl_path_to_windows_unc(distro, path)?;
             #[cfg(not(windows))]
             {
-                let _ = distro;
                 bail!("WSL 路径仅在 Windows 环境下支持使用外部编辑器打开。")
             }
             #[cfg(windows)]
             {
-                Some(distro.as_str())
+                (path.trim().to_owned(), Some(distro.as_str()))
             }
         }
         TargetTransport::Ssh(_) => {
@@ -1813,7 +1890,8 @@ pub async fn open_in_external_editor(
 
     for kind in preferences {
         if let Some(binary) = resolve_editor_binary(kind) {
-            let plan = build_editor_plan(kind, &binary, wsl_distro, trimmed, line, column)?;
+            let plan =
+                build_editor_plan(kind, &binary, wsl_distro, &validated_path, line, column)?;
             hidden_command(&plan.program)
                 .args(&plan.args)
                 .stdin(Stdio::null())
@@ -1827,9 +1905,9 @@ pub async fn open_in_external_editor(
 
     // Fallback to system default opener when no configured IDE is found
     let fallback_path = if let Some(distro) = wsl_distro {
-        wsl_path_to_windows_unc(distro, trimmed)?
+        wsl_path_to_windows_unc(distro, &validated_path)?
     } else {
-        trimmed.to_owned()
+        validated_path
     };
     open_with_system_default(&fallback_path)
 }
@@ -1982,10 +2060,78 @@ mod tests {
         assert!(wsl_path_to_windows_unc("", "/home/alice").is_err());
 
         assert_eq!(
-            windows_explorer_select_arg("D:/code/my app/main.rs").unwrap(),
-            r#"/select,"D:\code\my app\main.rs""#
+            windows_explorer_launch("D:/code/my app/main.rs").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(r#"/select,"D:\code\my app\main.rs""#.into())
         );
-        assert!(windows_explorer_select_arg(r#"C:\bad"quote"#).is_err());
+        // Trailing backslash on non-root directory must be stripped so \" does not escape closing quote
+        assert_eq!(
+            windows_explorer_launch(r"D:\code\my app\").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(r#"/select,"D:\code\my app""#.into())
+        );
+        assert_eq!(
+            windows_explorer_launch(r"\\wsl.localhost\Ubuntu-24.04\home\alice\app\").unwrap(),
+            WindowsExplorerLaunch::SelectRawArg(
+                r#"/select,"\\wsl.localhost\Ubuntu-24.04\home\alice\app""#.into()
+            )
+        );
+        // Root paths open directly without /select,"...\"
+        assert_eq!(
+            windows_explorer_launch(r"c:/").unwrap(),
+            WindowsExplorerLaunch::OpenRootDir(r"C:\".into())
+        );
+        assert_eq!(
+            windows_explorer_launch(r"\\wsl.localhost\Debian\").unwrap(),
+            WindowsExplorerLaunch::OpenRootDir(r"\\wsl.localhost\Debian\".into())
+        );
+        assert!(windows_explorer_launch(r#"C:\bad"quote"#).is_err());
+        assert!(windows_explorer_launch(r"C:\proj\..\secret").is_err());
+    }
+
+    #[test]
+    fn rejects_traversal_and_flag_injection_in_project_root_and_local_openers() {
+        // normalize_project_root explicitly rejects .. segments
+        assert!(normalize_project_root("/home/me/proj").is_ok());
+        assert!(normalize_project_root(r"D:\code\app").is_ok());
+        for bad_root in [
+            "/home/me/proj/../../etc",
+            r"C:\proj\..\..\secret",
+            "../relative",
+            "-flag",
+            "",
+        ] {
+            assert!(
+                normalize_project_root(bad_root).is_err(),
+                "expected error for project root {bad_root:?}"
+            );
+        }
+
+        // validate_local_absolute_path accepts POSIX, Windows drive, and UNC absolute paths only
+        assert!(validate_local_absolute_path("/home/me/file.rs").is_ok());
+        assert!(validate_local_absolute_path("/").is_ok());
+        assert!(validate_local_absolute_path(r"C:\Users\me\file.rs").is_ok());
+        assert!(validate_local_absolute_path("D:/code/app/").is_ok());
+        assert!(validate_local_absolute_path(r"\\wsl.localhost\Ubuntu\home\me").is_ok());
+        for bad_local in [
+            "",
+            "-n",
+            "--remote=evil",
+            "relative/file.rs",
+            "/home/me/proj/../../etc/passwd",
+            r"C:\proj\..\..\secret",
+            r"\\wsl.localhost\Ubuntu\home\..\etc",
+            r"\\onlyserver",
+            "//network/share",
+            "/bad\npath",
+        ] {
+            assert!(
+                validate_local_absolute_path(bad_local).is_err(),
+                "expected error for local path {bad_local:?}"
+            );
+            assert!(
+                build_editor_plan(EditorKind::Zed, "zed", None, bad_local, Some(1), None).is_err(),
+                "build_editor_plan should reject {bad_local:?}"
+            );
+        }
     }
 
     #[test]
@@ -2206,5 +2352,24 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        let local_target = ResolvedTarget {
+            host: ssh::local_host(),
+            transport: TargetTransport::Local,
+        };
+        for bad in [
+            "/home/me/proj/../../etc/passwd",
+            r"C:\proj\..\..\secret",
+            "-rf",
+            "--help",
+            "relative/path.rs",
+        ] {
+            assert!(reveal_in_explorer(&local_target, bad).await.is_err());
+            assert!(
+                open_in_external_editor(&local_target, bad, Some(1), None, "zed")
+                    .await
+                    .is_err()
+            );
+        }
     }
 }
