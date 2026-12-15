@@ -68,7 +68,12 @@ import {
 import { GoalAndStepsBar, type GoalState } from "./components/GoalAndStepsBar";
 import { HostKeyModal, parseHostKeyError } from "./components/HostKeyModal";
 import { LiveActivityFeed } from "./components/LiveActivityFeed";
-import { extractNextButtons, MarkdownMessage, type FileLinkInfo } from "./components/MarkdownMessage";
+import {
+  extractNextButtons,
+  MarkdownMessage,
+  type FileLinkInfo,
+  type MessageImage,
+} from "./components/MarkdownMessage";
 import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
 import {
   ProjectSidebarTree,
@@ -133,6 +138,7 @@ type HistoryActivityItem = { kind: string; text: string };
 type Message = {
   role: "you" | "assistant" | "error";
   text: string;
+  images?: MessageImage[];
   cancelled?: boolean;
   activities?: HistoryActivityItem[];
   toolCount?: number;
@@ -675,7 +681,8 @@ function App() {
 
   let dialogTrigger: HTMLElement | undefined;
   let openProjectButton: HTMLButtonElement | undefined;
-  let composerInputRef: HTMLTextAreaElement | undefined;
+  let composerInputRef: HTMLElement | undefined;
+  const [dismissedSuggestions, setDismissedSuggestions] = createStore<Record<string, string[]>>({});
   let loadSeq = 0;
   let openFileNonce = 0;
   let btwLoadSeq = 0;
@@ -2948,16 +2955,22 @@ function App() {
     const epoch = epochs.get(host);
     const displayText =
       text ||
-      imageList.map((img, i) => `[Image #${img.index || i + 1}: ${img.name}]`).join(" ");
+      imageList.map((img, i) => `[Image #${img.index || i + 1}]`).join(" ");
     const wireImages: ImageAttachment[] = imageList.map((img) => ({
       name: img.name,
       mimeType: img.mimeType,
       base64: img.base64,
     }));
+    const messageImages: MessageImage[] = imageList.map((img, i) => ({
+      index: img.index || i + 1,
+      name: img.name,
+      mimeType: img.mimeType,
+      dataUrl: img.previewUrl || `data:${img.mimeType};base64,${img.base64}`,
+    }));
 
     const nextMessages: Message[] = [
       ...(chats[activeKey]?.messages ?? []),
-      { role: "you", text: displayText },
+      { role: "you", text: displayText, images: messageImages.length > 0 ? messageImages : undefined },
       { role: "assistant", text: "" },
     ];
 
@@ -4176,6 +4189,7 @@ function App() {
                                                       <MarkdownMessage
                                                         role="user"
                                                         text={message.text}
+                                                        images={message.images}
                                                         showActions={Boolean(message.text)}
                                                         onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                         onOpenFileAtLine={(info) => openFileAtLine(info)}
@@ -4254,16 +4268,8 @@ function App() {
                                                       role="assistant"
                                                       text={message.text}
                                                       streaming={isStreamingThis()}
-                                                      showSuggestions={!chat()?.pending && isLastMessage()}
+                                                      showSuggestions={false}
                                                       showActions={!isStreamingThis() && Boolean(message.text)}
-                                                      onSelectSuggestion={(suggestion) => {
-                                                        if (ready() && !chat()?.pending) {
-                                                          void send(suggestion);
-                                                        } else {
-                                                          setDrafts(chatKey(), suggestion);
-                                                          queueMicrotask(() => composerInputRef?.focus());
-                                                        }
-                                                      }}
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                       onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                       onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
@@ -4426,6 +4432,35 @@ function App() {
                                 void copyText(text).then((ok) => {
                                   if (ok) showToast("已复制卡顿诊断信息", "success");
                                 });
+                              }}
+                              replySuggestions={(() => {
+                                const c = chat();
+                                if (!c || c.pending || !c.messages.length) return [];
+                                const lastIdx = c.messages.length - 1;
+                                const lastMsg = c.messages[lastIdx];
+                                if (!lastMsg || lastMsg.role !== "assistant" || !lastMsg.text) return [];
+                                const all = extractNextButtons(lastMsg.text, false).suggestions;
+                                if (!all.length) return [];
+                                const turnKey = `${chatKey()}:${lastIdx}`;
+                                const dismissed = dismissedSuggestions[turnKey] ?? [];
+                                return all.filter((item) => !dismissed.includes(item));
+                              })()}
+                              onSelectReplySuggestion={(suggestion, mode) => {
+                                const c = chat();
+                                if (c && c.messages.length > 0) {
+                                  const turnKey = `${chatKey()}:${c.messages.length - 1}`;
+                                  setDismissedSuggestions(turnKey, (prev) =>
+                                    prev?.includes(suggestion) ? prev : [...(prev ?? []), suggestion],
+                                  );
+                                }
+                                if (mode === "send" && ready() && !chat()?.pending) {
+                                  void send(suggestion);
+                                } else {
+                                  const key = chatKey();
+                                  const existing = drafts[key] ?? "";
+                                  setDrafts(key, existing.trim() ? `${existing.trimEnd()} ${suggestion}` : suggestion);
+                                  queueMicrotask(() => composerInputRef?.focus());
+                                }
                               }}
                               placeholder={t.chat.inputPlaceholder}
                               inputAriaLabel={t.chat.inputAriaLabel}

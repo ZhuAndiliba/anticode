@@ -56,11 +56,22 @@ pub struct HistoryActivityItem {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryImage {
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    pub data_url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryMessage {
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<HistoryImage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activities: Vec<HistoryActivityItem>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -436,6 +447,72 @@ pub fn parse_conversations(
     items
 }
 
+fn parse_image_desc_number_and_name(desc: &str, fallback_index: usize) -> (usize, String) {
+    let trimmed = desc.trim();
+    if let Some(rest) = trimmed.strip_prefix("[Image #")
+        && let Some(end) = rest.find(']')
+        && let Ok(num) = rest[..end].trim().parse::<usize>()
+        && num > 0
+    {
+        let label = rest[end + 1..].trim();
+        let name = if label.is_empty() {
+            format!("image-{num}")
+        } else {
+            label.to_owned()
+        };
+        return (num, name);
+    }
+    let name = if trimmed.is_empty() {
+        format!("image-{fallback_index}")
+    } else {
+        trimmed.to_owned()
+    };
+    (fallback_index, name)
+}
+
+fn user_input_images(step: &Value) -> Vec<HistoryImage> {
+    let Some(media) = step.pointer("/userInput/media").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for item in media {
+        let mime_type = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !mime_type.to_ascii_lowercase().starts_with("image/") {
+            continue;
+        }
+        let inline_data = item
+            .get("inlineData")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if inline_data.is_empty() {
+            continue;
+        }
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let fallback_idx = images.len() + 1;
+        let (index, name) = parse_image_desc_number_and_name(desc, fallback_idx);
+        let data_url = if inline_data.starts_with("data:") {
+            inline_data.to_owned()
+        } else {
+            format!("data:{mime_type};base64,{inline_data}")
+        };
+        images.push(HistoryImage {
+            index,
+            name,
+            mime_type: mime_type.to_owned(),
+            data_url,
+        });
+    }
+    images
+}
+
 fn user_input_text(step: &Value) -> Option<String> {
     let input = step.get("userInput")?;
     if let Some(items) = input["items"].as_array() {
@@ -587,6 +664,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
             out.push(HistoryMessage {
                 role: "assistant".into(),
                 text: String::new(),
+                images: Vec::new(),
                 activities,
                 tool_count,
             });
@@ -608,6 +686,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
         out.push(HistoryMessage {
             role: "assistant".into(),
             text: combined,
+            images: Vec::new(),
             activities: Vec::new(),
             tool_count: 0,
         });
@@ -654,6 +733,7 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
     out.push(HistoryMessage {
         role: "assistant".into(),
         text: final_text,
+        images: Vec::new(),
         activities,
         tool_count,
     });
@@ -664,11 +744,21 @@ pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
     let mut current_turn: Vec<TurnChunk> = Vec::new();
 
     for step in steps {
-        if let Some(text) = user_input_text(step) {
+        let user_text = user_input_text(step);
+        let user_images = user_input_images(step);
+        if user_text.is_some() || !user_images.is_empty() {
             flush_assistant_turn(&mut current_turn, &mut messages);
+            let text = user_text.unwrap_or_else(|| {
+                user_images
+                    .iter()
+                    .map(|img| format!("[Image #{}]", img.index))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
             messages.push(HistoryMessage {
                 role: "you".into(),
                 text,
+                images: user_images,
                 activities: Vec::new(),
                 tool_count: 0,
             });
@@ -683,6 +773,7 @@ pub fn parse_history_steps(steps: &[Value]) -> Vec<HistoryMessage> {
             messages.push(HistoryMessage {
                 role: "error".into(),
                 text: err.to_owned(),
+                images: Vec::new(),
                 activities: Vec::new(),
                 tool_count: 0,
             });
@@ -1008,6 +1099,69 @@ async fn fetch_product_conversations(remote: &Remote) -> Result<Vec<Conversation
         }
     }
     Ok(all)
+}
+
+pub async fn list_non_orphan_ids(remote: &Remote) -> HashSet<String> {
+    let mut known = HashSet::new();
+
+    if let Ok(Ok(resp)) = timeout(
+        Duration::from_secs(6),
+        remote.unary(
+            "GetAllCascadeTrajectories",
+            json!({"excludeSubtrajectories": false}),
+        ),
+    )
+    .await
+        && let Some(map) = resp["trajectorySummaries"].as_object()
+    {
+        for id in map.keys() {
+            if !id.trim().is_empty() {
+                known.insert(id.clone());
+            }
+        }
+    }
+
+    let mut page_token: Option<String> = None;
+    for _ in 0..3 {
+        let mut body = json!({"pageSize": 200, "includeArchived": true});
+        if let Some(ref token) = page_token {
+            body["pageToken"] = json!(token);
+        }
+        let Ok(Ok(resp)) = timeout(
+            Duration::from_secs(6),
+            remote.unary_service("product.v1.ConversationService", "ListConversations", body),
+        )
+        .await
+        else {
+            break;
+        };
+        for item in parse_product_conversations(&resp) {
+            known.insert(item.cascade_id);
+        }
+        if let Some(list) = resp["conversations"].as_array() {
+            for entry in list {
+                if let Some(id) = entry["conversationId"]
+                    .as_str()
+                    .or_else(|| entry["cascadeId"].as_str())
+                    .or_else(|| entry["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    known.insert(id.to_owned());
+                }
+            }
+        }
+        let next = resp["nextPageToken"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match next {
+            Some(tok) => page_token = Some(tok.to_owned()),
+            None => break,
+        }
+    }
+
+    known
 }
 
 pub async fn load_trajectory(remote: &Remote, cascade_id: &str) -> Result<()> {
@@ -2773,29 +2927,51 @@ mod tests {
                 HistoryMessage {
                     role: "you".into(),
                     text: "Hello world".into(),
+                    images: Vec::new(),
                     activities: Vec::new(),
                     tool_count: 0,
                 },
                 HistoryMessage {
                     role: "assistant".into(),
                     text: "Part 1\n\nPart 2".into(),
+                    images: Vec::new(),
                     activities: Vec::new(),
                     tool_count: 0,
                 },
                 HistoryMessage {
                     role: "you".into(),
                     text: "Second turn".into(),
+                    images: Vec::new(),
                     activities: Vec::new(),
                     tool_count: 0,
                 },
                 HistoryMessage {
                     role: "error".into(),
                     text: "Upstream 403".into(),
+                    images: Vec::new(),
                     activities: Vec::new(),
                     tool_count: 0,
                 },
             ]
         );
+
+        let img_steps = vec![json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {
+                "items": [{"text": "看下 [Image #1]"}],
+                "media": [{
+                    "mimeType": "image/png",
+                    "inlineData": "iVBORw0KGgo=",
+                    "description": "[Image #1] shot.png"
+                }]
+            }
+        })];
+        let parsed_img = parse_history_steps(&img_steps);
+        assert_eq!(parsed_img.len(), 1);
+        assert_eq!(parsed_img[0].images.len(), 1);
+        assert_eq!(parsed_img[0].images[0].index, 1);
+        assert_eq!(parsed_img[0].images[0].name, "shot.png");
+        assert_eq!(parsed_img[0].images[0].data_url, "data:image/png;base64,iVBORw0KGgo=");
     }
 
     #[test]

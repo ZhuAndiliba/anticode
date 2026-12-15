@@ -1,6 +1,6 @@
 use crate::{
     files::run_remote_shell,
-    ssh::{ResolvedTarget, TargetTransport},
+    ssh::{ResolvedTarget, TargetTransport, hidden_command},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1025,29 +1025,41 @@ pub(crate) fn parse_remote_orphan_lines(
     stdout: &str,
     known_ids: &[String],
 ) -> Vec<OrphanConversation> {
-    let known: HashSet<&str> = known_ids.iter().map(String::as_str).collect();
-    let mut by_id: HashMap<String, OrphanConversation> = HashMap::new();
+    let mut excluded: HashSet<String> = known_ids.iter().cloned().collect();
+    let mut raw_entries: Vec<(u64, u64, String)> = Vec::new();
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
+        if let Some(sub_id) = line.strip_prefix("SUBAGENT\t") {
+            let trimmed = sub_id.trim();
+            if !trimmed.is_empty() {
+                excluded.insert(trimmed.to_owned());
+            }
+            continue;
+        }
         let mut parts = line.splitn(3, '\t');
         let (Some(size_s), Some(mtime_s), Some(path_s)) =
             (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        let file_name = path_s.rsplit('/').next().unwrap_or(path_s);
+        let size_bytes = size_s.trim().parse::<u64>().unwrap_or(0);
+        let mtime_secs = mtime_s.trim().parse::<u64>().unwrap_or(0);
+        raw_entries.push((size_bytes, mtime_secs, path_s.to_owned()));
+    }
+
+    let mut by_id: HashMap<String, OrphanConversation> = HashMap::new();
+    for (size_bytes, mtime_secs, path_s) in raw_entries {
+        let file_name = path_s.rsplit('/').next().unwrap_or(&path_s);
         let Some(cascade_id) = conversation_stem(file_name) else {
             continue;
         };
-        if known.contains(cascade_id.as_str()) {
+        if excluded.contains(&cascade_id) {
             continue;
         }
-        let size_bytes = size_s.trim().parse::<u64>().unwrap_or(0);
-        let mtime_secs = mtime_s.trim().parse::<u64>().unwrap_or(0);
         let candidate = OrphanConversation {
             cascade_id: cascade_id.clone(),
-            path: path_s.to_owned(),
+            path: path_s,
             size_bytes,
             modified_at: format_unix_secs_iso8601(mtime_secs),
         };
@@ -1068,6 +1080,73 @@ pub(crate) fn parse_remote_orphan_lines(
     list
 }
 
+async fn read_local_subagent_ids_from_summary_db(data_root: &Path) -> Vec<String> {
+    let db_path = data_root.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let db_str = db_path.to_string_lossy().into_owned();
+    let py_code = r#"
+import sqlite3, sys
+p = sys.argv[1]
+try:
+    c = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
+except Exception:
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+seen = set()
+for sql in (
+    "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0",
+    "SELECT conversation_id FROM conversation_parents",
+    "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0",
+):
+    try:
+        for (cid,) in c.execute(sql):
+            if cid:
+                seen.add(str(cid).strip())
+    except Exception:
+        pass
+for cid in seen:
+    print(cid)
+"#;
+    for prog in ["python3", "python"] {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            hidden_command(prog).args(["-c", py_code, &db_str]).output(),
+        )
+        .await
+            && out.status.success()
+        {
+            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    let sql = "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0 UNION SELECT conversation_id FROM conversation_parents;";
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        hidden_command("sqlite3")
+            .args(["-readonly", &db_str, sql])
+            .output(),
+    )
+    .await
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
 pub async fn scan_orphan_conversations(
     target: &ResolvedTarget,
     data_dir_name: &str,
@@ -1078,17 +1157,49 @@ pub async fn scan_orphan_conversations(
     match &target.transport {
         TargetTransport::Local => {
             let home = std::env::home_dir().context("Could not find home directory")?;
-            let conv_dir = home.join(".gemini").join(&data_dir).join("conversations");
-            let known_owned = known_ids.to_vec();
+            let data_root = home.join(".gemini").join(&data_dir);
+            let conv_dir = data_root.join("conversations");
+            let mut merged = known_ids.to_vec();
+            merged.extend(read_local_subagent_ids_from_summary_db(&data_root).await);
             tokio::task::spawn_blocking(move || {
-                scan_orphan_conversations_in_dir(&conv_dir, &known_owned)
+                scan_orphan_conversations_in_dir(&conv_dir, &merged)
             })
             .await
             .context("scan_orphan_conversations worker panicked")?
         }
         TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
             let script = r#"
-dir="$HOME/.gemini/$1/conversations"
+root="$HOME/.gemini/$1"
+dir="$root/conversations"
+db="$root/conversation_summaries.db"
+if [ -f "$db" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$db" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+p = sys.argv[1]
+try:
+    c = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
+except Exception:
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+seen = set()
+for sql in (
+    "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0",
+    "SELECT conversation_id FROM conversation_parents",
+    "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived != 0",
+):
+    try:
+        for (cid,) in c.execute(sql):
+            if cid:
+                seen.add(str(cid).strip())
+    except Exception:
+        pass
+for cid in seen:
+    print("SUBAGENT\t" + cid)
+PY
+  elif command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 -readonly "$db" "SELECT 'SUBAGENT' || char(9) || conversation_id FROM conversation_summaries WHERE parent_conversation_id != '' OR nesting_depth > 0 UNION SELECT 'SUBAGENT' || char(9) || conversation_id FROM conversation_parents;" 2>/dev/null || true
+  fi
+fi
 if [ ! -d "$dir" ]; then
   exit 0
 fi
@@ -1381,7 +1492,9 @@ mod tests {
         assert!(ids.contains("orphan-b"));
         assert!(!ids.contains("known-1"));
 
-        let remote_raw = "1024\t1700000000\t/home/u/.gemini/antigravity/conversations/r1.pb\n\
+        let remote_raw = "SUBAGENT\tsub-worker-1\n\
+                          1024\t1700000000\t/home/u/.gemini/antigravity/conversations/r1.pb\n\
+                          4096\t1700000150\t/home/u/.gemini/antigravity/conversations/sub-worker-1.db\n\
                           2048\t1700000100\t/home/u/.gemini/antigravity/conversations/r2.db\n\
                           512\t1700000200\t/home/u/.gemini/antigravity/conversations/known.pb\n";
         let remote = parse_remote_orphan_lines(remote_raw, &["known".into()]);

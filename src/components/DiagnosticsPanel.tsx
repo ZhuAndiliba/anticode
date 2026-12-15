@@ -977,7 +977,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                 <div class="diag-action-card-info">
                   <strong>磁盘孤立会话与索引快照</strong>
                   <p>
-                    扫描磁盘中残留但未在侧边栏显示的会话文件，支持一键恢复打开或导出 Markdown，同时可生成每日索引快照防丢失。
+                    扫描磁盘中残留但未在侧边栏显示的孤立会话（已自动排除 Subagent / Swarm 子会话与已归档会话），支持一键恢复打开或导出 Markdown，同时可生成每日索引快照防丢失。
                   </p>
                 </div>
                 <div class="diag-action-card-btns">

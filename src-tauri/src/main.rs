@@ -85,6 +85,7 @@ struct AppState {
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
     force_closing: AtomicBool,
+    last_close_prompt_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -2602,13 +2603,17 @@ async fn scan_orphan_conversations(
         let target = state.ssh.resolve_target(&host).await?;
         let data_dir_name = effective_data_dir_name(&state, &host).await?;
         let cache_key = conversation_cache_key(&host, data_dir_name);
-        let known_ids: Vec<String> = state
+        let mut known_set: std::collections::HashSet<String> = state
             .conversations
             .lock()
             .await
             .get(&cache_key)
             .map(|list| list.iter().map(|c| c.cascade_id.clone()).collect())
             .unwrap_or_default();
+        if let Ok(sess) = session(&state, &host).await {
+            known_set.extend(chat::list_non_orphan_ids(&sess.remote).await);
+        }
+        let known_ids: Vec<String> = known_set.into_iter().collect();
         diagnostics::scan_orphan_conversations(&target, data_dir_name, &known_ids).await
     })
     .await
@@ -2663,6 +2668,9 @@ fn get_active_stream_count(state: State<'_, AppState>) -> usize {
 #[tauri::command]
 fn confirm_force_close(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
     state.force_closing.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
     app.exit(0);
     Ok(())
 }
@@ -2789,6 +2797,7 @@ fn main() {
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 force_closing: AtomicBool::new(false),
+                last_close_prompt_ms: std::sync::atomic::AtomicU64::new(0),
             });
             logging::info("setup completed");
             Ok(())
@@ -2810,6 +2819,16 @@ fn main() {
                 }
                 let active_streams = state.active_streams.load(Ordering::SeqCst);
                 if active_streams > 0 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev_ms = state.last_close_prompt_ms.swap(now_ms, Ordering::SeqCst);
+                    // Fail-safe: if user clicks Close again within 4s while prompt is open (or unreachable), force close.
+                    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) <= 4_000 {
+                        state.force_closing.store(true, Ordering::SeqCst);
+                        return;
+                    }
                     api.prevent_close();
                     let _ = window.emit(
                         "app:close-requested",

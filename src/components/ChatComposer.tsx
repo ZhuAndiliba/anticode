@@ -158,7 +158,11 @@ export type ChatComposerProps = {
   hostLabel?: string;
   enterHintLabel: string;
   resumedBadge?: string;
-  inputRef?: (el: HTMLTextAreaElement) => void;
+  inputRef?: (el: HTMLElement) => void;
+
+  // Docked reply suggestions (rendered directly above the composer card)
+  replySuggestions?: readonly string[];
+  onSelectReplySuggestion?: (text: string, mode: "send" | "fill") => void;
 
   // Phase 2 optional multimodal, autocomplete, PowerSlider, queue & status pills
   images?: readonly ComposerImageAttachment[];
@@ -382,11 +386,15 @@ function composeFinalText(raw: string, pastes: readonly PastedTextCapsule[]): st
 }
 
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
-  let textareaEl: HTMLTextAreaElement | undefined;
+  let editorEl: HTMLDivElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
   let powerTriggerRef: HTMLButtonElement | undefined;
   let powerPopoverRef: HTMLDivElement | undefined;
   let dragDepth = 0;
+  let isComposing = false;
+  let lastSyncedText = "";
+  let lastSyncedImgSig = "";
+  let savedRange: Range | null = null;
 
   // Local fallbacks for uncontrolled usage
   const [localImages, setLocalImages] = createSignal<ComposerImageAttachment[]>([]);
@@ -396,7 +404,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   // UI interaction state
   const [draggingFiles, setDraggingFiles] = createSignal(false);
-  const [hoveredImageId, setHoveredImageId] = createSignal<string | null>(null);
+  const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
+    img: ComposerImageAttachment;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [isEditorEmpty, setIsEditorEmpty] = createSignal(true);
   const [editingPasteId, setEditingPasteId] = createSignal<string | null>(null);
   const [pasteModalDraft, setPasteModalDraft] = createSignal("");
 
@@ -531,31 +544,405 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     props.onSelectEffort?.(effort);
   }
 
-  function syncTextareaHeight() {
-    if (!textareaEl) return;
-    textareaEl.style.height = "auto";
-    const scrollH = textareaEl.scrollHeight;
+  function imageListSignature(list: readonly ComposerImageAttachment[]): string {
+    return list.map((img) => `${img.id}:${img.index}`).join("|");
+  }
+
+  function syncEditorHeight() {
+    if (!editorEl) return;
+    editorEl.style.height = "auto";
+    const scrollH = editorEl.scrollHeight;
     const clamped = Math.max(MIN_TEXTAREA_HEIGHT, Math.min(scrollH, MAX_TEXTAREA_HEIGHT));
-    textareaEl.style.height = `${clamped}px`;
-    textareaEl.style.overflowY = scrollH > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+    editorEl.style.height = `${clamped}px`;
+    editorEl.style.overflowY = scrollH > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+  }
+
+  function serializeEditor(root: HTMLElement): { text: string; presentIds: Set<string> } {
+    const presentIds = new Set<string>();
+    const walk = (node: Node): string => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return (node.textContent ?? "").replace(/\u200b/g, "");
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const el = node as HTMLElement;
+      const imgId = el.dataset.inlineImgId;
+      if (imgId) {
+        presentIds.add(imgId);
+        const idx = el.dataset.inlineImgIndex || "1";
+        return `[Image #${idx}]`;
+      }
+      if (el.tagName === "BR") {
+        return "\n";
+      }
+      let out = "";
+      const children = Array.from(el.childNodes);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const isBlock =
+          child.nodeType === Node.ELEMENT_NODE &&
+          (child.nodeName === "DIV" || child.nodeName === "P");
+        if (isBlock && out.length > 0 && !out.endsWith("\n")) {
+          out += "\n";
+        }
+        out += walk(child);
+      }
+      return out;
+    };
+    let text = walk(root);
+    // Strip single trailing browser sentinel newline when editor otherwise ends on a blank line
+    if (text === "\n" && presentIds.size === 0) {
+      text = "";
+    }
+    return { text, presentIds };
+  }
+
+  function getEditorCaretOffset(root: HTMLElement): number {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return lastSyncedText.length;
+    const range = sel.getRangeAt(0);
+    if (!root.contains(range.endContainer)) return lastSyncedText.length;
+
+    let offset = 0;
+    let found = false;
+    const visit = (node: Node) => {
+      if (found) return;
+      if (node === range.endContainer) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          offset += (node.textContent ?? "").slice(0, range.endOffset).replace(/\u200b/g, "").length;
+        } else {
+          const children = Array.from(node.childNodes);
+          for (let i = 0; i < Math.min(range.endOffset, children.length); i++) {
+            const child = children[i];
+            if (child.nodeType === Node.TEXT_NODE) {
+              offset += (child.textContent ?? "").replace(/\u200b/g, "").length;
+            } else if (child.nodeType === Node.ELEMENT_NODE) {
+              const el = child as HTMLElement;
+              if (el.dataset.inlineImgId) {
+                offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+              } else if (el.tagName === "BR") {
+                offset += 1;
+              } else {
+                offset += serializeEditor(el).text.length;
+              }
+            }
+          }
+        }
+        found = true;
+        return;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        offset += (node.textContent ?? "").replace(/\u200b/g, "").length;
+        return;
+      }
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as HTMLElement;
+        if (el.dataset.inlineImgId) {
+          offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+          return;
+        }
+        if (el.tagName === "BR") {
+          offset += 1;
+          return;
+        }
+        for (const child of Array.from(el.childNodes)) {
+          visit(child);
+          if (found) return;
+        }
+      }
+    };
+    visit(root);
+    return offset;
+  }
+
+  function setEditorCaretOffset(root: HTMLElement, targetOffset: number) {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const clamped = Math.max(0, targetOffset);
+    let remaining = clamped;
+    const range = document.createRange();
+    let placed = false;
+
+    const placeIn = (parent: Node) => {
+      const children = Array.from(parent.childNodes);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (child.nodeType === Node.TEXT_NODE) {
+          const text = child.textContent ?? "";
+          if (remaining <= text.length) {
+            range.setStart(child, remaining);
+            range.collapse(true);
+            placed = true;
+            return;
+          }
+          remaining -= text.length;
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as HTMLElement;
+          if (el.dataset.inlineImgId) {
+            const tokenLen = `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
+            if (remaining <= tokenLen) {
+              range.setStart(parent, remaining === 0 ? i : i + 1);
+              range.collapse(true);
+              placed = true;
+              return;
+            }
+            remaining -= tokenLen;
+          } else if (el.tagName === "BR") {
+            if (remaining <= 1) {
+              range.setStart(parent, remaining === 0 ? i : i + 1);
+              range.collapse(true);
+              placed = true;
+              return;
+            }
+            remaining -= 1;
+          } else {
+            placeIn(el);
+            if (placed) return;
+          }
+        }
+      }
+    };
+
+    placeIn(root);
+    if (!placed) {
+      range.selectNodeContents(root);
+      range.collapse(false);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+    savedRange = range.cloneRange();
+  }
+
+  function saveCurrentSelection() {
+    if (!editorEl) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      savedRange = sel.getRangeAt(0).cloneRange();
+    }
+  }
+
+  function createInlineImageChipEl(img: ComposerImageAttachment): HTMLSpanElement {
+    const chip = document.createElement("span");
+    chip.className = "chat-composer-inline-img";
+    chip.contentEditable = "false";
+    chip.dataset.inlineImgId = img.id;
+    chip.dataset.inlineImgIndex = String(img.index);
+
+    const thumb = document.createElement("img");
+    thumb.className = "chat-composer-inline-img-thumb";
+    thumb.src = img.previewUrl;
+    thumb.alt = img.name;
+    thumb.draggable = false;
+
+    const label = document.createElement("span");
+    label.className = "chat-composer-inline-img-text";
+    label.textContent = `图片 ${img.index}`;
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "chat-composer-inline-img-del";
+    del.setAttribute("aria-label", `移除图片 ${img.index}`);
+    del.title = `移除 ${img.name}`;
+    del.textContent = "×";
+    del.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    del.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setHoveredInlineImg(null);
+      chip.remove();
+      syncFromEditor();
+      editorEl?.focus();
+    });
+
+    chip.addEventListener("mouseenter", () => {
+      const rect = chip.getBoundingClientRect();
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
+      const top = Math.max(12, rect.top - 10);
+      setHoveredInlineImg({ img, left, top });
+    });
+    chip.addEventListener("mouseleave", () => {
+      if (hoveredInlineImg()?.img.id === img.id) {
+        setHoveredInlineImg(null);
+      }
+    });
+
+    chip.append(thumb, label, del);
+    return chip;
+  }
+
+  function appendTextNodesWithBreaks(parent: Node, text: string) {
+    const parts = text.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i]) {
+        parent.appendChild(document.createTextNode(parts[i]));
+      }
+      if (i < parts.length - 1) {
+        parent.appendChild(document.createElement("br"));
+      }
+    }
+  }
+
+  function renderEditorFromState(
+    root: HTMLElement,
+    text: string,
+    images: readonly ComposerImageAttachment[],
+  ) {
+    const frag = document.createDocumentFragment();
+    const imgByIndex = new Map<number, ComposerImageAttachment>();
+    for (const img of images) {
+      imgByIndex.set(img.index, img);
+    }
+    const usedIds = new Set<string>();
+    const tokenRe = /\[Image #(\d+)\]/g;
+    let lastPos = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > lastPos) {
+        appendTextNodesWithBreaks(frag, text.slice(lastPos, match.index));
+      }
+      const num = Number.parseInt(match[1], 10);
+      const matched = imgByIndex.get(num);
+      if (matched) {
+        usedIds.add(matched.id);
+        frag.appendChild(createInlineImageChipEl(matched));
+      } else {
+        appendTextNodesWithBreaks(frag, match[0]);
+      }
+      lastPos = match.index + match[0].length;
+    }
+    if (lastPos < text.length) {
+      appendTextNodesWithBreaks(frag, text.slice(lastPos));
+    }
+
+    // Ensure any externally attached images without inline markers still appear inside the box
+    const unplaced = images.filter((img) => !usedIds.has(img.id));
+    if (unplaced.length > 0) {
+      if (text.length > 0 && !text.endsWith(" ") && !text.endsWith("\n")) {
+        frag.appendChild(document.createTextNode(" "));
+      }
+      for (const img of unplaced) {
+        frag.appendChild(createInlineImageChipEl(img));
+        frag.appendChild(document.createTextNode(" "));
+      }
+    }
+
+    root.replaceChildren(frag);
+    const { text: serialized } = serializeEditor(root);
+    lastSyncedText = serialized;
+    lastSyncedImgSig = imageListSignature(images);
+    setIsEditorEmpty(serialized.length === 0 && images.length === 0);
+    syncEditorHeight();
+  }
+
+  function reindexInlineChipsInDom(root: HTMLElement, nextImages: readonly ComposerImageAttachment[]) {
+    const byId = new Map(nextImages.map((img) => [img.id, img]));
+    const chips = root.querySelectorAll<HTMLElement>("[data-inline-img-id]");
+    chips.forEach((chip) => {
+      const id = chip.dataset.inlineImgId;
+      if (!id) return;
+      const img = byId.get(id);
+      if (!img) {
+        chip.remove();
+        return;
+      }
+      chip.dataset.inlineImgIndex = String(img.index);
+      const label = chip.querySelector(".chat-composer-inline-img-text");
+      if (label) label.textContent = `图片 ${img.index}`;
+      const del = chip.querySelector<HTMLButtonElement>(".chat-composer-inline-img-del");
+      if (del) del.setAttribute("aria-label", `移除图片 ${img.index}`);
+    });
+  }
+
+  function syncFromEditor() {
+    if (!editorEl) return;
+    const { presentIds } = serializeEditor(editorEl);
+    const currentImages = activeImages();
+    const surviving = currentImages.filter((img) => presentIds.has(img.id));
+    let finalImages = currentImages;
+    if (surviving.length !== currentImages.length) {
+      const reindexed = reindexImages(surviving);
+      finalImages = reindexed;
+      reindexInlineChipsInDom(editorEl, reindexed);
+      lastSyncedImgSig = imageListSignature(reindexed);
+      if (props.images === undefined) {
+        setLocalImages(reindexed);
+      }
+      props.onImagesChange?.(reindexed);
+      if (hoveredInlineImg() && !presentIds.has(hoveredInlineImg()!.img.id)) {
+        setHoveredInlineImg(null);
+      }
+    }
+
+    const { text } = serializeEditor(editorEl);
+    lastSyncedText = text;
+    setIsEditorEmpty(text.length === 0 && finalImages.length === 0);
+    setAcDismissed(false);
+    setCaretPos(getEditorCaretOffset(editorEl));
+    saveCurrentSelection();
+    props.onInput(text);
+    syncEditorHeight();
+  }
+
+  function insertPlainTextAtCaret(text: string) {
+    if (!editorEl) return;
+    editorEl.focus();
+    const sel = window.getSelection();
+    let range: Range;
+    if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      range = sel.getRangeAt(0);
+    } else if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
+      range = savedRange.cloneRange();
+    } else {
+      range = document.createRange();
+      range.selectNodeContents(editorEl);
+      range.collapse(false);
+    }
+    range.deleteContents();
+    const frag = document.createDocumentFragment();
+    appendTextNodesWithBreaks(frag, text);
+    const lastNode = frag.lastChild;
+    range.insertNode(frag);
+    if (lastNode && sel) {
+      const nextRange = document.createRange();
+      nextRange.setStartAfter(lastNode);
+      nextRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      savedRange = nextRange.cloneRange();
+    }
+    syncFromEditor();
   }
 
   onMount(() => {
-    syncTextareaHeight();
+    if (editorEl) {
+      renderEditorFromState(editorEl, props.value ?? "", activeImages());
+    }
   });
 
   createEffect(() => {
-    void props.value;
-    syncTextareaHeight();
+    const val = props.value ?? "";
+    const imgs = activeImages();
+    const sig = imageListSignature(imgs);
+    if (!editorEl || isComposing) return;
+    if (val !== lastSyncedText || sig !== lastSyncedImgSig) {
+      const hadFocus = document.activeElement === editorEl;
+      renderEditorFromState(editorEl, val, imgs);
+      if (hadFocus) {
+        setEditorCaretOffset(editorEl, val.length);
+      }
+    }
   });
 
   // ---------------------------------------------------------------------------
-  // Image attachments (paste, drag-and-drop, file picker)
+  // Image attachments (paste, drag-and-drop, file picker) -> inline inside editor
   // ---------------------------------------------------------------------------
   async function ingestImageFiles(files: readonly File[]) {
     const imageFiles = files.filter((f) => f.type.startsWith("image/"));
     if (imageFiles.length === 0) return;
 
+    const existing = [...activeImages()];
     const added: ComposerImageAttachment[] = [];
     for (const file of imageFiles) {
       try {
@@ -564,7 +951,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
         added.push({
           id: uid("img"),
-          index: activeImages().length + added.length + 1,
+          index: existing.length + added.length + 1,
           name: file.name || `image-${Date.now()}.png`,
           mimeType: file.type || "image/png",
           base64,
@@ -574,14 +961,59 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         // Ignore unreadable image file
       }
     }
-    if (added.length > 0) {
-      updateImages([...activeImages(), ...added]);
-    }
-  }
+    if (added.length === 0) return;
 
-  function removeImage(id: string) {
-    updateImages(activeImages().filter((img) => img.id !== id));
-    if (hoveredImageId() === id) setHoveredImageId(null);
+    const nextImages = reindexImages([...existing, ...added]);
+    const addedReindexed = nextImages.slice(existing.length);
+
+    if (editorEl) {
+      editorEl.focus();
+      const sel = window.getSelection();
+      let range: Range;
+      if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        range = sel.getRangeAt(0);
+      } else if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
+        range = savedRange.cloneRange();
+      } else {
+        range = document.createRange();
+        range.selectNodeContents(editorEl);
+        range.collapse(false);
+      }
+      range.deleteContents();
+      const frag = document.createDocumentFragment();
+      let lastNode: Node | null = null;
+      for (const img of addedReindexed) {
+        const chip = createInlineImageChipEl(img);
+        const spacer = document.createTextNode(" ");
+        frag.appendChild(chip);
+        frag.appendChild(spacer);
+        lastNode = spacer;
+      }
+      range.insertNode(frag);
+      if (lastNode && sel) {
+        const nextRange = document.createRange();
+        nextRange.setStartAfter(lastNode);
+        nextRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+        savedRange = nextRange.cloneRange();
+      }
+
+      lastSyncedImgSig = imageListSignature(nextImages);
+      if (props.images === undefined) {
+        setLocalImages(nextImages);
+      }
+      props.onImagesChange?.(nextImages);
+      const { text } = serializeEditor(editorEl);
+      lastSyncedText = text;
+      setIsEditorEmpty(text.length === 0 && nextImages.length === 0);
+      setCaretPos(getEditorCaretOffset(editorEl));
+      props.onInput(text);
+      syncEditorHeight();
+      return;
+    }
+
+    updateImages(nextImages);
   }
 
   function handlePaste(event: ClipboardEvent) {
@@ -612,8 +1044,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     const pastedText = cd.getData("text/plain");
-    if (pastedText && pastedText.length > longPasteThreshold()) {
-      event.preventDefault();
+    event.preventDefault();
+    if (!pastedText) return;
+    if (pastedText.length > longPasteThreshold()) {
       const lineCount = pastedText.split(/\r?\n/).length;
       const capsule: PastedTextCapsule = {
         id: uid("paste"),
@@ -623,7 +1056,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         lineCount,
       };
       updatePastes([...activePastes(), capsule]);
+      return;
     }
+    insertPlainTextAtCaret(pastedText);
   }
 
   function handleDragEnter(event: DragEvent) {
@@ -718,8 +1153,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     removePaste(id);
     closePasteModal();
     requestAnimationFrame(() => {
-      textareaEl?.focus();
-      syncTextareaHeight();
+      if (editorEl) {
+        editorEl.focus();
+        setEditorCaretOffset(editorEl, merged.length);
+        syncEditorHeight();
+      }
     });
   }
 
@@ -879,17 +1317,18 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     requestAnimationFrame(() => {
-      if (textareaEl) {
-        textareaEl.focus();
-        textareaEl.setSelectionRange(nextCaret, nextCaret);
-        syncTextareaHeight();
+      if (editorEl) {
+        editorEl.focus();
+        setEditorCaretOffset(editorEl, nextCaret);
+        syncEditorHeight();
       }
     });
   }
 
   function syncCaret() {
-    if (!textareaEl) return;
-    setCaretPos(textareaEl.selectionStart ?? props.value.length);
+    if (!editorEl) return;
+    saveCurrentSelection();
+    setCaretPos(getEditorCaretOffset(editorEl));
   }
 
   // ---------------------------------------------------------------------------
@@ -966,7 +1405,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (activeImages().length > 0) updateImages([]);
     if (activePastes().length > 0) updatePastes([]);
     setAcDismissed(false);
-    requestAnimationFrame(() => syncTextareaHeight());
+    requestAnimationFrame(() => syncEditorHeight());
   }
 
   function performSend() {
@@ -1034,6 +1473,49 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setAcDismissed(true);
         return;
       }
+    }
+
+    if ((event.key === "Backspace" || event.key === "Delete") && editorEl) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+        const range = sel.getRangeAt(0);
+        let targetChip: HTMLElement | null = null;
+        if (range.startContainer === editorEl) {
+          const idx = event.key === "Backspace" ? range.startOffset - 1 : range.startOffset;
+          const candidate = editorEl.childNodes[idx];
+          if (candidate instanceof HTMLElement && candidate.dataset.inlineImgId) {
+            targetChip = candidate;
+          }
+        } else if (range.startContainer.nodeType === Node.TEXT_NODE) {
+          const textNode = range.startContainer;
+          if (event.key === "Backspace" && range.startOffset === 0) {
+            const prev = textNode.previousSibling;
+            if (prev instanceof HTMLElement && prev.dataset.inlineImgId) {
+              targetChip = prev;
+            }
+          } else if (
+            event.key === "Delete" &&
+            range.startOffset === (textNode.textContent?.length ?? 0)
+          ) {
+            const next = textNode.nextSibling;
+            if (next instanceof HTMLElement && next.dataset.inlineImgId) {
+              targetChip = next;
+            }
+          }
+        }
+        if (targetChip) {
+          event.preventDefault();
+          targetChip.remove();
+          syncFromEditor();
+          return;
+        }
+      }
+    }
+
+    if (event.key === "Enter" && event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      insertPlainTextAtCaret("\n");
+      return;
     }
 
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -1318,6 +1800,28 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         </div>
       </Show>
 
+      {/* Docked reply suggestion capsules right above the composer card */}
+      <Show when={!props.pending && (props.replySuggestions?.length ?? 0) > 0}>
+        <div class="chat-composer-reply-chips" role="group" aria-label="快捷追问建议">
+          <For each={props.replySuggestions ?? []}>
+            {(suggestion) => (
+              <button
+                type="button"
+                class="chat-composer-reply-chip"
+                title={`${suggestion}（点击发送，Shift+点击填入草稿）`}
+                disabled={props.disabled}
+                onClick={(event) => {
+                  const mode = event.shiftKey ? "fill" : "send";
+                  props.onSelectReplySuggestion?.(suggestion, mode);
+                }}
+              >
+                <span>{suggestion}</span>
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+
       {/* Main composer card */}
       <form
         class="chat-composer-card"
@@ -1415,47 +1919,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           </div>
         </Show>
 
-        {/* Inline attachment chips (images + long-paste capsules) */}
-        <Show when={hasAttachments()}>
+        {/* Long-paste text capsules (images live inline inside the input box) */}
+        <Show when={activePastes().length > 0}>
           <div class="chat-composer-attachments">
-            <For each={activeImages()}>
-              {(img) => (
-                <div
-                  class="chat-composer-img-chip"
-                  onMouseEnter={() => setHoveredImageId(img.id)}
-                  onMouseLeave={() => {
-                    if (hoveredImageId() === img.id) setHoveredImageId(null);
-                  }}
-                >
-                  <img
-                    class="chat-composer-img-thumb"
-                    src={img.previewUrl}
-                    alt={img.name}
-                  />
-                  <span class="chat-composer-img-label">[Image #{img.index}]</span>
-                  <button
-                    type="button"
-                    class="chat-composer-chip-remove"
-                    aria-label={`移除 Image #${img.index}`}
-                    title={`移除 ${img.name}`}
-                    onClick={() => removeImage(img.id)}
-                  >
-                    <X size={11} />
-                  </button>
-
-                  <Show when={hoveredImageId() === img.id}>
-                    <div class="chat-composer-img-preview-popover" role="tooltip">
-                      <img src={img.previewUrl} alt={img.name} />
-                      <div class="chat-composer-img-preview-meta">
-                        <span class="chat-composer-img-preview-name">{img.name}</span>
-                        <span>{img.mimeType}</span>
-                      </div>
-                    </div>
-                  </Show>
-                </div>
-              )}
-            </For>
-
             <For each={activePastes()}>
               {(capsule) => (
                 <div class="chat-composer-paste-chip">
@@ -1485,26 +1951,35 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           </div>
         </Show>
 
-        <textarea
+        <div
           ref={(el) => {
-            textareaEl = el;
+            editorEl = el;
             props.inputRef?.(el);
           }}
           class="chat-composer-input"
-          rows={1}
+          classList={{ "is-disabled": props.disabled }}
+          contentEditable={!props.disabled}
+          role="textbox"
+          aria-multiline="true"
+          aria-disabled={props.disabled}
           aria-label={props.inputAriaLabel}
-          placeholder={
+          data-empty={isEditorEmpty() ? "true" : "false"}
+          data-placeholder={
             props.pending ? "回复生成中，可继续输入并按 Enter 加入待发送队列" : props.placeholder
           }
-          disabled={props.disabled}
-          value={props.value}
-          onInput={(event) => {
-            setAcDismissed(false);
-            setCaretPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
-            props.onInput(event.currentTarget.value);
-            syncTextareaHeight();
+          onCompositionStart={() => {
+            isComposing = true;
+          }}
+          onCompositionEnd={() => {
+            isComposing = false;
+            syncFromEditor();
+          }}
+          onInput={() => {
+            if (isComposing) return;
+            syncFromEditor();
           }}
           onClick={syncCaret}
+          onBlur={saveCurrentSelection}
           onKeyUp={(e) => {
             if (
               e.key !== "ArrowUp" &&
@@ -1519,6 +1994,30 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           onPaste={handlePaste}
           onKeyDown={handleKeyDown}
         />
+
+        {/* Portal hover preview for inline image chips */}
+        <Show when={hoveredInlineImg()}>
+          {(hovered) => (
+            <Portal>
+              <div
+                class="chat-composer-img-preview-popover is-portal"
+                role="tooltip"
+                style={{
+                  left: `${hovered().left}px`,
+                  top: `${hovered().top}px`,
+                }}
+              >
+                <img src={hovered().img.previewUrl} alt={hovered().img.name} />
+                <div class="chat-composer-img-preview-meta">
+                  <span class="chat-composer-img-preview-name">
+                    图片 {hovered().img.index} - {hovered().img.name}
+                  </span>
+                  <span>{hovered().img.mimeType}</span>
+                </div>
+              </div>
+            </Portal>
+          )}
+        </Show>
 
         {/* Hidden file input for toolbar attach-image button */}
         <input

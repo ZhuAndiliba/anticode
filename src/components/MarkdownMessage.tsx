@@ -1,5 +1,6 @@
-import { Check, ChevronDown, ChevronUp, Copy, GitFork, Pencil, Send, X } from "lucide-solid";
+import { Check, ChevronDown, ChevronUp, Copy, GitFork, Image as ImageIcon, Pencil, Send, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 
 export type FileLinkInfo = {
@@ -10,6 +11,13 @@ export type FileLinkInfo = {
   endLine?: number;
 };
 
+export type MessageImage = {
+  index: number;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+};
+
 export type MarkdownMessageProps = {
   text: string;
   streaming?: boolean;
@@ -18,6 +26,7 @@ export type MarkdownMessageProps = {
   onOpenFile?: (path: string) => void;
   // Phase 2 optional upgrades
   role?: "user" | "assistant" | "system";
+  images?: readonly MessageImage[];
   codeCollapseLineThreshold?: number;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
@@ -457,6 +466,7 @@ type InlineNode =
       startLine?: number;
       endLine?: number;
     }
+  | { type: "imageRef"; index: number }
   | { type: "br" };
 
 function parseInline(input: string, depth = 0): InlineNode[] {
@@ -516,8 +526,17 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       continue;
     }
 
-    // Markdown link: [label](url)
+    // Inline image reference: [Image #N] or [Image #N: name]
     if (ch === "[") {
+      const imgMatch = input.slice(i).match(/^\[Image #(\d+)(?::[^\]\r\n]+)?\]/);
+      if (imgMatch) {
+        const idx = Number.parseInt(imgMatch[1], 10);
+        if (Number.isInteger(idx) && idx > 0) {
+          nodes.push({ type: "imageRef", index: idx });
+          i += imgMatch[0].length;
+          continue;
+        }
+      }
       const parsedLink = tryParseLink(input, i, depth);
       if (parsedLink) {
         nodes.push(parsedLink.node);
@@ -1073,7 +1092,74 @@ type FileLinkHandlers = {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  images?: readonly MessageImage[];
+  onPreviewImage?: (img: MessageImage) => void;
 };
+
+function InlineImageChip(props: {
+  index: number;
+  handlers?: FileLinkHandlers;
+}): JSX.Element {
+  const [hoverPos, setHoverPos] = createSignal<{ left: number; top: number } | null>(null);
+  const matched = createMemo(() => {
+    const list = props.handlers?.images;
+    if (!list || list.length === 0) return undefined;
+    return list.find((img) => img.index === props.index) ?? list[props.index - 1];
+  });
+
+  function handleMouseEnter(event: MouseEvent) {
+    const img = matched();
+    if (!img) return;
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
+    const top = Math.max(12, rect.top - 10);
+    setHoverPos({ left, top });
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        class="md-inline-img-chip"
+        classList={{ "has-preview": Boolean(matched()) }}
+        title={matched() ? `${matched()!.name}（点击查看大图）` : `图片 ${props.index}`}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={() => setHoverPos(null)}
+        onClick={() => {
+          const img = matched();
+          if (img) props.handlers?.onPreviewImage?.(img);
+        }}
+      >
+        <Show
+          when={matched()?.dataUrl}
+          fallback={<ImageIcon size={12} class="md-inline-img-icon" />}
+        >
+          {(src) => <img class="md-inline-img-thumb" src={src()} alt={matched()?.name ?? `图片 ${props.index}`} />}
+        </Show>
+        <span>图片 {props.index}</span>
+      </button>
+      <Show when={matched() ? hoverPos() : null}>
+        {(pos) => (
+          <Portal>
+            <div
+              class="md-img-hover-popover"
+              style={{
+                left: `${pos().left}px`,
+                top: `${pos().top}px`,
+              }}
+            >
+              <img src={matched()!.dataUrl} alt={matched()!.name} />
+              <div class="md-img-hover-meta">
+                <span>图片 {props.index}</span>
+                <span>{matched()!.name}</span>
+              </div>
+            </div>
+          </Portal>
+        )}
+      </Show>
+    </>
+  );
+}
 
 function FileLinkChip(props: {
   label: string;
@@ -1182,6 +1268,9 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
                 handlers={handlers}
               />
             )}
+          </Match>
+          <Match when={node.type === "imageRef" && node}>
+            {(n) => <InlineImageChip index={n().index} handlers={handlers} />}
           </Match>
         </Switch>
       )}
@@ -1574,6 +1663,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const [copiedMd, setCopiedMd] = createSignal(false);
   const [editing, setEditing] = createSignal(false);
   const [editDraft, setEditDraft] = createSignal("");
+  const [lightboxImg, setLightboxImg] = createSignal<MessageImage | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
   onCleanup(() => {
@@ -1589,6 +1679,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     onOpenFile: props.onOpenFile,
     onOpenFileAtLine: props.onOpenFileAtLine,
     onFileLinkContextMenu: props.onFileLinkContextMenu,
+    images: props.images,
+    onPreviewImage: (img) => setLightboxImg(img),
   }));
 
   const collapseThreshold = () => props.codeCollapseLineThreshold ?? DEFAULT_CODE_COLLAPSE_LINES;
@@ -1702,6 +1794,55 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
             handlers={fileHandlers()}
             codeCollapseThreshold={collapseThreshold()}
           />
+        </Show>
+
+        <Show when={(props.images?.length ?? 0) > 0}>
+          <div class="md-image-gallery" aria-label="附带图片">
+            <For each={props.images ?? []}>
+              {(img) => (
+                <button
+                  type="button"
+                  class="md-image-card"
+                  title={`${img.name}（点击查看大图）`}
+                  onClick={() => setLightboxImg(img)}
+                >
+                  <img src={img.dataUrl} alt={img.name} />
+                  <span class="md-image-card-badge">图片 {img.index}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={lightboxImg()}>
+          {(img) => (
+            <Portal>
+              <div
+                class="md-image-lightbox"
+                role="dialog"
+                aria-modal="true"
+                aria-label={img().name}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setLightboxImg(null);
+                }}
+              >
+                <div class="md-image-lightbox-inner">
+                  <div class="md-image-lightbox-head">
+                    <span>图片 {img().index} - {img().name}</span>
+                    <button
+                      type="button"
+                      class="md-image-lightbox-close"
+                      aria-label="关闭预览"
+                      onClick={() => setLightboxImg(null)}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+                  <img src={img().dataUrl} alt={img().name} />
+                </div>
+              </div>
+            </Portal>
+          )}
         </Show>
 
         <Show when={suggestions().length > 0}>
