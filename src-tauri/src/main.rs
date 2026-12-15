@@ -2565,6 +2565,96 @@ async fn git_pull(
 }
 
 #[tauri::command]
+async fn git_log(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    limit: Option<usize>,
+) -> CommandResult<Vec<git_ops::GitCommitEntry>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::log_commits(&target, &project, limit.unwrap_or(25)).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_commit_files(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    hash: String,
+) -> CommandResult<Vec<git_ops::GitCommitFile>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::commit_files(&target, &project, &hash).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_commit_file_diff(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    hash: String,
+    path: String,
+) -> CommandResult<git_ops::GitFileDiff> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::commit_file_diff(&target, &project, &hash, &path).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_stash_list(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+) -> CommandResult<Vec<git_ops::GitStashEntry>> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::stash_list(&target, &project).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_stash_apply(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    index: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::stash_apply(&target, &project, &index).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn git_stash_drop(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    index: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        git_ops::stash_drop(&target, &project, &index).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn list_customizations(
     state: State<'_, AppState>,
     host: String,
@@ -2913,6 +3003,12 @@ fn main() {
             git_checkout,
             git_push,
             git_pull,
+            git_log,
+            git_commit_files,
+            git_commit_file_diff,
+            git_stash_list,
+            git_stash_apply,
+            git_stash_drop,
             list_customizations,
             toggle_mcp_server,
             scan_orphan_conversations,

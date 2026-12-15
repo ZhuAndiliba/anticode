@@ -125,6 +125,8 @@ import {
   type ParsedHostKeyError,
   type Phase,
   type PlanStepItem,
+  type QuotaBucketItem,
+  type QuotaPoolItem,
   type Sidebar,
   type SlashCommandItem,
   type StreamTelemetry,
@@ -413,18 +415,120 @@ function formatQuotaResetShort(raw?: string | null): string | null {
   return `${days} 天后重置`;
 }
 
-function buildComposerQuotaSummary(data?: UserQuotaSummary | null): ComposerQuotaSummary | null {
+function resolveQuotaBucket(
+  bucket?: QuotaBucketItem | null,
+): { pct: number; resetLabel: string | null } | null {
+  if (!bucket) return null;
+  const nowMs = Date.now();
+  const resetMs = bucket.resetTime ? Date.parse(bucket.resetTime) : Number.NaN;
+  const isLiveReset =
+    bucket.isReset ||
+    (Number.isFinite(resetMs) &&
+      nowMs >= resetMs &&
+      (bucket.remainingFraction == null || bucket.remainingFraction < 1));
+  if (isLiveReset) {
+    return {
+      pct: 100,
+      resetLabel: "周期已重置",
+    };
+  }
+  if (typeof bucket.remainingFraction !== "number" || !Number.isFinite(bucket.remainingFraction)) {
+    return null;
+  }
+  return {
+    pct: Math.max(0, Math.min(100, Math.round(bucket.remainingFraction * 100))),
+    resetLabel: formatQuotaResetShort(bucket.resetTime),
+  };
+}
+
+function pickQuotaPoolForModel(
+  pools: readonly QuotaPoolItem[],
+  selectedModelHint?: string | null,
+): QuotaPoolItem | null {
+  if (pools.length === 0) return null;
+  const text = (selectedModelHint ?? "").trim().toLowerCase();
+  const findByKey = (key: string) => pools.find((p) => p.key.toLowerCase() === key) ?? null;
+
+  if (text) {
+    if (text.includes("carbon")) {
+      const carbonPool = findByKey("carbon");
+      if (carbonPool) return carbonPool;
+    }
+    if (text.includes("argon")) {
+      const argonPool = findByKey("argon");
+      if (argonPool) return argonPool;
+    }
+    if (/(?:claude|opus|sonnet|haiku|gpt|openai)/i.test(text)) {
+      const claudePool = findByKey("claude");
+      if (claudePool) return claudePool;
+    }
+  }
+
+  return findByKey("gemini") ?? pools[0] ?? null;
+}
+
+function buildComposerQuotaSummary(
+  data?: UserQuotaSummary | null,
+  selectedModelHint?: string | null,
+): ComposerQuotaSummary | null {
   if (!data) return null;
+
+  const pools = data.quotaPools ?? [];
+  if (pools.length > 0) {
+    const activePool = pickQuotaPoolForModel(pools, selectedModelHint);
+    const fiveHour = resolveQuotaBucket(activePool?.window5h);
+    const weekly = resolveQuotaBucket(activePool?.windowWeekly);
+
+    const breakdown: ComposerQuotaBreakdownItem[] = [];
+    for (const pool of pools) {
+      const poolName = pool.label || pool.displayName || pool.key;
+      const b5 = resolveQuotaBucket(pool.window5h);
+      const bw = resolveQuotaBucket(pool.windowWeekly);
+      if (b5 && bw) {
+        breakdown.push({
+          label: `${poolName} (5h)`,
+          remainingPct: b5.pct,
+          resetLabel: b5.resetLabel,
+        });
+        breakdown.push({
+          label: `${poolName} (周)`,
+          remainingPct: bw.pct,
+          resetLabel: bw.resetLabel,
+        });
+      } else if (b5) {
+        breakdown.push({
+          label: poolName,
+          remainingPct: b5.pct,
+          resetLabel: b5.resetLabel,
+        });
+      } else if (bw) {
+        breakdown.push({
+          label: `${poolName} (周)`,
+          remainingPct: bw.pct,
+          resetLabel: bw.resetLabel,
+        });
+      }
+    }
+
+    if (!fiveHour && !weekly && breakdown.length === 0) return null;
+    return {
+      fiveHourRemainingPct: fiveHour?.pct,
+      fiveHourResetLabel: fiveHour?.resetLabel ?? undefined,
+      weeklyRemainingPct: weekly?.pct,
+      weeklyResetLabel: weekly?.resetLabel ?? undefined,
+      modelBreakdown: breakdown,
+    };
+  }
+
+  // Fallback for legacy responses without quotaPools (5h window only; never synthesize weekly from prompt/flow credits)
   const models = (data.models ?? []).filter((m) => !m.disabled && m.remainingFraction != null);
   const shortModels: ModelQuotaItem[] = [];
-  const weeklyModels: ModelQuotaItem[] = [];
 
   for (const m of models) {
     const ms = m.resetTime ? Date.parse(m.resetTime) : Number.NaN;
     if (Number.isFinite(ms)) {
       const hours = (ms - Date.now()) / 3_600_000;
       if (hours <= SHORT_QUOTA_WINDOW_HOURS) shortModels.push(m);
-      else weeklyModels.push(m);
     }
   }
 
@@ -441,41 +545,18 @@ function buildComposerQuotaSummary(data?: UserQuotaSummary | null): ComposerQuot
   };
 
   const fiveHour = minOf(shortModels.length > 0 ? shortModels : models);
-  let weekly = minOf(weeklyModels);
-  if (
-    !weekly &&
-    data.promptCreditsRemaining != null &&
-    data.promptCreditsMonthly != null &&
-    data.promptCreditsMonthly > 0
-  ) {
-    weekly = {
-      pct: Math.max(0, Math.min(100, Math.round((data.promptCreditsRemaining / data.promptCreditsMonthly) * 100))),
-      resetLabel: `Prompt ${data.promptCreditsRemaining}/${data.promptCreditsMonthly}`,
-    };
-  } else if (
-    !weekly &&
-    data.flowCreditsRemaining != null &&
-    data.flowCreditsMonthly != null &&
-    data.flowCreditsMonthly > 0
-  ) {
-    weekly = {
-      pct: Math.max(0, Math.min(100, Math.round((data.flowCreditsRemaining / data.flowCreditsMonthly) * 100))),
-      resetLabel: `Flow ${data.flowCreditsRemaining}/${data.flowCreditsMonthly}`,
-    };
-  }
-
   const breakdown: ComposerQuotaBreakdownItem[] = models.slice(0, 8).map((m) => ({
     label: m.label || m.id,
     remainingPct: Math.max(0, Math.min(100, Math.round((m.remainingFraction ?? 1) * 100))),
     resetLabel: formatQuotaResetShort(m.resetTime),
   }));
 
-  if (!fiveHour && !weekly && breakdown.length === 0) return null;
+  if (!fiveHour && breakdown.length === 0) return null;
   return {
-    fiveHourRemainingPct: fiveHour?.pct ?? null,
-    fiveHourResetLabel: fiveHour?.resetLabel ?? null,
-    weeklyRemainingPct: weekly?.pct ?? null,
-    weeklyResetLabel: weekly?.resetLabel ?? null,
+    fiveHourRemainingPct: fiveHour?.pct,
+    fiveHourResetLabel: fiveHour?.resetLabel ?? undefined,
+    weeklyRemainingPct: undefined,
+    weeklyResetLabel: undefined,
     modelBreakdown: breakdown,
   };
 }
@@ -3357,9 +3438,14 @@ function App() {
     };
   });
 
-  const composerQuotaStatus = createMemo<ComposerQuotaSummary | null>(() =>
-    buildComposerQuotaSummary(quotaByHost[hostKey(selectedHost())]),
-  );
+  const composerQuotaStatus = createMemo<ComposerQuotaSummary | null>(() => {
+    const q = quotaByHost[hostKey(selectedHost())];
+    const s = session();
+    const modelId = s.model ?? "";
+    const modelLabel = (s.models ?? []).find((m) => m.id === modelId)?.label ?? "";
+    const selectedModelHint = [modelId, modelLabel].filter(Boolean).join(" ");
+    return buildComposerQuotaSummary(q, selectedModelHint);
+  });
 
   const composerContextStatus = createMemo<ComposerContextStatus | null>(() => {
     const tel = chat()?.telemetry;
