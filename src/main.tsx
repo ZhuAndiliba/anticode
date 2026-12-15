@@ -1882,19 +1882,22 @@ function App() {
       if (finalPath && finalPath !== resolvedPath) {
         openInWorkspace(host, finalPath, conv.cascadeId);
       }
+      const existingChat = chats[finalKey];
+      const keepLiveMessages =
+        Boolean(existingChat?.pending) && (existingChat?.messages?.length ?? 0) > 0;
       setChats(finalKey, {
         cascadeId: loaded.cascadeId,
-        messages: loaded.messages,
+        messages: keepLiveMessages ? existingChat!.messages : loaded.messages,
         loading: false,
-        pending: chats[finalKey]?.pending ?? false,
+        pending: existingChat?.pending ?? false,
         error: undefined,
-        approvals: chats[finalKey]?.approvals ?? [],
-        diffs: chats[finalKey]?.diffs ?? [],
-        liveActivities: chats[finalKey]?.liveActivities ?? [],
-        planSteps: chats[finalKey]?.planSteps ?? [],
-        telemetry: chats[finalKey]?.telemetry ?? null,
-        speedHistory: chats[finalKey]?.speedHistory ?? [],
-        lastErrorDiagnosis: chats[finalKey]?.lastErrorDiagnosis ?? null,
+        approvals: existingChat?.approvals ?? [],
+        diffs: existingChat?.diffs ?? [],
+        liveActivities: existingChat?.liveActivities ?? [],
+        planSteps: existingChat?.planSteps ?? [],
+        telemetry: existingChat?.telemetry ?? null,
+        speedHistory: existingChat?.speedHistory ?? [],
+        lastErrorDiagnosis: existingChat?.lastErrorDiagnosis ?? null,
       });
       scroll(true);
     } catch (error) {
@@ -3138,6 +3141,31 @@ function App() {
     });
   }
 
+  function applyStreamingAssistantPatch(
+    key: string,
+    patch: { text?: string; cancelled?: boolean },
+  ) {
+    const msgs = chats[key]?.messages ?? [];
+    const lastIdx = msgs.length - 1;
+    if (lastIdx >= 0 && msgs[lastIdx]?.role === "assistant") {
+      if (patch.text !== undefined) {
+        setChats(key, "messages", lastIdx, "text", patch.text);
+      }
+      if (patch.cancelled !== undefined) {
+        setChats(key, "messages", lastIdx, "cancelled", patch.cancelled);
+      }
+      return;
+    }
+    setChats(key, "messages", [
+      ...msgs,
+      {
+        role: "assistant",
+        text: patch.text ?? "",
+        ...(patch.cancelled ? { cancelled: true } : {}),
+      },
+    ]);
+  }
+
   async function sendMessageInternal(params: {
     host: string;
     project: string;
@@ -3256,12 +3284,11 @@ function App() {
         return;
       }
 
-      const len = chats[activeKey]?.messages.length ?? nextMessages.length;
       setChats(activeKey, "lastActivityAt", Date.now());
       switch (event.type) {
         case "reply":
           lastReplyText = event.text;
-          setChats(activeKey, "messages", len - 1, "text", event.text);
+          applyStreamingAssistantPatch(activeKey, { text: event.text });
           break;
         case "approvals": {
           const prevCount = chats[activeKey]?.approvals?.length ?? 0;
@@ -3313,7 +3340,7 @@ function App() {
           return;
         case "cancelled":
           wasCancelled = true;
-          setChats(activeKey, "messages", len - 1, "cancelled", true);
+          applyStreamingAssistantPatch(activeKey, { cancelled: true });
           break;
       }
       if (chatKey() === activeKey) scroll();
@@ -3459,12 +3486,11 @@ function App() {
         }
         return;
       }
-      const len = chats[activeKey]?.messages.length ?? truncated.length;
       setChats(activeKey, "lastActivityAt", Date.now());
       switch (event.type) {
         case "reply":
           lastReplyText = event.text;
-          setChats(activeKey, "messages", len - 1, "text", event.text);
+          applyStreamingAssistantPatch(activeKey, { text: event.text });
           break;
         case "approvals": {
           const prevCount = chats[activeKey]?.approvals?.length ?? 0;
@@ -3488,7 +3514,7 @@ function App() {
           return;
         case "cancelled":
           wasCancelled = true;
-          setChats(activeKey, "messages", len - 1, "cancelled", true);
+          applyStreamingAssistantPatch(activeKey, { cancelled: true });
           break;
       }
       if (chatKey() === activeKey) scroll();

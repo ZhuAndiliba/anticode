@@ -122,15 +122,27 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
     return "";
   });
 
-  const stepItems = createMemo(() =>
-    props.items.filter((it) => {
+  const stepItems = createMemo(() => {
+    const items = props.items;
+    const lastIdx = items.length - 1;
+    return items.filter((it, idx) => {
       const k = it.kind.trim().toLowerCase();
-      return k !== "commentary" && k !== "focus";
-    }),
-  );
+      if (k === "commentary" || k === "focus") return false;
+      // Only show a thinking row when it is actively running as the latest step;
+      // omit completed intermediate thinking rows so multi-step turns stay quiet.
+      if (k === "thinking" || k === "reasoning") {
+        return Boolean(props.streaming) && idx === lastIdx && isItemActive(it.status);
+      }
+      return true;
+    });
+  });
 
-  const activeItems = createMemo(() => stepItems().filter((it) => isItemActive(it.status)));
-  const completedItems = createMemo(() => stepItems().filter((it) => !isItemActive(it.status)));
+  const activeItems = createMemo(() =>
+    props.streaming ? stepItems().filter((it) => isItemActive(it.status)) : [],
+  );
+  const completedItems = createMemo(() =>
+    props.streaming ? stepItems().filter((it) => !isItemActive(it.status)) : stepItems(),
+  );
 
   const totalDiff = createMemo(() => {
     let added = 0;
@@ -214,7 +226,7 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
           <div class="live-activity-rail">
             <For each={stepItems()}>
               {(item) => {
-                const active = () => isItemActive(item.status);
+                const active = () => Boolean(props.streaming) && isItemActive(item.status);
                 const failed = () => isItemFailed(item.status);
                 const dur = () => formatDuration(item.durationMs);
                 const showDetail = () => {

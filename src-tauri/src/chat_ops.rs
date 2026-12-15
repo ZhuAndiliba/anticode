@@ -1252,10 +1252,15 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         if let Some(thought) = thinking
             && (!has_response || status == "running")
         {
+            let label = if status == "running" {
+                "思考中"
+            } else {
+                "已思考"
+            };
             return Some(LiveActivityEvent {
                 step_id,
                 kind: "thinking".into(),
-                label: "思考中".into(),
+                label: label.into(),
                 detail: chat::truncate_activity(thought, 120),
                 status,
             });
@@ -1321,12 +1326,28 @@ pub fn update_live_activities(
     offset: usize,
 ) -> bool {
     let mut changed = false;
+    let mut max_seen_index: Option<usize> = None;
     for (index, step) in chat::update_steps(trajectory).filter(|(index, _)| *index >= offset) {
+        max_seen_index = Some(max_seen_index.map_or(index, |prev| prev.max(index)));
         if let Some(event) = extract_live_activity_step(index, step)
             && activities.get(&index) != Some(&event)
         {
             activities.insert(index, event);
             changed = true;
+        }
+    }
+    if let Some(highest) = max_seen_index {
+        for (&idx, ev) in activities.iter_mut() {
+            if idx < highest
+                && ev.kind == "thinking"
+                && (ev.status == "running" || ev.status == "pending")
+            {
+                ev.status = "done".into();
+                if ev.label == "思考中" {
+                    ev.label = "已思考".into();
+                }
+                changed = true;
+            }
         }
     }
     changed

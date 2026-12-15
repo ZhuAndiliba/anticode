@@ -629,13 +629,68 @@ fn describe_tool_step(step: &Value) -> Option<String> {
         }
     }
     if let Some(tool) = step
-        .pointer("/mcpToolCall/toolName")
+        .pointer("/metadata/toolCall/name")
+        .or_else(|| step.pointer("/mcpToolCall/toolName"))
+        .or_else(|| step.pointer("/generic/toolCall/name"))
         .or_else(|| step.pointer("/generic/toolName"))
         .or_else(|| step.pointer("/generic/name"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        return Some(format!("调用工具：{tool}"));
+        let meta_summary = step
+            .pointer("/metadata/toolCallSummary")
+            .or_else(|| step.pointer("/generic/summary"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let args_val = [
+            "/metadata/toolCall/argumentsJson",
+            "/generic/toolCall/argumentsJson",
+            "/generic/argumentsJson",
+            "/mcpToolCall/argumentsJson",
+        ]
+        .into_iter()
+        .find_map(|ptr| {
+            step.pointer(ptr)
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        });
+        let lower = tool.trim().to_ascii_lowercase();
+        if lower == "update_steps" || lower == "update_focus" {
+            return None;
+        }
+        let summary = args_val
+            .as_ref()
+            .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(meta_summary);
+        let path_arg = args_val
+            .as_ref()
+            .and_then(|v| {
+                v.get("Path")
+                    .or_else(|| v.get("path"))
+                    .or_else(|| v.get("targetFile"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let verb = if lower.contains("read_file") || lower.contains("read_slices") || lower.contains("quick_outline") {
+            "读取文件"
+        } else if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits") {
+            "编辑文件"
+        } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+            "检索代码"
+        } else if lower.contains("run_command") || lower.contains("run_checks") {
+            "运行命令"
+        } else {
+            "调用工具"
+        };
+        let detail = path_arg
+            .map(short_path_label)
+            .or_else(|| summary.map(|s| truncate_activity(s, 64)))
+            .unwrap_or_else(|| truncate_activity(tool, 48));
+        return Some(format!("{verb}：{detail}"));
     }
     let step_type = step["type"].as_str().unwrap_or_default();
     if step_type.is_empty()
@@ -655,12 +710,24 @@ fn describe_tool_step(step: &Value) -> Option<String> {
     {
         return None;
     }
+    if let Some(summary) = step
+        .pointer("/metadata/toolCallSummary")
+        .or_else(|| step.pointer("/generic/summary"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(truncate_activity(summary, 72));
+    }
     let nice = step_type
         .strip_prefix("CORTEX_STEP_TYPE_")
         .unwrap_or(step_type)
         .to_ascii_lowercase()
         .replace('_', " ");
-    (!nice.is_empty()).then_some(format!("执行步骤：{nice}"))
+    if nice.is_empty() || nice == "generic" {
+        return None;
+    }
+    Some(format!("执行步骤：{nice}"))
 }
 
 enum TurnChunk {
