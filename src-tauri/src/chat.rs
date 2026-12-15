@@ -3308,6 +3308,23 @@ async fn receive_turn(
                             steps: plan_steps.clone(),
                         })?;
                     }
+                    if !activities.is_empty() {
+                        let mut settled_changed = false;
+                        for ev in activities.values_mut() {
+                            if ev.status == "running" || ev.status == "pending" {
+                                ev.status = "done".into();
+                                if ev.kind == "thinking" && ev.label == "思考中" {
+                                    ev.label = "已思考".into();
+                                }
+                                settled_changed = true;
+                            }
+                        }
+                        if settled_changed {
+                            stream.send(ChatEvent::Activity {
+                                items: activities.values().cloned().collect(),
+                            })?;
+                        }
+                    }
                     let final_elapsed_ms =
                         Some(turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                     if chat_ops::merge_stream_telemetry_from_steps(

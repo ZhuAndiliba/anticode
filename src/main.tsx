@@ -703,6 +703,7 @@ function App() {
     Record<string, { items: ConversationSummary[]; loading?: boolean; error?: string }>
   >({});
   const [chats, setChats] = createStore<Record<string, Chat>>({});
+  const [backgroundRunningCascade, setBackgroundRunningCascade] = createSignal("");
   const [adding, setAdding] = createSignal("");
   const [newPath, setNewPath] = createSignal("");
   const [projectError, setProjectError] = createSignal("");
@@ -1682,6 +1683,101 @@ function App() {
     timers.forEach(clearTimeout);
     conflictTimers.forEach(clearInterval);
     if (toastTimer) clearTimeout(toastTimer);
+  });
+
+  // Watch the active open conversation for background task / subagent wakeups after IDLE.
+  createEffect(() => {
+    const host = selectedHost();
+    const project = selectedPath();
+    const cascadeId = selectedCascade();
+    const phase = session().phase;
+    setBackgroundRunningCascade("");
+    if (!host || !cascadeId || phase !== "online") return;
+
+    const key = makeChatKey(host, project, cascadeId);
+    const epoch = epochs.get(host);
+    let stopped = false;
+    let inFlight = false;
+    const initialConv = hostHistory(host).items.find((it) => it.cascadeId === cascadeId);
+    let lastSig = initialConv ? `${initialConv.stepCount}:${initialConv.updatedAt ?? ""}:${initialConv.status}` : "";
+    let wasRunning = initialConv?.status === "running";
+    let lastLoadedStepCount = initialConv?.stepCount ?? -1;
+
+    const tick = async () => {
+      if (stopped || inFlight || epochs.get(host) !== epoch) return;
+      if (chats[key]?.pending) {
+        setBackgroundRunningCascade("");
+        return;
+      }
+      inFlight = true;
+      try {
+        const items = await invoke<ConversationSummary[]>("list_conversations", {
+          host,
+          forceRefresh: true,
+        });
+        if (stopped || epochs.get(host) !== epoch) return;
+        setHistory(hostKey(host), { items, loading: false, error: undefined });
+        const conv = items.find((it) => it.cascadeId === cascadeId);
+        if (!conv) return;
+        const isRunningNow = conv.status === "running";
+        setBackgroundRunningCascade(isRunningNow ? cascadeId : "");
+        const sig = `${conv.stepCount}:${conv.updatedAt ?? ""}:${conv.status}`;
+        const shouldReload =
+          !chats[key]?.pending &&
+          ((lastSig !== "" && sig !== lastSig) ||
+            (isRunningNow && conv.stepCount !== lastLoadedStepCount) ||
+            (wasRunning && !isRunningNow));
+        const transitionedToDone = wasRunning && !isRunningNow;
+        lastSig = sig;
+        wasRunning = isRunningNow;
+        if (shouldReload) {
+          const loaded = await invoke<LoadedConversation>("load_conversation", {
+            host,
+            cascadeId,
+            project: project || null,
+          });
+          if (stopped || epochs.get(host) !== epoch || chats[key]?.pending) return;
+          lastLoadedStepCount = conv.stepCount;
+          setChats(key, {
+            cascadeId: loaded.cascadeId,
+            messages: loaded.messages,
+            loading: false,
+            pending: false,
+            error: undefined,
+            approvals: chats[key]?.approvals ?? [],
+            diffs: chats[key]?.diffs ?? [],
+            liveActivities: [],
+            planSteps: chats[key]?.planSteps ?? [],
+            telemetry: chats[key]?.telemetry ?? null,
+            speedHistory: chats[key]?.speedHistory ?? [],
+            lastErrorDiagnosis: chats[key]?.lastErrorDiagnosis ?? null,
+          });
+          if (chatKey() === key) scroll(false);
+          if (transitionedToDone) {
+            const lastMsg = loaded.messages[loaded.messages.length - 1];
+            notifyIfNeeded(
+              "finished",
+              host,
+              project,
+              cascadeId,
+              lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
+            );
+          }
+        }
+      } catch {
+        // Non-fatal background sync tick error
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 3000);
+    onCleanup(() => {
+      stopped = true;
+      window.clearInterval(timer);
+    });
   });
 
   function open(alias: string, path = "", cascadeId = "") {
@@ -4646,6 +4742,18 @@ function App() {
                               </Show>
                               <Show when={(chat()?.error && !chat()?.lastErrorDiagnosis) || session().error}>
                                 <div class="notice error">{chat()?.error ?? session().error}</div>
+                              </Show>
+                              <Show
+                                when={
+                                  backgroundRunningCascade() &&
+                                  backgroundRunningCascade() === selectedCascade() &&
+                                  !chat()?.pending
+                                }
+                              >
+                                <div class="chat-bg-wakeup-bar" role="status">
+                                  <RefreshCw size={13} class="spin" />
+                                  <span>后台任务正在继续执行，完成后会自动刷新最新回复…</span>
+                                </div>
                               </Show>
                               <SelectionQuoteBar
                                 container={messageListEl}
