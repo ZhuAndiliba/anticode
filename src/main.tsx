@@ -94,7 +94,7 @@ import {
 } from "./components/UsagePanel";
 import { WorkspaceSearchPanel } from "./components/WorkspaceSearchPanel";
 import { locale, t as reviewText, ui } from "./i18n";
-import { editorText, messages as t, serverUpdate } from "./locales/zh-CN";
+import { closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
 import ProjectFiles, { type OpenFileRequest } from "./project-files";
 import { SwarmBoard } from "./SwarmBoard";
 import { initTheme } from "./theme";
@@ -1522,10 +1522,10 @@ function App() {
       try {
         const count = Math.max(reportedCount, activeStreamCount(), 1);
         const confirmed = await askConfirm({
-          title: "仍有对话正在运行",
-          message: `当前有 ${count} 个对话正在流式输出。现在关闭窗口可能会中断正在进行的回复，确定要强制关闭吗？`,
-          confirmLabel: "强制关闭",
-          cancelLabel: "继续等待",
+          title: closeGuard.title,
+          message: closeGuard.message(count),
+          confirmLabel: closeGuard.confirm,
+          cancelLabel: closeGuard.cancel,
           tone: "warn",
         });
         if (confirmed) {

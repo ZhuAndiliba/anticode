@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { gitPanel as copy } from "../locales/zh-CN";
 import { askConfirm } from "./ConfirmDialog";
 import { unifiedLines } from "./DiffReview";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -97,10 +98,10 @@ function buildLocalCommitFallback(status: GitStatusSummary): string {
   const allAdded = target.every((e) => statusBadgeInfo(e.status).tone === "added" || statusBadgeInfo(e.status).tone === "untracked");
   const prefix = allAdded ? "feat" : "chore";
   if (target.length === 1) {
-    return `${prefix}: 更新 ${names[0]}`;
+    return copy.updateOne(prefix, names[0]);
   }
-  const suffix = target.length > 3 ? ` 等 ${target.length} 个文件` : "";
-  return `${prefix}: 更新 ${names.join("、")}${suffix}`;
+  const suffix = target.length > 3 ? copy.moreFiles(target.length) : "";
+  return copy.updateMany(prefix, names.join("、"), suffix);
 }
 
 function buildDiffSummaryText(status: GitStatusSummary): string {
@@ -112,10 +113,10 @@ function buildDiffSummaryText(status: GitStatusSummary): string {
     return `${label} (${items.length}):\n${lines.join("\n")}`;
   };
   const blocks = [
-    `分支: ${status.branch || "(detached)"}`,
-    formatList("暂存更改", status.staged),
-    formatList("未暂存更改", status.unstaged),
-    formatList("未跟踪文件", status.untracked),
+    copy.branchSummary(status.branch || "(detached)"),
+    formatList(copy.stagedChanges, status.staged),
+    formatList(copy.unstagedChanges, status.unstaged),
+    formatList(copy.untrackedFiles, status.untracked),
   ].filter(Boolean);
   return blocks.join("\n\n");
 }
@@ -175,7 +176,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       setStatus(summary);
     } catch (err) {
       if (token !== statusSeq) return;
-      setError(`读取 Git 状态失败：${String(err)}`);
+      setError(copy.statusError(String(err)));
     } finally {
       if (token === statusSeq && !silent) setBusyOp("");
     }
@@ -227,7 +228,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       });
       setBranches(Array.isArray(list) ? list : []);
     } catch (err) {
-      setError(`读取分支列表失败：${String(err)}`);
+      setError(copy.branchesError(String(err)));
     } finally {
       setLoadingBranches(false);
     }
@@ -247,10 +248,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       });
       setBranchMenuOpen(false);
       setNewBranchName("");
-      flashNotice(create ? `已创建并切换到分支 ${trimmed}` : `已切换到分支 ${trimmed}`);
+      flashNotice(create ? copy.createdBranch(trimmed) : copy.switchedBranch(trimmed));
       await refreshStatus(true);
     } catch (err) {
-      setError(`${create ? "创建分支" : "切换分支"}失败：${String(err)}`);
+      setError(copy.operationError(create ? copy.createBranch : copy.switchBranch, String(err)));
     } finally {
       setBusyOp("");
     }
@@ -265,10 +266,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         host: props.host,
         project: props.project,
       });
-      flashNotice(kind === "pull" ? "拉取完成" : "推送完成");
+      flashNotice(kind === "pull" ? copy.pullComplete : copy.pushComplete);
       await refreshStatus(true);
     } catch (err) {
-      setError(`${kind === "pull" ? "拉取" : "推送"}失败：${String(err)}`);
+      setError(copy.operationError(kind === "pull" ? copy.pull : copy.push, String(err)));
     } finally {
       setBusyOp("");
     }
@@ -282,7 +283,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       await invoke("git_stage", { host: props.host, project: props.project, paths });
       await refreshStatus(true);
     } catch (err) {
-      setError(`暂存失败：${String(err)}`);
+      setError(copy.stageError(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -296,7 +297,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       await invoke("git_unstage", { host: props.host, project: props.project, paths });
       await refreshStatus(true);
     } catch (err) {
-      setError(`取消暂存失败：${String(err)}`);
+      setError(copy.unstageError(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -305,11 +306,11 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   async function discardFile(entry: GitFileEntry, untracked: boolean) {
     if (busyOp()) return;
     const confirmed = await askConfirm({
-      title: untracked ? "删除未跟踪文件" : "放弃文件更改",
+      title: untracked ? copy.deleteUntracked : copy.discardFile,
       message: untracked
-        ? `确定永久删除未跟踪文件「${entry.path}」吗？此操作无法恢复。`
-        : `确定放弃「${entry.path}」的工作区修改并恢复到 HEAD 状态吗？`,
-      confirmLabel: untracked ? "确认删除" : "放弃更改",
+        ? copy.confirmDeleteUntracked(entry.path)
+        : copy.confirmDiscardFile(entry.path),
+      confirmLabel: untracked ? copy.confirmDelete : copy.discard,
       tone: "danger",
     });
     if (!confirmed) return;
@@ -323,10 +324,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         path: entry.path,
       });
       if (inlineDiff()?.path === entry.path) setInlineDiff(null);
-      flashNotice(untracked ? `已删除 ${entry.path}` : `已恢复 ${entry.path}`);
+      flashNotice(untracked ? copy.deleted(entry.path) : copy.restored(entry.path));
       await refreshStatus(true);
     } catch (err) {
-      setError(`放弃更改失败：${String(err)}`);
+      setError(copy.discardError(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -337,7 +338,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     if (!currentStatus || drafting()) return;
     const total = currentStatus.staged.length + currentStatus.unstaged.length + currentStatus.untracked.length;
     if (total === 0) {
-      flashNotice("当前没有可生成说明的更改");
+      flashNotice(copy.nothingToDraft);
       return;
     }
 
@@ -354,7 +355,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         if (fallback) setCommitMessage(fallback);
       }
     } catch (err) {
-      setError(`生成提交说明失败：${String(err)}`);
+      setError(copy.draftError(String(err)));
     } finally {
       setDrafting(false);
     }
@@ -365,7 +366,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     const currentStatus = status();
     if (!msg || !currentStatus || busyOp()) return;
     if (currentStatus.staged.length === 0) {
-      setError("请先将需要提交的文件加入「暂存更改」后再提交");
+      setError(copy.stageBeforeCommit);
       return;
     }
 
@@ -380,10 +381,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       setCommitMessage("");
       setInlineDiff(null);
       const shortHash = res?.hash ? res.hash.slice(0, 7) : "";
-      flashNotice(shortHash ? `提交成功 (${shortHash})` : "提交成功");
+      flashNotice(shortHash ? copy.committedHash(shortHash) : copy.committed);
       await refreshStatus(true);
     } catch (err) {
-      setError(`提交失败：${String(err)}`);
+      setError(copy.commitError(String(err)));
     } finally {
       setBusyOp("");
     }
@@ -407,7 +408,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
         setInlineDiff(enriched);
       }
     } catch (err) {
-      setError(`无法加载文件差异：${String(err)}`);
+      setError(copy.diffError(String(err)));
     } finally {
       setLoadingDiff(false);
     }
@@ -478,8 +479,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
             <button
               type="button"
               class="git-row-btn"
-              title="在编辑器中打开"
-              aria-label={`打开 ${parts.name}`}
+              title={copy.openInEditor}
+              aria-label={copy.openFile(parts.name)}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onOpenFile?.(rowProps.entry.path);
@@ -495,8 +496,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                 <button
                   type="button"
                   class="git-row-btn stage"
-                  title="暂存此文件"
-                  aria-label={`暂存 ${parts.name}`}
+                  title={copy.stageFile}
+                  aria-label={copy.stageNamedFile(parts.name)}
                   disabled={!!busyOp()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -508,8 +509,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                 <button
                   type="button"
                   class="git-row-btn danger"
-                  title={isUntracked ? "删除未跟踪文件" : "放弃此文件更改"}
-                  aria-label={isUntracked ? `删除 ${parts.name}` : `放弃 ${parts.name} 的更改`}
+                  title={isUntracked ? copy.deleteUntracked : copy.discardFileChange}
+                  aria-label={isUntracked ? copy.deleteNamedFile(parts.name) : copy.discardNamedFile(parts.name)}
                   disabled={!!busyOp()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -524,8 +525,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
             <button
               type="button"
               class="git-row-btn"
-              title="取消暂存"
-              aria-label={`取消暂存 ${parts.name}`}
+              title={copy.unstage}
+              aria-label={copy.unstageNamedFile(parts.name)}
               disabled={!!busyOp()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -544,7 +545,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     <section
       class="git-panel"
       hidden={!isVisible()}
-      aria-label="Git 源代码管理"
+      aria-label={copy.sourceControl}
       aria-busy={!!busyOp() || loadingDiff()}
     >
       <header class="git-header">
@@ -554,7 +555,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
             class="git-branch-btn"
             disabled={!isConnected() || !status()?.isRepo}
             aria-expanded={branchMenuOpen()}
-            title="切换或新建分支"
+            title={copy.selectBranch}
             onClick={() => void openBranchDropdown()}
           >
             <GitBranch size={14} />
@@ -565,13 +566,13 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
           <Show when={status()?.isRepo && ((status()?.ahead ?? 0) > 0 || (status()?.behind ?? 0) > 0)}>
             <div class="git-ahead-behind">
               <Show when={(status()?.ahead ?? 0) > 0}>
-                <span class="git-sync-pill ahead" title={`领先远端 ${status()!.ahead} 个提交`}>
+                <span class="git-sync-pill ahead" title={copy.ahead(status()!.ahead)}>
                   <ArrowUp size={11} />
                   {status()!.ahead}
                 </span>
               </Show>
               <Show when={(status()?.behind ?? 0) > 0}>
-                <span class="git-sync-pill behind" title={`落后远端 ${status()!.behind} 个提交`}>
+                <span class="git-sync-pill behind" title={copy.behind(status()!.behind)}>
                   <ArrowDown size={11} />
                   {status()!.behind}
                 </span>
@@ -580,22 +581,22 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
           </Show>
 
           <Show when={branchMenuOpen()}>
-            <div class="git-branch-popover" role="dialog" aria-label="分支管理">
+            <div class="git-branch-popover" role="dialog" aria-label={copy.branchManagement}>
               <input
                 type="search"
                 class="git-branch-filter"
-                placeholder="筛选分支…"
+                placeholder={copy.filterBranches}
                 value={branchFilter()}
                 onInput={(e) => setBranchFilter(e.currentTarget.value)}
               />
               <div class="git-branch-list">
                 <Show
                   when={!loadingBranches()}
-                  fallback={<div class="git-branch-empty">正在读取分支…</div>}
+                  fallback={<div class="git-branch-empty">{copy.loadingBranches}</div>}
                 >
                   <Show
                     when={filteredBranches().length > 0}
-                    fallback={<div class="git-branch-empty">没有匹配的分支</div>}
+                    fallback={<div class="git-branch-empty">{copy.noMatchingBranch}</div>}
                   >
                     <For each={filteredBranches()}>
                       {(branch) => (
@@ -630,7 +631,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
               >
                 <input
                   type="text"
-                  placeholder="新建分支名…"
+                  placeholder={copy.newBranchName}
                   value={newBranchName()}
                   onInput={(e) => setNewBranchName(e.currentTarget.value)}
                 />
@@ -639,7 +640,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   class="git-branch-create-btn"
                   disabled={!newBranchName().trim() || !!busyOp()}
                 >
-                  创建
+                  {copy.create}
                 </button>
               </form>
             </div>
@@ -650,8 +651,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
           <button
             type="button"
             class="git-icon-btn"
-            title="拉取 (Pull)"
-            aria-label="拉取"
+            title={copy.pullTitle}
+            aria-label={copy.pull}
             disabled={!isConnected() || !status()?.isRepo || !!busyOp()}
             onClick={() => void runSync("pull")}
           >
@@ -660,8 +661,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
           <button
             type="button"
             class="git-icon-btn"
-            title="推送 (Push)"
-            aria-label="推送"
+            title={copy.pushTitle}
+            aria-label={copy.push}
             disabled={!isConnected() || !status()?.isRepo || !!busyOp()}
             onClick={() => void runSync("push")}
           >
@@ -670,8 +671,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
           <button
             type="button"
             class="git-icon-btn"
-            title="刷新 Git 状态"
-            aria-label="刷新 Git 状态"
+            title={copy.refreshStatus}
+            aria-label={copy.refreshStatus}
             disabled={!isConnected() || !!busyOp()}
             onClick={() => void refreshStatus()}
           >
@@ -683,7 +684,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       <Show when={error()}>
         <div class="git-banner error" role="alert">
           <span>{error()}</span>
-          <button type="button" class="git-icon-btn" aria-label="关闭错误" onClick={() => setError("")}>
+          <button type="button" class="git-icon-btn" aria-label={copy.dismissError} onClick={() => setError("")}>
             <X size={13} />
           </button>
         </div>
@@ -692,7 +693,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       <Show when={notice()}>
         <div class="git-banner success" role="status">
           <span>{notice()}</span>
-          <button type="button" class="git-icon-btn" aria-label="关闭提示" onClick={() => setNotice("")}>
+          <button type="button" class="git-icon-btn" aria-label={copy.dismissNotice} onClick={() => setNotice("")}>
             <X size={13} />
           </button>
         </div>
@@ -700,11 +701,11 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
 
       <Show
         when={isConnected()}
-        fallback={<div class="git-empty">请先连接客户端并选择项目以查看 Git 状态</div>}
+        fallback={<div class="git-empty">{copy.connectFirst}</div>}
       >
         <Show
           when={status()}
-          fallback={<div class="git-empty">正在读取 Git 仓库状态…</div>}
+          fallback={<div class="git-empty">{copy.loadingStatus}</div>}
         >
           {(summary) => (
             <Show
@@ -714,8 +715,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   <div class="git-empty-icon">
                     <GitBranch size={20} />
                   </div>
-                  <strong>当前目录不是 Git 仓库</strong>
-                  <span>选择包含 .git 目录的项目后可在此管理分支与提交。</span>
+                  <strong>{copy.notARepository}</strong>
+                  <span>{copy.repositoryHint}</span>
                 </div>
               }
             >
@@ -723,8 +724,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                 <textarea
                   class="git-commit-input"
                   rows={3}
-                  placeholder="输入提交说明（Ctrl+Enter 快速提交）"
-                  aria-label="提交说明"
+                  placeholder={copy.commitPlaceholder}
+                  aria-label={copy.commitMessage}
                   value={commitMessage()}
                   disabled={busyOp() === "commit"}
                   onInput={(e) => setCommitMessage(e.currentTarget.value)}
@@ -739,22 +740,22 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   <button
                     type="button"
                     class="git-draft-btn"
-                    title="根据当前变更生成提交说明"
+                    title={copy.draftTitle}
                     disabled={drafting() || totalChangedCount() === 0}
                     onClick={() => void draftCommit()}
                   >
                     <Sparkles size={13} classList={{ spin: drafting() }} />
-                    <span>{drafting() ? "生成中…" : "AI 生成提交说明"}</span>
+                    <span>{drafting() ? copy.drafting : copy.draftWithAi}</span>
                   </button>
                   <button
                     type="button"
                     class="primary git-commit-btn"
                     disabled={!commitMessage().trim() || summary().staged.length === 0 || !!busyOp()}
-                    title={summary().staged.length === 0 ? "请先暂存至少一个文件" : "提交暂存更改"}
+                    title={summary().staged.length === 0 ? copy.stageAtLeastOne : copy.commitStaged}
                     onClick={() => void submitCommit()}
                   >
                     <GitCommitHorizontal size={14} />
-                    <span>{busyOp() === "commit" ? "提交中…" : "提交"}</span>
+                    <span>{busyOp() === "commit" ? copy.committing : copy.commit}</span>
                   </button>
                 </div>
               </div>
@@ -765,7 +766,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   fallback={
                     <div class="git-clean-state">
                       <Check size={16} />
-                      <span>工作区干净，没有待提交的更改</span>
+                      <span>{copy.cleanWorktree}</span>
                     </div>
                   }
                 >
@@ -779,15 +780,15 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                         onClick={() => toggleSection("staged")}
                       >
                         {collapsed().staged ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <span>暂存更改</span>
+                        <span>{copy.stagedChanges}</span>
                         <span class="git-section-count">{summary().staged.length}</span>
                       </button>
                       <Show when={summary().staged.length > 0}>
                         <button
                           type="button"
                           class="git-icon-btn"
-                          title="全部取消暂存"
-                          aria-label="全部取消暂存"
+                          title={copy.unstageAll}
+                          aria-label={copy.unstageAll}
                           disabled={!!busyOp()}
                           onClick={() => void unstagePaths(summary().staged.map((f) => f.path))}
                         >
@@ -814,15 +815,15 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                         onClick={() => toggleSection("unstaged")}
                       >
                         {collapsed().unstaged ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <span>未暂存更改</span>
+                        <span>{copy.unstagedChanges}</span>
                         <span class="git-section-count">{summary().unstaged.length}</span>
                       </button>
                       <Show when={summary().unstaged.length > 0}>
                         <button
                           type="button"
                           class="git-icon-btn"
-                          title="暂存全部更改"
-                          aria-label="暂存全部更改"
+                          title={copy.stageAll}
+                          aria-label={copy.stageAll}
                           disabled={!!busyOp()}
                           onClick={() => void stagePaths(summary().unstaged.map((f) => f.path))}
                         >
@@ -850,14 +851,14 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                           onClick={() => toggleSection("untracked")}
                         >
                           {collapsed().untracked ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                          <span>未跟踪</span>
+                          <span>{copy.untracked}</span>
                           <span class="git-section-count">{summary().untracked.length}</span>
                         </button>
                         <button
                           type="button"
                           class="git-icon-btn"
-                          title="暂存全部未跟踪文件"
-                          aria-label="暂存全部未跟踪文件"
+                          title={copy.stageAllUntracked}
+                          aria-label={copy.stageAllUntracked}
                           disabled={!!busyOp()}
                           onClick={() => void stagePaths(summary().untracked.map((f) => f.path))}
                         >
@@ -879,12 +880,12 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
               {/* Built-in inline diff preview drawer when parent doesn't supply onOpenGitDiff */}
               <Show when={inlineDiff()}>
                 {(diff) => (
-                  <div class="git-inline-diff" aria-label="文件差异预览">
+                  <div class="git-inline-diff" aria-label={copy.diffPreview}>
                     <div class="git-inline-diff-header">
                       <div class="git-inline-diff-title" title={diff().path}>
                         <FileTypeIcon name={splitFilePath(diff().path).name} size={14} />
                         <strong>{diff().path}</strong>
-                        <span class="git-inline-tag">{diff().staged ? "暂存区" : "工作区"}</span>
+                        <span class="git-inline-tag">{diff().staged ? copy.index : copy.worktree}</span>
                       </div>
                       <div class="git-inline-diff-actions">
                         <span class="git-file-stats">
@@ -895,8 +896,8 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                         <button
                           type="button"
                           class="git-icon-btn"
-                          title="关闭差异预览"
-                          aria-label="关闭差异预览"
+                          title={copy.closeDiff}
+                          aria-label={copy.closeDiff}
                           onClick={() => setInlineDiff(null)}
                         >
                           <X size={13} />

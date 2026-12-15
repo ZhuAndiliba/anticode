@@ -652,9 +652,18 @@ if [ ! -d "$1" ]; then
   exit 128
 fi
 cd -- "$1" || exit 128
+ROOT=$(pwd -P) || exit 128
 REL="$2"
 STAGED="$3"
 MAX_BYTES="$4"
+WORKTREE_FILE=
+if [ "$STAGED" != "1" ] && [ -f "$REL" ] && [ ! -L "$REL" ]; then
+  WORKTREE_FILE=$(realpath -e -- "$REL") || exit 128
+  case "$WORKTREE_FILE" in
+    "${ROOT%/}/"*) ;;
+    *) echo "Invalid relative Git path." >&2; exit 128 ;;
+  esac
+fi
 printf '===AGD_DIFF_ORIG===\n'
 if [ "$STAGED" = "1" ]; then
   GIT_TERMINAL_PROMPT=0 git --no-optional-locks show "HEAD:$REL" 2>/dev/null | head -c "$((MAX_BYTES + 1))" | base64 || true
@@ -665,8 +674,8 @@ printf '\n===AGD_DIFF_MOD===\n'
 if [ "$STAGED" = "1" ]; then
   GIT_TERMINAL_PROMPT=0 git --no-optional-locks show ":$REL" 2>/dev/null | head -c "$((MAX_BYTES + 1))" | base64 || true
 else
-  if [ -f "$REL" ] && [ ! -L "$REL" ]; then
-    head -c "$((MAX_BYTES + 1))" < "$REL" | base64 || true
+  if [ -n "$WORKTREE_FILE" ]; then
+    head -c "$((MAX_BYTES + 1))" < "$WORKTREE_FILE" | base64 || true
   fi
 fi
 printf '\n===AGD_DIFF_STAT===\n'

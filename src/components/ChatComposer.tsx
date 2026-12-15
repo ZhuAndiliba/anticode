@@ -34,6 +34,7 @@ import {
   type JSX,
 } from "solid-js";
 import { Portal } from "solid-js/web";
+import { chatComposer as copy } from "../locales/zh-CN";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import "./ChatComposer.css";
 
@@ -213,17 +214,17 @@ const EFFORT_LEVELS: readonly {
   bars: number;
   desc: string;
 }[] = [
-  { id: "low", label: "低", short: "低", bars: 1, desc: "最快响应，适合简单改动与直接问答" },
-  { id: "medium", label: "中", short: "中", bars: 2, desc: "速度与推理深度均衡，适合日常开发" },
-  { id: "high", label: "高", short: "高", bars: 3, desc: "更深入的分析规划，适合复杂重构与排障" },
-  { id: "xhigh", label: "极高", short: "极高", bars: 4, desc: "最大推理预算，适合疑难架构与深度调试" },
+  { id: "low", label: copy.effortLow, short: copy.effortLow, bars: 1, desc: copy.effortLowDesc },
+  { id: "medium", label: copy.effortMedium, short: copy.effortMedium, bars: 2, desc: copy.effortMediumDesc },
+  { id: "high", label: copy.effortHigh, short: copy.effortHigh, bars: 3, desc: copy.effortHighDesc },
+  { id: "xhigh", label: copy.effortMax, short: copy.effortMax, bars: 4, desc: copy.effortMaxDesc },
 ];
 
 const DEFAULT_SLASH_COMMANDS: readonly SlashCommandItem[] = [
-  { name: "/goal", description: "设定或更新当前对话的置顶目标", source: "builtin" },
-  { name: "/btw", description: "在侧边子对话中发起临时旁路提问", source: "builtin" },
-  { name: "/compact", description: "压缩整理上下文以释放对话窗口", source: "builtin" },
-  { name: "/code-review", description: "对当前改动执行结构化代码审查", source: "builtin" },
+  { name: "/goal", description: copy.slashGoal, source: "builtin" },
+  { name: "/btw", description: copy.slashBtw, source: "builtin" },
+  { name: "/compact", description: copy.slashCompact, source: "builtin" },
+  { name: "/code-review", description: copy.slashReview, source: "builtin" },
 ];
 
 type AutocompleteState =
@@ -735,13 +736,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
     const label = document.createElement("span");
     label.className = "chat-composer-inline-img-text";
-    label.textContent = `图片 ${img.index}`;
+    label.textContent = copy.imageLabel(img.index);
 
     const del = document.createElement("button");
     del.type = "button";
     del.className = "chat-composer-inline-img-del";
-    del.setAttribute("aria-label", `移除图片 ${img.index}`);
-    del.title = `移除 ${img.name}`;
+    del.setAttribute("aria-label", copy.removeImage(img.index));
+    del.title = copy.removeAttachment(img.name);
     del.textContent = "×";
     del.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -849,9 +850,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
       chip.dataset.inlineImgIndex = String(img.index);
       const label = chip.querySelector(".chat-composer-inline-img-text");
-      if (label) label.textContent = `图片 ${img.index}`;
+      if (label) label.textContent = copy.imageLabel(img.index);
       const del = chip.querySelector<HTMLButtonElement>(".chat-composer-inline-img-del");
-      if (del) del.setAttribute("aria-label", `移除图片 ${img.index}`);
+      if (del) del.setAttribute("aria-label", copy.removeImage(img.index));
     });
   }
 
@@ -1589,10 +1590,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const diag =
       info.diagnosticsText ||
       [
-        `状态提示: ${info.message ?? "当前响应耗时较长"}`,
-        info.elapsedSeconds !== undefined ? `已等待: ${info.elapsedSeconds}s` : "",
-        props.selectedModel ? `模型: ${props.selectedModel}` : "",
-        props.hostLabel ? `目标主机: ${props.hostLabel}` : "",
+        copy.diagnosticStatus(info.message ?? copy.slowResponse),
+        info.elapsedSeconds !== undefined ? copy.diagnosticElapsed(info.elapsedSeconds) : "",
+        props.selectedModel ? copy.diagnosticModel(props.selectedModel) : "",
+        props.hostLabel ? copy.diagnosticHost(props.hostLabel) : "",
       ]
         .filter(Boolean)
         .join("\n");
@@ -1648,7 +1649,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <AlertTriangle size={14} class="chat-composer-stall-icon" />
               <span class="chat-composer-stall-text">
                 {info().message ??
-                  `当前响应已持续 ${Math.max(1, Math.round((info().elapsedSeconds ?? 300) / 60))} 分钟，可检查网络或复制诊断信息`}
+                  copy.slowResponseMinutes(Math.max(1, Math.round((info().elapsedSeconds ?? 300) / 60)))}
               </span>
             </div>
             <button
@@ -1660,7 +1661,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <Show when={stallCopied()} fallback={<Copy size={12} />}>
                 <Check size={12} />
               </Show>
-              <span>{stallCopied() ? "已复制" : "复制诊断"}</span>
+              <span>{stallCopied() ? copy.copied : copy.copyDiagnostic}</span>
             </button>
           </div>
         )}
@@ -1668,20 +1669,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
       {/* Send queue strip */}
       <Show when={activeQueue().length > 0}>
-        <div class="chat-composer-queue" aria-label="待发送消息队列">
+        <div class="chat-composer-queue" aria-label={copy.queueLabel}>
           <div class="chat-composer-queue-header">
             <span class="chat-composer-queue-title">
               <ListPlus size={12} />
-              <span>待发送队列 ({activeQueue().length})</span>
+              <span>{copy.queueTitleStart}{activeQueue().length})</span>
             </span>
-            <span class="chat-composer-queue-hint">可拖拽排序，当前回复结束后自动依次发送</span>
+            <span class="chat-composer-queue-hint">{copy.queueHint}</span>
             <button
               type="button"
               class="chat-composer-queue-clear"
               onClick={clearAllQueue}
-              title="清空待发送队列"
+              title={copy.clearQueue}
             >
-              清空
+              {copy.clear}
             </button>
           </div>
           <div class="chat-composer-queue-list">
@@ -1721,7 +1722,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       setDragOverQueueIndex(null);
                     }}
                   >
-                    <span class="chat-composer-queue-grip" title="拖动调整顺序">
+                    <span class="chat-composer-queue-grip" title={copy.reorderQueue}>
                       <GripVertical size={12} />
                     </span>
                     <span class="chat-composer-queue-idx">#{idx() + 1}</span>
@@ -1730,11 +1731,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       fallback={
                         <div class="chat-composer-queue-content">
                           <span class="chat-composer-queue-text" title={item.text}>
-                            {item.text || "(仅图片附件)"}
+                            {item.text || copy.imagesOnly}
                           </span>
                           <Show when={item.images && item.images.length > 0}>
                             <span class="chat-composer-queue-img-tag">
-                              {item.images!.length} 张图
+                              {item.images!.length}{copy.imageCountSuffix}
                             </span>
                           </Show>
                         </div>
@@ -1764,8 +1765,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           <button
                             type="button"
                             class="chat-composer-queue-icon-btn"
-                            title="编辑排队消息"
-                            aria-label="编辑排队消息"
+                            title={copy.editQueued}
+                            aria-label={copy.editQueued}
                             onClick={() => startEditQueueItem(item)}
                           >
                             <Pencil size={11} />
@@ -1775,8 +1776,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         <button
                           type="button"
                           class="chat-composer-queue-icon-btn is-confirm"
-                          title="保存修改"
-                          aria-label="保存修改"
+                          title={copy.saveChanges}
+                          aria-label={copy.saveChanges}
                           onClick={() => commitEditQueueItem(item.id)}
                         >
                           <Check size={12} />
@@ -1785,8 +1786,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       <button
                         type="button"
                         class="chat-composer-queue-icon-btn is-danger"
-                        title="移出队列"
-                        aria-label="移出队列"
+                        title={copy.removeQueued}
+                        aria-label={copy.removeQueued}
                         onClick={() => removeQueueItem(item.id)}
                       >
                         <X size={12} />
@@ -1802,13 +1803,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
       {/* Docked reply suggestion capsules right above the composer card */}
       <Show when={!props.pending && (props.replySuggestions?.length ?? 0) > 0}>
-        <div class="chat-composer-reply-chips" role="group" aria-label="快捷追问建议">
+        <div class="chat-composer-reply-chips" role="group" aria-label={copy.followUps}>
           <For each={props.replySuggestions ?? []}>
             {(suggestion) => (
               <button
                 type="button"
                 class="chat-composer-reply-chip"
-                title={`${suggestion}（点击发送，Shift+点击填入草稿）`}
+                title={copy.followUpHint(suggestion)}
                 disabled={props.disabled}
                 onClick={(event) => {
                   const mode = event.shiftKey ? "fill" : "send";
@@ -1840,7 +1841,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         <Show when={draggingFiles()}>
           <div class="chat-composer-drop-overlay" aria-hidden="true">
             <ImagePlus size={18} />
-            <span>松开鼠标添加图片附件</span>
+            <span>{copy.dropImage}</span>
           </div>
         </Show>
 
@@ -1850,14 +1851,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             class="chat-composer-ac-popup"
             role="listbox"
             aria-label={
-              autocompleteState()?.kind === "slash" ? "快捷斜杠命令" : "引用工作区文件"
+              autocompleteState()?.kind === "slash" ? copy.slashCommand : copy.mentionFile
             }
           >
             <div class="chat-composer-ac-header">
               <span>
                 {autocompleteState()?.kind === "slash"
-                  ? "斜杠命令 (↑↓ 选择  Enter / Tab 补全)"
-                  : "引用文件或目录 (↑↓ 选择  Enter / Tab 补全)"}
+                  ? copy.slashInstructions
+                  : copy.mentionInstructions}
               </span>
             </div>
             <div class="chat-composer-ac-list">
@@ -1906,7 +1907,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           </span>
                           <Show when={s().item.source}>
                             <span class="chat-composer-ac-badge">
-                              {s().item.source === "builtin" ? "内置" : s().item.source}
+                              {s().item.source === "builtin" ? copy.builtIn : s().item.source}
                             </span>
                           </Show>
                         </>
@@ -1928,19 +1929,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   <button
                     type="button"
                     class="chat-composer-paste-trigger"
-                    title="点击查看、编辑或展开到输入框"
+                    title={copy.pasteCapsuleHint}
                     onClick={() => openPasteModal(capsule)}
                   >
                     <FileText size={12} />
                     <span>
-                      粘贴文本 ({capsule.charCount} 字符 / {capsule.lineCount} 行)
+                      {copy.pasteSummaryStart}{capsule.charCount}{copy.charactersBetween}{capsule.lineCount}{copy.linesEnd}
                     </span>
                   </button>
                   <button
                     type="button"
                     class="chat-composer-chip-remove"
-                    aria-label="移除粘贴文本"
-                    title="移除粘贴文本"
+                    aria-label={copy.removePaste}
+                    title={copy.removePaste}
                     onClick={() => removePaste(capsule.id)}
                   >
                     <X size={11} />
@@ -1965,7 +1966,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           aria-label={props.inputAriaLabel}
           data-empty={isEditorEmpty() ? "true" : "false"}
           data-placeholder={
-            props.pending ? "回复生成中，可继续输入并按 Enter 加入待发送队列" : props.placeholder
+            props.pending ? copy.queuePlaceholder : props.placeholder
           }
           onCompositionStart={() => {
             isComposing = true;
@@ -2010,7 +2011,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <img src={hovered().img.previewUrl} alt={hovered().img.name} />
                 <div class="chat-composer-img-preview-meta">
                   <span class="chat-composer-img-preview-name">
-                    图片 {hovered().img.index} - {hovered().img.name}
+                    {copy.thumbnailImagePrefix}{hovered().img.index} - {hovered().img.name}
                   </span>
                   <span>{hovered().img.mimeType}</span>
                 </div>
@@ -2042,8 +2043,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               type="button"
               class="chat-composer-tool-btn"
               disabled={props.disabled}
-              title="添加图片附件 (支持粘贴或拖拽图片)"
-              aria-label="添加图片附件"
+              title={copy.addImageHint}
+              aria-label={copy.addImage}
               onClick={() => fileInputEl?.click()}
             >
               <ImagePlus size={14} />
@@ -2072,8 +2073,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 disabled={props.disabled}
                 aria-haspopup="dialog"
                 aria-expanded={powerOpen()}
-                aria-label={`推理强度：${currentEffortMeta().label}`}
-                title={`推理强度：${currentEffortMeta().label} (按模型独立记忆)`}
+                aria-label={copy.effortTitle(currentEffortMeta().label)}
+                title={copy.effortTitleRemembered(currentEffortMeta().label)}
                 onClick={togglePowerPopover}
               >
                 <Gauge size={12} />
@@ -2112,11 +2113,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   type="button"
                   class="chat-composer-queue-btn"
                   onClick={enqueueCurrentDraft}
-                  title="加入待发送队列 (Enter)"
-                  aria-label="加入待发送队列"
+                  title={copy.enqueueWithShortcut}
+                  aria-label={copy.enqueue}
                 >
                   <ListPlus size={13} />
-                  <span>排队</span>
+                  <span>{copy.queue}</span>
                 </button>
               </Show>
               <button
@@ -2143,7 +2144,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               ref={powerPopoverRef}
               class="chat-composer-power-popover"
               role="dialog"
-              aria-label="推理强度设置"
+              aria-label={copy.effortSettings}
               style={{
                 left: `${pos().left}px`,
                 bottom: `${pos().bottom}px`,
@@ -2152,14 +2153,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <div class="chat-composer-power-stage1">
                 <Sparkles size={12} class="chat-composer-power-stage-icon" />
                 <span class="chat-composer-power-model-name">
-                  {currentModel()?.label ?? (props.selectedModel || "当前模型")}
+                  {currentModel()?.label ?? (props.selectedModel || copy.currentModel)}
                 </span>
-                <span class="chat-composer-power-saved-tag">独立记忆</span>
+                <span class="chat-composer-power-saved-tag">{copy.rememberPerModel}</span>
               </div>
 
               <div class="chat-composer-power-stage2">
                 <div class="chat-composer-power-head">
-                  <span>推理强度</span>
+                  <span>{copy.effort}</span>
                   <span class="chat-composer-power-current">{currentEffortMeta().label}</span>
                 </div>
 
@@ -2169,7 +2170,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   min={0}
                   max={3}
                   step={1}
-                  aria-label="推理强度滑块"
+                  aria-label={copy.effortSlider}
                   value={EFFORT_LEVELS.findIndex((e) => e.id === effectiveEffort())}
                   onInput={(e) => {
                     const idx = Number.parseInt(e.currentTarget.value, 10);
@@ -2178,7 +2179,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   }}
                 />
 
-                <div class="chat-composer-power-segments" role="radiogroup" aria-label="推理档位">
+                <div class="chat-composer-power-segments" role="radiogroup" aria-label={copy.effortLevel}>
                   <For each={EFFORT_LEVELS}>
                     {(lvl) => (
                       <button
@@ -2216,20 +2217,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 class="chat-composer-paste-modal"
                 role="dialog"
                 aria-modal="true"
-                aria-label="查看或编辑粘贴文本"
+                aria-label={copy.editPaste}
               >
                 <div class="chat-composer-paste-modal-header">
                   <div class="chat-composer-paste-modal-title">
                     <FileText size={15} />
-                    <span>粘贴文本 #{capsule().index}</span>
+                    <span>{copy.pasteNumberPrefix}{capsule().index}</span>
                     <span class="chat-composer-paste-modal-meta">
-                      {pasteModalDraft().length} 字符 / {pasteModalDraft().split(/\r?\n/).length} 行
+                      {pasteModalDraft().length}{copy.pasteCharactersBetween}{pasteModalDraft().split(/\r?\n/).length}{copy.pasteLineSuffix}
                     </span>
                   </div>
                   <button
                     type="button"
                     class="chat-composer-modal-close"
-                    aria-label="关闭"
+                    aria-label={copy.close}
                     onClick={closePasteModal}
                   >
                     <X size={15} />
@@ -2250,7 +2251,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       onClick={() => expandPasteToTextarea(capsule().id)}
                     >
                       <Maximize2 size={13} />
-                      <span>展开到输入框</span>
+                      <span>{copy.expandPaste}</span>
                     </button>
                     <button
                       type="button"
@@ -2258,7 +2259,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       onClick={() => removePaste(capsule().id)}
                     >
                       <Trash2 size={13} />
-                      <span>删除</span>
+                      <span>{copy.delete}</span>
                     </button>
                   </div>
                   <div class="chat-composer-paste-modal-right">
@@ -2267,14 +2268,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       class="chat-composer-modal-btn is-subtle"
                       onClick={closePasteModal}
                     >
-                      取消
+                      {copy.cancel}
                     </button>
                     <button
                       type="button"
                       class="chat-composer-modal-btn is-primary"
                       onClick={savePasteModal}
                     >
-                      保存修改
+                      {copy.saveChanges}
                     </button>
                   </div>
                 </div>
@@ -2316,7 +2317,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <button
                   type="button"
                   class="chat-composer-status-pill is-clickable"
-                  title={`当前分支 ${git().branch}，点击打开变更视图`}
+                  title={copy.currentBranch(git().branch)}
                   onClick={() => props.onOpenGitDiff?.()}
                 >
                   <GitBranch size={11} />
@@ -2374,20 +2375,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         </Show>
                       </svg>
                       <span>
-                        <Show when={hasFive()} fallback={`周 ${Math.round(weekPct())}%`}>
+                        <Show when={hasFive()} fallback={copy.weeklyPercent(Math.round(weekPct()))}>
                           5h {Math.round(fivePct())}%
                         </Show>
                         <Show when={hasFive() && hasWeek()}>
-                          {" / "}周 {Math.round(weekPct())}%
+                          {" / "}{copy.weeklyPrefix}{Math.round(weekPct())}%
                         </Show>
                       </span>
                     </button>
 
                     <div class="chat-composer-pill-tooltip" role="tooltip">
-                      <div class="pill-tooltip-title">配额余量</div>
+                      <div class="pill-tooltip-title">{copy.quotaRemaining}</div>
                       <Show when={hasFive()}>
                         <div class="pill-tooltip-row">
-                          <span>5 小时窗口</span>
+                          <span>{copy.fiveHourWindow}</span>
                           <span class={`tone-text-${toneForRemaining(fivePct())}`}>
                             {Math.round(fivePct())}%
                             <Show when={quota().fiveHourResetLabel}>
@@ -2398,7 +2399,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       </Show>
                       <Show when={hasWeek()}>
                         <div class="pill-tooltip-row">
-                          <span>每周窗口</span>
+                          <span>{copy.weeklyWindow}</span>
                           <span class={`tone-text-${toneForRemaining(weekPct())}`}>
                             {Math.round(weekPct())}%
                             <Show when={quota().weeklyResetLabel}>
@@ -2459,10 +2460,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     <div class="chat-composer-pill-tooltip" role="tooltip">
                       <div class="pill-tooltip-title">
                         <Layers size={11} />
-                        <span>上下文占用 ({Math.round(pct())}%)</span>
+                        <span>{copy.contextPrefix}{Math.round(pct())}%)</span>
                       </div>
                       <div class="pill-tooltip-row">
-                        <span>已使用</span>
+                        <span>{copy.contextUsed}</span>
                         <span>
                           {ctx().usedTokens.toLocaleString()} / {ctx().limitTokens.toLocaleString()}
                         </span>
@@ -2509,26 +2510,26 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       <span>
                         {cacheRemainingSec() > 0
                           ? formatCountdown(cacheRemainingSec())
-                          : "缓存已冷"}
+                          : copy.coldCache}
                       </span>
                     </span>
 
                     <div class="chat-composer-pill-tooltip" role="tooltip">
-                      <div class="pill-tooltip-title">提示缓存热度 (5 分钟窗口)</div>
+                      <div class="pill-tooltip-title">{copy.cacheHeading}</div>
                       <div class="pill-tooltip-row">
-                        <span>当前状态</span>
+                        <span>{copy.cacheStatus}</span>
                         <span>
                           {cacheTone() === "hot"
-                            ? "热缓存 (命中快)"
+                            ? copy.warmCache
                             : cacheTone() === "cooling"
-                              ? "即将冷却"
-                              : "已冷却"}
+                              ? copy.coolingCache
+                              : copy.cooledCache}
                         </span>
                       </div>
                       <Show when={hitLabel()}>
                         {(rate) => (
                           <div class="pill-tooltip-row">
-                            <span>缓存命中率</span>
+                            <span>{copy.cacheHitRate}</span>
                             <span>{rate()}</span>
                           </div>
                         )}
@@ -2541,7 +2542,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         }
                       >
                         <div class="pill-tooltip-row">
-                          <span>已缓存 Token</span>
+                          <span>{copy.cachedTokens}</span>
                           <span>{formatCompactTokens(cache().cachedTokens!)}</span>
                         </div>
                       </Show>
@@ -2561,10 +2562,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     class="chat-composer-status-pill is-clickable"
                     classList={{ "is-mem-high": isHigh() }}
                     title={[
-                      `语言服务内存 ${formatMemoryBytes(mem().rssBytes)}`,
+                      copy.lsMemory(formatMemoryBytes(mem().rssBytes)),
                       mem().pid ? `PID ${mem().pid}` : "",
-                      mem().version ? `版本 ${mem().version}` : "",
-                      "点击查看诊断与内存管理",
+                      copy.lsVersion(mem().version),
+                      copy.diagnosticsHint,
                     ]
                       .filter(Boolean)
                       .join("  ")}

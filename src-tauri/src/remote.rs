@@ -3,7 +3,7 @@ use crate::{
     ls::{self, LsManager},
     ssh::{self, DataDirMode, ResolvedTarget, TargetTransport, hidden_command},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Certificate, Client, Response};
 use russh::{ChannelMsg, ChannelWriteHalf, client};
 use rustls::{
@@ -1574,7 +1574,7 @@ fn launch_line(line: &str) -> Option<LaunchLine> {
     None
 }
 
-fn validate_callback(oauth: &str, callback: &str) -> Result<()> {
+fn oauth_stdin_input<'a>(oauth: &str, callback: &'a str) -> Result<&'a str> {
     let oauth = Url::parse(oauth)?;
     let query = |url: &Url, key: &str| {
         url.query_pairs()
@@ -1583,7 +1583,16 @@ fn validate_callback(oauth: &str, callback: &str) -> Result<()> {
     };
     let expected =
         Url::parse(&query(&oauth, "redirect_uri").context("Missing OAuth redirect URI")?)?;
-    let callback = Url::parse(callback)
+    if expected.as_str() == "https://antigravity.google/oauth-callback" {
+        ensure!(
+            !callback.is_empty()
+                && callback.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"-._~/".contains(&ch)),
+            "Paste only the authorization code shown on the Antigravity sign-in page."
+        );
+        return Ok(callback);
+    }
+    let input = callback;
+    let callback = Url::parse(input)
         .map_err(|_| anyhow::anyhow!("Paste the complete callback URL from your browser."))?;
     if callback.scheme() != "http"
         || callback.host_str() != Some("localhost")
@@ -1598,7 +1607,7 @@ fn validate_callback(oauth: &str, callback: &str) -> Result<()> {
     {
         bail!("The callback must come from this host’s current sign-in attempt.");
     }
-    Ok(())
+    Ok(input)
 }
 
 fn parse_pem_certificate(text: &str) -> Result<Certificate> {
@@ -1926,6 +1935,7 @@ impl Remote {
         let mut cmd = hidden_command(&binary_path.to_string_lossy());
         cmd.args([
             "--standalone",
+            "--headless",
             "--https_server_port=0",
             &format!("--csrf_token={csrf}"),
             &format!("--app_data_dir={}", data_dir_mode.app_data_dir_name()),
@@ -2668,9 +2678,9 @@ impl Remote {
         let oauth = self
             .oauth_url()
             .context("This host has not requested sign-in.")?;
-        validate_callback(&oauth, callback)?;
+        let input = oauth_stdin_input(&oauth, callback)?;
         self.stdin
-            .send_bytes(format!("{callback}\n").into_bytes())
+            .send_bytes(format!("{input}\n").into_bytes())
             .await
             .context("Could not send the callback to the language server")?;
         let mut state = self.state.lock().unwrap();
@@ -2820,6 +2830,7 @@ mod tests {
         assert!(upgraded.status.success());
         let args = String::from_utf8(upgraded.stdout).unwrap();
         assert!(args.contains("AGD_VERSION: 2.40.1"));
+        assert!(args.split_whitespace().any(|arg| arg == "--headless"));
         assert!(args.contains("--override_ide_version=2.40.1"));
         assert!(args.contains("--app_data_dir=antigravity"));
         assert_eq!(std::fs::read(legacy).unwrap(), b"abc");
@@ -2878,26 +2889,35 @@ mod tests {
     fn callbacks_must_match_remote_oauth_attempt() {
         let oauth = "https://accounts.google.com/o/oauth2/v2/auth?state=abcd&redirect_uri=http%3A%2F%2Flocalhost%3A4444%2Fauth%2Fcallback";
         assert!(
-            validate_callback(
+            oauth_stdin_input(
                 oauth,
                 "http://localhost:4444/auth/callback?code=example&state=abcd"
             )
             .is_ok()
         );
         assert!(
-            validate_callback(
+            oauth_stdin_input(
                 oauth,
                 "http://localhost:5555/auth/callback?code=example&state=abcd"
             )
             .is_err()
         );
         assert!(
-            validate_callback(
+            oauth_stdin_input(
                 oauth,
                 "http://localhost:4444/auth/callback?code=example&state=other"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hosted_antigravity_callback_uses_the_authorization_code() {
+        let oauth = "https://accounts.google.com/o/oauth2/auth?state=abcd&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";
+        assert_eq!(oauth_stdin_input(oauth, "4/0Ab-example_").unwrap(), "4/0Ab-example_");
+        assert!(oauth_stdin_input(oauth, "").is_err());
+        assert!(oauth_stdin_input(oauth, "https://antigravity.google/oauth-callback?code=example").is_err());
+        assert!(oauth_stdin_input(oauth, "4/example second").is_err());
     }
 
     #[test]

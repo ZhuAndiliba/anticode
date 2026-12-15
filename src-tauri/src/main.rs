@@ -2068,8 +2068,12 @@ async fn swarm_stop(
 }
 
 async fn project_session(state: &AppState, host: &str, project: &str) -> Result<Arc<HostSession>> {
-    ensure_project(&*state.projects.lock().await, host, project)?;
+    ensure_registered_project(state, host, project).await?;
     session(state, host).await
+}
+
+async fn ensure_registered_project(state: &AppState, host: &str, project: &str) -> Result<()> {
+    ensure_project(&*state.projects.lock().await, host, project)
 }
 
 fn ensure_project(projects: &Projects, host: &str, project: &str) -> Result<()> {
@@ -2348,6 +2352,7 @@ async fn replace_in_workspace(
     case_sensitive: Option<bool>,
 ) -> CommandResult<files::ReplaceResult> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         let active_session = session(&state, &host).await.ok();
         let _mutation = match active_session.as_ref() {
@@ -2426,6 +2431,7 @@ async fn git_file_diff(
     staged: bool,
 ) -> CommandResult<git_ops::GitFileDiff> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::file_diff(&target, &project, &path, staged).await
     })
@@ -2441,6 +2447,7 @@ async fn git_stage(
     paths: Vec<String>,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::stage(&target, &project, &paths).await
     })
@@ -2456,6 +2463,7 @@ async fn git_unstage(
     paths: Vec<String>,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::unstage(&target, &project, &paths).await
     })
@@ -2472,6 +2480,7 @@ async fn git_discard_file(
     untracked: Option<bool>,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         let active_session = session(&state, &host).await.ok();
         let _mutation = match active_session.as_ref() {
@@ -2499,6 +2508,7 @@ async fn git_commit(
     message: String,
 ) -> CommandResult<git_ops::GitCommitResult> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::commit(&target, &project, &message).await
     })
@@ -2529,6 +2539,7 @@ async fn git_checkout(
     create: Option<bool>,
 ) -> CommandResult<()> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::checkout(&target, &project, &branch, create.unwrap_or(false)).await
     })
@@ -2543,6 +2554,7 @@ async fn git_push(
     project: String,
 ) -> CommandResult<String> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::push(&target, &project).await
     })
@@ -2557,6 +2569,7 @@ async fn git_pull(
     project: String,
 ) -> CommandResult<String> {
     Box::pin(async {
+        ensure_registered_project(&state, &host, &project).await?;
         let target = state.ssh.resolve_target(&host).await?;
         git_ops::pull(&target, &project).await
     })

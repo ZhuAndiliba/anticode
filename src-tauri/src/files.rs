@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -1200,9 +1201,16 @@ fn replace_in_local_files(
             ensure!(updated.len() <= MAX_FILE, "fileTooLarge");
             let parent = canonical_file.parent().context("invalidPath")?;
             let tmp = parent.join(format!(".agd-replace-{}.tmp", uuid::Uuid::new_v4()));
-            if let Err(err) = std::fs::write(&tmp, updated.as_bytes())
-                .and_then(|()| std::fs::rename(&tmp, &canonical_file))
-            {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&tmp)?;
+            let write_result = file
+                .write_all(updated.as_bytes())
+                .and_then(|()| file.set_permissions(meta.permissions()));
+            drop(file);
+            if let Err(err) = write_result.and_then(|()| std::fs::rename(&tmp, &canonical_file)) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err.into());
             }
@@ -1298,7 +1306,7 @@ pub async fn replace_in_workspace(
             let py_script = r#"
 if command -v python3 >/dev/null 2>&1; then
   exec python3 -c '
-import json, os, sys, tempfile
+import json, os, stat, sys, tempfile
 
 cfg = json.load(sys.stdin)
 root = os.path.realpath(cfg["project"])
@@ -1356,7 +1364,8 @@ for rel in cfg["paths"]:
     real_full = os.path.realpath(full)
     if real_full != root and not real_full.startswith(root + os.sep):
         continue
-    if os.path.getsize(real_full) > max_file:
+    old_stat = os.stat(real_full)
+    if old_stat.st_size > max_file:
         continue
     with open(real_full, "rb") as f:
         raw = f.read()
@@ -1379,6 +1388,8 @@ for rel in cfg["paths"]:
         try:
             with os.fdopen(fd, "wb") as out_f:
                 out_f.write(encoded)
+                out_f.flush()
+                os.fchmod(out_f.fileno(), stat.S_IMODE(old_stat.st_mode))
             os.replace(tmp, real_full)
         except Exception:
             try:
@@ -2259,6 +2270,12 @@ mod tests {
         std::fs::write(root.join("README.md"), "# Hello Needle\n").unwrap();
         std::fs::write(root.join("src/lib.rs"), "let a = \"needle\";\nlet b = \"NEEDLE\";\n")
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("src/lib.rs"), std::fs::Permissions::from_mode(0o751))
+                .unwrap();
+        }
         std::fs::write(root.join("src/bin.dat"), b"needle\0binary").unwrap();
 
         let target = ResolvedTarget {
@@ -2302,6 +2319,12 @@ mod tests {
             .unwrap();
         assert_eq!(res.files_changed, 2);
         assert_eq!(res.replacements, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(root.join("src/lib.rs")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o751);
+        }
         let res_json = serde_json::to_value(&res).unwrap();
         assert_eq!(res_json["filesChanged"], 2);
         assert_eq!(res_json["replacements"], 3);
