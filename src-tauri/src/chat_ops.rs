@@ -1,0 +1,2498 @@
+use crate::{
+    chat::{self, LoadedConversation},
+    remote::Remote,
+};
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::ipc::Channel;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const DEFAULT_CACHE_TTL_MS: u64 = 300_000;
+const MAX_IMAGES_PER_MESSAGE: usize = 10;
+const MAX_IMAGE_BASE64_BYTES: usize = 20 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+const MAX_DIAGNOSIS_RAW_CHARS: usize = 2000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkResult {
+    pub cascade_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditResendResult {
+    pub cascade_id: String,
+    pub strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_to_step: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommandItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    #[serde(default)]
+    pub name: String,
+    pub mime_type: String,
+    pub base64: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveActivityEvent {
+    pub step_id: String,
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStepItem {
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenGroup {
+    pub label: String,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(default)]
+    pub token_groups: Vec<TokenGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorDiagnosis {
+    pub category: String,
+    pub title: String,
+    pub suggestion: String,
+    pub raw: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BtwMessage {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BtwSideThread {
+    pub id: String,
+    pub parent_cascade_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_cascade_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub messages: Vec<BtwMessage>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl BtwSideThread {
+    pub fn new(parent_cascade_id: impl Into<String>, title: impl Into<String>) -> Self {
+        let now = crate::logging::now_utc_iso8601();
+        let raw_title = title.into();
+        let trimmed = raw_title.trim();
+        let final_title = if trimmed.is_empty() {
+            "侧边追问".to_owned()
+        } else {
+            chat::truncate_activity(trimmed, 80)
+        };
+        Self {
+            id: Uuid::new_v4().to_string(),
+            parent_cascade_id: parent_cascade_id.into(),
+            side_cascade_id: None,
+            title: final_title,
+            collapsed: false,
+            messages: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    pub fn push_message(&mut self, role: impl Into<String>, text: impl Into<String>) -> &BtwMessage {
+        let now = crate::logging::now_utc_iso8601();
+        self.updated_at = now.clone();
+        self.messages.push(BtwMessage {
+            id: Uuid::new_v4().to_string(),
+            role: role.into(),
+            text: text.into(),
+            created_at: now,
+        });
+        // Safe because we just pushed an element.
+        &self.messages[self.messages.len() - 1]
+    }
+
+    pub fn build_main_thread_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("【侧边追问总结】{}\n", self.title));
+        for msg in &self.messages {
+            let trimmed = msg.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let prefix = match msg.role.as_str() {
+                "user" | "you" => "问：",
+                "assistant" => "答：",
+                "error" => "错误：",
+                _ => "记录：",
+            };
+            out.push_str(prefix);
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+pub fn parse_btw_threads_json(raw: &str) -> Result<Vec<BtwSideThread>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(trimmed).context("Failed to parse /btw side-chat persistence file")
+}
+
+pub fn serialize_btw_threads_json(threads: &[BtwSideThread]) -> Result<String> {
+    serde_json::to_string_pretty(threads).context("Failed to serialize /btw side-chat threads")
+}
+
+pub async fn load_btw_threads(path: &Path) -> Result<Vec<BtwSideThread>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => parse_btw_threads_json(&content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+pub async fn save_btw_threads(path: &Path, threads: &[BtwSideThread]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
+    let data = serialize_btw_threads_json(threads)?;
+    tokio::fs::write(path, data)
+        .await
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(())
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Fork conversation
+// ---------------------------------------------------------------------------
+
+pub fn build_fork_request(cascade_id: &str, step_index: Option<usize>) -> Result<Value> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let fork_at: i64 = match step_index {
+        Some(idx) => i64::try_from(idx).context("Fork step index is out of range")?,
+        None => -1,
+    };
+    Ok(json!({
+        "sourceCascadeId": cascade_id,
+        "forkAtStepIndex": fork_at,
+        "targetForkWorkspace": 1,
+    }))
+}
+
+pub fn parse_fork_response(response: &Value) -> Result<ForkResult> {
+    let candidate = ["newCascadeId", "cascadeId", "conversationId", "forkedCascadeId"]
+        .into_iter()
+        .find_map(|field| response[field].as_str())
+        .or_else(|| {
+            response
+                .pointer("/conversation/id")
+                .and_then(Value::as_str)
+        });
+    let raw = candidate.context("语言服务未返回分叉后的新会话 ID。")?;
+    let cascade_id = chat::validate_cascade_id(raw)?.to_owned();
+    Ok(ForkResult { cascade_id })
+}
+
+pub async fn fork_conversation(
+    remote: &Remote,
+    cascade_id: &str,
+    step_index: Option<usize>,
+) -> Result<ForkResult> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let body = build_fork_request(cascade_id, step_index)?;
+    let first = remote.unary("ForkConversation", body.clone()).await;
+    let resp = match first {
+        Ok(resp) => resp,
+        Err(first_err) => {
+            if chat::load_trajectory(remote, cascade_id).await.is_ok() {
+                match remote.unary("ForkConversation", body).await {
+                    Ok(resp) => resp,
+                    Err(retry_err) => {
+                        return Err(format_fork_fallback_error(&retry_err));
+                    }
+                }
+            } else {
+                return Err(format_fork_fallback_error(&first_err));
+            }
+        }
+    };
+    parse_fork_response(&resp)
+}
+
+fn format_fork_fallback_error(err: &anyhow::Error) -> anyhow::Error {
+    let msg = format!("{err:#}");
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unimplemented") || lower.contains("404") || lower.contains("not found") {
+        anyhow::anyhow!(
+            "当前语言服务版本暂不支持原生会话分叉（ForkConversation）。可导出 Markdown 后在目标项目中新建会话继续。原始错误：{msg}"
+        )
+    } else if lower.contains("invoked subagents") || lower.contains("subagent") {
+        anyhow::anyhow!(
+            "该会话包含已派生的子代理步骤，当前语言服务限制直接分叉。可选择更早的步骤分叉，或导出 Markdown 后开启新会话。原始错误：{msg}"
+        )
+    } else {
+        anyhow::anyhow!("会话分叉失败：{msg}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Move conversation project
+// ---------------------------------------------------------------------------
+
+fn strip_wsl_unc_prefix(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let rest = if lower.starts_with("//wsl.localhost/") {
+        &normalized["//wsl.localhost/".len()..]
+    } else if lower.starts_with("//wsl$/") {
+        &normalized["//wsl$/".len()..]
+    } else {
+        return None;
+    };
+    let mut parts = rest.splitn(2, '/');
+    let distro = parts.next()?.trim();
+    if distro.is_empty() {
+        return None;
+    }
+    let tail = parts.next().unwrap_or_default().trim_start_matches('/');
+    if tail.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{tail}"))
+    }
+}
+
+fn has_traversal_segment(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|segment| {
+        let trimmed = segment.trim();
+        if trimmed == ".." {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower == "%2e%2e" || lower == ".%2e" || lower == "%2e."
+    })
+}
+
+pub fn normalize_project_workspace_uri(project_path: &str) -> Result<String> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("请输入有效的绝对项目路径，例如 /home/me/project 或 D:\\code\\project。");
+    }
+    if has_traversal_segment(trimmed) {
+        bail!("项目路径不允许包含上级目录遍历片段（..）。");
+    }
+    if trimmed.starts_with("file://") {
+        let decoded = chat::workspace_path_from_uri(trimmed)
+            .context("项目工作区 URI 格式无效。")?;
+        if has_traversal_segment(&decoded) {
+            bail!("项目路径不允许包含上级目录遍历片段（..）。");
+        }
+        return chat::workspace_uri(&decoded);
+    }
+    if let Some(wsl_linux_path) = strip_wsl_unc_prefix(trimmed) {
+        return chat::workspace_uri(&wsl_linux_path);
+    }
+    chat::workspace_uri(trimmed)
+}
+
+pub async fn move_conversation_project(
+    remote: &Remote,
+    cascade_id: &str,
+    project_path: &str,
+) -> Result<String> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let uri = normalize_project_workspace_uri(project_path)?;
+    let normalized_path = chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
+
+    // Best-effort workspace tracking registration.
+    let _ = timeout(
+        Duration::from_secs(4),
+        remote.unary("AddTrackedWorkspace", json!({"workspace": uri})),
+    )
+    .await;
+
+    let annotations = json!({
+        "workspaceUri": uri,
+        "projectPath": normalized_path,
+    });
+    let product_body = json!({
+        "conversationId": cascade_id,
+        "metadata": {
+            "workspaceUris": [uri],
+        },
+        "annotations": annotations,
+    });
+
+    if let Err(product_err) = remote
+        .unary_service(
+            "product.v1.ConversationService",
+            "UpdateConversation",
+            product_body,
+        )
+        .await
+    {
+        crate::logging::info(&format!(
+            "ConversationService/UpdateConversation workspace move fallback for {cascade_id}: {product_err:#}"
+        ));
+        if let Err(ann_err) = remote
+            .unary(
+                "UpdateConversationAnnotations",
+                json!({
+                    "cascadeId": cascade_id,
+                    "annotations": annotations,
+                }),
+            )
+            .await
+        {
+            crate::logging::info(&format!(
+                "UpdateConversationAnnotations workspace move skipped for {cascade_id} (caller should persist local mapping): {ann_err:#}"
+            ));
+        }
+    }
+
+    Ok(uri)
+}
+
+// ---------------------------------------------------------------------------
+// Export conversation Markdown
+// ---------------------------------------------------------------------------
+
+fn extract_file_refs_from_text(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let mut rest = text;
+    while let Some(idx) = rest.find("file://") {
+        let candidate = &rest[idx..];
+        let end = candidate
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`')
+            })
+            .unwrap_or(candidate.len());
+        let raw_ref = candidate[..end].trim_end_matches([',', '.', ';']);
+        if !raw_ref.is_empty() {
+            let (base_uri, fragment) = match raw_ref.split_once('#') {
+                Some((base, frag)) => (base, Some(frag)),
+                None => (raw_ref, None),
+            };
+            let display = match chat::workspace_path_from_uri(base_uri) {
+                Some(path) => match fragment {
+                    Some(frag) if !frag.is_empty() => format!("{path}#{frag}"),
+                    _ => path,
+                },
+                None => raw_ref.to_owned(),
+            };
+            if seen.insert(display.clone()) {
+                out.push(display);
+            }
+        }
+        rest = &candidate[end.max(7)..];
+    }
+}
+
+pub fn export_conversation_markdown(
+    loaded: &LoadedConversation,
+    title: &str,
+    include_tools: bool,
+) -> String {
+    let clean_title = title.trim();
+    let heading = if clean_title.is_empty() {
+        "未命名对话"
+    } else {
+        clean_title
+    };
+    let exported_at = crate::logging::now_utc_iso8601();
+
+    let mut out = String::new();
+    out.push_str(&format!("# {heading}\n\n"));
+    out.push_str(&format!("- 会话 ID：`{}`\n", loaded.cascade_id));
+    out.push_str(&format!("- 当前状态：{}\n", loaded.status));
+    out.push_str(&format!("- 总步骤数：{}\n", loaded.step_count));
+    out.push_str(&format!("- 导出时间：{exported_at}\n"));
+    if !loaded.workspace_paths.is_empty() {
+        let joined = loaded
+            .workspace_paths
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("- 工作区路径：{joined}\n"));
+    }
+    out.push_str("\n---\n");
+
+    if loaded.messages.is_empty() {
+        out.push_str("\n*暂无对话消息*\n");
+        return out;
+    }
+
+    let mut all_file_refs = Vec::new();
+    let mut seen_file_refs = HashSet::new();
+
+    for (idx, msg) in loaded.messages.iter().enumerate() {
+        let role_label = match msg.role.as_str() {
+            "you" | "user" => "用户",
+            "assistant" => "助手",
+            "error" => "错误",
+            other => other,
+        };
+        out.push_str(&format!("\n## {} ({})\n\n", role_label, idx + 1));
+
+        let mut turn_file_refs = Vec::new();
+        let mut turn_seen = HashSet::new();
+        extract_file_refs_from_text(&msg.text, &mut turn_file_refs, &mut turn_seen);
+
+        if include_tools && !msg.activities.is_empty() {
+            for item in &msg.activities {
+                extract_file_refs_from_text(&item.text, &mut turn_file_refs, &mut turn_seen);
+            }
+            let tool_summary = if msg.tool_count > 0 {
+                format!(
+                    "执行轨迹（{} 项活动，{} 次工具调用）",
+                    msg.activities.len(),
+                    msg.tool_count
+                )
+            } else {
+                format!("执行轨迹（{} 项活动）", msg.activities.len())
+            };
+            out.push_str("<details>\n");
+            out.push_str(&format!("<summary>{tool_summary}</summary>\n\n"));
+            for item in &msg.activities {
+                let tag = match item.kind.as_str() {
+                    "tool" => "工具",
+                    "commentary" => "说明",
+                    "thinking" => "思考",
+                    other => other,
+                };
+                out.push_str(&format!("- [{tag}] {}\n", item.text.trim()));
+            }
+            out.push_str("\n</details>\n\n");
+        }
+
+        for r in turn_file_refs {
+            if seen_file_refs.insert(r.clone()) {
+                all_file_refs.push(r);
+            }
+        }
+
+        let body = msg.text.trim();
+        if !body.is_empty() {
+            out.push_str(body);
+            out.push('\n');
+        } else if include_tools && !msg.activities.is_empty() {
+            out.push_str("*（本轮仅包含工具调用轨迹）*\n");
+        }
+    }
+
+    if include_tools && !all_file_refs.is_empty() {
+        out.push_str("\n---\n\n## 参考文件\n\n");
+        for file_ref in all_file_refs {
+            out.push_str(&format!("- `{file_ref}`\n"));
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands
+// ---------------------------------------------------------------------------
+
+pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
+    vec![
+        SlashCommandItem {
+            name: "/goal".into(),
+            description: "设定或更新当前对话的置顶任务目标".into(),
+            source: "builtin".into(),
+        },
+        SlashCommandItem {
+            name: "/btw".into(),
+            description: "在不打断主线程的情况下发起侧边追问".into(),
+            source: "builtin".into(),
+        },
+        SlashCommandItem {
+            name: "/compact".into(),
+            description: "压缩当前对话历史以释放上下文窗口".into(),
+            source: "builtin".into(),
+        },
+        SlashCommandItem {
+            name: "/code-review".into(),
+            description: "对当前变更或指定文件执行代码审查".into(),
+            source: "builtin".into(),
+        },
+    ]
+}
+
+fn normalize_slash_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("/{trimmed}"))
+    }
+}
+
+fn normalize_slash_source(raw: Option<&str>) -> String {
+    match raw.unwrap_or_default() {
+        "SLASH_COMMAND_TYPE_SKILL" | "skill" => "skill".into(),
+        "SLASH_COMMAND_TYPE_WORKFLOW" | "workflow" => "workflow".into(),
+        "SLASH_COMMAND_TYPE_BUILTIN" | "builtin" => "builtin".into(),
+        "SLASH_COMMAND_TYPE_PROMPT" | "prompt" => "prompt".into(),
+        other if !other.trim().is_empty() => other
+            .trim()
+            .strip_prefix("SLASH_COMMAND_TYPE_")
+            .unwrap_or(other.trim())
+            .to_ascii_lowercase(),
+        _ => "remote".into(),
+    }
+}
+
+pub fn parse_slash_commands(response: &Value) -> Vec<SlashCommandItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    let entries = response["commands"]
+        .as_array()
+        .or_else(|| response["slashCommands"].as_array())
+        .into_iter()
+        .flatten();
+
+    for entry in entries {
+        let raw_name = entry
+            .pointer("/info/name")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str);
+        let Some(name) = raw_name.and_then(normalize_slash_name) else {
+            continue;
+        };
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let description = entry
+            .pointer("/info/description")
+            .or_else(|| entry.get("description"))
+            .or_else(|| entry.pointer("/info/summary"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| chat::truncate_activity(s, 140))
+            .unwrap_or_else(|| format!("执行 {name} 命令"));
+        let source = normalize_slash_source(
+            entry["type"]
+                .as_str()
+                .or_else(|| entry.pointer("/info/source").and_then(Value::as_str))
+                .or_else(|| entry["source"].as_str()),
+        );
+        items.push(SlashCommandItem {
+            name,
+            description,
+            source,
+        });
+    }
+
+    for builtin in builtin_slash_commands() {
+        if seen.insert(builtin.name.to_ascii_lowercase()) {
+            items.push(builtin);
+        }
+    }
+
+    items
+}
+
+pub async fn get_slash_commands(
+    remote: &Remote,
+    project: Option<&str>,
+) -> Result<Vec<SlashCommandItem>> {
+    let mut body = serde_json::Map::new();
+    if let Some(proj) = project.map(str::trim).filter(|p| !p.is_empty())
+        && let Ok(uri) = normalize_project_workspace_uri(proj)
+    {
+        body.insert("workspaceUri".into(), json!(uri));
+    }
+
+    // `GetSlashCommands` often expects a requestedModel in `cascadeConfig`.
+    if let Ok(Ok(status)) = timeout(
+        Duration::from_secs(3),
+        remote.unary("GetUserStatus", json!({})),
+    )
+    .await
+        && let Some(first_model) = chat::models(&status).first()
+        && let Ok(cfg) = build_cascade_config(&first_model.id, None)
+    {
+        body.insert("cascadeConfig".into(), cfg);
+    }
+
+    match timeout(
+        Duration::from_secs(5),
+        remote.unary("GetSlashCommands", Value::Object(body)),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => Ok(parse_slash_commands(&resp)),
+        Ok(Err(err)) => {
+            crate::logging::info(&format!(
+                "GetSlashCommands fallback to built-in commands: {err:#}"
+            ));
+            Ok(builtin_slash_commands())
+        }
+        Err(_) => {
+            crate::logging::info("GetSlashCommands timed out; using built-in commands");
+            Ok(builtin_slash_commands())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multimodal image & reasoning effort payload builders
+// ---------------------------------------------------------------------------
+
+pub fn normalize_effort(raw: &str) -> Result<(&'static str, &'static str, u32)> {
+    let clean = raw.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    match clean.as_str() {
+        "minimal" => Ok(("minimal", "REASONING_EFFORT_MINIMAL", 1024)),
+        "low" => Ok(("low", "REASONING_EFFORT_LOW", 2048)),
+        "medium" | "med" | "default" => Ok(("medium", "REASONING_EFFORT_MEDIUM", 8192)),
+        "high" => Ok(("high", "REASONING_EFFORT_HIGH", 16384)),
+        "xhigh" | "extra-high" | "max" => Ok(("xhigh", "REASONING_EFFORT_XHIGH", 32768)),
+        _ => bail!("不支持的推理强度选项：{raw}（可选：low、medium、high、xhigh）。"),
+    }
+}
+
+pub fn build_cascade_config(model: &str, effort: Option<&str>) -> Result<Value> {
+    if !model.starts_with("MODEL_") || model.len() > 128 || model.chars().any(char::is_control) {
+        bail!("Choose a model from this host's catalog.");
+    }
+    let mut planner = json!({
+        "requestedModel": {"model": model},
+        "conversational": {
+            "plannerMode": "CONVERSATIONAL_PLANNER_MODE_DEFAULT",
+            "agenticMode": true
+        },
+        "toolConfig": {
+            "runCommand": {
+                "autoCommandConfig": {
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
+                }
+            }
+        }
+    });
+    if let Some(raw_effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let (canonical, proto_enum, thinking_budget) = normalize_effort(raw_effort)?;
+        planner["reasoningConfig"] = json!({
+            "effort": canonical,
+            "reasoningEffort": proto_enum,
+            "thinkingBudget": thinking_budget,
+        });
+    }
+    Ok(json!({ "plannerConfig": planner }))
+}
+
+fn sanitize_image_mime(mime: &str) -> Result<String> {
+    let clean = mime.trim().to_ascii_lowercase();
+    if !clean.starts_with("image/")
+        || clean.len() > 64
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.'))
+    {
+        bail!("仅支持合法的图片 MIME 类型（如 image/png、image/jpeg、image/webp）。");
+    }
+    Ok(clean)
+}
+
+fn sanitize_image_base64(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let without_prefix = if let Some(rest) = trimmed.strip_prefix("data:") {
+        match rest.split_once(";base64,") {
+            Some((_, data)) => data,
+            None => bail!("图片 Data URL 缺少 ;base64, 数据段。"),
+        }
+    } else {
+        trimmed
+    };
+    let compact: String = without_prefix
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() {
+        bail!("图片附件数据为空。");
+    }
+    if compact.len() > MAX_IMAGE_BASE64_BYTES {
+        bail!("单张图片编码体积超出上限（20 MiB）。");
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .context("图片附件不是有效的 Base64 编码。")?;
+    Ok(compact)
+}
+
+fn sanitize_image_name(raw: &str, index: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    if cleaned.is_empty() {
+        format!("image-{index}")
+    } else {
+        cleaned
+    }
+}
+
+pub fn build_media_parts(images: &[ImageAttachment]) -> Result<Vec<Value>> {
+    if images.len() > MAX_IMAGES_PER_MESSAGE {
+        bail!("单条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片。");
+    }
+    let mut media = Vec::with_capacity(images.len());
+    for (i, image) in images.iter().enumerate() {
+        let num = i + 1;
+        let mime_type = sanitize_image_mime(&image.mime_type)?;
+        let inline_data = sanitize_image_base64(&image.base64)?;
+        let name = sanitize_image_name(&image.name, num);
+        media.push(json!({
+            "mimeType": mime_type,
+            "inlineData": inline_data,
+            "description": format!("[Image #{num}] {name}"),
+        }));
+    }
+    Ok(media)
+}
+
+pub fn build_send_user_message_payload(
+    cascade_id: &str,
+    input: &str,
+    config: Value,
+    opts: &SendOptions,
+) -> Result<Value> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    if input.len() > MAX_MESSAGE_BYTES {
+        bail!("Enter a non-empty message under 128 KiB.");
+    }
+    let media = build_media_parts(&opts.images)?;
+    if input.trim().is_empty() && media.is_empty() {
+        bail!("Enter a non-empty message under 128 KiB.");
+    }
+
+    let items = if input.trim().is_empty() {
+        let placeholders = (1..=media.len())
+            .map(|idx| format!("[Image #{idx}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        vec![json!({"text": placeholders})]
+    } else {
+        vec![json!({"text": input})]
+    };
+
+    let mut body = json!({
+        "cascadeId": cascade_id,
+        "items": items,
+        "cascadeConfig": config,
+    });
+    if !media.is_empty() {
+        body["media"] = Value::Array(media);
+    }
+    Ok(body)
+}
+
+pub fn is_effort_field_rejected_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    (lower.contains("unknown field")
+        || lower.contains("invalid_argument")
+        || lower.contains("invalid argument")
+        || lower.contains("unmarshal"))
+        && (lower.contains("reasoning") || lower.contains("effort") || lower.contains("thinking"))
+}
+
+// ---------------------------------------------------------------------------
+// Edit & Resend
+// ---------------------------------------------------------------------------
+
+pub fn build_revert_step_request(cascade_id: &str, step_index: usize) -> Result<Value> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let revert_to = step_index.saturating_sub(1);
+    let revert_to_u32 = u32::try_from(revert_to).context("Step index is out of range")?;
+    Ok(json!({
+        "cascadeId": cascade_id,
+        "stepIndex": revert_to_u32,
+        "conversationOnly": true,
+    }))
+}
+
+async fn prepare_edit_target(
+    remote: &Remote,
+    cascade_id: &str,
+    step_index: usize,
+) -> Result<EditResendResult> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    // Best-effort cancel any in-flight generation before rewinding.
+    let _ = chat::cancel(remote, cascade_id).await;
+
+    // Strategy 1: Native RevertToCascadeStep when reverting to an earlier step.
+    if step_index > 0 {
+        let revert_body = build_revert_step_request(cascade_id, step_index)?;
+        match remote.unary("RevertToCascadeStep", revert_body).await {
+            Ok(_) => {
+                return Ok(EditResendResult {
+                    cascade_id: cascade_id.to_owned(),
+                    strategy: "revert".into(),
+                    reverted_to_step: Some(step_index - 1),
+                });
+            }
+            Err(revert_err) => {
+                crate::logging::info(&format!(
+                    "RevertToCascadeStep failed for {cascade_id} at step {step_index}: {revert_err:#}; trying ForkConversation fallback"
+                ));
+                // Strategy 2: Fork at step_index - 1 so edited prompt runs on a clean branch.
+                if let Ok(forked) = fork_conversation(remote, cascade_id, Some(step_index - 1)).await {
+                    return Ok(EditResendResult {
+                        cascade_id: forked.cascade_id,
+                        strategy: "fork".into(),
+                        reverted_to_step: Some(step_index - 1),
+                    });
+                }
+                return Err(anyhow::anyhow!(
+                    "无法回退到步骤 {step_index} 并重发消息（RevertToCascadeStep 与分叉回退均不可用）：{revert_err:#}"
+                ));
+            }
+        }
+    }
+
+    // step_index == 0: try RevertToCascadeStep(0) first, else recreate via workspace URI + DeleteCascadeTrajectory.
+    if remote
+        .unary(
+            "RevertToCascadeStep",
+            json!({
+                "cascadeId": cascade_id,
+                "stepIndex": 0,
+                "conversationOnly": true,
+            }),
+        )
+        .await
+        .is_ok()
+    {
+        return Ok(EditResendResult {
+            cascade_id: cascade_id.to_owned(),
+            strategy: "revert".into(),
+            reverted_to_step: Some(0),
+        });
+    }
+
+    let workspace_path = match chat::load_conversation(remote, cascade_id).await {
+        Ok(loaded) => loaded.workspace_paths.into_iter().next(),
+        Err(_) => None,
+    };
+    if let Some(project_path) = workspace_path {
+        let fresh_id = chat::start(remote, &project_path).await?;
+        let _ = chat::delete_conversation(remote, cascade_id).await;
+        return Ok(EditResendResult {
+            cascade_id: fresh_id,
+            strategy: "recreate".into(),
+            reverted_to_step: Some(0),
+        });
+    }
+
+    bail!("无法从首条消息回退重发：语言服务不支持回退且未解析到会话工作区路径。");
+}
+
+pub async fn edit_and_resend(
+    remote: &Remote,
+    cascade_id: &str,
+    step_index: usize,
+    text: &str,
+    model: &str,
+    opts: SendOptions,
+) -> Result<EditResendResult> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let config = build_cascade_config(model, opts.effort.as_deref())?;
+    // Validate text + images upfront before mutating remote trajectory state!
+    let _ = build_send_user_message_payload(cascade_id, text, config.clone(), &opts)?;
+
+    let target = prepare_edit_target(remote, cascade_id, step_index).await?;
+    let payload = build_send_user_message_payload(&target.cascade_id, text, config, &opts)?;
+    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
+        if opts.effort.is_some() && is_effort_field_rejected_error(&err) {
+            let fallback_cfg = build_cascade_config(model, None)?;
+            let fallback_payload =
+                build_send_user_message_payload(&target.cascade_id, text, fallback_cfg, &opts)?;
+            remote
+                .unary("SendUserCascadeMessage", fallback_payload)
+                .await?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(target)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_and_resend_streaming(
+    remote: &Remote,
+    cascade_id: &str,
+    project: &str,
+    step_index: usize,
+    text: &str,
+    model: &str,
+    opts: SendOptions,
+    stream: Channel<chat::ChatEvent>,
+) -> Result<EditResendResult> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let config = build_cascade_config(model, opts.effort.as_deref())?;
+    let _ = build_send_user_message_payload(cascade_id, text, config, &opts)?;
+
+    let target = prepare_edit_target(remote, cascade_id, step_index).await?;
+    chat::send_message(
+        remote,
+        &target.cascade_id,
+        project,
+        model,
+        text.to_owned(),
+        opts,
+        stream,
+    )
+    .await?;
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------
+// Live activity extraction
+// ---------------------------------------------------------------------------
+
+fn normalize_step_status(step: &Value) -> String {
+    match step["status"].as_str().unwrap_or_default() {
+        "CORTEX_STEP_STATUS_RUNNING"
+        | "CORTEX_STEP_STATUS_GENERATING"
+        | "CORTEX_STEP_STATUS_IN_PROGRESS" => "running".into(),
+        "CORTEX_STEP_STATUS_DONE" | "CORTEX_STEP_STATUS_COMPLETED" => "done".into(),
+        "CORTEX_STEP_STATUS_WAITING" | "CORTEX_STEP_STATUS_WAITING_FOR_USER" => "waiting".into(),
+        "CORTEX_STEP_STATUS_ERROR" | "CORTEX_STEP_STATUS_FAILED" => "failed".into(),
+        "CORTEX_STEP_STATUS_CANCELED"
+        | "CORTEX_STEP_STATUS_CANCELLED"
+        | "CORTEX_STEP_STATUS_INTERRUPTED" => "canceled".into(),
+        "CORTEX_STEP_STATUS_PENDING" | "CORTEX_STEP_STATUS_QUEUED" => "pending".into(),
+        _ => {
+            if chat::step_error(step).is_some() {
+                "failed".into()
+            } else {
+                "done".into()
+            }
+        }
+    }
+}
+
+pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<LiveActivityEvent> {
+    let step_id = step["stepId"]
+        .as_str()
+        .or_else(|| step["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("step-{step_index}"));
+    let status = normalize_step_status(step);
+
+    if let Some(cmd) = step
+        .pointer("/runCommand/commandLine")
+        .or_else(|| step.pointer("/runCommand/proposedCommandLine"))
+        .or_else(|| step.pointer("/runCommand/command"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(LiveActivityEvent {
+            step_id,
+            kind: "command".into(),
+            label: "运行命令".into(),
+            detail: chat::truncate_activity(cmd, 120),
+            status,
+        });
+    }
+
+    for (ptr, kind, label, is_path) in [
+        ("/viewFile/absolutePathUri", "read", "查看文件", true),
+        ("/viewFile/path", "read", "查看文件", true),
+        ("/readFile/absolutePathUri", "read", "读取文件", true),
+        ("/readFile/path", "read", "读取文件", true),
+        ("/writeToFile/targetFile", "edit", "写入文件", true),
+        ("/writeFile/path", "edit", "写入文件", true),
+        ("/codeAction/targetFile", "edit", "编辑文件", true),
+        ("/replaceFileContent/targetFile", "edit", "编辑文件", true),
+        ("/multiReplaceFileContent/targetFile", "edit", "编辑文件", true),
+        ("/editFile/path", "edit", "编辑文件", true),
+        ("/listDir/directoryPath", "search", "列出目录", true),
+        ("/findByName/pattern", "search", "查找文件", false),
+        ("/grepSearch/query", "search", "搜索代码", false),
+        ("/searchWeb/query", "search", "搜索网页", false),
+    ] {
+        if let Some(target) = step
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let detail = if is_path {
+                chat::short_path_label(target)
+            } else {
+                chat::truncate_activity(target, 96)
+            };
+            return Some(LiveActivityEvent {
+                step_id,
+                kind: kind.into(),
+                label: label.into(),
+                detail,
+                status,
+            });
+        }
+    }
+
+    if let Some(tool) = step
+        .pointer("/mcpToolCall/toolName")
+        .or_else(|| step.pointer("/mcpTool/toolCall/name"))
+        .or_else(|| step.pointer("/generic/toolName"))
+        .or_else(|| step.pointer("/generic/name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let summary = step
+            .pointer("/metadata/toolSummary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = match summary {
+            Some(s) => chat::truncate_activity(s, 120),
+            None => tool.trim().to_owned(),
+        };
+        return Some(LiveActivityEvent {
+            step_id,
+            kind: "tool".into(),
+            label: format!("调用工具 {tool}"),
+            detail,
+            status,
+        });
+    }
+
+    // Planner thinking or intermediate commentary paired with tool calls.
+    if let Some(planner) = step.get("plannerResponse") {
+        let thinking = planner["thinking"]
+            .as_str()
+            .or_else(|| planner["thought"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_response = chat::answer(step).is_some();
+        let has_tool_calls = planner["toolCalls"]
+            .as_array()
+            .or_else(|| planner["tool_calls"].as_array())
+            .is_some_and(|calls| !calls.is_empty());
+
+        if let Some(thought) = thinking
+            && (!has_response || status == "running")
+        {
+            return Some(LiveActivityEvent {
+                step_id,
+                kind: "thinking".into(),
+                label: "思考中".into(),
+                detail: chat::truncate_activity(thought, 120),
+                status,
+            });
+        }
+        if has_tool_calls
+            && let Some(commentary) = chat::answer(step)
+        {
+            return Some(LiveActivityEvent {
+                step_id,
+                kind: "commentary".into(),
+                label: "阶段说明".into(),
+                detail: chat::truncate_activity(commentary, 120),
+                status,
+            });
+        }
+        return None;
+    }
+
+    let step_type = step["type"].as_str().unwrap_or_default();
+    if step_type.is_empty()
+        || matches!(
+            step_type,
+            "CORTEX_STEP_TYPE_USER_INPUT"
+                | "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+                | "CORTEX_STEP_TYPE_NOTIFY_USER"
+                | "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                | "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
+                | "CORTEX_STEP_TYPE_CHECKPOINT"
+                | "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE"
+                | "CORTEX_STEP_TYPE_CONVERSATION_HISTORY"
+                | "CORTEX_STEP_TYPE_KNOWLEDGE_ARTIFACTS"
+                | "CORTEX_STEP_TYPE_TASK_BOUNDARY"
+        )
+    {
+        return None;
+    }
+
+    let nice = step_type
+        .strip_prefix("CORTEX_STEP_TYPE_")
+        .unwrap_or(step_type)
+        .to_ascii_lowercase()
+        .replace('_', " ");
+    if nice.is_empty() {
+        return None;
+    }
+    let detail = step
+        .pointer("/metadata/toolSummary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| chat::truncate_activity(s, 120))
+        .unwrap_or_else(|| nice.clone());
+    Some(LiveActivityEvent {
+        step_id,
+        kind: "step".into(),
+        label: "执行步骤".into(),
+        detail,
+        status,
+    })
+}
+
+pub fn update_live_activities(
+    activities: &mut BTreeMap<usize, LiveActivityEvent>,
+    trajectory: &Value,
+    offset: usize,
+) -> bool {
+    let mut changed = false;
+    for (index, step) in chat::update_steps(trajectory).filter(|(index, _)| *index >= offset) {
+        if let Some(event) = extract_live_activity_step(index, step)
+            && activities.get(&index) != Some(&event)
+        {
+            activities.insert(index, event);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn extract_live_activities(update: &Value, offset: usize) -> Vec<LiveActivityEvent> {
+    let trajectory = update
+        .get("mainTrajectoryUpdate")
+        .unwrap_or(update);
+    let mut map = BTreeMap::new();
+    update_live_activities(&mut map, trajectory, offset);
+    map.into_values().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Plan steps (`update_steps` / checklist) extraction
+// ---------------------------------------------------------------------------
+
+fn normalize_plan_step_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "done" | "complete" | "completed" => "done".into(),
+        "in_progress" | "in-progress" | "running" | "active" => "in_progress".into(),
+        "skipped" => "skipped".into(),
+        "failed" | "error" => "failed".into(),
+        _ => "pending".into(),
+    }
+}
+
+pub fn parse_plan_steps_from_value(raw_steps: &Value) -> Vec<PlanStepItem> {
+    let owned_array;
+    let array = match raw_steps {
+        Value::Array(arr) => arr,
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Array(arr)) => {
+                owned_array = arr;
+                &owned_array
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in array {
+        let title = item["title"]
+            .as_str()
+            .or_else(|| item["label"].as_str())
+            .or_else(|| item["text"].as_str())
+            .or_else(|| item["task"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(title) = title else {
+            continue;
+        };
+        let status = item["status"]
+            .as_str()
+            .map(normalize_plan_step_status)
+            .unwrap_or_else(|| "pending".into());
+        out.push(PlanStepItem {
+            title: title.to_owned(),
+            status,
+        });
+    }
+    out
+}
+
+pub fn parse_plan_steps_from_checklist_markdown(markdown: &str) -> Vec<PlanStepItem> {
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let after_bullet = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "));
+        let Some(rest) = after_bullet else {
+            continue;
+        };
+        let bytes = rest.as_bytes();
+        if bytes.len() < 5 || bytes[0] != b'[' || bytes[2] != b']' || bytes[3] != b' ' {
+            continue;
+        }
+        let status = match bytes[1] as char {
+            'x' | 'X' => "done",
+            '/' | '-' => "in_progress",
+            '!' => "failed",
+            ' ' => "pending",
+            _ => continue,
+        };
+        let title = rest[4..]
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_owned();
+        if !title.is_empty() {
+            out.push(PlanStepItem {
+                title,
+                status: status.into(),
+            });
+        }
+    }
+    out
+}
+
+fn is_update_steps_tool_name(name: &str) -> bool {
+    let clean = name.trim();
+    clean == "update_steps"
+        || clean.ends_with(":update_steps")
+        || clean.ends_with(".update_steps")
+        || clean.ends_with("/update_steps")
+}
+
+fn parse_steps_from_args_value(args: &Value) -> Vec<PlanStepItem> {
+    match args {
+        Value::Object(map) => map
+            .get("steps")
+            .or_else(|| map.get("items"))
+            .map(parse_plan_steps_from_value)
+            .unwrap_or_default(),
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(parsed) => parse_steps_from_args_value(&parsed),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+pub fn extract_plan_steps_from_step(step: &Value) -> Option<Vec<PlanStepItem>> {
+    // 1. Direct protobuf field (if exposed natively).
+    if let Some(direct) = step
+        .pointer("/updateSteps/steps")
+        .or_else(|| step.get("planSteps"))
+    {
+        let parsed = parse_plan_steps_from_value(direct);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+
+    // 2. Planner tool calls (`update_steps`).
+    let mut latest: Option<Vec<PlanStepItem>> = None;
+    for calls_source in [
+        step.pointer("/plannerResponse/toolCalls").and_then(Value::as_array),
+        step.pointer("/plannerResponse/tool_calls").and_then(Value::as_array),
+        step.get("toolCalls").and_then(Value::as_array),
+        step.get("tool_calls").and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for call in calls_source {
+            let name = call["name"]
+                .as_str()
+                .or_else(|| call["functionName"].as_str())
+                .or_else(|| call["toolName"].as_str())
+                .unwrap_or_default();
+            if !is_update_steps_tool_name(name) {
+                continue;
+            }
+            for args_key in ["argumentsJson", "argsJson", "arguments", "args", "input"] {
+                if let Some(args) = call.get(args_key) {
+                    let parsed = parse_steps_from_args_value(args);
+                    if !parsed.is_empty() {
+                        latest = Some(parsed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if latest.is_some() {
+        return latest;
+    }
+
+    // 3. Generic / MCP tool step for `update_steps`.
+    for container_key in ["generic", "mcpToolCall"] {
+        if let Some(container) = step.get(container_key) {
+            let name = container["toolName"]
+                .as_str()
+                .or_else(|| container["name"].as_str())
+                .unwrap_or_default();
+            if is_update_steps_tool_name(name) {
+                for args_key in ["argumentsJson", "argsJson", "arguments", "args", "input", "result"] {
+                    if let Some(args) = container.get(args_key) {
+                        let parsed = parse_steps_from_args_value(args);
+                        if !parsed.is_empty() {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn extract_plan_steps(steps: &[Value]) -> Vec<PlanStepItem> {
+    let mut latest = Vec::new();
+    for step in steps {
+        if let Some(parsed) = extract_plan_steps_from_step(step) {
+            latest = parsed;
+        }
+    }
+    latest
+}
+
+pub fn extract_plan_steps_from_update(trajectory: &Value, offset: usize) -> Option<Vec<PlanStepItem>> {
+    let mut latest: Option<Vec<PlanStepItem>> = None;
+    for (_, step) in chat::update_steps(trajectory).filter(|(index, _)| *index >= offset) {
+        if let Some(parsed) = extract_plan_steps_from_step(step) {
+            latest = Some(parsed);
+        }
+    }
+    latest
+}
+
+// ---------------------------------------------------------------------------
+// Stream telemetry extraction
+// ---------------------------------------------------------------------------
+
+fn json_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())
+}
+
+fn json_f64_finite(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn round_4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+fn round_1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn apply_context_window_usage(acc: &mut StreamTelemetry, usage: &Value) -> bool {
+    let mut changed = false;
+    if let Some(used) = usage
+        .get("estimatedTokensUsed")
+        .or_else(|| usage.get("usedTokens"))
+        .or_else(|| usage.get("contextTokens"))
+        .and_then(json_u64)
+        && acc.context_tokens != Some(used)
+    {
+        acc.context_tokens = Some(used);
+        changed = true;
+    }
+    if let Some(limit) = usage
+        .get("maxContextTokens")
+        .or_else(|| usage.get("maxTokens"))
+        .or_else(|| usage.get("contextLimit"))
+        .and_then(json_u64)
+        .filter(|&v| v > 0)
+        && acc.context_limit != Some(limit)
+    {
+        acc.context_limit = Some(limit);
+        changed = true;
+    }
+    if let Some(groups) = usage.get("tokenGroups").and_then(Value::as_array) {
+        let mut parsed = Vec::new();
+        for group in groups {
+            let label = group["name"]
+                .as_str()
+                .or_else(|| group["label"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tokens = group
+                .get("numTokens")
+                .or_else(|| group.get("tokens"))
+                .and_then(json_u64);
+            if let (Some(label), Some(tokens)) = (label, tokens)
+                && tokens > 0
+            {
+                parsed.push(TokenGroup {
+                    label: label.to_owned(),
+                    tokens,
+                });
+            }
+        }
+        if !parsed.is_empty() && acc.token_groups != parsed {
+            acc.token_groups = parsed;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn apply_step_usage_metrics(
+    acc: &mut StreamTelemetry,
+    usage: &Value,
+    elapsed_ms: Option<u64>,
+    now_epoch_ms: u64,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(ttft) = usage
+        .get("ttftMs")
+        .or_else(|| usage.get("timeToFirstTokenMs"))
+        .or_else(|| usage.get("firstTokenLatencyMs"))
+        .and_then(json_u64)
+        && acc.ttft_ms != Some(ttft)
+    {
+        acc.ttft_ms = Some(ttft);
+        changed = true;
+    }
+
+    if let Some(tps) = usage
+        .get("decodeTokPerSec")
+        .or_else(|| usage.get("tokensPerSecond"))
+        .or_else(|| usage.get("outputTokensPerSecond"))
+        .and_then(json_f64_finite)
+        .filter(|&v| v > 0.0)
+    {
+        let rounded = round_1(tps);
+        if acc.decode_tok_per_sec != Some(rounded) {
+            acc.decode_tok_per_sec = Some(rounded);
+            changed = true;
+        }
+    }
+
+    if let Some(limit) = usage
+        .get("maxContextTokens")
+        .or_else(|| usage.get("contextWindowSize"))
+        .or_else(|| usage.get("contextLimit"))
+        .and_then(json_u64)
+        .filter(|&v| v > 0)
+        && acc.context_limit != Some(limit)
+    {
+        acc.context_limit = Some(limit);
+        changed = true;
+    }
+
+    // Token breakdown: handle both Gemini `usageMetadata` (promptTokenCount includes cached)
+    // and Anthropic/LS split fields (`inputTokens` + `cacheReadTokens`).
+    let gemini_prompt = usage.get("promptTokenCount").and_then(json_u64);
+    let gemini_cached = usage.get("cachedContentTokenCount").and_then(json_u64);
+    let split_input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("uncachedInputTokens"))
+        .and_then(json_u64);
+    let split_cached = usage
+        .get("cacheReadTokens")
+        .or_else(|| usage.get("cacheReadInputTokens"))
+        .and_then(json_u64);
+
+    let (total_input, cached_tokens) = if let Some(prompt) = gemini_prompt {
+        let cached = gemini_cached.unwrap_or(0);
+        (Some(prompt.max(cached)), gemini_cached)
+    } else if split_input.is_some() || split_cached.is_some() {
+        let inp = split_input.unwrap_or(0);
+        let cached = split_cached.unwrap_or(0);
+        (Some(inp.saturating_add(cached)), split_cached)
+    } else {
+        (None, None)
+    };
+
+    if let Some(total) = total_input
+        && total > 0
+    {
+        if acc.context_tokens.is_none() || acc.context_tokens < Some(total) {
+            acc.context_tokens = Some(total);
+            changed = true;
+        }
+        if let Some(cached) = cached_tokens {
+            let ratio = round_4((cached as f64 / total as f64).clamp(0.0, 1.0));
+            if acc.cache_hit_rate != Some(ratio) {
+                acc.cache_hit_rate = Some(ratio);
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(explicit_rate) = usage
+        .get("cacheHitRate")
+        .and_then(json_f64_finite)
+    {
+        let normalized = if explicit_rate > 1.0 && explicit_rate <= 100.0 {
+            round_4((explicit_rate / 100.0).clamp(0.0, 1.0))
+        } else {
+            round_4(explicit_rate.clamp(0.0, 1.0))
+        };
+        if acc.cache_hit_rate != Some(normalized) {
+            acc.cache_hit_rate = Some(normalized);
+            changed = true;
+        }
+    }
+
+    if let Some(expires) = usage
+        .get("cacheExpiresAt")
+        .or_else(|| usage.get("cacheExpiresAtMs"))
+        .and_then(json_u64)
+        .filter(|&v| v > 0)
+    {
+        if acc.cache_expires_at != Some(expires) {
+            acc.cache_expires_at = Some(expires);
+            changed = true;
+        }
+    } else if (cached_tokens.unwrap_or(0) > 0 || total_input.unwrap_or(0) > 0) && now_epoch_ms > 0 {
+        let estimated_expiry = now_epoch_ms.saturating_add(DEFAULT_CACHE_TTL_MS);
+        if acc.cache_expires_at.is_none_or(|prev| estimated_expiry > prev) {
+            acc.cache_expires_at = Some(estimated_expiry);
+            changed = true;
+        }
+    }
+
+    // Compute decode_tok_per_sec from output tokens and streaming duration if not explicitly set.
+    let output_tokens = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("candidatesTokenCount"))
+        .and_then(json_u64)
+        .filter(|&v| v > 0);
+    if let Some(out_tok) = output_tokens {
+        let decode_ms = usage
+            .get("streamingMs")
+            .or_else(|| usage.get("decodeDurationMs"))
+            .and_then(json_u64)
+            .or_else(|| {
+                let dur = usage.get("durationMs").and_then(json_u64).or(elapsed_ms)?;
+                let ttft = acc.ttft_ms.unwrap_or(0);
+                let net = dur.saturating_sub(ttft);
+                (net > 0).then_some(net).or((dur > 0).then_some(dur))
+            });
+        if let Some(ms) = decode_ms
+            && ms > 0
+            && usage.get("decodeTokPerSec").is_none()
+            && usage.get("tokensPerSecond").is_none()
+        {
+            let tps = round_1((out_tok as f64) * 1000.0 / (ms as f64));
+            if tps.is_finite() && tps > 0.0 && acc.decode_tok_per_sec != Some(tps) {
+                acc.decode_tok_per_sec = Some(tps);
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+pub fn merge_stream_telemetry_from_steps(
+    acc: &mut StreamTelemetry,
+    steps: &[Value],
+    offset: usize,
+    elapsed_ms: Option<u64>,
+    first_token_ms: Option<u64>,
+    now_epoch_ms: u64,
+) -> bool {
+    let mut changed = false;
+    if let Some(ttft) = first_token_ms
+        && acc.ttft_ms.is_none()
+    {
+        acc.ttft_ms = Some(ttft);
+        changed = true;
+    }
+    for step in steps.iter().skip(offset) {
+        for ptr in [
+            "/contextWindowUsage",
+            "/metadata/contextWindowUsage",
+            "/plannerResponse/contextWindowUsage",
+        ] {
+            if let Some(cw) = step.pointer(ptr).filter(|v| v.is_object()) {
+                changed |= apply_context_window_usage(acc, cw);
+            }
+        }
+        for ptr in [
+            "/metadata/tokenUsage",
+            "/metadata/usage",
+            "/metadata/llmUsage",
+            "/metadata",
+            "/usage",
+            "/plannerResponse/tokenUsage",
+            "/plannerResponse/usageMetadata",
+            "/plannerResponse/usage",
+        ] {
+            if let Some(usage) = step.pointer(ptr).filter(|v| v.is_object()) {
+                changed |= apply_step_usage_metrics(acc, usage, elapsed_ms, now_epoch_ms);
+            }
+        }
+    }
+    changed
+}
+
+pub fn merge_stream_telemetry(
+    acc: &mut StreamTelemetry,
+    update: &Value,
+    offset: usize,
+    elapsed_ms: Option<u64>,
+    first_token_ms: Option<u64>,
+    now_epoch_ms: u64,
+) -> bool {
+    let mut changed = false;
+    if let Some(ttft) = first_token_ms
+        && acc.ttft_ms.is_none()
+    {
+        acc.ttft_ms = Some(ttft);
+        changed = true;
+    }
+
+    for ptr in [
+        "/contextWindowUsage",
+        "/mainTrajectoryUpdate/contextWindowUsage",
+        "/metadata/contextWindowUsage",
+    ] {
+        if let Some(cw) = update.pointer(ptr).filter(|v| v.is_object()) {
+            changed |= apply_context_window_usage(acc, cw);
+        }
+    }
+
+    for ptr in ["/telemetry", "/usage", "/metadata/tokenUsage", "/metadata/usage"] {
+        if let Some(usage) = update.pointer(ptr).filter(|v| v.is_object()) {
+            changed |= apply_step_usage_metrics(acc, usage, elapsed_ms, now_epoch_ms);
+        }
+    }
+
+    let trajectory = update.get("mainTrajectoryUpdate").unwrap_or(update);
+    for (_, step) in chat::update_steps(trajectory).filter(|(index, _)| *index >= offset) {
+        for ptr in [
+            "/contextWindowUsage",
+            "/metadata/contextWindowUsage",
+            "/plannerResponse/contextWindowUsage",
+        ] {
+            if let Some(cw) = step.pointer(ptr).filter(|v| v.is_object()) {
+                changed |= apply_context_window_usage(acc, cw);
+            }
+        }
+        for ptr in [
+            "/metadata/tokenUsage",
+            "/metadata/usage",
+            "/metadata/llmUsage",
+            "/metadata",
+            "/usage",
+            "/plannerResponse/tokenUsage",
+            "/plannerResponse/usageMetadata",
+            "/plannerResponse/usage",
+        ] {
+            if let Some(usage) = step.pointer(ptr).filter(|v| v.is_object()) {
+                changed |= apply_step_usage_metrics(acc, usage, elapsed_ms, now_epoch_ms);
+            }
+        }
+    }
+
+    changed
+}
+
+pub fn extract_stream_telemetry(
+    update: &Value,
+    offset: usize,
+    now_epoch_ms: u64,
+) -> Option<StreamTelemetry> {
+    let mut acc = StreamTelemetry::default();
+    if merge_stream_telemetry(&mut acc, update, offset, None, None, now_epoch_ms) {
+        Some(acc)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chinese error diagnosis
+// ---------------------------------------------------------------------------
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
+    let trimmed = raw_error.trim();
+    let raw: String = trimmed.chars().take(MAX_DIAGNOSIS_RAW_CHARS).collect();
+    let lower = trimmed.to_ascii_lowercase();
+
+    if trimmed.contains(crate::remote::OFFICIAL_CONFLICT_PREFIX)
+        || (lower.contains("official") && lower.contains("conflict"))
+    {
+        return ErrorDiagnosis {
+            category: "conflict".into(),
+            title: "检测到官方客户端数据目录占用".into(),
+            suggestion: "请先关闭正在运行的官方 Antigravity 客户端后重试，或在设置中切换为隔离数据目录模式。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "429",
+            "resource_exhausted",
+            "resource exhausted",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "quota",
+            "insufficient credits",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "quota".into(),
+            title: "配额不足或触发请求限流 (429)".into(),
+            suggestion: "请在用量面板查看当前模型剩余配额与重置时间，稍候重试或切换至其他可用模型。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(&lower, &["validation_required", "verify your account"]) {
+        return ErrorDiagnosis {
+            category: "auth".into(),
+            title: "账号需要完成安全验证 (403)".into(),
+            suggestion: "请先在浏览器完成 Google 账号验证，随后重新连接主机并重试对话。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "not available in your",
+            "unsupported region",
+            "region",
+            "country",
+            "location is not supported",
+        ],
+    ) && (lower.contains("403") || lower.contains("permission") || lower.contains("unsupported") || lower.contains("available"))
+    {
+        return ErrorDiagnosis {
+            category: "auth".into(),
+            title: "当前网络区域或账号权限受限 (403)".into(),
+            suggestion: "请检查当前出口网络所在地区是否受支持，以及账号是否已开通 Antigravity 使用权限。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "401",
+            "403",
+            "unauthenticated",
+            "unauthorized",
+            "permission_denied",
+            "permission denied",
+            "csrf",
+            "oauth",
+            "sign-in",
+            "not signed in",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "auth".into(),
+            title: "身份认证失效或权限不足 (401/403)".into(),
+            suggestion: "请重新登录账号并刷新主机连接；若使用远程主机，请确认语言服务会话有效且 CSRF 令牌匹配。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "context_length",
+            "context length",
+            "context window",
+            "context limit",
+            "token limit",
+            "maximum context",
+            "prompt is too long",
+            "too many tokens",
+            "input exceeds",
+            "payload too large",
+            "413",
+            "oversized frame",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "context_limit".into(),
+            title: "对话上下文超出模型窗口上限".into(),
+            suggestion: "请执行 /compact 压缩历史上下文，或使用分叉与新建会话，减少单次附带的大文件或图片体积。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "sqlite_busy",
+            "sqlite_locked",
+            "database is locked",
+            "database table is locked",
+            "sqlite",
+            "sqlcipher",
+            "busy_timeout",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "sqlite_lock".into(),
+            title: "本地会话状态库被锁定或并发占用".into(),
+            suggestion: "请确认没有其他 Antigravity 进程同时读写同一数据目录，必要时在诊断面板执行平滑重启或切换隔离目录。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "timed out",
+            "timeout",
+            "deadline exceeded",
+            "context deadline",
+            "504",
+            "gateway timeout",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "timeout".into(),
+            title: "请求或响应流等待超时".into(),
+            suggestion: "请检查网络连接与远程主机负载，稍后重试；若持续超时，可在诊断面板平滑重启语言服务。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "503",
+            "502",
+            "overloaded",
+            "high demand",
+            "capacity",
+            "service unavailable",
+            "upstream busy",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "upstream".into(),
+            title: "上游模型服务暂时繁忙或不可用".into(),
+            suggestion: "该问题通常为服务端临时波动，请等待片刻后重试，或临时切换至其他模型。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "tls",
+            "ssl",
+            "certificate",
+            "handshake",
+            "unexpected eof",
+            "eof",
+            "connection reset",
+            "broken pipe",
+            "econnrefused",
+            "connection refused",
+            "no such host",
+            "dns",
+            "stream disconnected",
+            "network",
+            "tunnel",
+        ],
+    ) {
+        return ErrorDiagnosis {
+            category: "network".into(),
+            title: "TLS 握手异常或网络连接中断".into(),
+            suggestion: "请检查本机网络、SSH 隧道状态与防火墙设置，并尝试重新连接主机以刷新语言服务证书。".into(),
+            raw,
+        };
+    }
+
+    if contains_any(&lower, &["canceled", "cancelled", "interrupted", "aborted"]) {
+        return ErrorDiagnosis {
+            category: "canceled".into(),
+            title: "本次生成已被取消".into(),
+            suggestion: "如需继续任务，可直接重新发送消息或编辑上一条输入后重发。".into(),
+            raw,
+        };
+    }
+
+    ErrorDiagnosis {
+        category: "unknown".into(),
+        title: "发生未分类错误".into(),
+        suggestion: "请复制原始错误信息并前往诊断面板查看运行日志，必要时平滑重启语言服务后重试。".into(),
+        raw,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{HistoryActivityItem, HistoryMessage};
+
+    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn builds_and_parses_fork_conversation_rpc() {
+        let req = build_fork_request("conv-123", Some(4)).unwrap();
+        assert_eq!(req["sourceCascadeId"], "conv-123");
+        assert_eq!(req["forkAtStepIndex"], 4);
+        assert_eq!(req["targetForkWorkspace"], 1);
+
+        let head_req = build_fork_request("conv-123", None).unwrap();
+        assert_eq!(head_req["forkAtStepIndex"], -1);
+
+        let parsed = parse_fork_response(&json!({"newCascadeId": "conv-forked-9"})).unwrap();
+        assert_eq!(
+            parsed,
+            ForkResult {
+                cascade_id: "conv-forked-9".into()
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["cascadeId"], "conv-forked-9");
+
+        assert!(parse_fork_response(&json!({})).is_err());
+    }
+
+    #[test]
+    fn normalizes_project_workspace_uri_and_blocks_traversal() {
+        assert_eq!(
+            normalize_project_workspace_uri("/home/alice/repo").unwrap(),
+            "file:///home/alice/repo"
+        );
+        assert_eq!(
+            normalize_project_workspace_uri(r"d:\Code\App").unwrap(),
+            "file:///D:/Code/App"
+        );
+        assert_eq!(
+            normalize_project_workspace_uri(r"\\wsl.localhost\Ubuntu-24.04\home\dev\proj").unwrap(),
+            "file:///home/dev/proj"
+        );
+        assert_eq!(
+            normalize_project_workspace_uri(r"\\wsl$\Debian\workspace").unwrap(),
+            "file:///workspace"
+        );
+        assert!(normalize_project_workspace_uri("/home/alice/../etc/passwd").is_err());
+        assert!(normalize_project_workspace_uri(r"C:\repo\..\secret").is_err());
+        assert!(normalize_project_workspace_uri("file:///home/alice/../etc").is_err());
+        assert!(normalize_project_workspace_uri("file:///home/alice/%2e%2e/etc").is_err());
+        assert!(normalize_project_workspace_uri("relative/path").is_err());
+    }
+
+    #[test]
+    fn exports_clean_markdown_with_and_without_tools_and_file_refs() {
+        let loaded = LoadedConversation {
+            cascade_id: "c-export-1".into(),
+            status: "idle".into(),
+            step_count: 4,
+            workspace_paths: vec!["/code/antigravity-desktop".into()],
+            messages: vec![
+                HistoryMessage {
+                    role: "you".into(),
+                    text: "请检查 [chat.rs](file:///code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20)".into(),
+                    activities: vec![],
+                    tool_count: 0,
+                },
+                HistoryMessage {
+                    role: "assistant".into(),
+                    text: "已完成审查，详见 file:///code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20。".into(),
+                    activities: vec![
+                        HistoryActivityItem {
+                            kind: "tool".into(),
+                            text: "查看文件：file:///code/antigravity-desktop/src-tauri/src/lib.rs".into(),
+                        },
+                        HistoryActivityItem {
+                            kind: "commentary".into(),
+                            text: "先核对模块导出".into(),
+                        },
+                    ],
+                    tool_count: 1,
+                },
+            ],
+        };
+
+        let with_tools = export_conversation_markdown(&loaded, "代码审查记录", true);
+        assert!(with_tools.starts_with("# 代码审查记录\n"));
+        assert!(with_tools.contains("会话 ID：`c-export-1`"));
+        assert!(with_tools.contains("## 用户 (1)"));
+        assert!(with_tools.contains("## 助手 (2)"));
+        assert!(with_tools.contains("<details>"));
+        assert!(with_tools.contains("执行轨迹（2 项活动，1 次工具调用）"));
+        assert!(with_tools.contains("- [工具] 查看文件：file:///code/antigravity-desktop/src-tauri/src/lib.rs"));
+        assert!(with_tools.contains("## 参考文件"));
+        assert!(with_tools.contains("/code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20"));
+        assert!(with_tools.contains("/code/antigravity-desktop/src-tauri/src/lib.rs"));
+        assert!(!with_tools.contains('\u{00B7}'));
+
+        let without_tools = export_conversation_markdown(&loaded, "", false);
+        assert!(without_tools.starts_with("# 未命名对话\n"));
+        assert!(!without_tools.contains("<details>"));
+        assert!(!without_tools.contains("## 参考文件"));
+        assert!(!without_tools.contains('\u{00B7}'));
+    }
+
+    #[test]
+    fn parses_remote_slash_commands_and_preserves_builtin_fallback() {
+        let builtins = builtin_slash_commands();
+        let names: Vec<&str> = builtins.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["/goal", "/btw", "/compact", "/code-review"]);
+
+        let remote_resp = json!({
+            "commands": [
+                {
+                    "type": "SLASH_COMMAND_TYPE_SKILL",
+                    "info": {
+                        "name": "swarm",
+                        "description": "Coordinate multiple agents on a shared board"
+                    }
+                },
+                {
+                    "type": "SLASH_COMMAND_TYPE_WORKFLOW",
+                    "info": {
+                        "name": "/compact",
+                        "description": "Server compact workflow"
+                    }
+                }
+            ]
+        });
+        let merged = parse_slash_commands(&remote_resp);
+        assert!(merged.iter().any(|c| c.name == "/swarm" && c.source == "skill"));
+        // Server /compact kept once without duplicating built-in /compact
+        assert_eq!(merged.iter().filter(|c| c.name == "/compact").count(), 1);
+        assert!(merged.iter().any(|c| c.name == "/goal" && c.source == "builtin"));
+        assert!(merged.iter().any(|c| c.name == "/btw" && c.source == "builtin"));
+        assert!(merged.iter().any(|c| c.name == "/code-review" && c.source == "builtin"));
+
+        // Empty remote response still yields built-in commands safely
+        let fallback = parse_slash_commands(&json!({}));
+        assert_eq!(fallback.len(), 4);
+    }
+
+    #[test]
+    fn builds_multimodal_image_and_effort_send_payload() {
+        let cfg = build_cascade_config("MODEL_CLAUDE_SONNET", Some("high")).unwrap();
+        assert_eq!(
+            cfg.pointer("/plannerConfig/requestedModel/model").and_then(Value::as_str),
+            Some("MODEL_CLAUDE_SONNET")
+        );
+        assert_eq!(
+            cfg.pointer("/plannerConfig/reasoningConfig/effort").and_then(Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            cfg.pointer("/plannerConfig/reasoningConfig/reasoningEffort").and_then(Value::as_str),
+            Some("REASONING_EFFORT_HIGH")
+        );
+        assert_eq!(
+            cfg.pointer("/plannerConfig/reasoningConfig/thinkingBudget").and_then(Value::as_u64),
+            Some(16384)
+        );
+
+        let no_effort_cfg = build_cascade_config("MODEL_CLAUDE_SONNET", None).unwrap();
+        assert!(no_effort_cfg.pointer("/plannerConfig/reasoningConfig").is_none());
+
+        assert!(build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid")).is_err());
+
+        let opts = SendOptions {
+            effort: Some("xhigh".into()),
+            images: vec![ImageAttachment {
+                name: "screenshot.png".into(),
+                mime_type: "image/png".into(),
+                base64: format!("data:image/png;base64,{TINY_PNG_BASE64}"),
+            }],
+        };
+        let payload =
+            build_send_user_message_payload("conv-1", "请看这张截图", cfg.clone(), &opts).unwrap();
+        assert_eq!(payload["cascadeId"], "conv-1");
+        assert_eq!(payload["items"][0]["text"], "请看这张截图");
+        assert_eq!(payload["media"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["media"][0]["mimeType"], "image/png");
+        assert_eq!(payload["media"][0]["inlineData"], TINY_PNG_BASE64);
+        assert_eq!(payload["media"][0]["description"], "[Image #1] screenshot.png");
+
+        // Image-only message is allowed and generates [Image #1] placeholder text
+        let img_only = build_send_user_message_payload("conv-1", "   ", cfg.clone(), &opts).unwrap();
+        assert_eq!(img_only["items"][0]["text"], "[Image #1]");
+
+        // Text-only payload omits `media` field for backwards compatibility
+        let text_only = build_send_user_message_payload(
+            "conv-1",
+            "hello",
+            cfg.clone(),
+            &SendOptions::default(),
+        )
+        .unwrap();
+        assert!(text_only.get("media").is_none());
+
+        // Rejects invalid MIME and malformed base64
+        let bad_mime = SendOptions {
+            effort: None,
+            images: vec![ImageAttachment {
+                name: "script.js".into(),
+                mime_type: "application/javascript".into(),
+                base64: TINY_PNG_BASE64.into(),
+            }],
+        };
+        assert!(build_send_user_message_payload("conv-1", "hi", cfg.clone(), &bad_mime).is_err());
+
+        let bad_b64 = SendOptions {
+            effort: None,
+            images: vec![ImageAttachment {
+                name: "broken.png".into(),
+                mime_type: "image/png".into(),
+                base64: "%%%not-base64%%%".into(),
+            }],
+        };
+        assert!(build_send_user_message_payload("conv-1", "hi", cfg, &bad_b64).is_err());
+    }
+
+    #[test]
+    fn builds_revert_step_request_safely() {
+        let req = build_revert_step_request("conv-9", 5).unwrap();
+        assert_eq!(req["cascadeId"], "conv-9");
+        assert_eq!(req["stepIndex"], 4);
+        assert_eq!(req["conversationOnly"], true);
+
+        let zero_req = build_revert_step_request("conv-9", 0).unwrap();
+        assert_eq!(zero_req["stepIndex"], 0);
+    }
+
+    #[test]
+    fn extracts_live_activities_and_plan_steps_from_stream_updates() {
+        let update = json!({
+            "mainTrajectoryUpdate": {
+                "stepsUpdate": {
+                    "indices": [0, 1, 2, 3],
+                    "steps": [
+                        {
+                            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                            "userInput": {"items": [{"text": "修复测试"}]}
+                        },
+                        {
+                            "stepId": "s-plan",
+                            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "plannerResponse": {
+                                "response": "先更新计划并运行测试。",
+                                "toolCalls": [
+                                    {
+                                        "name": "default_api:update_steps",
+                                        "argumentsJson": "{\"steps\":[{\"title\":\"分析失败原因\",\"status\":\"done\"},{\"title\":\"修复代码并运行测试\",\"status\":\"in_progress\"},{\"title\":\"提交变更\",\"status\":\"pending\"}]}"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "stepId": "s-cmd",
+                            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                            "status": "CORTEX_STEP_STATUS_RUNNING",
+                            "runCommand": {"commandLine": "cargo test --manifest-path src-tauri/Cargo.toml"}
+                        },
+                        {
+                            "stepId": "s-read",
+                            "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "viewFile": {"absolutePathUri": "file:///code/antigravity-desktop/src-tauri/src/chat.rs"}
+                        }
+                    ]
+                }
+            }
+        });
+
+        let activities = extract_live_activities(&update, 1);
+        assert_eq!(activities.len(), 3);
+        assert_eq!(activities[0].step_id, "s-plan");
+        assert_eq!(activities[0].kind, "commentary");
+        assert_eq!(activities[0].status, "done");
+
+        assert_eq!(activities[1].step_id, "s-cmd");
+        assert_eq!(activities[1].kind, "command");
+        assert_eq!(activities[1].status, "running");
+        assert!(activities[1].detail.contains("cargo test"));
+
+        assert_eq!(activities[2].step_id, "s-read");
+        assert_eq!(activities[2].kind, "read");
+        assert_eq!(activities[2].detail, "chat.rs");
+
+        let plan = extract_plan_steps_from_update(&update["mainTrajectoryUpdate"], 1).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                PlanStepItem {
+                    title: "分析失败原因".into(),
+                    status: "done".into(),
+                },
+                PlanStepItem {
+                    title: "修复代码并运行测试".into(),
+                    status: "in_progress".into(),
+                },
+                PlanStepItem {
+                    title: "提交变更".into(),
+                    status: "pending".into(),
+                },
+            ]
+        );
+
+        let md_plan = parse_plan_steps_from_checklist_markdown(
+            "- [x] 完成调研\n- [/] 编写代码\n- [ ] 执行测试\n- [!] 失败示例\n",
+        );
+        assert_eq!(md_plan.len(), 4);
+        assert_eq!(md_plan[0].status, "done");
+        assert_eq!(md_plan[1].status, "in_progress");
+        assert_eq!(md_plan[2].status, "pending");
+        assert_eq!(md_plan[3].status, "failed");
+    }
+
+    #[test]
+    fn parses_stream_telemetry_context_cache_and_speed() {
+        let update = json!({
+            "contextWindowUsage": {
+                "estimatedTokensUsed": 42000,
+                "maxContextTokens": 200000,
+                "tokenGroups": [
+                    {"name": "System Prompt", "numTokens": 6000},
+                    {"name": "Tools", "numTokens": 12000},
+                    {"name": "Chat Messages", "numTokens": 24000}
+                ]
+            },
+            "mainTrajectoryUpdate": {
+                "stepsUpdate": {
+                    "indices": [2],
+                    "steps": [
+                        {
+                            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "metadata": {
+                                "tokenUsage": {
+                                    "inputTokens": 4000,
+                                    "cacheReadTokens": 36000,
+                                    "outputTokens": 450,
+                                    "streamingMs": 5000,
+                                    "ttftMs": 620
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let mut acc = StreamTelemetry::default();
+        let now_ms = 1_700_000_000_000u64;
+        assert!(merge_stream_telemetry(
+            &mut acc,
+            &update,
+            0,
+            Some(5620),
+            Some(700),
+            now_ms
+        ));
+
+        assert_eq!(acc.ttft_ms, Some(620));
+        assert_eq!(acc.decode_tok_per_sec, Some(90.0));
+        assert_eq!(acc.context_tokens, Some(42000));
+        assert_eq!(acc.context_limit, Some(200000));
+        assert_eq!(acc.token_groups.len(), 3);
+        assert_eq!(acc.token_groups[0].label, "System Prompt");
+        assert_eq!(acc.token_groups[0].tokens, 6000);
+        assert_eq!(acc.cache_hit_rate, Some(0.9));
+        assert_eq!(acc.cache_expires_at, Some(now_ms + DEFAULT_CACHE_TTL_MS));
+
+        // Verify camelCase serde shape
+        let json_val = serde_json::to_value(&acc).unwrap();
+        assert_eq!(json_val["ttftMs"], 620);
+        assert_eq!(json_val["decodeTokPerSec"], 90.0);
+        assert_eq!(json_val["contextTokens"], 42000);
+        assert_eq!(json_val["contextLimit"], 200000);
+        assert_eq!(json_val["cacheHitRate"], 0.9);
+        assert_eq!(json_val["tokenGroups"][1]["label"], "Tools");
+
+        // Gemini usageMetadata style (promptTokenCount includes cachedContentTokenCount)
+        let gemini_update = json!({
+            "mainTrajectoryUpdate": {
+                "stepsUpdate": {
+                    "indices": [1],
+                    "steps": [{
+                        "plannerResponse": {
+                            "usageMetadata": {
+                                "promptTokenCount": 50000,
+                                "cachedContentTokenCount": 40000,
+                                "candidatesTokenCount": 200
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let extracted = extract_stream_telemetry(&gemini_update, 0, now_ms).unwrap();
+        assert_eq!(extracted.context_tokens, Some(50000));
+        assert_eq!(extracted.cache_hit_rate, Some(0.8));
+    }
+
+    #[test]
+    fn diagnoses_common_errors_in_chinese_without_middle_dot() {
+        let cases = [
+            ("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded", "quota"),
+            ("HTTP 403 VALIDATION_REQUIRED: Verify your account to continue.", "auth"),
+            ("HTTP 401 unauthorized: missing x-codeium-csrf-token", "auth"),
+            ("TLS handshake failure: unexpected EOF on stream", "network"),
+            ("prompt is too long: maximum context length exceeded", "context_limit"),
+            ("SQLITE_BUSY: database is locked", "sqlite_lock"),
+            ("context deadline exceeded: timed out waiting for agent updates", "timeout"),
+            ("HTTP 503 upstream overloaded", "upstream"),
+            ("OFFICIAL_LS_CONFLICT:{\"host\":\"local\"}", "conflict"),
+            ("request was canceled by user", "canceled"),
+            ("some brand new mysterious failure", "unknown"),
+        ];
+
+        for (raw, expected_cat) in cases {
+            let diag = diagnose_error_zh(raw);
+            assert_eq!(diag.category, expected_cat, "failed for raw={raw}");
+            assert!(!diag.title.is_empty());
+            assert!(!diag.suggestion.is_empty());
+            assert!(!diag.title.contains('\u{00B7}'), "middle dot forbidden in title");
+            assert!(
+                !diag.suggestion.contains('\u{00B7}'),
+                "middle dot forbidden in suggestion"
+            );
+            assert_eq!(diag.raw, raw);
+        }
+    }
+
+    #[test]
+    fn serializes_and_summarizes_btw_side_thread() {
+        let mut thread = BtwSideThread::new("conv-main-1", "确认异步锁顺序");
+        thread.push_message("user", "这里需要把锁放到 await 前释放吗？");
+        thread.push_message("assistant", "是的，避免跨 await 持有非 Send 锁。");
+
+        let json_str = serialize_btw_threads_json(&[thread.clone()]).unwrap();
+        assert!(json_str.contains("parentCascadeId"));
+        assert!(json_str.contains("createdAt"));
+
+        let round_tripped = parse_btw_threads_json(&json_str).unwrap();
+        assert_eq!(round_tripped, vec![thread.clone()]);
+
+        let summary = thread.build_main_thread_summary();
+        assert!(summary.contains("【侧边追问总结】确认异步锁顺序"));
+        assert!(summary.contains("问：这里需要把锁放到 await 前释放吗？"));
+        assert!(summary.contains("答：是的，避免跨 await 持有非 Send 锁。"));
+    }
+
+    #[tokio::test]
+    async fn persists_and_reloads_btw_threads_on_disk() {
+        let dir = std::env::temp_dir().join(format!("ag-btw-test-{}", Uuid::new_v4()));
+        let file = dir.join("nested").join("btw-threads.json");
+
+        assert!(load_btw_threads(&file).await.unwrap().is_empty());
+
+        let mut thread = BtwSideThread::new("conv-main-9", "核对缓存策略");
+        thread.push_message("user", "缓存窗口是几分钟？");
+        thread.push_message("assistant", "默认 5 分钟窗口。");
+        save_btw_threads(&file, std::slice::from_ref(&thread))
+            .await
+            .unwrap();
+
+        let reloaded = load_btw_threads(&file).await.unwrap();
+        assert_eq!(reloaded, vec![thread]);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}
