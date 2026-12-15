@@ -1,6 +1,33 @@
-import { Check, Copy } from "lucide-solid";
+import { Check, ChevronDown, ChevronUp, Copy, GitFork, Pencil, Send, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import "./MarkdownMessage.css";
+
+export type FileLinkInfo = {
+  label: string;
+  path: string;
+  lineRange?: string;
+  startLine?: number;
+  endLine?: number;
+};
+
+export type MarkdownMessageProps = {
+  text: string;
+  streaming?: boolean;
+  showSuggestions?: boolean;
+  onSelectSuggestion?: (text: string) => void;
+  onOpenFile?: (path: string) => void;
+  // Phase 2 optional upgrades
+  role?: "user" | "assistant" | "system";
+  codeCollapseLineThreshold?: number;
+  onOpenFileAtLine?: (info: FileLinkInfo) => void;
+  onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  showActions?: boolean;
+  onCopyMarkdown?: (text: string) => void;
+  onForkHere?: () => void;
+  onEditResend?: (nextText: string) => void;
+};
+
+const DEFAULT_CODE_COLLAPSE_LINES = 25;
 
 // ---------------------------------------------------------------------------
 // Clipboard helper (safe fallback when navigator.clipboard is unavailable)
@@ -53,6 +80,8 @@ function sanitizeHref(raw: string): string | null {
 type ParsedFileLink = {
   path: string;
   lineRange?: string;
+  startLine?: number;
+  endLine?: number;
 };
 
 function parseFileHref(raw: string): ParsedFileLink | null {
@@ -68,8 +97,18 @@ function parseFileHref(raw: string): ParsedFileLink | null {
     }
     if (!decoded) return null;
     const hash = parsed.hash ? parsed.hash.replace(/^#/, "") : "";
-    const lineRange = /^L\d+(?:-L?\d+)?$/i.test(hash) ? hash : undefined;
-    return { path: decoded, lineRange };
+    const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
+    if (lineMatch) {
+      const startLine = Number.parseInt(lineMatch[1], 10);
+      const endLine = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
+      return {
+        path: decoded,
+        lineRange: hash,
+        startLine: Number.isFinite(startLine) ? startLine : undefined,
+        endLine: endLine !== undefined && Number.isFinite(endLine) ? endLine : undefined,
+      };
+    }
+    return { path: decoded };
   } catch {
     return null;
   }
@@ -410,7 +449,14 @@ type InlineNode =
   | { type: "em"; children: InlineNode[] }
   | { type: "del"; children: InlineNode[] }
   | { type: "link"; href: string; children: InlineNode[] }
-  | { type: "fileLink"; label: string; path: string; lineRange?: string }
+  | {
+      type: "fileLink";
+      label: string;
+      path: string;
+      lineRange?: string;
+      startLine?: number;
+      endLine?: number;
+    }
   | { type: "br" };
 
 function parseInline(input: string, depth = 0): InlineNode[] {
@@ -681,6 +727,8 @@ function tryParseLink(
         label: label || baseName,
         path: fileLink.path,
         lineRange: fileLink.lineRange,
+        startLine: fileLink.startLine,
+        endLine: fileLink.endLine,
       },
       nextIndex: closeParen + 1,
     };
@@ -1021,25 +1069,59 @@ function parseBlocks(lines: string[], depth: number): BlockNode[] {
 // ---------------------------------------------------------------------------
 // JSX Renderers
 // ---------------------------------------------------------------------------
+type FileLinkHandlers = {
+  onOpenFile?: (path: string) => void;
+  onOpenFileAtLine?: (info: FileLinkInfo) => void;
+  onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+};
+
 function FileLinkChip(props: {
   label: string;
   path: string;
   lineRange?: string;
-  onOpenFile?: (path: string) => void;
+  startLine?: number;
+  endLine?: number;
+  handlers?: FileLinkHandlers;
 }): JSX.Element {
   const [copied, setCopied] = createSignal(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
   const badge = () => fileChipBadge(props.path || props.label);
 
+  onCleanup(() => {
+    if (copyTimer !== undefined) clearTimeout(copyTimer);
+  });
+
+  function buildInfo(): FileLinkInfo {
+    return {
+      label: props.label,
+      path: props.path,
+      lineRange: props.lineRange,
+      startLine: props.startLine,
+      endLine: props.endLine,
+    };
+  }
+
   async function handleClick() {
-    if (props.onOpenFile) {
-      props.onOpenFile(props.path);
+    const info = buildInfo();
+    if (props.handlers?.onOpenFileAtLine) {
+      props.handlers.onOpenFileAtLine(info);
+    } else if (props.handlers?.onOpenFile) {
+      props.handlers.onOpenFile(props.path);
     } else {
-      const ok = await copyPlainText(props.path);
+      const target = props.lineRange ? `${props.path}#${props.lineRange}` : props.path;
+      const ok = await copyPlainText(target);
       if (ok) {
         setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
+        if (copyTimer !== undefined) clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => setCopied(false), 1400);
       }
     }
+  }
+
+  function handleContextMenu(event: MouseEvent) {
+    if (!props.handlers?.onFileLinkContextMenu) return;
+    event.preventDefault();
+    props.handlers.onFileLinkContextMenu(buildInfo(), event);
   }
 
   return (
@@ -1048,6 +1130,7 @@ function FileLinkChip(props: {
       class="md-file-chip"
       title={copied() ? `已复制路径：${props.path}` : props.lineRange ? `${props.path}#${props.lineRange}` : props.path}
       onClick={() => void handleClick()}
+      onContextMenu={handleContextMenu}
     >
       <span class={`md-file-badge tone-${badge().tone}`}>{badge().tag}</span>
       <span class="md-file-label">{props.label}</span>
@@ -1058,7 +1141,7 @@ function FileLinkChip(props: {
   );
 }
 
-function renderInlineNodes(nodes: InlineNode[], onOpenFile?: (path: string) => void): JSX.Element {
+function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JSX.Element {
   return (
     <For each={nodes}>
       {(node) => (
@@ -1073,18 +1156,18 @@ function renderInlineNodes(nodes: InlineNode[], onOpenFile?: (path: string) => v
             {(n) => <code class="md-inline-code">{n().value}</code>}
           </Match>
           <Match when={node.type === "strong" && node}>
-            {(n) => <strong>{renderInlineNodes(n().children, onOpenFile)}</strong>}
+            {(n) => <strong>{renderInlineNodes(n().children, handlers)}</strong>}
           </Match>
           <Match when={node.type === "em" && node}>
-            {(n) => <em>{renderInlineNodes(n().children, onOpenFile)}</em>}
+            {(n) => <em>{renderInlineNodes(n().children, handlers)}</em>}
           </Match>
           <Match when={node.type === "del" && node}>
-            {(n) => <del>{renderInlineNodes(n().children, onOpenFile)}</del>}
+            {(n) => <del>{renderInlineNodes(n().children, handlers)}</del>}
           </Match>
           <Match when={node.type === "link" && node}>
             {(n) => (
               <a class="md-link" href={n().href} target="_blank" rel="noopener noreferrer">
-                {renderInlineNodes(n().children, onOpenFile)}
+                {renderInlineNodes(n().children, handlers)}
               </a>
             )}
           </Match>
@@ -1094,7 +1177,9 @@ function renderInlineNodes(nodes: InlineNode[], onOpenFile?: (path: string) => v
                 label={n().label}
                 path={n().path}
                 lineRange={n().lineRange}
-                onOpenFile={onOpenFile}
+                startLine={n().startLine}
+                endLine={n().endLine}
+                handlers={handlers}
               />
             )}
           </Match>
@@ -1108,8 +1193,14 @@ function StreamCursor(): JSX.Element {
   return <span class="md-stream-cursor" aria-hidden="true" />;
 }
 
-function CodeBlockCard(props: { lang: string; code: string; streamingCursor: boolean }): JSX.Element {
+function CodeBlockCard(props: {
+  lang: string;
+  code: string;
+  streamingCursor: boolean;
+  collapseThreshold: number;
+}): JSX.Element {
   const [copied, setCopied] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   onCleanup(() => {
@@ -1117,6 +1208,11 @@ function CodeBlockCard(props: { lang: string; code: string; streamingCursor: boo
   });
 
   const tokens = createMemo(() => tokenizeCode(props.code, props.lang));
+  const lineCount = createMemo(() => (props.code ? props.code.split("\n").length : 0));
+  const isCollapsible = createMemo(
+    () => !props.streamingCursor && lineCount() > props.collapseThreshold,
+  );
+  const isCollapsed = createMemo(() => isCollapsible() && !expanded());
 
   async function handleCopy() {
     const ok = await copyPlainText(props.code);
@@ -1127,39 +1223,87 @@ function CodeBlockCard(props: { lang: string; code: string; streamingCursor: boo
   }
 
   return (
-    <div class="md-code-card">
+    <div class="md-code-card" classList={{ "is-collapsed": isCollapsed() }}>
       <div class="md-code-header">
-        <span class="md-code-lang">{props.lang || "text"}</span>
+        <div class="md-code-meta">
+          <span class="md-code-lang">{props.lang || "text"}</span>
+          <Show when={lineCount() > 1}>
+            <span class="md-code-lines">{lineCount()} 行</span>
+          </Show>
+        </div>
+        <div class="md-code-header-actions">
+          <Show when={isCollapsible()}>
+            <button
+              type="button"
+              class="md-code-copy"
+              onClick={() => setExpanded((prev) => !prev)}
+              aria-expanded={!isCollapsed()}
+            >
+              <Show when={isCollapsed()} fallback={<ChevronUp size={13} />}>
+                <ChevronDown size={13} />
+              </Show>
+              <span>{isCollapsed() ? "展开" : "收起"}</span>
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="md-code-copy"
+            classList={{ copied: copied() }}
+            onClick={() => void handleCopy()}
+            aria-label={copied() ? "已复制代码" : "复制代码"}
+            title={copied() ? "已复制" : "复制"}
+          >
+            <Show when={copied()} fallback={<Copy size={13} />}>
+              <Check size={13} />
+            </Show>
+            <span>{copied() ? "已复制" : "复制"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="md-code-body" classList={{ "is-collapsed": isCollapsed() }}>
+        <pre class="md-code-pre">
+          <code class="md-code-content">
+            <For each={tokens()}>
+              {(tok) =>
+                tok.kind === "plain" ? (
+                  <>{tok.text}</>
+                ) : (
+                  <span class={`tok-${tok.kind}`}>{tok.text}</span>
+                )
+              }
+            </For>
+            <Show when={props.streamingCursor}>
+              <StreamCursor />
+            </Show>
+          </code>
+        </pre>
+        <Show when={isCollapsed()}>
+          <div class="md-code-fade" aria-hidden="true" />
+        </Show>
+      </div>
+
+      <Show when={isCollapsible()}>
         <button
           type="button"
-          class="md-code-copy"
-          classList={{ copied: copied() }}
-          onClick={() => void handleCopy()}
-          aria-label={copied() ? "已复制代码" : "复制代码"}
-          title={copied() ? "已复制" : "复制"}
+          class="md-code-collapse-toggle"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={!isCollapsed()}
         >
-          <Show when={copied()} fallback={<Copy size={13} />}>
-            <Check size={13} />
-          </Show>
-          <span>{copied() ? "已复制" : "复制"}</span>
-        </button>
-      </div>
-      <pre class="md-code-pre">
-        <code class="md-code-content">
-          <For each={tokens()}>
-            {(tok) =>
-              tok.kind === "plain" ? (
-                <>{tok.text}</>
-              ) : (
-                <span class={`tok-${tok.kind}`}>{tok.text}</span>
-              )
+          <Show
+            when={isCollapsed()}
+            fallback={
+              <>
+                <ChevronUp size={13} />
+                <span>收起代码</span>
+              </>
             }
-          </For>
-          <Show when={props.streamingCursor}>
-            <StreamCursor />
+          >
+            <ChevronDown size={13} />
+            <span>展开全部 {lineCount()} 行</span>
           </Show>
-        </code>
-      </pre>
+        </button>
+      </Show>
     </div>
   );
 }
@@ -1174,7 +1318,8 @@ function asBlock<T extends BlockNode["type"]>(
 function BlockList(props: {
   blocks: BlockNode[];
   showTrailingCursor?: boolean;
-  onOpenFile?: (path: string) => void;
+  handlers?: FileLinkHandlers;
+  codeCollapseThreshold: number;
 }): JSX.Element {
   return (
     <Index each={props.blocks}>
@@ -1184,7 +1329,7 @@ function BlockList(props: {
           <Switch>
             <Match when={asBlock(block(), "heading")}>
               {(b) => {
-                const inline = () => renderInlineNodes(parseInline(b().content), props.onOpenFile);
+                const inline = () => renderInlineNodes(parseInline(b().content), props.handlers);
                 return (
                   <Switch>
                     <Match when={b().level === 1}>
@@ -1219,7 +1364,7 @@ function BlockList(props: {
             <Match when={asBlock(block(), "paragraph")}>
               {(b) => (
                 <p class="md-p">
-                  {renderInlineNodes(parseInline(b().content), props.onOpenFile)}
+                  {renderInlineNodes(parseInline(b().content), props.handlers)}
                   <Show when={isLast()}><StreamCursor /></Show>
                 </p>
               )}
@@ -1231,6 +1376,7 @@ function BlockList(props: {
                   lang={b().lang}
                   code={b().code}
                   streamingCursor={isLast()}
+                  collapseThreshold={props.codeCollapseThreshold}
                 />
               )}
             </Match>
@@ -1241,7 +1387,8 @@ function BlockList(props: {
                   <BlockList
                     blocks={b().blocks}
                     showTrailingCursor={isLast()}
-                    onOpenFile={props.onOpenFile}
+                    handlers={props.handlers}
+                    codeCollapseThreshold={props.codeCollapseThreshold}
                   />
                 </blockquote>
               )}
@@ -1276,14 +1423,15 @@ function BlockList(props: {
                           </Show>
                           <div class="md-li-body">
                             <span class="md-li-text" classList={{ "is-done": item().checked === true }}>
-                              {renderInlineNodes(parseInline(item().content), props.onOpenFile)}
+                              {renderInlineNodes(parseInline(item().content), props.handlers)}
                               <Show when={isLastItem() && !hasChildren()}><StreamCursor /></Show>
                             </span>
                             <Show when={hasChildren()}>
                               <BlockList
                                 blocks={item().children}
                                 showTrailingCursor={isLastItem()}
-                                onOpenFile={props.onOpenFile}
+                                handlers={props.handlers}
+                                codeCollapseThreshold={props.codeCollapseThreshold}
                               />
                             </Show>
                           </div>
@@ -1323,7 +1471,7 @@ function BlockList(props: {
                           <Index each={b().headers}>
                             {(cell, colIdx) => (
                               <th style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
-                                {renderInlineNodes(parseInline(cell()), props.onOpenFile)}
+                                {renderInlineNodes(parseInline(cell()), props.handlers)}
                               </th>
                             )}
                           </Index>
@@ -1336,7 +1484,7 @@ function BlockList(props: {
                               <Index each={row()}>
                                 {(cell, colIdx) => (
                                   <td style={{ "text-align": b().aligns[colIdx] ?? "left" }}>
-                                    {renderInlineNodes(parseInline(cell()), props.onOpenFile)}
+                                    {renderInlineNodes(parseInline(cell()), props.handlers)}
                                   </td>
                                 )}
                               </Index>
@@ -1422,48 +1570,196 @@ export function extractNextButtons(
 // ---------------------------------------------------------------------------
 // Public Component
 // ---------------------------------------------------------------------------
-export function MarkdownMessage(props: {
-  text: string;
-  streaming?: boolean;
-  showSuggestions?: boolean;
-  onSelectSuggestion?: (text: string) => void;
-  onOpenFile?: (path: string) => void;
-}): JSX.Element {
+export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
+  const [copiedMd, setCopiedMd] = createSignal(false);
+  const [editing, setEditing] = createSignal(false);
+  const [editDraft, setEditDraft] = createSignal("");
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onCleanup(() => {
+    if (copyTimer !== undefined) clearTimeout(copyTimer);
+  });
+
   const parsed = createMemo(() => extractNextButtons(props.text ?? "", Boolean(props.streaming)));
   const blocks = createMemo(() => parseMarkdown(parsed().body));
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
+  const fileHandlers = createMemo<FileLinkHandlers>(() => ({
+    onOpenFile: props.onOpenFile,
+    onOpenFileAtLine: props.onOpenFileAtLine,
+    onFileLinkContextMenu: props.onFileLinkContextMenu,
+  }));
+
+  const collapseThreshold = () => props.codeCollapseLineThreshold ?? DEFAULT_CODE_COLLAPSE_LINES;
+
+  const canEditResend = createMemo(
+    () => Boolean(props.onEditResend) && (props.role === undefined || props.role === "user"),
+  );
+
+  const hasActionBar = createMemo(
+    () =>
+      !props.streaming &&
+      (Boolean(props.showActions) ||
+        Boolean(props.onCopyMarkdown) ||
+        Boolean(props.onForkHere) ||
+        canEditResend()),
+  );
+
+  async function handleCopyMarkdown() {
+    const raw = props.text ?? "";
+    const ok = await copyPlainText(raw);
+    if (ok) {
+      setCopiedMd(true);
+      if (copyTimer !== undefined) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => setCopiedMd(false), 1800);
+    }
+    props.onCopyMarkdown?.(raw);
+  }
+
+  function startInlineEdit() {
+    setEditDraft(props.text ?? "");
+    setEditing(true);
+  }
+
+  function cancelInlineEdit() {
+    setEditing(false);
+    setEditDraft("");
+  }
+
+  function submitInlineEdit() {
+    const trimmed = editDraft().trim();
+    if (!trimmed) return;
+    setEditing(false);
+    props.onEditResend?.(trimmed);
+  }
+
   return (
-    <div class="md-message" classList={{ "is-streaming": Boolean(props.streaming) }}>
+    <div
+      class="md-message"
+      classList={{
+        "is-streaming": Boolean(props.streaming),
+        "has-action-bar": hasActionBar(),
+        "is-editing": editing(),
+      }}
+    >
       <Show
-        when={blocks().length > 0}
+        when={!editing()}
         fallback={
-          <Show when={props.streaming}>
-            <StreamCursor />
-          </Show>
+          <div class="md-inline-editor">
+            <textarea
+              class="md-inline-editor-input"
+              rows={Math.min(10, Math.max(3, editDraft().split("\n").length + 1))}
+              value={editDraft()}
+              onInput={(e) => setEditDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  submitInlineEdit();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelInlineEdit();
+                }
+              }}
+              autofocus
+            />
+            <div class="md-inline-editor-bar">
+              <span class="md-inline-editor-hint">Ctrl+Enter 保存重发  Esc 取消</span>
+              <div class="md-inline-editor-btns">
+                <button
+                  type="button"
+                  class="md-inline-editor-btn"
+                  onClick={cancelInlineEdit}
+                >
+                  <X size={12} />
+                  <span>取消</span>
+                </button>
+                <button
+                  type="button"
+                  class="md-inline-editor-btn is-primary"
+                  disabled={!editDraft().trim()}
+                  onClick={submitInlineEdit}
+                >
+                  <Send size={12} />
+                  <span>保存并重发</span>
+                </button>
+              </div>
+            </div>
+          </div>
         }
       >
-        <BlockList
-          blocks={blocks()}
-          showTrailingCursor={Boolean(props.streaming)}
-          onOpenFile={props.onOpenFile}
-        />
-      </Show>
-      <Show when={suggestions().length > 0}>
-        <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
-          <Index each={suggestions()}>
-            {(label) => (
+        <Show
+          when={blocks().length > 0}
+          fallback={
+            <Show when={props.streaming}>
+              <StreamCursor />
+            </Show>
+          }
+        >
+          <BlockList
+            blocks={blocks()}
+            showTrailingCursor={Boolean(props.streaming)}
+            handlers={fileHandlers()}
+            codeCollapseThreshold={collapseThreshold()}
+          />
+        </Show>
+
+        <Show when={suggestions().length > 0}>
+          <div class="md-next-buttons" role="group" aria-label="快捷追问建议">
+            <Index each={suggestions()}>
+              {(label) => (
+                <button
+                  type="button"
+                  class="md-next-button"
+                  onClick={() => props.onSelectSuggestion?.(label())}
+                >
+                  {label()}
+                </button>
+              )}
+            </Index>
+          </div>
+        </Show>
+
+        <Show when={hasActionBar()}>
+          <div class="md-message-actions" role="toolbar" aria-label="消息操作">
+            <button
+              type="button"
+              class="md-action-btn"
+              classList={{ "is-copied": copiedMd() }}
+              title="复制 Markdown 原文"
+              onClick={() => void handleCopyMarkdown()}
+            >
+              <Show when={copiedMd()} fallback={<Copy size={12} />}>
+                <Check size={12} />
+              </Show>
+              <span>{copiedMd() ? "已复制" : "复制 Markdown"}</span>
+            </button>
+
+            <Show when={props.onForkHere}>
               <button
                 type="button"
-                class="md-next-button"
-                onClick={() => props.onSelectSuggestion?.(label())}
+                class="md-action-btn"
+                title="从此消息创建分支对话"
+                onClick={() => props.onForkHere?.()}
               >
-                {label()}
+                <GitFork size={12} />
+                <span>从此分支</span>
               </button>
-            )}
-          </Index>
-        </div>
+            </Show>
+
+            <Show when={canEditResend()}>
+              <button
+                type="button"
+                class="md-action-btn"
+                title="编辑此消息并重新发送"
+                onClick={startInlineEdit}
+              >
+                <Pencil size={12} />
+                <span>编辑重发</span>
+              </button>
+            </Show>
+          </div>
+        </Show>
       </Show>
     </div>
   );
