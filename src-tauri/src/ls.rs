@@ -1151,7 +1151,7 @@ echo 'AGD_STAGE downloading'
 curl -fSL --retry 2 --connect-timeout 15 --max-time 600 -D "$hdr" -o "$tmp" "$url" 2>"$err" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
-    total=$(awk 'BEGIN{IGNORECASE=1} /^content-length:/{gsub(/\r/,"",$2); v=$2} END{print v+0}' "$hdr" 2>/dev/null || echo 0)
+    total=$(awk 'tolower($0) ~ /^content-length:/{gsub(/\r/,"",$2); v=$2} END{print v+0}' "$hdr" 2>/dev/null || echo 0)
     dl=$(wc -c < "$tmp" 2>/dev/null | tr -d ' ')
     printf 'AGD_PROGRESS %s %s\n' "${dl:-0}" "${total:-0}"
     sleep 0.25
