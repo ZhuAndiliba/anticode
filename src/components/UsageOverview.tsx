@@ -39,6 +39,7 @@ import {
   anomalyTooltip,
   computeWeeklyPoolEstimates,
   distributionModels,
+  formatCompactModelName,
   formatCompactNumber,
   formatEventDateTime,
   formatMoney,
@@ -1414,25 +1415,25 @@ export function UsageOverview(props: UsageOverviewProps) {
               <table class="ov-table ov-requests-table">
                 <thead>
                   <tr>
-                    <th style={{ width: "136px" }}>时间</th>
-                    <th>模型</th>
-                    <th style={{ width: "74px" }}>结果</th>
-                    <th class="numeric" style={{ width: "106px" }}>
+                    <th style={{ width: "126px" }}>时间</th>
+                    <th style={{ width: "168px" }}>模型</th>
+                    <th style={{ width: "68px" }}>结果</th>
+                    <th class="numeric" style={{ width: "98px" }}>
                       速度 / 首字
                     </th>
-                    <th class="numeric" style={{ width: "80px" }}>
+                    <th class="numeric" style={{ width: "74px" }}>
                       新输入
                     </th>
-                    <th class="numeric" style={{ width: "86px" }}>
+                    <th class="numeric" style={{ width: "80px" }}>
                       缓存读取
                     </th>
-                    <th class="numeric" style={{ width: "96px" }}>
+                    <th class="numeric" style={{ width: "88px" }}>
                       缓存命中
                     </th>
-                    <th class="numeric" style={{ width: "76px" }}>
+                    <th class="numeric" style={{ width: "70px" }}>
                       输出
                     </th>
-                    <th class="numeric" style={{ width: "82px" }}>
+                    <th class="numeric" style={{ width: "72px" }}>
                       费用
                     </th>
                   </tr>
@@ -1462,7 +1463,9 @@ export function UsageOverview(props: UsageOverviewProps) {
                           >
                             <td class="ov-muted ov-date">{formatEventDateTime(row.timestampMs)}</td>
                             <td title={row.model}>
-                              <span class="ov-model-cell">{row.model || "未知模型"}</span>
+                              <span class="ov-model-cell">
+                                {formatCompactModelName(row.model)}
+                              </span>
                               <Show when={row.kind === "compaction"}>
                                 <span
                                   class="ov-compaction-tag"

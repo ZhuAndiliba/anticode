@@ -179,6 +179,10 @@ pub struct UserQuotaSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_credits_remaining: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_credits_monthly: Option<i64>,
@@ -2630,6 +2634,10 @@ fn parse_user_quota_at(
         .pointer("/userTier/name")
         .and_then(non_empty_str)
         .or_else(|| status.pointer("/userTier/id").and_then(non_empty_str));
+    let tier_id = status.pointer("/userTier/id").and_then(non_empty_str);
+    let tier_description = status
+        .pointer("/userTier/description")
+        .and_then(non_empty_str);
     let prompt_credits_remaining = status
         .pointer("/planStatus/availablePromptCredits")
         .and_then(json_i64);
@@ -2684,6 +2692,8 @@ fn parse_user_quota_at(
         email,
         plan_name,
         tier_name,
+        tier_id,
+        tier_description,
         prompt_credits_remaining,
         prompt_credits_monthly,
         flow_credits_remaining,

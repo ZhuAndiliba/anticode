@@ -189,6 +189,8 @@ export type UserQuotaSummary = {
   email?: string | null;
   planName?: string | null;
   tierName?: string | null;
+  tierId?: string | null;
+  tierDescription?: string | null;
   promptCreditsRemaining?: number | null;
   promptCreditsMonthly?: number | null;
   flowCreditsRemaining?: number | null;

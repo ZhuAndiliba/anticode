@@ -87,9 +87,22 @@
   cursor: pointer;
   color: var(--text-primary);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  width: auto;
 }
 
-.ov-quick-toggle input {
+.ov-quick-toggle span {
+  white-space: nowrap;
+}
+
+.ov-quick-toggle input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  padding: 0;
+  margin: 0;
+  flex: none;
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -988,9 +1001,10 @@
 }
 
 .ov-table td {
-  padding: 9px 11px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
+  line-height: 1.3;
 }
 
 .ov-table tbody tr:last-child td {
@@ -1012,7 +1026,13 @@
 }
 
 .ov-model-cell {
+  display: inline-block;
+  max-width: 162px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
 
 .ov-status {

@@ -1047,8 +1047,12 @@ export function computeWeeklyPoolEstimates(
 }
 
 export function subscriptionIdentity(quota?: UserQuotaSummary | null): SubscriptionPlanInfo {
-  const name = quota?.planName || quota?.tierName || "";
-  const values = [quota?.planName || "", quota?.tierName || ""].join(" ");
+  const tierName = (quota?.tierName || "").trim();
+  const tierId = (quota?.tierId || "").trim();
+  const tierDesc = (quota?.tierDescription || "").trim();
+  const planName = (quota?.planName || "").trim();
+  const name = tierName || planName || tierId;
+  const values = [tierName, tierId, tierDesc, planName].filter(Boolean).join(" ");
   const family: SubscriptionPlanInfo["family"] = /ultra/i.test(values)
     ? "ultra"
     : /\bpro\b/i.test(values)
@@ -1061,16 +1065,30 @@ export function subscriptionIdentity(quota?: UserQuotaSummary | null): Subscript
             ? "free"
             : "unknown";
   const multMatch =
-    family === "ultra"
-      ? values.match(/(?:\bultra[\s_-]*|\b)(20|5)\s*[x×](?=$|[\W_])/i)?.[1] ?? null
-      : null;
+    values.match(/(?:\bultra[\s_-]*|\bpro[\s_-]*|\b)(20|5)\s*[x×](?=$|[\W_])/i)?.[1] ??
+    values.match(/\b(20|5)\s*[x×]\s*(?:ultra|pro)\b/i)?.[1] ??
+    null;
   const multiplier = multMatch ? Number(multMatch) : null;
+  const label =
+    family === "ultra" && multiplier
+      ? `Google AI Ultra ${multiplier}x`
+      : family === "ultra"
+        ? tierName || "Google AI Ultra"
+        : family === "pro" && multiplier
+          ? `${multiplier}x Pro`
+          : name || "未同步套餐";
   return {
     family,
     multiplier,
     style: family === "ultra" && multiplier ? `ultra${multiplier}` : family,
-    label: family === "ultra" && multiplier ? `Google AI Ultra ${multiplier}x` : name || "未同步套餐",
+    label,
   };
+}
+
+export function formatCompactModelName(model: string): string {
+  const raw = String(model || "").trim();
+  if (!raw) return "未知模型";
+  return raw.replace(/^gemini[\s-]+/i, "").trim() || raw;
 }
 
 export function distributionModels(
