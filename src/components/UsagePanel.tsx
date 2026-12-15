@@ -30,7 +30,12 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import type { ModelQuotaItem, UserQuotaSummary } from "../types";
+import type {
+  ModelQuotaItem,
+  QuotaBucketItem,
+  QuotaPoolItem,
+  UserQuotaSummary,
+} from "../types";
 import "./UsagePanel.css";
 
 export type TokenGroup = {
@@ -78,16 +83,6 @@ export type UsagePanelProps = {
 
 type QuotaTone = "ok" | "warn" | "danger";
 
-type PoolSummary = {
-  label: string;
-  sublabel: string;
-  fraction: number;
-  pct: number;
-  resetText: string;
-  modelCount: number;
-  hasData: boolean;
-};
-
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
   { label: "关闭", tokens: 0 },
   { label: "80K", tokens: 80_000 },
@@ -96,32 +91,12 @@ const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
 ];
 
 const CACHE_WINDOW_SECONDS = 300;
-const SHORT_WINDOW_HOURS = 24;
+const EFFORT_SUFFIX_RE =
+  /(?:\s*\((?:low|medium|high|xhigh|extra\s+high|max|minimal|thinking)\))+$/i;
 
-function formatResetTime(raw?: string | null): string {
-  if (!raw) return "";
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return raw;
-  const diffSec = Math.round((ms - Date.now()) / 1000);
-  if (diffSec <= 0) return "即将重置";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins} 分钟后重置`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  if (hours < 24) {
-    return remMins > 0 ? `${hours} 小时 ${remMins} 分钟后重置` : `${hours} 小时后重置`;
-  }
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${days} 天后重置`;
-  const d = new Date(ms);
-  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} 重置`;
-}
-
-function resetHoursFromNow(raw?: string | null): number | null {
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return null;
-  return (ms - Date.now()) / 3_600_000;
+function clampPct(fraction: number): number {
+  if (!Number.isFinite(fraction)) return 0;
+  return Math.max(0, Math.min(100, Math.round(fraction * 100)));
 }
 
 function quotaTone(fraction: number, lowThresholdPct = 15): QuotaTone {
@@ -137,9 +112,146 @@ function contextTone(pct: number): QuotaTone {
   return "ok";
 }
 
-function clampPct(fraction: number): number {
-  if (!Number.isFinite(fraction)) return 0;
-  return Math.max(0, Math.min(100, Math.round(fraction * 100)));
+function stripEffortSuffix(label: string): string {
+  return label.trim().replace(EFFORT_SUFFIX_RE, "").trim();
+}
+
+function isBucketLiveReset(
+  bucket?: QuotaBucketItem | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!bucket) return false;
+  if (bucket.isReset) return true;
+  if (!bucket.resetTime) return false;
+  const resetMs = Date.parse(bucket.resetTime);
+  if (!Number.isFinite(resetMs)) return false;
+  const raw = bucket.remainingFraction;
+  return nowMs >= resetMs && (raw == null || raw < 1);
+}
+
+function effectiveBucketFraction(
+  bucket?: QuotaBucketItem | null,
+  nowMs = Date.now(),
+): number | null {
+  if (!bucket) return null;
+  if (isBucketLiveReset(bucket, nowMs)) return 1;
+  if (
+    typeof bucket.remainingFraction === "number" &&
+    Number.isFinite(bucket.remainingFraction)
+  ) {
+    return Math.max(0, Math.min(1, bucket.remainingFraction));
+  }
+  return null;
+}
+
+function formatResetTime(
+  raw?: string | null,
+  nowMs = Date.now(),
+  isReset = false,
+): string {
+  if (isReset) return "周期已重置";
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return raw;
+  const diffMs = ms - nowMs;
+  if (diffMs <= 0) return "即将重置";
+  const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours} 小时 ${mins} 分钟后重置` : `${hours} 小时后重置`;
+  }
+  return `${mins} 分钟后重置`;
+}
+
+function formatBucketSubtext(
+  bucket: QuotaBucketItem | null | undefined,
+  nowMs: number,
+  emptyFallback: string,
+): string {
+  if (!bucket) return emptyFallback;
+  const reset = isBucketLiveReset(bucket, nowMs);
+  const text = formatResetTime(bucket.resetTime, nowMs, reset);
+  if (text) return text;
+  const frac = effectiveBucketFraction(bucket, nowMs);
+  if (frac != null && frac >= 1) return "满额可用";
+  return "暂无重置时间";
+}
+
+function synthesizeFallbackPools(models: ModelQuotaItem[]): QuotaPoolItem[] {
+  const buckets = new Map<
+    string,
+    { label: string; displayName: string; items: ModelQuotaItem[] }
+  >();
+  for (const m of models) {
+    if (m.disabled || typeof m.remainingFraction !== "number") continue;
+    const lower = m.label.toLowerCase();
+    let key = "other";
+    let label = "其他模型";
+    let displayName = "其他模型";
+    if (
+      /claude|anthropic|opus|sonnet|haiku|fable|gpt|openai|\bo[134]\b|\b3p\b/i.test(
+        lower,
+      )
+    ) {
+      key = "claude";
+      label = "Claude / GPT";
+      displayName = "Claude / GPT Models";
+    } else if (
+      /gemini|orchestrator|carbon|argon|neon|hydrogen|helix|flash|nano[\s-]*banana/i.test(
+        lower,
+      )
+    ) {
+      key = "gemini";
+      label = "Gemini";
+      displayName = "Gemini Models";
+    }
+    const entry = buckets.get(key) ?? { label, displayName, items: [] };
+    entry.items.push(m);
+    buckets.set(key, entry);
+  }
+
+  const rank = (key: string) =>
+    key === "gemini" ? 0 : key === "carbon" ? 1 : key === "argon" ? 2 : key === "claude" ? 3 : 4;
+
+  const out: QuotaPoolItem[] = [];
+  for (const [key, entry] of buckets.entries()) {
+    let minItem = entry.items[0];
+    let minFrac = entry.items[0].remainingFraction ?? 1;
+    for (const item of entry.items) {
+      const f = item.remainingFraction ?? 1;
+      if (f < minFrac) {
+        minFrac = f;
+        minItem = item;
+      }
+    }
+    const labels: string[] = [];
+    for (const item of entry.items) {
+      const base = stripEffortSuffix(item.label);
+      if (base && !labels.some((x) => x.toLowerCase() === base.toLowerCase())) {
+        labels.push(base);
+      }
+    }
+    out.push({
+      key,
+      label: entry.label,
+      displayName: entry.displayName,
+      window5h: {
+        bucketId: `${key}-5h-synthesized`,
+        window: "5h",
+        remainingFraction: Math.max(0, Math.min(1, minFrac)),
+        resetTime: minItem.resetTime ?? null,
+        isReset: false,
+      },
+      windowWeekly: null,
+      modelLabels: labels,
+    });
+  }
+  return out.sort((a, b) => rank(a.key) - rank(b.key));
 }
 
 function formatTokenCount(tokens?: number | null): string {
@@ -240,7 +352,12 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
       raw: rawError,
     };
   }
-  if (lower.includes("401") || lower.includes("403") || lower.includes("unauth") || lower.includes("token")) {
+  if (
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("unauth") ||
+    lower.includes("token")
+  ) {
     return {
       category: "auth",
       title: "账号认证凭证已过期或校验失败",
@@ -248,7 +365,12 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
       raw: rawError,
     };
   }
-  if (lower.includes("timeout") || lower.includes("deadline") || lower.includes("eof") || lower.includes("tls")) {
+  if (
+    lower.includes("timeout") ||
+    lower.includes("deadline") ||
+    lower.includes("eof") ||
+    lower.includes("tls")
+  ) {
     return {
       category: "network",
       title: "读取语言服务器配额时连接中断或超时",
@@ -264,190 +386,102 @@ function buildLocalQuotaErrorDiagnosis(rawError: string): ErrorDiagnosis {
   };
 }
 
-function classifyModelPool(item: ModelQuotaItem): "5h" | "weekly" | "unknown" {
-  const hours = resetHoursFromNow(item.resetTime);
-  if (hours == null) return "unknown";
-  return hours <= SHORT_WINDOW_HOURS ? "5h" : "weekly";
-}
-
-function computeDualPools(data: UserQuotaSummary, models: ModelQuotaItem[]): {
-  fiveHour: PoolSummary;
-  weekly: PoolSummary;
-} {
-  const shortModels: ModelQuotaItem[] = [];
-  const weeklyModels: ModelQuotaItem[] = [];
-  const unknownModels: ModelQuotaItem[] = [];
-
-  for (const m of models) {
-    const bucket = classifyModelPool(m);
-    if (bucket === "5h") shortModels.push(m);
-    else if (bucket === "weekly") weeklyModels.push(m);
-    else unknownModels.push(m);
-  }
-
-  const pickMinPool = (
-    list: ModelQuotaItem[],
-    label: string,
-    sublabel: string,
-  ): PoolSummary => {
-    if (list.length === 0) {
-      return {
-        label,
-        sublabel,
-        fraction: 1,
-        pct: 100,
-        resetText: "",
-        modelCount: 0,
-        hasData: false,
-      };
-    }
-    let minItem = list[0];
-    let minFrac = list[0].remainingFraction ?? 1;
-    for (const item of list) {
-      const f = item.remainingFraction ?? 1;
-      if (f < minFrac) {
-        minFrac = f;
-        minItem = item;
-      }
-    }
-    return {
-      label,
-      sublabel,
-      fraction: minFrac,
-      pct: clampPct(minFrac),
-      resetText: formatResetTime(minItem.resetTime),
-      modelCount: list.length,
-      hasData: true,
-    };
-  };
-
-  // Primary 5h ring: prefer models resetting within 24h; fallback to all models with quota
-  const primaryList = shortModels.length > 0 ? shortModels : models;
-  const fiveHour = pickMinPool(
-    primaryList,
-    shortModels.length > 0 ? "5 小时周期" : "主模型配额池",
-    shortModels.length > 0 ? `${shortModels.length} 个短周期模型` : `${models.length} 个活跃模型`,
-  );
-
-  // Secondary weekly ring: prefer models resetting > 24h; fallback to prompt/flow monthly credits or unknown pool
-  let weekly: PoolSummary;
-  if (weeklyModels.length > 0) {
-    weekly = pickMinPool(weeklyModels, "每周周期", `${weeklyModels.length} 个长周期模型`);
-  } else if (
-    data.promptCreditsRemaining != null &&
-    data.promptCreditsMonthly != null &&
-    data.promptCreditsMonthly > 0
-  ) {
-    const frac = Math.max(0, Math.min(1, data.promptCreditsRemaining / data.promptCreditsMonthly));
-    weekly = {
-      label: "周期额度池",
-      sublabel: `Prompt ${data.promptCreditsRemaining} / ${data.promptCreditsMonthly}`,
-      fraction: frac,
-      pct: clampPct(frac),
-      resetText: "",
-      modelCount: 0,
-      hasData: true,
-    };
-  } else if (
-    data.flowCreditsRemaining != null &&
-    data.flowCreditsMonthly != null &&
-    data.flowCreditsMonthly > 0
-  ) {
-    const frac = Math.max(0, Math.min(1, data.flowCreditsRemaining / data.flowCreditsMonthly));
-    weekly = {
-      label: "周期额度池",
-      sublabel: `Flow ${data.flowCreditsRemaining} / ${data.flowCreditsMonthly}`,
-      fraction: frac,
-      pct: clampPct(frac),
-      resetText: "",
-      modelCount: 0,
-      hasData: true,
-    };
-  } else if (unknownModels.length > 0 && shortModels.length > 0) {
-    weekly = pickMinPool(unknownModels, "每周 / 通用池", `${unknownModels.length} 个模型`);
-  } else if (models.length > 0) {
-    const avg =
-      models.reduce((acc, m) => acc + (m.remainingFraction ?? 0), 0) / models.length;
-    weekly = {
-      label: "每周综合余量",
-      sublabel: "全模型平均余量",
-      fraction: avg,
-      pct: clampPct(avg),
-      resetText: "",
-      modelCount: models.length,
-      hasData: true,
-    };
-  } else {
-    weekly = {
-      label: "每周周期",
-      sublabel: "暂无长周期数据",
-      fraction: 0,
-      pct: 0,
-      resetText: "",
-      modelCount: 0,
-      hasData: false,
-    };
-  }
-
-  return { fiveHour, weekly };
-}
-
-function DualQuotaRingSvg(props: {
-  outerPct: number;
-  outerTone: QuotaTone;
-  outerHasData: boolean;
-  innerPct: number;
-  innerTone: QuotaTone;
-  innerHasData: boolean;
+function PoolQuotaRingSvg(props: {
+  poolLabel: string;
+  frac5h: number | null;
+  fracWeekly: number | null;
+  has5h: boolean;
+  hasWeekly: boolean;
+  lowThreshold: number;
 }) {
-  const size = 96;
+  const size = 86;
   const cx = size / 2;
   const cy = size / 2;
-  const outerR = 39;
-  const innerR = 28;
+  const isDual = () => props.has5h && props.hasWeekly;
+
+  const outerR = 35;
+  const innerR = 25;
   const outerCirc = 2 * Math.PI * outerR;
   const innerCirc = 2 * Math.PI * innerR;
 
-  const outerOffset = () => outerCirc * (1 - (props.outerHasData ? props.outerPct / 100 : 0));
-  const innerOffset = () => innerCirc * (1 - (props.innerHasData ? props.innerPct / 100 : 0));
+  const primaryFrac = () => (props.has5h ? props.frac5h : props.fracWeekly);
+  const primaryPct = () => (primaryFrac() != null ? clampPct(primaryFrac()!) : 0);
+  const primaryHasVal = () => primaryFrac() != null;
+  const primaryTone = () =>
+    primaryHasVal() ? quotaTone(primaryFrac()!, props.lowThreshold) : "muted";
+  const primaryCaption = () => (props.has5h ? "5h 余量" : "周余量");
+
+  const weeklyHasVal = () => props.fracWeekly != null;
+  const weeklyPct = () => (weeklyHasVal() ? clampPct(props.fracWeekly!) : 0);
+  const weeklyTone = () =>
+    weeklyHasVal() ? quotaTone(props.fracWeekly!, props.lowThreshold) : "muted";
+
+  const outerOffset = () => outerCirc * (1 - (primaryHasVal() ? primaryPct() / 100 : 0));
+  const innerOffset = () => innerCirc * (1 - (weeklyHasVal() ? weeklyPct() / 100 : 0));
+
+  const ariaText = () => {
+    if (isDual()) {
+      return `${props.poolLabel} 5小时剩余 ${primaryHasVal() ? `${primaryPct()}%` : "未知"}，周限额剩余 ${weeklyHasVal() ? `${weeklyPct()}%` : "未知"}`;
+    }
+    return `${props.poolLabel} ${primaryCaption()} ${primaryHasVal() ? `${primaryPct()}%` : "未知"}`;
+  };
 
   return (
-    <div class="usage-dual-ring-svg-wrap" aria-label={`5小时剩余 ${props.outerPct}%，周周期剩余 ${props.innerPct}%`}>
-      <svg class="usage-dual-ring-svg" viewBox={`0 0 ${size} ${size}`} width={size} height={size}>
+    <div class="usage-pool-ring-wrap" aria-label={ariaText()}>
+      <svg
+        class="usage-pool-ring-svg"
+        viewBox={`0 0 ${size} ${size}`}
+        width={size}
+        height={size}
+      >
         <g transform={`rotate(-90 ${cx} ${cy})`}>
-          {/* Outer track & progress (5h) */}
-          <circle class="usage-ring-track" cx={cx} cy={cy} r={outerR} stroke-width="6.5" fill="none" />
           <circle
-            class={`usage-ring-progress tone-${props.outerHasData ? props.outerTone : "muted"}`}
+            class="usage-ring-track"
             cx={cx}
             cy={cy}
             r={outerR}
-            stroke-width="6.5"
+            stroke-width={isDual() ? "6" : "7"}
+            fill="none"
+          />
+          <circle
+            class={`usage-ring-progress tone-${primaryTone()}`}
+            cx={cx}
+            cy={cy}
+            r={outerR}
+            stroke-width={isDual() ? "6" : "7"}
             stroke-linecap="round"
             fill="none"
             stroke-dasharray={`${outerCirc}`}
             stroke-dashoffset={`${outerOffset()}`}
           />
-          {/* Inner track & progress (weekly) */}
-          <circle class="usage-ring-track inner" cx={cx} cy={cy} r={innerR} stroke-width="5.5" fill="none" />
-          <circle
-            class={`usage-ring-progress inner tone-${props.innerHasData ? props.innerTone : "muted"}`}
-            cx={cx}
-            cy={cy}
-            r={innerR}
-            stroke-width="5.5"
-            stroke-linecap="round"
-            fill="none"
-            stroke-dasharray={`${innerCirc}`}
-            stroke-dashoffset={`${innerOffset()}`}
-          />
+          <Show when={isDual()}>
+            <circle
+              class="usage-ring-track inner"
+              cx={cx}
+              cy={cy}
+              r={innerR}
+              stroke-width="5"
+              fill="none"
+            />
+            <circle
+              class={`usage-ring-progress inner tone-${weeklyTone()}`}
+              cx={cx}
+              cy={cy}
+              r={innerR}
+              stroke-width="5"
+              stroke-linecap="round"
+              fill="none"
+              stroke-dasharray={`${innerCirc}`}
+              stroke-dashoffset={`${innerOffset()}`}
+            />
+          </Show>
         </g>
       </svg>
-      <div class="usage-dual-ring-center">
-        <strong class={`tone-${props.outerHasData ? props.outerTone : "muted"}`}>
-          {props.outerHasData ? `${props.outerPct}%` : "--"}
+      <div class="usage-pool-ring-center">
+        <strong class={`tone-${primaryTone()}`}>
+          {primaryHasVal() ? `${primaryPct()}%` : "--"}
         </strong>
-        <span>余量</span>
+        <span>{primaryCaption()}</span>
       </div>
     </div>
   );
@@ -542,6 +576,7 @@ export function UsagePanel(props: UsagePanelProps) {
   const [capturedSpeeds, setCapturedSpeeds] = createSignal<number[]>([]);
   const [copiedDiag, setCopiedDiag] = createSignal(false);
   const [rawDiagExpanded, setRawDiagExpanded] = createSignal(false);
+  const [rawModelsExpanded, setRawModelsExpanded] = createSignal(false);
 
   let loadedHost = "";
   let requestSeq = 0;
@@ -563,6 +598,7 @@ export function UsagePanel(props: UsagePanelProps) {
       if (seq !== requestSeq) return;
       loadedHost = host;
       setQuota(data);
+      setNowMs(Date.now());
     } catch (err) {
       if (seq !== requestSeq) return;
       setError(String(err));
@@ -587,18 +623,16 @@ export function UsagePanel(props: UsagePanelProps) {
     }
   });
 
-  // Live 1-second tick for 5-minute cache heat countdown while visible
+  // Live tick: 1s while cache countdown is active, 30s otherwise while visible to refresh reset timers
   createEffect(() => {
+    if (!props.visible) return;
     const expiresAt = props.telemetry?.cacheExpiresAt;
-    if (!props.visible || !expiresAt || expiresAt <= Date.now()) return;
+    const hasLiveCache = Boolean(expiresAt && expiresAt > Date.now());
     setNowMs(Date.now());
+    const intervalMs = hasLiveCache ? 1000 : 30_000;
     const timer = window.setInterval(() => {
-      const t = Date.now();
-      setNowMs(t);
-      if (t >= expiresAt) {
-        window.clearInterval(timer);
-      }
-    }, 1000);
+      setNowMs(Date.now());
+    }, intervalMs);
     onCleanup(() => window.clearInterval(timer));
   });
 
@@ -617,24 +651,52 @@ export function UsagePanel(props: UsagePanelProps) {
     activeModels().filter((m) => typeof m.remainingFraction === "number"),
   );
 
-  const dualPools = createMemo(() => {
+  const quotaPools = createMemo<QuotaPoolItem[]>(() => {
     const data = quota();
-    if (!data) return null;
-    return computeDualPools(data, modelsWithQuota());
+    if (!data) return [];
+    if (Array.isArray(data.quotaPools) && data.quotaPools.length > 0) {
+      return data.quotaPools;
+    }
+    return synthesizeFallbackPools(data.models ?? []);
   });
 
-  const lowQuotaModels = createMemo(() =>
-    modelsWithQuota().filter((m) => clampPct(m.remainingFraction ?? 1) <= lowThreshold()),
-  );
+  const lowQuotaSummary = createMemo(() => {
+    const now = nowMs();
+    const threshold = lowThreshold();
+    const pools = quotaPools();
+    const lowPoolLabels: string[] = [];
+    let lowestPct: number | null = null;
 
-  const lowestQuotaPct = createMemo(() => {
+    if (pools.length > 0) {
+      for (const pool of pools) {
+        const candidates = [
+          effectiveBucketFraction(pool.window5h, now),
+          effectiveBucketFraction(pool.windowWeekly, now),
+        ].filter((v): v is number => v !== null);
+        if (candidates.length === 0) continue;
+        const poolMinPct = Math.min(...candidates.map(clampPct));
+        if (lowestPct === null || poolMinPct < lowestPct) {
+          lowestPct = poolMinPct;
+        }
+        if (poolMinPct <= threshold) {
+          lowPoolLabels.push(pool.label);
+        }
+      }
+      return { lowPoolLabels, lowestPct };
+    }
+
     const list = modelsWithQuota();
-    if (list.length === 0) return null;
-    return Math.min(...list.map((m) => clampPct(m.remainingFraction ?? 1)));
+    if (list.length > 0) {
+      lowestPct = Math.min(...list.map((m) => clampPct(m.remainingFraction ?? 1)));
+      if (lowestPct <= threshold) {
+        lowPoolLabels.push("当前模型池");
+      }
+    }
+    return { lowPoolLabels, lowestPct };
   });
 
   const hasLowQuotaWarning = createMemo(() => {
-    const lowest = lowestQuotaPct();
+    const lowest = lowQuotaSummary().lowestPct;
     return lowest !== null && lowest <= lowThreshold();
   });
 
@@ -754,8 +816,8 @@ export function UsagePanel(props: UsagePanelProps) {
           </Show>
           <Show when={hasLowQuotaWarning()}>
             <span
-              class={`usage-low-badge ${lowestQuotaPct() !== null && lowestQuotaPct()! <= 5 ? "danger" : "warn"}`}
-              title={`已有 ${lowQuotaModels().length} 个模型剩余配额不高于 ${lowThreshold()}%`}
+              class={`usage-low-badge ${lowQuotaSummary().lowestPct !== null && lowQuotaSummary().lowestPct! <= 5 ? "danger" : "warn"}`}
+              title={`配额池 ${lowQuotaSummary().lowPoolLabels.join("、")} 剩余配额不高于 ${lowThreshold()}%`}
             >
               <AlertTriangle size={11} />
               低配额预警
@@ -858,7 +920,7 @@ export function UsagePanel(props: UsagePanelProps) {
                 <Sparkles size={24} />
               </div>
               <h2>客户端未连接</h2>
-              <p>连接到目标语言服务器后，即可实时查看双周期配额环、上下文 Token 构成、缓存热度与各模型余额。</p>
+              <p>连接到目标语言服务器后，即可实时查看各模型配额池、上下文 Token 构成与缓存热度。</p>
               <Show when={props.host}>
                 <button type="button" class="primary compact" onClick={props.onConnect}>
                   <Plug size={13} />
@@ -882,14 +944,14 @@ export function UsagePanel(props: UsagePanelProps) {
                 <div class="usage-card usage-loading">
                   <Show when={loading()} fallback={<span>点击右上角刷新获取最新配额。</span>}>
                     <span class="spinner" />
-                    <span>正在读取实时额度与模型配额…</span>
+                    <span>正在读取实时额度与模型配额池…</span>
                   </Show>
                 </div>
               }
             >
               {(data) => (
                 <>
-                  {/* Account + Dual-Ring Quota Card */}
+                  {/* Account Summary Header Card */}
                   <section class="usage-card usage-account-card">
                     <div class="usage-account-head">
                       <div class="usage-avatar">
@@ -911,130 +973,160 @@ export function UsagePanel(props: UsagePanelProps) {
                       </div>
                     </div>
 
-                    {/* Dual-Ring Quota Overview */}
-                    <Show when={dualPools()}>
-                      {(pools) => {
-                        const outer = () => pools().fiveHour;
-                        const inner = () => pools().weekly;
-                        const outerTone = () => quotaTone(outer().fraction, lowThreshold());
-                        const innerTone = () => quotaTone(inner().fraction, lowThreshold());
-                        return (
-                          <div class="usage-dual-ring-box">
-                            <DualQuotaRingSvg
-                              outerPct={outer().pct}
-                              outerTone={outerTone()}
-                              outerHasData={outer().hasData}
-                              innerPct={inner().pct}
-                              innerTone={innerTone()}
-                              innerHasData={inner().hasData}
-                            />
-                            <div class="usage-dual-ring-legend">
-                              <div class="usage-ring-row">
-                                <span class={`usage-ring-dot outer tone-${outer().hasData ? outerTone() : "muted"}`} />
-                                <div class="usage-ring-row-info">
-                                  <div class="usage-ring-row-top">
-                                    <strong>{outer().label}</strong>
-                                    <span class={`usage-pct tone-${outer().hasData ? outerTone() : "muted"}`}>
-                                      {outer().hasData ? `${outer().pct}%` : "--"}
-                                    </span>
-                                  </div>
-                                  <span class="usage-ring-row-sub">
-                                    {outer().resetText || outer().sublabel}
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div class="usage-ring-row">
-                                <span class={`usage-ring-dot inner tone-${inner().hasData ? innerTone() : "muted"}`} />
-                                <div class="usage-ring-row-info">
-                                  <div class="usage-ring-row-top">
-                                    <strong>{inner().label}</strong>
-                                    <span class={`usage-pct tone-${inner().hasData ? innerTone() : "muted"}`}>
-                                      {inner().hasData ? `${inner().pct}%` : "--"}
-                                    </span>
-                                  </div>
-                                  <span class="usage-ring-row-sub">
-                                    {inner().resetText || inner().sublabel}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      }}
-                    </Show>
-
                     <Show when={hasLowQuotaWarning()}>
                       <div class="usage-low-banner">
                         <AlertTriangle size={13} />
                         <span>
-                          {lowQuotaModels().length} 个模型剩余配额不高于 {lowThreshold()}%，建议留意周期重置时间或切换模型池。
+                          {lowQuotaSummary().lowPoolLabels.join("、")} 配额池余量不高于 {lowThreshold()}%，建议留意周期重置时间或切换其他模型池。
                         </span>
                       </div>
                     </Show>
-
-                    <Show
-                      when={
-                        data().promptCreditsRemaining != null || data().flowCreditsRemaining != null
-                      }
-                    >
-                      <div class="usage-credits-grid">
-                        <Show when={data().promptCreditsRemaining != null}>
-                          {(() => {
-                            const rem = () => data().promptCreditsRemaining ?? 0;
-                            const total = () => data().promptCreditsMonthly ?? 0;
-                            const frac = () => (total() > 0 ? rem() / total() : 1);
-                            return (
-                              <div class="usage-credit-box">
-                                <div class="usage-credit-top">
-                                  <span>Prompt 额度</span>
-                                  <strong>
-                                    {rem()}
-                                    <Show when={total() > 0}>{` / ${total()}`}</Show>
-                                  </strong>
-                                </div>
-                                <Show when={total() > 0}>
-                                  <div class="usage-bar-track">
-                                    <div
-                                      class={`usage-bar-fill tone-${quotaTone(frac(), lowThreshold())}`}
-                                      style={{ width: `${clampPct(frac())}%` }}
-                                    />
-                                  </div>
-                                </Show>
-                              </div>
-                            );
-                          })()}
-                        </Show>
-
-                        <Show when={data().flowCreditsRemaining != null}>
-                          {(() => {
-                            const rem = () => data().flowCreditsRemaining ?? 0;
-                            const total = () => data().flowCreditsMonthly ?? 0;
-                            const frac = () => (total() > 0 ? rem() / total() : 1);
-                            return (
-                              <div class="usage-credit-box">
-                                <div class="usage-credit-top">
-                                  <span>Flow 额度</span>
-                                  <strong>
-                                    {rem()}
-                                    <Show when={total() > 0}>{` / ${total()}`}</Show>
-                                  </strong>
-                                </div>
-                                <Show when={total() > 0}>
-                                  <div class="usage-bar-track">
-                                    <div
-                                      class={`usage-bar-fill tone-${quotaTone(frac(), lowThreshold())}`}
-                                      style={{ width: `${clampPct(frac())}%` }}
-                                    />
-                                  </div>
-                                </Show>
-                              </div>
-                            );
-                          })()}
-                        </Show>
-                      </div>
-                    </Show>
                   </section>
+
+                  {/* Consolidated Quota Pool Cards */}
+                  <Show
+                    when={quotaPools().length > 0}
+                    fallback={
+                      <section class="usage-card">
+                        <div class="usage-section-head">
+                          <h3>模型配额池</h3>
+                          <span class="usage-count">{activeModels().length} 个模型</span>
+                        </div>
+                        <p class="usage-muted">
+                          当前语言服务器暂未下发配额池余量数据，可点击右上角刷新重试。
+                        </p>
+                      </section>
+                    }
+                  >
+                    <div class="usage-pool-list">
+                      <For each={quotaPools()}>
+                        {(pool) => {
+                          const has5h = () => pool.window5h != null;
+                          const hasWeekly = () => pool.windowWeekly != null;
+                          const frac5h = () => effectiveBucketFraction(pool.window5h, nowMs());
+                          const fracWeekly = () =>
+                            effectiveBucketFraction(pool.windowWeekly, nowMs());
+                          const pct5h = () => (frac5h() != null ? clampPct(frac5h()!) : null);
+                          const pctWeekly = () =>
+                            fracWeekly() != null ? clampPct(fracWeekly()!) : null;
+                          const tone5h = () =>
+                            frac5h() != null ? quotaTone(frac5h()!, lowThreshold()) : "muted";
+                          const toneWeekly = () =>
+                            fracWeekly() != null
+                              ? quotaTone(fracWeekly()!, lowThreshold())
+                              : "muted";
+                          const poolIsLow = () => {
+                            const vals = [pct5h(), pctWeekly()].filter(
+                              (v): v is number => v !== null,
+                            );
+                            return vals.some((v) => v <= lowThreshold());
+                          };
+                          const poolWorstTone = (): QuotaTone => {
+                            if (tone5h() === "danger" || toneWeekly() === "danger") return "danger";
+                            if (tone5h() === "warn" || toneWeekly() === "warn") return "warn";
+                            return "ok";
+                          };
+                          const sub5h = () =>
+                            formatBucketSubtext(pool.window5h, nowMs(), "官方未下发 5 小时窗口");
+                          const subWeekly = () =>
+                            formatBucketSubtext(pool.windowWeekly, nowMs(), "周限额：官方未下发");
+
+                          return (
+                            <section
+                              class={`usage-card usage-pool-card pool-key-${pool.key}`}
+                              classList={{ "is-low": poolIsLow() }}
+                            >
+                              <div class="usage-pool-head">
+                                <div class="usage-pool-title-group">
+                                  <span class={`usage-pool-emblem pool-key-${pool.key}`} />
+                                  <h3>{pool.label}</h3>
+                                  <Show when={pool.modelLabels.length > 0}>
+                                    <span class="usage-count">
+                                      {pool.modelLabels.length} 款模型
+                                    </span>
+                                  </Show>
+                                </div>
+                                <Show
+                                  when={poolIsLow()}
+                                  fallback={
+                                    <span class="usage-pool-mode-pill">
+                                      {has5h() && hasWeekly() ? "双周期" : "5 小时周期"}
+                                    </span>
+                                  }
+                                >
+                                  <span class={`usage-pool-status tone-${poolWorstTone()}`}>
+                                    {poolWorstTone() === "danger" ? "即将耗尽" : "余量偏低"}
+                                  </span>
+                                </Show>
+                              </div>
+
+                              <div class="usage-pool-body">
+                                <PoolQuotaRingSvg
+                                  poolLabel={pool.label}
+                                  frac5h={frac5h()}
+                                  fracWeekly={fracWeekly()}
+                                  has5h={has5h()}
+                                  hasWeekly={hasWeekly()}
+                                  lowThreshold={lowThreshold()}
+                                />
+
+                                <div class="usage-pool-windows">
+                                  <div class="usage-ring-row">
+                                    <span class={`usage-ring-dot outer tone-${tone5h()}`} />
+                                    <div class="usage-ring-row-info">
+                                      <div class="usage-ring-row-top">
+                                        <strong>5 小时周期</strong>
+                                        <span class={`usage-pct tone-${tone5h()}`}>
+                                          {pct5h() !== null ? `${pct5h()}%` : "--"}
+                                        </span>
+                                      </div>
+                                      <span class="usage-ring-row-sub">{sub5h()}</span>
+                                    </div>
+                                  </div>
+
+                                  <div class="usage-ring-row">
+                                    <span
+                                      class={`usage-ring-dot inner tone-${hasWeekly() ? toneWeekly() : "muted"}`}
+                                    />
+                                    <div class="usage-ring-row-info">
+                                      <div class="usage-ring-row-top">
+                                        <strong>周限额周期</strong>
+                                        <span
+                                          class={`usage-pct tone-${hasWeekly() ? toneWeekly() : "muted"}`}
+                                        >
+                                          {hasWeekly() && pctWeekly() !== null
+                                            ? `${pctWeekly()}%`
+                                            : "--"}
+                                        </span>
+                                      </div>
+                                      <span
+                                        class="usage-ring-row-sub"
+                                        classList={{ "is-unavailable": !hasWeekly() }}
+                                      >
+                                        {subWeekly()}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <Show when={pool.modelLabels.length > 0}>
+                                <div class="usage-pool-models" aria-label={`${pool.label} 包含的模型`}>
+                                  <For each={pool.modelLabels}>
+                                    {(modelName) => (
+                                      <span class="usage-model-pill" title={modelName}>
+                                        {modelName}
+                                      </span>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                            </section>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
 
                   {/* Context Window Breakdown & Speed Sparkline Card */}
                   <section class="usage-card usage-telemetry-card">
@@ -1256,66 +1348,79 @@ export function UsagePanel(props: UsagePanelProps) {
                     </div>
                   </section>
 
-                  {/* Model Pool Breakdown */}
-                  <section class="usage-card">
-                    <div class="usage-section-head">
-                      <h3>模型可用配额</h3>
-                      <span class="usage-count">{activeModels().length} 个模型</span>
-                    </div>
-                    <Show
-                      when={modelsWithQuota().length > 0}
-                      fallback={
-                        <p class="usage-muted">
-                          当前语言服务器已返回 {activeModels().length} 个可用模型，但未附带细分剩余百分比字段。
-                        </p>
-                      }
-                    >
-                      <div class="usage-model-list">
-                        <For each={modelsWithQuota()}>
-                          {(item) => {
-                            const frac = () => item.remainingFraction ?? 0;
-                            const pct = () => clampPct(frac());
-                            const tone = () => quotaTone(frac(), lowThreshold());
-                            const isLow = () => pct() <= lowThreshold();
-                            const reset = () => formatResetTime(item.resetTime);
-                            const poolTag = () => {
-                              const bucket = classifyModelPool(item);
-                              if (bucket === "5h") return "5h 周期";
-                              if (bucket === "weekly") return "周周期";
-                              return "";
-                            };
-                            return (
-                              <div class="usage-model-row" classList={{ "is-low": isLow() }}>
-                                <div class="usage-model-top">
-                                  <div class="usage-model-label-group">
-                                    <span class="usage-model-label" title={item.id}>
-                                      {item.label}
-                                    </span>
-                                    <Show when={poolTag()}>
-                                      <span class="usage-pool-tag">{poolTag()}</span>
+                  {/* Collapsible Raw Model Variant Accordion */}
+                  <Show when={activeModels().length > 0}>
+                    <section class="usage-card usage-raw-models-card">
+                      <button
+                        type="button"
+                        class="usage-accordion-toggle"
+                        aria-expanded={rawModelsExpanded()}
+                        onClick={() => setRawModelsExpanded(!rawModelsExpanded())}
+                      >
+                        <span class="usage-accordion-left">
+                          <Show
+                            when={rawModelsExpanded()}
+                            fallback={<ChevronRight size={13} />}
+                          >
+                            <ChevronDown size={13} />
+                          </Show>
+                          <span>
+                            查看全部原始模型配额明细 ({modelsWithQuota().length > 0 ? modelsWithQuota().length : activeModels().length} 个变体)
+                          </span>
+                        </span>
+                        <span class="usage-accordion-hint">
+                          {rawModelsExpanded() ? "收起" : "展开"}
+                        </span>
+                      </button>
+
+                      <Show when={rawModelsExpanded()}>
+                        <Show
+                          when={modelsWithQuota().length > 0}
+                          fallback={
+                            <p class="usage-muted">
+                              当前语言服务器已返回 {activeModels().length} 个可用模型变体，但未附带细分剩余百分比字段。
+                            </p>
+                          }
+                        >
+                          <div class="usage-model-list">
+                            <For each={modelsWithQuota()}>
+                              {(item) => {
+                                const frac = () => item.remainingFraction ?? 0;
+                                const pct = () => clampPct(frac());
+                                const tone = () => quotaTone(frac(), lowThreshold());
+                                const isLow = () => pct() <= lowThreshold();
+                                const reset = () => formatResetTime(item.resetTime, nowMs(), false);
+                                return (
+                                  <div class="usage-model-row" classList={{ "is-low": isLow() }}>
+                                    <div class="usage-model-top">
+                                      <div class="usage-model-label-group">
+                                        <span class="usage-model-label" title={item.id}>
+                                          {item.label}
+                                        </span>
+                                      </div>
+                                      <span class={`usage-pct tone-${tone()}`}>{pct()}%</span>
+                                    </div>
+                                    <div class="usage-bar-track">
+                                      <div
+                                        class={`usage-bar-fill tone-${tone()}`}
+                                        style={{ width: `${pct()}%` }}
+                                      />
+                                    </div>
+                                    <Show when={reset()}>
+                                      <div class="usage-reset-meta">
+                                        <Clock size={10} />
+                                        <span>{reset()}</span>
+                                      </div>
                                     </Show>
                                   </div>
-                                  <span class={`usage-pct tone-${tone()}`}>{pct()}%</span>
-                                </div>
-                                <div class="usage-bar-track">
-                                  <div
-                                    class={`usage-bar-fill tone-${tone()}`}
-                                    style={{ width: `${pct()}%` }}
-                                  />
-                                </div>
-                                <Show when={reset()}>
-                                  <div class="usage-reset-meta">
-                                    <Clock size={10} />
-                                    <span>{reset()}</span>
-                                  </div>
-                                </Show>
-                              </div>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </Show>
-                  </section>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+                      </Show>
+                    </section>
+                  </Show>
                 </>
               )}
             </Show>
