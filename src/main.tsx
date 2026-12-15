@@ -1691,10 +1691,13 @@ function App() {
           setEditingHost(null);
         }}
         onSaved={async (saved, previousAlias) => {
-          if (previousAlias && previousAlias !== saved.alias) {
+          if (previousAlias) {
             finishDisconnect(previousAlias);
             if (selectedHost() === previousAlias) {
-              selectHost(saved.alias);
+              setCallback("");
+              if (previousAlias !== saved.alias) {
+                selectHost(saved.alias);
+              }
             }
           }
           await refresh();
