@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowUp,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   FileText,
@@ -28,13 +29,13 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   onCleanup,
   onMount,
   untrack,
   type JSX,
 } from "solid-js";
 import { Portal } from "solid-js/web";
-import { CustomSelect, type SelectOption } from "./CustomSelect";
 import "./ChatComposer.css";
 
 export type ComposerModel = {
@@ -45,6 +46,17 @@ export type ComposerModel = {
 };
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+
+export type ModelFamily = "Gemini" | "Claude / GPT" | "其他";
+
+export type BaseModelGroup = {
+  key: string;
+  baseLabel: string;
+  family: ModelFamily;
+  variants: Partial<Record<ReasoningEffort, ComposerModel>>;
+  supportedEfforts: ReasoningEffort[];
+  defaultModel: ComposerModel;
+};
 
 export type ComposerImageAttachment = {
   id: string;
@@ -203,8 +215,12 @@ export type ChatComposerProps = {
 const MIN_TEXTAREA_HEIGHT = 44;
 const MAX_TEXTAREA_HEIGHT = 200;
 const DEFAULT_LONG_PASTE_THRESHOLD = 2000;
-const EFFORT_STORAGE_KEY = "ag.composer.effortByModel.v1";
+const EFFORT_BY_BASE_MODEL_KEY = "ag.composer.effortByBaseModel.v1";
 const MAX_AUTOCOMPLETE_ITEMS = 12;
+
+const EFFORT_ORDER: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+const FAMILY_ORDER: readonly ModelFamily[] = ["Gemini", "Claude / GPT", "其他"];
+const EFFORT_SUFFIX_RE = /\s*\((x-?high|extra[\s-]+high|max|high|medium|low)\)\s*$/i;
 
 const EFFORT_LEVELS: readonly {
   id: ReasoningEffort;
@@ -250,10 +266,168 @@ function normalizeEffort(raw?: string | null): ReasoningEffort {
   }
 }
 
-function loadEffortMap(): Record<string, ReasoningEffort> {
+function parseModelEffortSuffix(label: string): {
+  baseLabel: string;
+  effort: ReasoningEffort | null;
+} {
+  const trimmed = label.trim();
+  const match = trimmed.match(EFFORT_SUFFIX_RE);
+  if (!match) {
+    return { baseLabel: trimmed, effort: null };
+  }
+  const token = match[1].toLowerCase().replace(/[\s-]+/g, "");
+  let effort: ReasoningEffort;
+  if (token === "low") effort = "low";
+  else if (token === "medium") effort = "medium";
+  else if (token === "high") effort = "high";
+  else effort = "xhigh";
+
+  const stripped = trimmed.slice(0, match.index).trim();
+  return {
+    baseLabel: stripped || trimmed,
+    effort,
+  };
+}
+
+function classifyModelFamily(baseLabel: string, id?: string): ModelFamily {
+  const hay = `${baseLabel} ${id ?? ""}`.toLowerCase();
+  if (/\bgemini\b/.test(hay) || /\b(?:neon|carbon|hydrogen|gemma)\b/.test(hay)) {
+    return "Gemini";
+  }
+  if (
+    /\b(?:claude|sonnet|opus|haiku|gpt|openai|o1|o3|o4|codex)\b/.test(hay) ||
+    hay.includes("gpt-")
+  ) {
+    return "Claude / GPT";
+  }
+  return "其他";
+}
+
+export function groupComposerModels(models: readonly ComposerModel[]): BaseModelGroup[] {
+  const groups: BaseModelGroup[] = [];
+  const byKey = new Map<string, BaseModelGroup>();
+
+  for (const model of models) {
+    const rawLabel = (model.label || model.id).trim();
+    const { baseLabel, effort } = parseModelEffortSuffix(rawLabel);
+    const normalizedBase = baseLabel.toLowerCase();
+
+    let key = normalizedBase;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (effort !== null) {
+        if (!existing.variants[effort]) {
+          existing.variants[effort] = model;
+        }
+        continue;
+      }
+      if (Object.keys(existing.variants).length === 0 && existing.defaultModel.id !== model.id) {
+        key = `${normalizedBase}::${model.id}`;
+      } else {
+        continue;
+      }
+    }
+
+    const variants: Partial<Record<ReasoningEffort, ComposerModel>> = {};
+    if (effort !== null) {
+      variants[effort] = model;
+    }
+
+    const group: BaseModelGroup = {
+      key,
+      baseLabel,
+      family: classifyModelFamily(baseLabel, model.id),
+      variants,
+      supportedEfforts: [],
+      defaultModel: model,
+    };
+    byKey.set(key, group);
+    groups.push(group);
+  }
+
+  for (const group of groups) {
+    group.supportedEfforts = EFFORT_ORDER.filter((eff) => Boolean(group.variants[eff]));
+    if (group.supportedEfforts.length > 0) {
+      const firstSupported = group.supportedEfforts[0];
+      group.defaultModel =
+        group.variants.high ??
+        group.variants.medium ??
+        group.variants[firstSupported] ??
+        group.defaultModel;
+    }
+  }
+
+  return groups;
+}
+
+function groupDisplayLabel(group: BaseModelGroup): string {
+  return group.supportedEfforts.length >= 2 ? group.baseLabel : group.defaultModel.label;
+}
+
+function findEffortInGroup(group: BaseModelGroup, modelId: string): ReasoningEffort | null {
+  for (const eff of EFFORT_ORDER) {
+    if (group.variants[eff]?.id === modelId) {
+      return eff;
+    }
+  }
+  return null;
+}
+
+function groupContainsModelId(group: BaseModelGroup, modelId: string): boolean {
+  if (group.defaultModel.id === modelId) return true;
+  return findEffortInGroup(group, modelId) !== null;
+}
+
+function resolveVariantForGroup(
+  group: BaseModelGroup,
+  currentEffort?: ReasoningEffort | null,
+): { model: ComposerModel; effort: ReasoningEffort | null } {
+  if (group.supportedEfforts.length === 0) {
+    return { model: group.defaultModel, effort: null };
+  }
+  if (group.supportedEfforts.length === 1) {
+    const only = group.supportedEfforts[0];
+    return { model: group.variants[only] ?? group.defaultModel, effort: only };
+  }
+
+  const remembered = loadEffortByBaseModelMap()[group.key];
+  if (remembered && group.variants[remembered]) {
+    return { model: group.variants[remembered]!, effort: remembered };
+  }
+  if (currentEffort && group.variants[currentEffort]) {
+    return { model: group.variants[currentEffort]!, effort: currentEffort };
+  }
+  if (group.variants.high) {
+    return { model: group.variants.high, effort: "high" };
+  }
+  if (group.variants.medium) {
+    return { model: group.variants.medium, effort: "medium" };
+  }
+  const first = group.supportedEfforts[0];
+  return { model: group.variants[first] ?? group.defaultModel, effort: first };
+}
+
+function nearestSupportedEffort(
+  group: BaseModelGroup,
+  targetIdx: number,
+): ReasoningEffort | null {
+  let best: ReasoningEffort | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const eff of group.supportedEfforts) {
+    const idx = EFFORT_ORDER.indexOf(eff);
+    const dist = Math.abs(idx - targetIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = eff;
+    }
+  }
+  return best;
+}
+
+function loadEffortByBaseModelMap(): Record<string, ReasoningEffort> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(EFFORT_STORAGE_KEY);
+    const raw = window.localStorage.getItem(EFFORT_BY_BASE_MODEL_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, string>;
     const out: Record<string, ReasoningEffort> = {};
@@ -266,12 +440,12 @@ function loadEffortMap(): Record<string, ReasoningEffort> {
   }
 }
 
-function saveEffortForModel(modelId: string, effort: ReasoningEffort): void {
-  if (typeof window === "undefined" || !modelId) return;
+function saveEffortForBaseModel(baseKey: string, effort: ReasoningEffort): void {
+  if (typeof window === "undefined" || !baseKey) return;
   try {
-    const map = loadEffortMap();
-    map[modelId] = effort;
-    window.localStorage.setItem(EFFORT_STORAGE_KEY, JSON.stringify(map));
+    const map = loadEffortByBaseModelMap();
+    map[baseKey] = effort;
+    window.localStorage.setItem(EFFORT_BY_BASE_MODEL_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota or private mode failures
   }
@@ -386,8 +560,12 @@ function composeFinalText(raw: string, pastes: readonly PastedTextCapsule[]): st
 }
 
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
+  const modelListboxId = `ag-composer-model-list-${createUniqueId()}`;
   let editorEl: HTMLDivElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
+  let modelRootRef: HTMLDivElement | undefined;
+  let modelTriggerRef: HTMLButtonElement | undefined;
+  let modelPopoverRef: HTMLDivElement | undefined;
   let powerTriggerRef: HTMLButtonElement | undefined;
   let powerPopoverRef: HTMLDivElement | undefined;
   let dragDepth = 0;
@@ -418,6 +596,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [acDismissed, setAcDismissed] = createSignal(false);
   const [acIndex, setAcIndex] = createSignal(0);
 
+  // Model dropdown popover state
+  const [modelMenuOpen, setModelMenuOpen] = createSignal(false);
+  const [modelActiveIndex, setModelActiveIndex] = createSignal(-1);
+  const [modelMenuPos, setModelMenuPos] = createSignal<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    minWidth: number;
+    maxWidth: number;
+    maxHeight: number;
+    direction: "up" | "down";
+  } | null>(null);
+
   // PowerSlider popover state
   const [powerOpen, setPowerOpen] = createSignal(false);
   const [powerPos, setPowerPos] = createSignal<{ left: number; bottom: number } | null>(null);
@@ -442,24 +633,77 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const activeQueue = createMemo<readonly QueuedMessage[]>(() =>
     props.queuedMessages !== undefined ? props.queuedMessages : localQueue(),
   );
-  const effectiveEffort = createMemo<ReasoningEffort>(() =>
-    props.selectedEffort !== undefined ? normalizeEffort(props.selectedEffort) : localEffort(),
-  );
+  const modelGroups = createMemo<BaseModelGroup[]>(() => groupComposerModels(props.models));
 
-  const modelOptions = createMemo<SelectOption[]>(() =>
-    props.models.map((m) => ({
-      value: m.id,
-      label: m.label,
-    })),
+  const modelFamilySections = createMemo<
+    { family: ModelFamily; items: { group: BaseModelGroup; flatIndex: number }[] }[]
+  >(() => {
+    const groups = modelGroups();
+    const sections: {
+      family: ModelFamily;
+      items: { group: BaseModelGroup; flatIndex: number }[];
+    }[] = [];
+    let flatIndex = 0;
+    for (const family of FAMILY_ORDER) {
+      const matched = groups.filter((g) => g.family === family);
+      if (matched.length === 0) continue;
+      sections.push({
+        family,
+        items: matched.map((group) => ({ group, flatIndex: flatIndex++ })),
+      });
+    }
+    return sections;
+  });
+
+  const orderedModelGroups = createMemo<BaseModelGroup[]>(() =>
+    modelFamilySections().flatMap((sec) => sec.items.map((item) => item.group)),
   );
 
   const currentModel = createMemo(() =>
     props.models.find((m) => m.id === props.selectedModel),
   );
 
+  const activeModelGroup = createMemo<BaseModelGroup | undefined>(() => {
+    const selectedId = props.selectedModel;
+    if (!selectedId) return undefined;
+    return modelGroups().find((g) => groupContainsModelId(g, selectedId));
+  });
+
+  const activeVariantEffort = createMemo<ReasoningEffort | null>(() => {
+    const group = activeModelGroup();
+    if (!group || !props.selectedModel) return null;
+    return findEffortInGroup(group, props.selectedModel);
+  });
+
+  const activeModelFlatIndex = createMemo(() => {
+    const active = activeModelGroup();
+    if (!active) return -1;
+    return orderedModelGroups().findIndex((g) => g.key === active.key);
+  });
+
+  const activeModelTriggerLabel = createMemo(() => {
+    const group = activeModelGroup();
+    if (group) return groupDisplayLabel(group);
+    const raw = currentModel()?.label;
+    if (raw) return raw;
+    return props.models.length === 0 ? props.loadingModelsLabel : props.selectedModel || props.loadingModelsLabel;
+  });
+
+  const effectiveEffort = createMemo<ReasoningEffort>(() => {
+    const variantEff = activeVariantEffort();
+    if (variantEff !== null) return variantEff;
+    return props.selectedEffort !== undefined ? normalizeEffort(props.selectedEffort) : localEffort();
+  });
+
   const currentEffortMeta = createMemo(
     () => EFFORT_LEVELS.find((e) => e.id === effectiveEffort()) ?? EFFORT_LEVELS[1],
   );
+
+  const unsupportedEffortLabels = createMemo<string[]>(() => {
+    const group = activeModelGroup();
+    if (!group || group.supportedEfforts.length < 2) return [];
+    return EFFORT_LEVELS.filter((lvl) => !group.variants[lvl.id]).map((lvl) => lvl.label);
+  });
 
   const longPasteThreshold = () => props.longPasteThreshold ?? DEFAULT_LONG_PASTE_THRESHOLD;
 
@@ -479,21 +723,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     () => !props.disabled && props.pending && hasDraftOrAttachments(),
   );
 
-  // Sync persisted effort per model whenever selectedModel changes
-  let prevModelId: string | undefined;
+  // Keep effort state strictly synced to the real selected model variant
   createEffect(() => {
-    const modelId = props.selectedModel;
-    if (!modelId) return;
-    const isModelSwitch = prevModelId !== undefined && prevModelId !== modelId;
-    prevModelId = modelId;
-    const stored = loadEffortMap()[modelId];
-    const fallback = untrack(() => currentModel()?.defaultEffort) ?? "medium";
-    const resolved = stored ?? fallback;
-    setLocalEffort(resolved);
-    if (props.onSelectEffort && (stored !== undefined || isModelSwitch)) {
+    const variantEff = activeVariantEffort();
+    if (variantEff === null) return;
+    setLocalEffort(variantEff);
+    if (props.onSelectEffort) {
       const currentExternal = untrack(() => props.selectedEffort);
-      if (currentExternal !== resolved) {
-        props.onSelectEffort(resolved);
+      if (currentExternal !== variantEff) {
+        props.onSelectEffort(variantEff);
       }
     }
   });
@@ -537,11 +775,34 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function selectEffort(effort: ReasoningEffort) {
-    setLocalEffort(effort);
-    if (props.selectedModel) {
-      saveEffortForModel(props.selectedModel, effort);
+    const group = activeModelGroup();
+    if (group && group.supportedEfforts.length >= 2) {
+      const variant = group.variants[effort];
+      if (!variant) return;
+      saveEffortForBaseModel(group.key, effort);
+      setLocalEffort(effort);
+      props.onSelectEffort?.(effort);
+      if (variant.id !== props.selectedModel) {
+        props.onSelectModel(variant.id);
+      }
+      return;
     }
+    setLocalEffort(effort);
     props.onSelectEffort?.(effort);
+  }
+
+  function selectBaseModelGroup(group: BaseModelGroup) {
+    const chosen = resolveVariantForGroup(group, effectiveEffort());
+    if (chosen.effort !== null) {
+      setLocalEffort(chosen.effort);
+      if (group.supportedEfforts.length >= 2) {
+        saveEffortForBaseModel(group.key, chosen.effort);
+      }
+      props.onSelectEffort?.(chosen.effort);
+    }
+    if (chosen.model.id !== props.selectedModel) {
+      props.onSelectModel(chosen.model.id);
+    }
   }
 
   function imageListSignature(list: readonly ComposerImageAttachment[]): string {
@@ -1332,6 +1593,210 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   // ---------------------------------------------------------------------------
+  // Grouped Model Dropdown positioning, keyboard navigation & outside-click
+  // ---------------------------------------------------------------------------
+  function updateModelMenuPosition(): boolean {
+    if (!modelTriggerRef || typeof window === "undefined") return false;
+    const rect = modelTriggerRef.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+
+    const pad = 8;
+    const gap = 5;
+    const spaceAbove = rect.top - pad - gap;
+    const spaceBelow = window.innerHeight - rect.bottom - pad - gap;
+    const direction: "up" | "down" = spaceAbove < 180 && spaceBelow > spaceAbove ? "down" : "up";
+    const availableHeight = direction === "up" ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(140, Math.min(340, Math.floor(availableHeight)));
+    const maxWidth = Math.max(220, Math.min(340, window.innerWidth - pad * 2));
+    const minWidth = Math.min(maxWidth, Math.max(Math.ceil(rect.width), 248));
+    const left = Math.max(
+      pad,
+      Math.min(Math.round(rect.left), Math.round(window.innerWidth - pad - minWidth)),
+    );
+
+    setModelMenuPos({
+      left,
+      top: direction === "down" ? Math.round(rect.bottom + gap) : undefined,
+      bottom: direction === "up" ? Math.round(window.innerHeight - rect.top + gap) : undefined,
+      minWidth,
+      maxWidth,
+      maxHeight,
+      direction,
+    });
+    return true;
+  }
+
+  function scrollModelOptionIntoView(index: number) {
+    if (!modelPopoverRef || index < 0) return;
+    const el = modelPopoverRef.querySelector<HTMLElement>(`[data-model-option-index="${index}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }
+
+  function openModelMenu(initialIndex?: number) {
+    if (props.models.length === 0) return;
+    setPowerOpen(false);
+    if (!updateModelMenuPosition()) return;
+    const list = orderedModelGroups();
+    const fallbackIndex = activeModelFlatIndex() >= 0 ? activeModelFlatIndex() : list.length > 0 ? 0 : -1;
+    const targetIndex = initialIndex !== undefined ? initialIndex : fallbackIndex;
+    setModelActiveIndex(targetIndex);
+    setModelMenuOpen(true);
+    requestAnimationFrame(() => {
+      updateModelMenuPosition();
+      scrollModelOptionIntoView(targetIndex);
+    });
+  }
+
+  function closeModelMenu(restoreFocus = false) {
+    if (!modelMenuOpen()) return;
+    setModelMenuOpen(false);
+    setModelActiveIndex(-1);
+    if (restoreFocus) {
+      modelTriggerRef?.focus();
+    }
+  }
+
+  function commitModelIndex(index: number) {
+    const group = orderedModelGroups()[index];
+    if (!group) return;
+    selectBaseModelGroup(group);
+    closeModelMenu(true);
+  }
+
+  function moveModelHighlight(delta: 1 | -1) {
+    const len = orderedModelGroups().length;
+    if (len === 0) return;
+    const current = modelActiveIndex();
+    const next = current < 0 ? (delta > 0 ? 0 : len - 1) : (current + delta + len) % len;
+    setModelActiveIndex(next);
+    scrollModelOptionIntoView(next);
+  }
+
+  function handleModelTriggerKeyDown(event: KeyboardEvent) {
+    if (props.models.length === 0) return;
+    switch (event.key) {
+      case "ArrowDown": {
+        event.preventDefault();
+        if (!modelMenuOpen()) {
+          openModelMenu(activeModelFlatIndex() >= 0 ? activeModelFlatIndex() : 0);
+        } else {
+          moveModelHighlight(1);
+        }
+        break;
+      }
+      case "ArrowUp": {
+        event.preventDefault();
+        if (!modelMenuOpen()) {
+          openModelMenu(
+            activeModelFlatIndex() >= 0
+              ? activeModelFlatIndex()
+              : Math.max(0, orderedModelGroups().length - 1),
+          );
+        } else {
+          moveModelHighlight(-1);
+        }
+        break;
+      }
+      case "Home": {
+        if (modelMenuOpen() && orderedModelGroups().length > 0) {
+          event.preventDefault();
+          setModelActiveIndex(0);
+          scrollModelOptionIntoView(0);
+        }
+        break;
+      }
+      case "End": {
+        if (modelMenuOpen() && orderedModelGroups().length > 0) {
+          event.preventDefault();
+          const last = orderedModelGroups().length - 1;
+          setModelActiveIndex(last);
+          scrollModelOptionIntoView(last);
+        }
+        break;
+      }
+      case "Enter":
+      case " ": {
+        event.preventDefault();
+        if (!modelMenuOpen()) {
+          openModelMenu();
+        } else {
+          const idx = modelActiveIndex();
+          if (idx >= 0 && idx < orderedModelGroups().length) {
+            commitModelIndex(idx);
+          } else {
+            closeModelMenu(true);
+          }
+        }
+        break;
+      }
+      case "Escape": {
+        if (modelMenuOpen()) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeModelMenu(true);
+        }
+        break;
+      }
+      case "Tab": {
+        if (modelMenuOpen()) {
+          closeModelMenu(false);
+        }
+        break;
+      }
+    }
+  }
+
+  createEffect(() => {
+    if (props.models.length === 0 && modelMenuOpen()) {
+      closeModelMenu(false);
+    }
+  });
+
+  createEffect(() => {
+    const len = orderedModelGroups().length;
+    const idx = modelActiveIndex();
+    if (modelMenuOpen() && idx >= len) {
+      setModelActiveIndex(len > 0 ? len - 1 : -1);
+    }
+  });
+
+  createEffect(() => {
+    if (!modelMenuOpen() || typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (modelRootRef?.contains(target) || modelPopoverRef?.contains(target)) return;
+      closeModelMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeModelMenu(true);
+      }
+    };
+    const onResize = () => {
+      if (!updateModelMenuPosition()) closeModelMenu(false);
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && modelPopoverRef?.contains(target)) return;
+      if (!updateModelMenuPosition()) closeModelMenu(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // PowerSlider Popover positioning & outside click handling
   // ---------------------------------------------------------------------------
   function updatePowerPosition() {
@@ -1351,6 +1816,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setPowerOpen(false);
       return;
     }
+    closeModelMenu(false);
     updatePowerPosition();
     setPowerOpen(true);
   }
@@ -1635,8 +2101,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   );
 
   const showEffortControl = createMemo(
-    () => props.showEffortPicker !== false && (props.models.length > 0 || Boolean(props.onSelectEffort)),
+    () =>
+      props.showEffortPicker !== false &&
+      (activeModelGroup()?.supportedEfforts.length ?? 0) >= 2,
   );
+
+  createEffect(() => {
+    if (!showEffortControl() && powerOpen()) {
+      setPowerOpen(false);
+    }
+  });
 
   return (
     <div class="chat-composer-shell">
@@ -2049,18 +2523,51 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <ImagePlus size={14} />
             </button>
 
-            <CustomSelect
+            <div
+              ref={modelRootRef}
               class="chat-composer-model-select"
-              placement="up"
-              compact
-              leadingIcon={<Sparkles size={13} />}
-              ariaLabel={props.modelAriaLabel}
-              placeholder={props.loadingModelsLabel}
-              disabled={props.models.length === 0}
-              value={props.selectedModel}
-              options={modelOptions()}
-              onChange={(id) => props.onSelectModel(id)}
-            />
+              classList={{
+                "is-open": modelMenuOpen(),
+                "is-disabled": props.models.length === 0,
+              }}
+            >
+              <button
+                ref={modelTriggerRef}
+                type="button"
+                role="combobox"
+                class="chat-composer-model-trigger"
+                disabled={props.models.length === 0}
+                aria-label={props.modelAriaLabel}
+                aria-haspopup="listbox"
+                aria-expanded={modelMenuOpen()}
+                aria-controls={modelMenuOpen() ? modelListboxId : undefined}
+                aria-activedescendant={
+                  modelMenuOpen() && modelActiveIndex() >= 0
+                    ? `${modelListboxId}-opt-${modelActiveIndex()}`
+                    : undefined
+                }
+                title={currentModel()?.label ?? activeModelTriggerLabel()}
+                onClick={() => {
+                  if (modelMenuOpen()) {
+                    closeModelMenu(false);
+                  } else {
+                    openModelMenu();
+                  }
+                }}
+                onKeyDown={handleModelTriggerKeyDown}
+              >
+                <span class="chat-composer-model-leading" aria-hidden="true">
+                  <Sparkles size={13} />
+                </span>
+                <span
+                  class="chat-composer-model-value"
+                  classList={{ "is-placeholder": !activeModelGroup() && !currentModel() }}
+                >
+                  {activeModelTriggerLabel()}
+                </span>
+                <ChevronDown class="chat-composer-model-chevron" size={13} aria-hidden="true" />
+              </button>
+            </div>
 
             {/* PowerSlider two-stage reasoning effort picker */}
             <Show when={showEffortControl()}>
@@ -2135,8 +2642,93 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         </div>
       </form>
 
+      {/* Unified grouped model dropdown popover */}
+      <Show when={modelMenuOpen() && modelMenuPos()}>
+        {(pos) => (
+          <Portal>
+            <div
+              ref={modelPopoverRef}
+              id={modelListboxId}
+              role="listbox"
+              aria-label={props.modelAriaLabel}
+              class="chat-composer-model-popover"
+              classList={{
+                "is-up": pos().direction === "up",
+                "is-down": pos().direction === "down",
+              }}
+              style={{
+                left: `${pos().left}px`,
+                top: pos().top !== undefined ? `${pos().top}px` : undefined,
+                bottom: pos().bottom !== undefined ? `${pos().bottom}px` : undefined,
+                "min-width": `${pos().minWidth}px`,
+                "max-width": `${pos().maxWidth}px`,
+                "max-height": `${pos().maxHeight}px`,
+              }}
+            >
+              <Show
+                when={modelFamilySections().length > 0}
+                fallback={<div class="chat-composer-model-empty">暂无可用模型</div>}
+              >
+                <For each={modelFamilySections()}>
+                  {(section, secIdx) => (
+                    <div
+                      class="chat-composer-model-section"
+                      classList={{ "has-divider": secIdx() > 0 }}
+                      role="group"
+                      aria-label={section.family}
+                    >
+                      <div class="chat-composer-model-section-header">{section.family}</div>
+                      <For each={section.items}>
+                        {(entry) => {
+                          const isSelected = () => activeModelGroup()?.key === entry.group.key;
+                          const isHighlighted = () => modelActiveIndex() === entry.flatIndex;
+                          const effortCount = () => entry.group.supportedEfforts.length;
+                          return (
+                            <div
+                              id={`${modelListboxId}-opt-${entry.flatIndex}`}
+                              role="option"
+                              aria-selected={isSelected()}
+                              data-model-option-index={entry.flatIndex}
+                              class="chat-composer-model-option"
+                              classList={{
+                                "is-selected": isSelected(),
+                                "is-highlighted": isHighlighted(),
+                              }}
+                              onMouseEnter={() => setModelActiveIndex(entry.flatIndex)}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => commitModelIndex(entry.flatIndex)}
+                            >
+                              <span class="chat-composer-model-option-label">
+                                {groupDisplayLabel(entry.group)}
+                              </span>
+                              <Show when={effortCount() >= 2}>
+                                <span
+                                  class="chat-composer-model-effort-pill"
+                                  title={`支持 ${effortCount()} 档推理强度`}
+                                >
+                                  {effortCount()} 档
+                                </span>
+                              </Show>
+                              <span class="chat-composer-model-check" aria-hidden="true">
+                                <Show when={isSelected()}>
+                                  <Check size={13} />
+                                </Show>
+                              </span>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </Portal>
+        )}
+      </Show>
+
       {/* PowerSlider two-stage popover */}
-      <Show when={powerOpen() && powerPos()}>
+      <Show when={powerOpen() && showEffortControl() && powerPos()}>
         {(pos) => (
           <Portal>
             <div
@@ -2152,7 +2744,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <div class="chat-composer-power-stage1">
                 <Sparkles size={12} class="chat-composer-power-stage-icon" />
                 <span class="chat-composer-power-model-name">
-                  {currentModel()?.label ?? (props.selectedModel || "当前模型")}
+                  {activeModelGroup()?.baseLabel ?? currentModel()?.label ?? (props.selectedModel || "当前模型")}
                 </span>
                 <span class="chat-composer-power-saved-tag">独立记忆</span>
               </div>
@@ -2174,28 +2766,56 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   onInput={(e) => {
                     const idx = Number.parseInt(e.currentTarget.value, 10);
                     const picked = EFFORT_LEVELS[idx];
-                    if (picked) selectEffort(picked.id);
+                    const group = activeModelGroup();
+                    if (!picked || !group) return;
+                    if (group.variants[picked.id]) {
+                      selectEffort(picked.id);
+                      return;
+                    }
+                    const snapped = nearestSupportedEffort(group, idx);
+                    if (snapped) {
+                      const snappedIdx = EFFORT_ORDER.indexOf(snapped);
+                      e.currentTarget.value = String(snappedIdx);
+                      selectEffort(snapped);
+                    }
                   }}
                 />
 
                 <div class="chat-composer-power-segments" role="radiogroup" aria-label="推理档位">
                   <For each={EFFORT_LEVELS}>
-                    {(lvl) => (
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={effectiveEffort() === lvl.id}
-                        class="chat-composer-power-seg"
-                        classList={{ "is-selected": effectiveEffort() === lvl.id }}
-                        onClick={() => selectEffort(lvl.id)}
-                      >
-                        {lvl.label}
-                      </button>
-                    )}
+                    {(lvl) => {
+                      const isSupported = () => Boolean(activeModelGroup()?.variants[lvl.id]);
+                      const isSelected = () => effectiveEffort() === lvl.id && isSupported();
+                      return (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected()}
+                          aria-disabled={!isSupported()}
+                          disabled={!isSupported()}
+                          title={isSupported() ? lvl.desc : "该模型不支持"}
+                          class="chat-composer-power-seg"
+                          classList={{
+                            "is-selected": isSelected(),
+                            "is-unsupported": !isSupported(),
+                          }}
+                          onClick={() => {
+                            if (isSupported()) selectEffort(lvl.id);
+                          }}
+                        >
+                          {lvl.label}
+                        </button>
+                      );
+                    }}
                   </For>
                 </div>
 
                 <p class="chat-composer-power-desc">{currentEffortMeta().desc}</p>
+                <Show when={unsupportedEffortLabels().length > 0}>
+                  <p class="chat-composer-power-unsupported-hint">
+                    该模型不支持：{unsupportedEffortLabels().join(" / ")}
+                  </p>
+                </Show>
               </div>
             </div>
           </Portal>
