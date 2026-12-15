@@ -1,8 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
-import { FileCode2, GitCompareArrows, RefreshCw, X } from "lucide-solid";
-import { For, Show, createMemo, createSignal } from "solid-js";
+import {
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Columns2,
+  ExternalLink,
+  GitCompareArrows,
+  RefreshCw,
+  Rows2,
+  Undo2,
+  X,
+} from "lucide-solid";
+import type { editor } from "monaco-editor";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { t } from "../i18n";
+import { ensureMonacoThemes, type MonacoApi } from "../project-files";
+import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
+import { FileTypeIcon } from "./FileTypeIcon";
 import "./DiffReview.css";
 
 export type FileDiffItem = {
@@ -14,8 +30,40 @@ export type FileDiffItem = {
   deletions: number;
 };
 
+export type DiffReviewProps = {
+  host: string;
+  project: string;
+  items: readonly FileDiffItem[];
+  onItems: (items: FileDiffItem[]) => void;
+  onClose: () => void;
+  embedded?: boolean;
+  selectedPath?: string;
+  onOpenInEditor?: (path: string) => void;
+  onKeepFile?: (uri: string) => void;
+};
+
 type DiffLine = { kind: "context" | "added" | "removed"; text: string };
 type NumberedDiffLine = DiffLine & { oldLine?: number; newLine?: number };
+type DiffViewMode = "split" | "inline";
+
+type DiffTreeFolder = {
+  kind: "folder";
+  name: string;
+  key: string;
+  children: DiffTreeNode[];
+};
+
+type DiffTreeFile = {
+  kind: "file";
+  name: string;
+  relativePath: string;
+  item: FileDiffItem;
+};
+
+type DiffTreeNode = DiffTreeFolder | DiffTreeFile;
+
+const editorModule = () => import("../monaco");
+let diffModelSeq = 0;
 
 function splitLines(content: string): string[] {
   return content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
@@ -28,8 +76,12 @@ function matchLines(old: string[], next: string[]): DiffLine[] {
     const frontier = new Int32Array(distance + 1);
     for (let i = 0; i <= distance; i++) {
       const diagonal = 2 * i - distance;
-      let x = distance === 0 ? 0
-        : i === 0 || (i < distance && previous[i - 1] < previous[i]) ? previous[i] : previous[i - 1] + 1;
+      let x =
+        distance === 0
+          ? 0
+          : i === 0 || (i < distance && previous[i - 1] < previous[i])
+            ? previous[i]
+            : previous[i - 1] + 1;
       let y = x - diagonal;
       while (x < old.length && y < next.length && old[x] === next[y]) {
         x++;
@@ -69,39 +121,153 @@ export function unifiedLines(original: string, modified: string): DiffLine[] {
   let prefix = 0;
   while (prefix < Math.min(old.length, next.length) && old[prefix] === next[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < Math.min(old.length, next.length) - prefix
-    && old[old.length - suffix - 1] === next[next.length - suffix - 1]) suffix++;
+  while (
+    suffix < Math.min(old.length, next.length) - prefix &&
+    old[old.length - suffix - 1] === next[next.length - suffix - 1]
+  )
+    suffix++;
   const middle = matchLines(old.slice(prefix, old.length - suffix), next.slice(prefix, next.length - suffix));
   const context = (text: string): DiffLine => ({ kind: "context", text });
   return [...old.slice(0, prefix).map(context), ...middle, ...old.slice(old.length - suffix).map(context)];
 }
 
-function displayPath(path: string, project: string) {
-  const prefix = project.endsWith("/") ? project : project + "/";
-  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+function displayPath(path: string, project: string): string {
+  const normPath = path.replace(/\\/g, "/");
+  const normProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normProject) return normPath;
+  const winStyle = /^[a-zA-Z]:\//.test(normProject) || /^[a-zA-Z]:\//.test(normPath);
+  const cmpPath = winStyle ? normPath.toLowerCase() : normPath;
+  const cmpPrefix = (winStyle ? normProject.toLowerCase() : normProject) + "/";
+  return cmpPath.startsWith(cmpPrefix) ? normPath.slice(normProject.length + 1) : normPath;
+}
+
+function buildDiffTree(items: readonly FileDiffItem[], project: string): DiffTreeNode[] {
+  type MutableFolder = {
+    name: string;
+    key: string;
+    folders: Map<string, MutableFolder>;
+    files: DiffTreeFile[];
+  };
+
+  const root: MutableFolder = { name: "", key: "", folders: new Map(), files: [] };
+
+  for (const item of items) {
+    const rel = displayPath(item.path, project).replace(/^\/+/, "");
+    const parts = rel.split("/").filter(Boolean);
+    const name = parts.at(-1) ?? rel;
+    let cursor = root;
+    let prefix = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      let folder = cursor.folders.get(seg);
+      if (!folder) {
+        folder = { name: seg, key: prefix, folders: new Map(), files: [] };
+        cursor.folders.set(seg, folder);
+      }
+      cursor = folder;
+    }
+    cursor.files.push({ kind: "file", name, relativePath: rel, item });
+  }
+
+  function compact(folder: MutableFolder): DiffTreeNode[] {
+    const folderNodes: DiffTreeFolder[] = [...folder.folders.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((child) => {
+        let current = child;
+        let combinedName = child.name;
+        while (current.files.length === 0 && current.folders.size === 1) {
+          const only = [...current.folders.values()][0];
+          combinedName = `${combinedName}/${only.name}`;
+          current = only;
+        }
+        return {
+          kind: "folder",
+          name: combinedName,
+          key: current.key,
+          children: compact(current),
+        };
+      });
+
+    const fileNodes = [...folder.files].sort((a, b) => a.name.localeCompare(b.name));
+    return [...folderNodes, ...fileNodes];
+  }
+
+  return compact(root);
+}
+
+function toDiffModelPath(path: string, seq: number): string {
+  const clean = path.replace(/\\/g, "/").replace(/^\/+/, "");
+  const safe = clean || "untitled.txt";
+  return `/diff-${seq}/${safe}`;
 }
 
 export function DiffStats(props: { additions: number; deletions: number }) {
-  return <span class="diff-stats">
-    <span class="diff-additions" aria-label={t.diff.additions(props.additions)}>+{props.additions}</span>
-    <span class="diff-stats-sep" aria-hidden="true">/</span>
-    <span class="diff-deletions" aria-label={t.diff.deletions(props.deletions)}>-{props.deletions}</span>
-  </span>;
+  return (
+    <span class="diff-stats">
+      <span class="diff-additions" aria-label={t.diff.additions(props.additions)}>
+        +{props.additions}
+      </span>
+      <span class="diff-stats-sep" aria-hidden="true">
+        /
+      </span>
+      <span class="diff-deletions" aria-label={t.diff.deletions(props.deletions)}>
+        -{props.deletions}
+      </span>
+    </span>
+  );
 }
 
-export function DiffReview(props: {
-  host: string;
-  project: string;
-  items: readonly FileDiffItem[];
-  onItems: (items: FileDiffItem[]) => void;
-  onClose: () => void;
-  embedded?: boolean;
-}) {
+export function DiffReview(props: DiffReviewProps) {
   const [selected, select] = createSignal("");
   const [busy, setBusy] = createSignal<"refresh" | "action">();
   const [error, setError] = createSignal("");
   const [applied, setApplied] = createSignal(false);
+  const [viewMode, setViewMode] = createSignal<DiffViewMode>("split");
+  const [reviewed, setReviewed] = createSignal<Set<string>>(new Set());
+  const [collapsedDirs, setCollapsedDirs] = createSignal<Set<string>>(new Set());
+  const [monacoReady, setMonacoReady] = createSignal(false);
+  const [monacoFailed, setMonacoFailed] = createSignal(false);
+
+  let monacoHost: HTMLDivElement | undefined;
+  let diffEditor: editor.IStandaloneDiffEditor | undefined;
+  let loadedMonaco: MonacoApi | undefined;
+  let currentOrigModel: editor.ITextModel | undefined;
+  let currentModModel: editor.ITextModel | undefined;
+  let initPromise: Promise<void> | undefined;
+  let alive = true;
+
+  // Sync optional external selectedPath hint
+  createEffect(() => {
+    const wanted = props.selectedPath;
+    if (!wanted) return;
+    const match = props.items.find(
+      (item) => item.path === wanted || displayPath(item.path, props.project) === wanted,
+    );
+    if (match) select(match.uri);
+  });
+
+  // Drop stale reviewed entries when items change
+  createEffect(() => {
+    const uris = new Set(props.items.map((item) => item.uri));
+    setReviewed((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const uri of prev) {
+        if (uris.has(uri)) next.add(uri);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  });
+
   const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
+  const treeNodes = createMemo(() => buildDiffTree(props.items, props.project));
+  const reviewedCount = createMemo(() => {
+    const set = reviewed();
+    return props.items.filter((item) => set.has(item.uri)).length;
+  });
+
   const totals = createMemo(() =>
     props.items.reduce(
       (acc, item) => ({
@@ -111,7 +277,10 @@ export function DiffReview(props: {
       { additions: 0, deletions: 0 },
     ),
   );
+
+  // Fallback unified lines (only computed when Monaco failed)
   const lines = createMemo<NumberedDiffLine[]>(() => {
+    if (!monacoFailed()) return [];
     const file = current();
     if (!file) return [];
     let oldNum = 1;
@@ -127,6 +296,129 @@ export function DiffReview(props: {
     });
   });
 
+  async function ensureDiffEditor() {
+    if (diffEditor || monacoFailed() || !monacoHost) return;
+    if (initPromise) {
+      await initPromise;
+      return;
+    }
+    initPromise = (async () => {
+      try {
+        const { monaco } = await editorModule();
+        if (!alive || !monacoHost) return;
+        ensureMonacoThemes(monaco);
+        loadedMonaco = monaco;
+        const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
+        diffEditor = monaco.editor.createDiffEditor(monacoHost, {
+          theme: themeName,
+          readOnly: true,
+          originalEditable: false,
+          automaticLayout: true,
+          renderSideBySide: untrack(viewMode) === "split",
+          minimap: { enabled: false },
+          scrollBeyondLastLine: false,
+          fontSize: 12.5,
+          lineHeight: 20,
+          renderIndicators: true,
+          renderMarginRevertIcon: false,
+          ignoreTrimWhitespace: false,
+          diffCodeLens: false,
+          enableSplitViewResizing: true,
+          useInlineViewWhenSpaceIsLimited: false,
+        });
+        setMonacoReady(true);
+      } catch {
+        if (alive) setMonacoFailed(true);
+      }
+    })();
+    await initPromise;
+  }
+
+  // Sync theme on Monaco DiffEditor
+  createEffect(() => {
+    const themeName = resolvedTheme() === "dark" ? "ag-dark" : "ag-light";
+    if (monacoReady() && loadedMonaco) {
+      loadedMonaco.editor.setTheme(themeName);
+    }
+  });
+
+  // Sync Side-by-Side vs Inline option
+  createEffect(() => {
+    const sideBySide = viewMode() === "split";
+    if (monacoReady() && diffEditor) {
+      diffEditor.updateOptions({ renderSideBySide: sideBySide });
+      requestAnimationFrame(() => diffEditor?.layout());
+    }
+  });
+
+  // Bind current file diff models to Monaco DiffEditor
+  createEffect(() => {
+    const file = current();
+    const failed = monacoFailed();
+    if (failed) return;
+
+    if (!file) {
+      if (diffEditor) {
+        diffEditor.setModel(null);
+      }
+      currentOrigModel?.dispose();
+      currentModModel?.dispose();
+      currentOrigModel = undefined;
+      currentModModel = undefined;
+      return;
+    }
+
+    const ready = monacoReady();
+    if (!ready) {
+      void ensureDiffEditor();
+      return;
+    }
+
+    if (!diffEditor || !loadedMonaco) return;
+    try {
+      const seq = ++diffModelSeq;
+      const rel = displayPath(file.path, props.project);
+      const origUri = loadedMonaco.Uri.from({
+        scheme: "ag-diff-orig",
+        path: toDiffModelPath(rel, seq),
+      });
+      const modUri = loadedMonaco.Uri.from({
+        scheme: "ag-diff-mod",
+        path: toDiffModelPath(rel, seq),
+      });
+
+      const nextOrig = loadedMonaco.editor.createModel(file.originalContent, undefined, origUri);
+      const nextMod = loadedMonaco.editor.createModel(file.modifiedContent, undefined, modUri);
+      const prevOrig = currentOrigModel;
+      const prevMod = currentModModel;
+
+      diffEditor.setModel({ original: nextOrig, modified: nextMod });
+      currentOrigModel = nextOrig;
+      currentModModel = nextMod;
+
+      prevOrig?.dispose();
+      prevMod?.dispose();
+
+      requestAnimationFrame(() => diffEditor?.layout());
+    } catch {
+      setMonacoFailed(true);
+    }
+  });
+
+  onCleanup(() => {
+    alive = false;
+    try {
+      diffEditor?.setModel(null);
+      diffEditor?.dispose();
+    } catch {
+      // Ignore cleanup errors
+    }
+    currentOrigModel?.dispose();
+    currentModModel?.dispose();
+    currentOrigModel = undefined;
+    currentModModel = undefined;
+  });
+
   async function refreshItems() {
     try {
       props.onItems(await invoke<FileDiffItem[]>("get_diffs", { host: props.host, project: props.project }));
@@ -140,8 +432,36 @@ export function DiffReview(props: {
     setBusy("refresh");
     setError("");
     setApplied(false);
-    try { await refreshItems(); }
-    finally { setBusy(undefined); }
+    try {
+      await refreshItems();
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  function toggleKeep(uri: string, advance = false) {
+    const already = reviewed().has(uri);
+    setReviewed((prev) => {
+      const next = new Set(prev);
+      if (already) next.delete(uri);
+      else next.add(uri);
+      return next;
+    });
+    if (!already) {
+      props.onKeepFile?.(uri);
+      if (advance) {
+        const nextUnreviewed = props.items.find((item) => item.uri !== uri && !reviewed().has(item.uri));
+        if (nextUnreviewed) select(nextUnreviewed.uri);
+      }
+    }
+  }
+
+  function keepAll() {
+    const next = new Set(props.items.map((item) => item.uri));
+    setReviewed(next);
+    for (const item of props.items) {
+      props.onKeepFile?.(item.uri);
+    }
   }
 
   async function discard(uris: string[]) {
@@ -167,11 +487,99 @@ export function DiffReview(props: {
     }
   }
 
-  function Actions(group: { label: string; uris: string[] }) {
-    return <div class="diff-actions" role="group" aria-label={group.label}>
-      <strong>{group.label}</strong>
-      <button type="button" class="secondary diff-discard" disabled={!!busy() || !group.uris.length} onClick={() => void discard(group.uris)}>{t.diff.discard}</button>
-    </div>;
+  function toggleFolder(key: string) {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function TreeRows(treeProps: { nodes: DiffTreeNode[]; depth: number }) {
+    return (
+      <For each={treeProps.nodes}>
+        {(node) => {
+          if (node.kind === "folder") {
+            const isOpen = () => !collapsedDirs().has(node.key);
+            return (
+              <>
+                <button
+                  type="button"
+                  class="diff-tree-folder"
+                  style={{ "padding-left": `${10 + treeProps.depth * 14}px` }}
+                  aria-expanded={isOpen()}
+                  onClick={() => toggleFolder(node.key)}
+                >
+                  {isOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <FileTypeIcon name={node.name} directory open={isOpen()} size={14} />
+                  <span class="diff-tree-folder-name">{node.name}</span>
+                </button>
+                <Show when={isOpen()}>
+                  <TreeRows nodes={node.children} depth={treeProps.depth + 1} />
+                </Show>
+              </>
+            );
+          }
+
+          const item = node.item;
+          const isSelected = () => current()?.uri === item.uri;
+          const isReviewed = () => reviewed().has(item.uri);
+          return (
+            <div
+              class="diff-tree-file-row"
+              classList={{ selected: isSelected(), reviewed: isReviewed() }}
+              style={{ "padding-left": `${10 + treeProps.depth * 14}px` }}
+            >
+              <button
+                class="diff-file diff-tree-file-btn"
+                type="button"
+                aria-pressed={isSelected()}
+                title={item.path}
+                onClick={() => select(item.uri)}
+              >
+                <FileTypeIcon name={node.name} size={14} />
+                <span class="diff-file-path">{node.name}</span>
+                <Show when={isReviewed()}>
+                  <span class="diff-reviewed-pill" title="已保留审阅">
+                    <Check size={11} />
+                  </span>
+                </Show>
+                <DiffStats additions={item.additions} deletions={item.deletions} />
+              </button>
+              <div class="diff-row-quick-actions">
+                <button
+                  type="button"
+                  class="diff-mini-btn keep"
+                  classList={{ active: isReviewed() }}
+                  title={isReviewed() ? "取消保留标记" : "保留并标记为已审阅"}
+                  aria-label={isReviewed() ? "取消保留标记" : "保留并标记为已审阅"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleKeep(item.uri, !isReviewed());
+                  }}
+                >
+                  <Check size={12} />
+                </button>
+                <button
+                  type="button"
+                  class="diff-mini-btn undo"
+                  title="撤销此文件更改"
+                  aria-label={`撤销 ${node.name}`}
+                  disabled={!!busy()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void discard([item.uri]);
+                  }}
+                >
+                  <Undo2 size={12} />
+                </button>
+              </div>
+            </div>
+          );
+        }}
+      </For>
+    );
   }
 
   return (
@@ -189,8 +597,82 @@ export function DiffReview(props: {
               <span class="diff-count-badge">{t.diff.fileCount(props.items.length)}</span>
               <Show when={props.items.length > 0}>
                 <DiffStats additions={totals().additions} deletions={totals().deletions} />
+                <Show when={reviewedCount() > 0}>
+                  <span class="diff-reviewed-progress">
+                    已保留 {reviewedCount()}/{props.items.length}
+                  </span>
+                </Show>
               </Show>
             </div>
+            <div class="diff-toolbar-right">
+              <Show when={props.items.length > 0 && !monacoFailed()}>
+                <div class="diff-view-toggle" role="group" aria-label="差异展示方式">
+                  <button
+                    type="button"
+                    class="diff-view-btn"
+                    classList={{ active: viewMode() === "split" }}
+                    title="并排对比 (Side-by-Side)"
+                    onClick={() => setViewMode("split")}
+                  >
+                    <Columns2 size={13} />
+                    <span>并排</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="diff-view-btn"
+                    classList={{ active: viewMode() === "inline" }}
+                    title="行内对比 (Inline)"
+                    onClick={() => setViewMode("inline")}
+                  >
+                    <Rows2 size={13} />
+                    <span>行内</span>
+                  </button>
+                </div>
+              </Show>
+              <button
+                type="button"
+                class="icon"
+                title={t.diff.refresh}
+                aria-label={t.diff.refresh}
+                disabled={!!busy()}
+                onClick={() => void refresh()}
+              >
+                <RefreshCw size={14} classList={{ spin: busy() === "refresh" }} />
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <header class="diff-header">
+          <div>
+            <GitCompareArrows size={17} />
+            <h2>{t.diff.title}</h2>
+          </div>
+          <div>
+            <Show when={props.items.length > 0 && !monacoFailed()}>
+              <div class="diff-view-toggle" role="group" aria-label="差异展示方式">
+                <button
+                  type="button"
+                  class="diff-view-btn"
+                  classList={{ active: viewMode() === "split" }}
+                  title="并排对比"
+                  onClick={() => setViewMode("split")}
+                >
+                  <Columns2 size={13} />
+                  <span>并排</span>
+                </button>
+                <button
+                  type="button"
+                  class="diff-view-btn"
+                  classList={{ active: viewMode() === "inline" }}
+                  title="行内对比"
+                  onClick={() => setViewMode("inline")}
+                >
+                  <Rows2 size={13} />
+                  <span>行内</span>
+                </button>
+              </div>
+            </Show>
             <button
               type="button"
               class="icon"
@@ -199,69 +681,162 @@ export function DiffReview(props: {
               disabled={!!busy()}
               onClick={() => void refresh()}
             >
-              <RefreshCw size={14} classList={{ spin: busy() === "refresh" }} />
+              <RefreshCw size={15} classList={{ spin: busy() === "refresh" }} />
             </button>
-          </div>
-        }
-      >
-        <header class="diff-header">
-          <div><GitCompareArrows size={17} /><h2>{t.diff.title}</h2></div>
-          <div>
-            <button type="button" class="icon" title={t.diff.refresh} aria-label={t.diff.refresh}
-              disabled={!!busy()} onClick={() => void refresh()}><RefreshCw size={15} classList={{ spin: busy() === "refresh" }} /></button>
-            <button type="button" class="icon" title={t.diff.close} aria-label={t.diff.close} onClick={props.onClose}><X size={17} /></button>
+            <button type="button" class="icon" title={t.diff.close} aria-label={t.diff.close} onClick={props.onClose}>
+              <X size={17} />
+            </button>
           </div>
         </header>
       </Show>
+
       <div class="diff-status" role="status">
         {busy() === "refresh" ? t.diff.refreshing : busy() === "action" ? t.diff.applying : applied() ? t.diff.applied : ""}
       </div>
-      <Show when={error()}><div class="diff-error notice" role="alert">{error()}</div></Show>
+      <Show when={error()}>
+        <div class="diff-error notice" role="alert">
+          {error()}
+        </div>
+      </Show>
+
       <Show
         when={current()}
         fallback={
           <div class="diff-empty-state">
-            <div class="diff-empty-icon"><GitCompareArrows size={20} /></div>
+            <div class="diff-empty-icon">
+              <GitCompareArrows size={20} />
+            </div>
             <p class="diff-empty">{t.diff.empty}</p>
           </div>
         }
       >
-        {(file) => <>
-          <div class="diff-file-list" role="group" aria-label={t.diff.files}>
-            <For each={props.items}>{(item) => (
-              <button class="diff-file" type="button" aria-pressed={file().uri === item.uri} title={item.path} onClick={() => select(item.uri)}>
-                <FileCode2 size={14} />
-                <span class="diff-file-path">{displayPath(item.path, props.project)}</span>
-                <DiffStats additions={item.additions} deletions={item.deletions} />
+        {(file) => (
+          <>
+            <div class="diff-file-list diff-tree-list" role="group" aria-label={t.diff.files}>
+              <TreeRows nodes={treeNodes()} depth={0} />
+            </div>
+
+            <div class="diff-actions diff-batch-bar" role="group" aria-label={t.diff.batchActions}>
+              <strong>
+                {t.diff.batchActions} ({reviewedCount()}/{props.items.length} 已保留)
+              </strong>
+              <button
+                type="button"
+                class="secondary diff-keep-btn"
+                disabled={!!busy() || reviewedCount() === props.items.length}
+                onClick={keepAll}
+              >
+                <CheckCheck size={13} />
+                <span>全部保留</span>
               </button>
-            )}</For>
-          </div>
-          <Actions label={t.diff.batchActions} uris={props.items.map((item) => item.uri)} />
-          <div class="diff-preview-title" title={file().path}>
-            <strong>{displayPath(file().path, props.project)}</strong>
-            <span>{t.diff.unified}</span>
-          </div>
-          <div class="diff-lines" tabIndex={0} aria-label={t.diff.unified}>
-            <Show
-              when={lines().some((line) => line.kind !== "context")}
-              fallback={
-                <div class="diff-empty-state compact">
-                  <p class="diff-empty">{t.diff.noLines}</p>
-                </div>
-              }
-            >
-              <For each={lines()}>{(line) => (
+              <button
+                type="button"
+                class="secondary diff-discard"
+                disabled={!!busy() || !props.items.length}
+                onClick={() => void discard(props.items.map((item) => item.uri))}
+              >
+                <Undo2 size={13} />
+                <span>全部撤销</span>
+              </button>
+            </div>
+
+            <div class="diff-preview-title" title={file().path}>
+              <div class="diff-preview-file-meta">
+                <FileTypeIcon name={displayPath(file().path, props.project)} size={14} />
+                <strong>{displayPath(file().path, props.project)}</strong>
+                <DiffStats additions={file().additions} deletions={file().deletions} />
+              </div>
+              <div class="diff-preview-file-actions">
+                <Show when={props.onOpenInEditor}>
+                  <button
+                    type="button"
+                    class="icon diff-open-btn"
+                    title="在编辑器中打开"
+                    aria-label="在编辑器中打开"
+                    onClick={() => props.onOpenInEditor?.(file().path)}
+                  >
+                    <ExternalLink size={13} />
+                  </button>
+                </Show>
+                <span class="diff-mode-label">
+                  {monacoFailed() ? t.diff.unified : viewMode() === "split" ? "并排对比" : "行内对比"}
+                </span>
+              </div>
+            </div>
+          </>
+        )}
+      </Show>
+
+      <div
+        class="diff-monaco-host"
+        hidden={!current() || monacoFailed()}
+        ref={(el) => {
+          monacoHost = el;
+        }}
+      >
+        <Show when={current() && !monacoReady() && !monacoFailed()}>
+          <div class="diff-monaco-loading">正在加载差异编辑器…</div>
+        </Show>
+      </div>
+
+      <Show when={current() && monacoFailed()}>
+        <div class="diff-lines" tabIndex={0} aria-label={t.diff.unified}>
+          <Show
+            when={lines().some((line) => line.kind !== "context")}
+            fallback={
+              <div class="diff-empty-state compact">
+                <p class="diff-empty">{t.diff.noLines}</p>
+              </div>
+            }
+          >
+            <For each={lines()}>
+              {(line) => (
                 <div class={`diff-line diff-line-numbered diff-line-${line.kind}`}>
-                  <span class="diff-line-num" aria-hidden="true">{line.oldLine ?? ""}</span>
-                  <span class="diff-line-num" aria-hidden="true">{line.newLine ?? ""}</span>
-                  <span class="diff-line-sign" aria-hidden="true">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}</span>
+                  <span class="diff-line-num" aria-hidden="true">
+                    {line.oldLine ?? ""}
+                  </span>
+                  <span class="diff-line-num" aria-hidden="true">
+                    {line.newLine ?? ""}
+                  </span>
+                  <span class="diff-line-sign" aria-hidden="true">
+                    {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
+                  </span>
                   <code>{line.text.replace(/\r?\n$/, "")}</code>
                 </div>
-              )}</For>
-            </Show>
-          </div>
-          <Actions label={t.diff.fileActions} uris={[file().uri]} />
-        </>}
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={current()}>
+        {(file) => {
+          const isReviewed = () => reviewed().has(file().uri);
+          return (
+            <div class="diff-actions" role="group" aria-label={t.diff.fileActions}>
+              <strong>{t.diff.fileActions}</strong>
+              <button
+                type="button"
+                class="secondary diff-keep-btn"
+                classList={{ active: isReviewed() }}
+                disabled={!!busy()}
+                onClick={() => toggleKeep(file().uri, !isReviewed())}
+              >
+                <Check size={13} />
+                <span>{isReviewed() ? "已保留" : "保留"}</span>
+              </button>
+              <button
+                type="button"
+                class="secondary diff-discard"
+                disabled={!!busy()}
+                onClick={() => void discard([file().uri])}
+              >
+                <Undo2 size={13} />
+                <span>撤销</span>
+              </button>
+            </div>
+          );
+        }}
       </Show>
     </aside>
   );

@@ -29,6 +29,7 @@ type TabStatus = "connecting" | "online" | "exited" | "error";
 type TerminalTab = {
   localId: string;
   index: number;
+  customTitle?: string;
   host: string;
   hostLabel: string;
   hostKind: TargetKind;
@@ -129,6 +130,8 @@ function TargetIcon(props: { kind: TargetKind; size?: number }) {
 export function TerminalPanel(props: Props) {
   const [tabs, setTabs] = createStore<TerminalTab[]>([]);
   const [activeId, setActiveId] = createSignal<string>("");
+  const [editingTabId, setEditingTabId] = createSignal<string>("");
+  const [editingTitle, setEditingTitle] = createSignal<string>("");
   const mounted = new Map<string, MountedTerm>();
   let nextIndex = 1;
 
@@ -368,6 +371,10 @@ export function TerminalPanel(props: Props) {
 
   async function closeTab(localId: string, event?: MouseEvent) {
     event?.stopPropagation();
+    if (editingTabId() === localId) {
+      setEditingTabId("");
+      setEditingTitle("");
+    }
     const entry = mounted.get(localId);
     if (entry?.backendId) {
       const id = entry.backendId;
@@ -381,6 +388,34 @@ export function TerminalPanel(props: Props) {
       const fallback = next[Math.min(idx, next.length - 1)]?.localId ?? "";
       setActiveId(fallback);
     }
+  }
+
+  function defaultTabTitle(tab: TerminalTab): string {
+    return `${terminalText.tabLabel(tab.index)} (${tab.hostLabel})`;
+  }
+
+  function startRename(tab: TerminalTab, event?: MouseEvent) {
+    event?.stopPropagation();
+    setActiveId(tab.localId);
+    setEditingTabId(tab.localId);
+    setEditingTitle(tab.customTitle ?? defaultTabTitle(tab));
+  }
+
+  function commitRename(localId: string) {
+    if (editingTabId() !== localId) return;
+    const trimmed = editingTitle().trim();
+    const tab = tabs.find((item) => item.localId === localId);
+    const defaultTitle = tab ? defaultTabTitle(tab) : "";
+    updateTab(localId, {
+      customTitle: trimmed && trimmed !== defaultTitle ? trimmed : undefined,
+    });
+    setEditingTabId("");
+    setEditingTitle("");
+  }
+
+  function cancelRename() {
+    setEditingTabId("");
+    setEditingTitle("");
   }
 
   function clearActive() {
@@ -427,9 +462,11 @@ export function TerminalPanel(props: Props) {
                 role="tab"
                 tabIndex={0}
                 aria-selected={activeId() === tab.localId}
-                title={`${tab.hostLabel}${tab.cwd ? ` · ${tab.cwd}` : ""}`}
+                title={`${tab.customTitle || defaultTabTitle(tab)}${tab.cwd ? ` - ${tab.cwd}` : ""} (双击重命名)`}
                 onClick={() => setActiveId(tab.localId)}
+                onDblClick={(event) => startRename(tab, event)}
                 onKeyDown={(event) => {
+                  if (editingTabId() === tab.localId) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     setActiveId(tab.localId);
@@ -437,9 +474,50 @@ export function TerminalPanel(props: Props) {
                 }}
               >
                 <span class={"status-dot " + dotStatus(tab.status)} />
-                <span class="term-tab-name">
-                  {terminalText.tabLabel(tab.index)} · {tab.hostLabel}
-                </span>
+                <Show
+                  when={editingTabId() === tab.localId}
+                  fallback={
+                    <span class="term-tab-name" onDblClick={(event) => startRename(tab, event)}>
+                      {tab.customTitle || defaultTabTitle(tab)}
+                    </span>
+                  }
+                >
+                  <input
+                    type="text"
+                    aria-label="重命名终端标签"
+                    value={editingTitle()}
+                    style={{
+                      width: "108px",
+                      height: "20px",
+                      padding: "0 5px",
+                      "font-size": "var(--text-xs)",
+                      "border-radius": "var(--radius-xs)",
+                      border: "1px solid var(--border-focus)",
+                      background: "var(--bg-input)",
+                      color: "var(--text-primary)",
+                    }}
+                    ref={(el) => {
+                      requestAnimationFrame(() => {
+                        el.focus();
+                        el.select();
+                      });
+                    }}
+                    onClick={(event) => event.stopPropagation()}
+                    onDblClick={(event) => event.stopPropagation()}
+                    onInput={(event) => setEditingTitle(event.currentTarget.value)}
+                    onBlur={() => commitRename(tab.localId)}
+                    onKeyDown={(event) => {
+                      event.stopPropagation();
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        commitRename(tab.localId);
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelRename();
+                      }
+                    }}
+                  />
+                </Show>
                 <button
                   type="button"
                   class="term-tab-close"
@@ -494,10 +572,12 @@ export function TerminalPanel(props: Props) {
           <div class="term-subbar">
             <div
               class="term-subbar-path"
-              title={`${tab().hostLabel}${tab().cwd ? ` · ${tab().cwd}` : ""}`}
+              title={`${tab().hostLabel}${tab().cwd ? ` - ${tab().cwd}` : ""}`}
             >
               <TargetIcon kind={tab().hostKind} size={12} />
-              <span class="term-subbar-host">{terminalText.emptyTitle(tab().hostKind)} · {tab().hostLabel}</span>
+              <span class="term-subbar-host">
+                {terminalText.emptyTitle(tab().hostKind)} ({tab().hostLabel})
+              </span>
               <Show when={tab().cwd}>
                 <span class="term-path-badge">{tab().cwd}</span>
               </Show>

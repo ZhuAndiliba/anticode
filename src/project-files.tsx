@@ -1,9 +1,30 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, File, FileCode, FilePlus, FileText, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Save, Trash2, X } from "lucide-solid";
+import {
+  AtSign,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Columns2,
+  Copy,
+  ExternalLink,
+  FileCode,
+  FilePlus,
+  FolderOpen,
+  FolderPlus,
+  MoreHorizontal,
+  Pencil,
+  RefreshCw,
+  Save,
+  Trash2,
+  X,
+} from "lucide-solid";
 import type { editor } from "monaco-editor";
-import { For, Show, batch, createEffect, createSignal, onCleanup, untrack } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { askConfirm } from "./components/ConfirmDialog";
+import { FileTypeIcon } from "./components/FileTypeIcon";
+import { MarkdownMessage } from "./components/MarkdownMessage";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
@@ -19,19 +40,46 @@ type Tab = {
   view?: editor.ICodeEditorViewState | null;
 };
 type Action = { directory: boolean; path: string } & ({ kind: "create" } | { kind: "delete" | "rename"; name: string });
-type Props = { host: string; project: string; visible: boolean; connected: boolean };
+type MdViewMode = "code" | "split" | "preview";
+type RowMenuState = {
+  x: number;
+  y: number;
+  path: string;
+  parent: string;
+  name: string;
+  directory: boolean;
+};
+
+export type OpenFileRequest = {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  column?: number;
+  nonce: number;
+};
+
+export type ProjectFilesProps = {
+  host: string;
+  project: string;
+  visible: boolean;
+  connected: boolean;
+  openFileRequest?: OpenFileRequest | null;
+  onCiteSelection?: (citation: string) => void;
+  onRevealInExplorer?: (path: string) => void;
+  onOpenInExternalEditor?: (path: string, line?: number) => void;
+};
 
 const EXPLORER_WIDTH_KEY = "ag-explorer-width";
-const EXPLORER_DEFAULT_WIDTH = 210;
+const EXPLORER_DEFAULT_WIDTH = 216;
 const EXPLORER_MIN_WIDTH = 150;
-const EXPLORER_MAX_WIDTH = 360;
+const EXPLORER_MAX_WIDTH = 380;
 
 const editorModule = () => import("./monaco");
-type MonacoApi = Awaited<ReturnType<typeof editorModule>>["monaco"];
+export type MonacoApi = Awaited<ReturnType<typeof editorModule>>["monaco"];
 
 let monacoThemesDefined = false;
 
-function ensureMonacoThemes(monaco: MonacoApi) {
+export function ensureMonacoThemes(monaco: MonacoApi) {
   if (monacoThemesDefined) return;
   monaco.editor.defineTheme("ag-light", {
     base: "vs",
@@ -66,6 +114,11 @@ function ensureMonacoThemes(monaco: MonacoApi) {
       "scrollbarSlider.background": "#969eb233",
       "scrollbarSlider.hoverBackground": "#6e768a55",
       "scrollbarSlider.activeBackground": "#4560f566",
+      "diffEditor.insertedLineBackground": "#1f9d6318",
+      "diffEditor.insertedTextBackground": "#1f9d6330",
+      "diffEditor.removedLineBackground": "#d6453a18",
+      "diffEditor.removedTextBackground": "#d6453a30",
+      "diffEditor.border": "#e6e8ef",
     },
   });
   monaco.editor.defineTheme("ag-dark", {
@@ -101,6 +154,11 @@ function ensureMonacoThemes(monaco: MonacoApi) {
       "scrollbarSlider.background": "#59647c44",
       "scrollbarSlider.hoverBackground": "#7e89a266",
       "scrollbarSlider.activeBackground": "#6b83ff88",
+      "diffEditor.insertedLineBackground": "#3dd68c1a",
+      "diffEditor.insertedTextBackground": "#3dd68c33",
+      "diffEditor.removedLineBackground": "#f26d631a",
+      "diffEditor.removedTextBackground": "#f26d6333",
+      "diffEditor.border": "#2c3548",
     },
   });
   monacoThemesDefined = true;
@@ -118,24 +176,107 @@ function readExplorerWidth(): number {
   return EXPLORER_DEFAULT_WIDTH;
 }
 
-const join = (parent: string, name: string) => parent ? parent + "/" + name : name;
+const join = (parent: string, name: string) => (parent ? parent + "/" + name : name);
 const toMonacoPath = (project: string, filePath: string) => {
   const normalizedProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
   const full = join(normalizedProject, filePath);
   return full.startsWith("/") ? full : `/${full}`;
 };
+const toFullProjectPath = (project: string, relPath: string) => {
+  const usesBackslash = project.includes("\\") && !project.includes("/");
+  const cleanProject = project.replace(/[\\/]+$/, "");
+  const cleanRel = relPath.replace(/^[\\/]+/, "");
+  if (!cleanRel) return cleanProject;
+  if (usesBackslash) {
+    return `${cleanProject}\\${cleanRel.replace(/\//g, "\\")}`;
+  }
+  return `${cleanProject}/${cleanRel.replace(/\\/g, "/")}`;
+};
 const filename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 const inEntry = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
-const actionTitle = (action: Action) => action.kind === "rename" ? t.rename : action.kind === "delete" ? t.delete : action.directory ? t.newFolder : t.newFile;
+const isMarkdownPath = (path: string) => /\.(md|mdx|markdown)$/i.test(path);
+const actionTitle = (action: Action) =>
+  action.kind === "rename" ? t.rename : action.kind === "delete" ? t.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
 
-function FileIcon(props: { name: string }) {
-  const code = /\.(tsx?|jsx?|rs|py|go|css|html|sh|json|toml|ya?ml|java|cpp|dart|rb|sql)$/i.test(props.name);
-  const text = /\.(mdx?|txt|log|rst)$/i.test(props.name);
-  return code ? <FileCode class="code-file" size={15} /> : text ? <FileText class="text-file" size={15} /> : <File size={15} />;
+function parseEmbeddedLineRange(raw: string): { path: string; startLine?: number; endLine?: number } {
+  const match = raw.match(/^(.*)#L(\d+)(?:-L?(\d+))?$/i);
+  if (!match) return { path: raw };
+  const startLine = Number(match[2]);
+  const endLine = match[3] ? Number(match[3]) : undefined;
+  return {
+    path: match[1],
+    startLine: Number.isFinite(startLine) && startLine > 0 ? startLine : undefined,
+    endLine: endLine && Number.isFinite(endLine) && endLine > 0 ? endLine : undefined,
+  };
 }
 
-export default function ProjectFiles(props: Props) {
+export function toProjectRelativePath(project: string, rawPath: string): string | null {
+  let clean = rawPath.trim();
+  if (!clean) return null;
+
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      const parsed = new URL(clean);
+      clean = decodeURIComponent(parsed.pathname);
+      if (/^\/[a-zA-Z]:\//.test(clean)) clean = clean.slice(1);
+    } catch {
+      return null;
+    }
+  }
+
+  clean = clean.replace(/\\/g, "/");
+  const normProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
+
+  const isAbsolute = clean.startsWith("/") || /^[a-zA-Z]:\//.test(clean);
+  let relative = clean;
+
+  if (isAbsolute && normProject) {
+    const winStyle = /^[a-zA-Z]:\//.test(normProject) || /^[a-zA-Z]:\//.test(clean);
+    const comparePath = winStyle ? clean.toLowerCase() : clean;
+    const compareRoot = winStyle ? normProject.toLowerCase() : normProject;
+    if (comparePath === compareRoot) return null;
+    if (comparePath.startsWith(compareRoot + "/")) {
+      relative = clean.slice(normProject.length + 1);
+    } else {
+      return null;
+    }
+  }
+
+  relative = relative.replace(/^\.\/+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!relative) return null;
+  const parts = relative.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  return parts.join("/");
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export default function ProjectFiles(props: ProjectFilesProps) {
   const [dirs, setDirs] = createStore<Record<string, Directory | undefined>>({});
   const [expanded, setExpanded] = createSignal(new Set<string>([""]));
   const [tabs, setTabs] = createSignal<Tab[]>([]);
@@ -144,21 +285,43 @@ export default function ProjectFiles(props: Props) {
   const [busy, setBusy] = createSignal(new Set<string>());
   const [filter, setFilter] = createSignal("");
   const [error, setError] = createSignal("");
+  const [statusHint, setStatusHint] = createSignal("");
   const [action, setAction] = createSignal<Action>();
   const [name, setName] = createSignal("");
   const [actionError, setActionError] = createSignal("");
   const [mutating, setMutating] = createSignal(false);
   const [editorReady, setEditorReady] = createSignal(false);
   const [explorerWidth, setExplorerWidth] = createSignal<number>(readExplorerWidth());
+  const [mdMode, setMdMode] = createSignal<MdViewMode>("code");
+  const [mdContent, setMdContent] = createSignal("");
+  const [rowMenu, setRowMenu] = createSignal<RowMenuState | null>(null);
+
   const requests = new Map<string, symbol>();
   let container!: HTMLDivElement;
   let instance: editor.IStandaloneCodeEditor | undefined;
   let loadedMonaco: MonacoApi | undefined;
+  let highlightDecorations: editor.IEditorDecorationsCollection | undefined;
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  let hintTimer: ReturnType<typeof setTimeout> | undefined;
   let current: Tab | undefined;
   let alive = true;
   let connection = 0;
   let selectedOpen: string | undefined;
   let focusEditor = false;
+  let lastHandledNonce = -1;
+
+  const activeIsMarkdown = createMemo(() => {
+    const tab = active();
+    return tab ? isMarkdownPath(tab.path) : false;
+  });
+
+  const effectiveMdMode = createMemo<MdViewMode>(() => (activeIsMarkdown() ? mdMode() : "code"));
+
+  function flashHint(message: string) {
+    setStatusHint(message);
+    if (hintTimer) clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => setStatusHint(""), 2200);
+  }
 
   function updateExplorerWidth(next: number) {
     const clamped = Math.max(EXPLORER_MIN_WIDTH, Math.min(EXPLORER_MAX_WIDTH, Math.round(next)));
@@ -173,11 +336,13 @@ export default function ProjectFiles(props: Props) {
   const call = <T,>(cmd: string, args: object) => invoke<T>(cmd, { host: props.host, project: props.project, ...args });
   const directoryAt = (path: string) => dirs["/" + path];
   const children = (path: string) => directoryAt(path)?.entries ?? [];
-  const awaiting = (path: string, value: boolean) => setBusy((old) => {
-    const next = new Set(old);
-    if (value) next.add(path); else next.delete(path);
-    return next;
-  });
+  const awaiting = (path: string, value: boolean) =>
+    setBusy((old) => {
+      const next = new Set(old);
+      if (value) next.add(path);
+      else next.delete(path);
+      return next;
+    });
 
   async function list(path: string) {
     const token = Symbol();
@@ -203,17 +368,82 @@ export default function ProjectFiles(props: Props) {
       connection++;
       requests.clear();
       setExpanded(new Set([""]));
-      untrack(() => { for (const key of Object.keys(dirs)) setDirs(key, undefined); });
+      untrack(() => {
+        for (const key of Object.keys(dirs)) setDirs(key, undefined);
+      });
     }
   });
 
   function toggle(path: string, isOpen: boolean) {
     setExpanded((old) => {
       const next = new Set(old);
-      if (isOpen) next.delete(path); else next.add(path);
+      if (isOpen) next.delete(path);
+      else next.add(path);
       return next;
     });
     if (!isOpen && !directoryAt(path)?.entries && !directoryAt(path)?.loading) void list(path);
+  }
+
+  function emitCitation(citation: string) {
+    if (props.onCiteSelection) {
+      props.onCiteSelection(citation);
+      flashHint(`已引用 ${citation}`);
+    } else {
+      void copyText(citation).then((ok) => {
+        if (ok) flashHint(`已复制引用 ${citation}`);
+      });
+    }
+  }
+
+  function citeCurrentEditorSelection() {
+    const tab = active();
+    if (!tab) return;
+    const sel = instance?.getSelection();
+    if (sel && !sel.isEmpty()) {
+      const startLine = sel.startLineNumber;
+      const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
+      const citation = startLine === endLine ? `@${tab.path}#L${startLine}` : `@${tab.path}#L${startLine}-L${endLine}`;
+      emitCitation(citation);
+      return;
+    }
+    const pos = instance?.getPosition();
+    if (pos) {
+      emitCitation(`@${tab.path}#L${pos.lineNumber}`);
+    } else {
+      emitCitation(`@${tab.path}`);
+    }
+  }
+
+  async function revealPath(relPath: string) {
+    const full = toFullProjectPath(props.project, relPath);
+    if (props.onRevealInExplorer) {
+      props.onRevealInExplorer(full);
+      return;
+    }
+    try {
+      await invoke("reveal_in_explorer", { host: props.host, path: full });
+    } catch (err) {
+      setError(`无法在文件管理器中显示：${String(err)}`);
+    }
+  }
+
+  async function openExternal(relPath: string, line?: number) {
+    const full = toFullProjectPath(props.project, relPath);
+    if (props.onOpenInExternalEditor) {
+      props.onOpenInExternalEditor(full, line);
+      return;
+    }
+    try {
+      await invoke("open_in_external_editor", {
+        host: props.host,
+        path: full,
+        line: line ?? null,
+        column: null,
+        editor: "auto",
+      });
+    } catch (err) {
+      setError(`无法在外部编辑器中打开：${String(err)}`);
+    }
   }
 
   async function startEditor() {
@@ -236,6 +466,16 @@ export default function ProjectFiles(props: Props) {
         accessibilitySupport: "auto",
       });
       instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void save());
+      instance.addAction({
+        id: "ag.citeSelection",
+        label: "引用选中代码到对话",
+        contextMenuGroupId: "navigation",
+        contextMenuOrder: 1.5,
+        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyL],
+        run: () => {
+          citeCurrentEditorSelection();
+        },
+      });
       setEditorReady(true);
     }
     return monaco;
@@ -253,19 +493,36 @@ export default function ProjectFiles(props: Props) {
     const next = active();
     if (current !== next) {
       if (current) current.view = instance.saveViewState();
+      highlightDecorations?.clear();
       instance.setModel(next?.model ?? null);
       if (next?.view) instance.restoreViewState(next.view);
       current = next;
     }
-    if (focusEditor && props.visible) {
+    if (next && isMarkdownPath(next.path)) {
+      setMdContent(next.model.getValue());
+    } else {
+      setMdContent("");
+    }
+    if (focusEditor && props.visible && effectiveMdMode() !== "preview") {
       focusEditor = false;
       instance.focus();
     }
   });
 
+  // Relayout Monaco when toggling Markdown preview modes or becoming visible
+  createEffect(() => {
+    const mode = effectiveMdMode();
+    const isVis = props.visible;
+    const hasTab = !!active();
+    if (isVis && hasTab && mode !== "preview" && instance) {
+      requestAnimationFrame(() => instance?.layout());
+    }
+  });
+
   function activate(tab: Tab) {
-    if (active() === tab && props.visible) instance?.focus();
-    else {
+    if (active() === tab && props.visible && effectiveMdMode() !== "preview") {
+      instance?.focus();
+    } else {
       focusEditor = true;
       setActive(tab);
     }
@@ -285,32 +542,129 @@ export default function ProjectFiles(props: Props) {
   const value = (tab: Tab) => tab.model.getValue(editorTextPreference, true);
 
   function makeTab(monaco: Awaited<ReturnType<typeof startEditor>>, path: string, content: string, saved = content): Tab {
-    const uri = monaco.Uri.from({ scheme: "ssh", authority: encodeURIComponent(props.host), path: toMonacoPath(props.project, path) });
-    const model = monaco.editor.createModel(content, undefined, uri);
-    const tab: Tab = { path, model, saved, listener: model.onDidChangeContent(() => updateDirty(tab)) };
+    const uri = monaco.Uri.from({
+      scheme: "ssh",
+      authority: encodeURIComponent(props.host),
+      path: toMonacoPath(props.project, path),
+    });
+    const existingModel = monaco.editor.getModel(uri);
+    const model = existingModel ?? monaco.editor.createModel(content, undefined, uri);
+    if (existingModel && existingModel.getValue() !== content) {
+      existingModel.setValue(content);
+    }
+    const tab: Tab = {
+      path,
+      model,
+      saved,
+      listener: model.onDidChangeContent(() => {
+        updateDirty(tab);
+        if (untrack(active) === tab && isMarkdownPath(tab.path)) {
+          setMdContent(tab.model.getValue());
+        }
+      }),
+    };
     return tab;
   }
 
-  async function open(path: string) {
+  async function open(path: string): Promise<Tab | undefined> {
     selectedOpen = path;
     const existing = tabs().find((tab) => tab.path === path);
-    if (existing) { activate(existing); return; }
-    if (busy().has(path)) return;
+    if (existing) {
+      activate(existing);
+      return existing;
+    }
+    if (busy().has(path)) return undefined;
     awaiting(path, true);
     setError("");
     const generation = connection;
     try {
       const content = await call<string>("read_project_file", { path });
-      if (!alive || connection !== generation) return;
+      if (!alive || connection !== generation) return undefined;
       const monaco = await startEditor();
-      if (!alive || connection !== generation) return;
+      if (!alive || connection !== generation) return undefined;
+      const already = tabs().find((tab) => tab.path === path);
+      if (already) {
+        activate(already);
+        return already;
+      }
       const tab = makeTab(monaco, path, content);
       setTabs((old) => [...old, tab]);
       if (selectedOpen === path) activate(tab);
+      return tab;
     } catch (err) {
       if (alive && connection === generation) setError(describeError(t.openError, err));
-    } finally { awaiting(path, false); }
+      return undefined;
+    } finally {
+      awaiting(path, false);
+    }
   }
+
+  function revealAndHighlight(tab: Tab, startLine?: number, endLine?: number, column?: number) {
+    if (!instance || !loadedMonaco || !startLine) return;
+    if (instance.getModel() !== tab.model) {
+      instance.setModel(tab.model);
+      current = tab;
+    }
+    const maxLine = Math.max(1, tab.model.getLineCount());
+    const from = Math.max(1, Math.min(startLine, maxLine));
+    const to = endLine ? Math.max(from, Math.min(endLine, maxLine)) : from;
+    const col = Math.max(1, column ?? 1);
+
+    if (effectiveMdMode() === "preview") {
+      setMdMode("split");
+    }
+
+    requestAnimationFrame(() => {
+      if (!alive || !instance || !loadedMonaco || instance.getModel() !== tab.model) return;
+      instance.layout();
+      instance.revealLineInCenter(from);
+      instance.setPosition({ lineNumber: from, column: col });
+      if (props.visible) instance.focus();
+
+      highlightDecorations?.clear();
+      highlightDecorations = instance.createDecorationsCollection([
+        {
+          range: new loadedMonaco.Range(from, 1, to, 1),
+          options: {
+            isWholeLine: true,
+            className: "ag-line-flash-highlight",
+            linesDecorationsClassName: "ag-line-flash-gutter",
+          },
+        },
+      ]);
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(() => {
+        highlightDecorations?.clear();
+      }, 2400);
+    });
+  }
+
+  async function openByRawPath(rawPath: string, startLine?: number, endLine?: number, column?: number) {
+    const parsed = parseEmbeddedLineRange(rawPath);
+    const relPath = toProjectRelativePath(props.project, parsed.path);
+    if (!relPath) {
+      setError(`文件不在当前项目目录下：${rawPath}`);
+      return;
+    }
+    const targetStart = startLine ?? parsed.startLine;
+    const targetEnd = endLine ?? parsed.endLine;
+    const tab = await open(relPath);
+    if (!tab || !alive) return;
+    if (targetStart) {
+      revealAndHighlight(tab, targetStart, targetEnd, column);
+    }
+  }
+
+  // Handle external openFileRequest (e.g. from chat file chips, QuickOpen, WorkspaceSearch)
+  createEffect(() => {
+    const req = props.openFileRequest;
+    const isConnected = props.connected;
+    if (!req || !isConnected || req.nonce === lastHandledNonce) return;
+    lastHandledNonce = req.nonce;
+    untrack(() => {
+      void openByRawPath(req.path, req.startLine, req.endLine, req.column);
+    });
+  });
 
   async function save() {
     const tab = active();
@@ -325,13 +679,19 @@ export default function ProjectFiles(props: Props) {
       updateDirty(tab);
     } catch (err) {
       setError(describeError(t.saveError, err));
-    } finally { awaiting(tab.path, false); }
+    } finally {
+      awaiting(tab.path, false);
+    }
   }
 
   function disposeTab(tab: Tab) {
     tab.listener.dispose();
     tab.model.dispose();
-    setDirty((old) => { const next = new Set(old); next.delete(tab); return next; });
+    setDirty((old) => {
+      const next = new Set(old);
+      next.delete(tab);
+      return next;
+    });
   }
 
   async function close(tab: Tab) {
@@ -374,11 +734,13 @@ export default function ProjectFiles(props: Props) {
     await call("rename_project_entry", { path: source, name: entryName, directory: next.directory });
     if (!alive) return;
     if (monaco) {
-      const replacements = new Map(oldTabs.map((tab) => {
-        const renamed = makeTab(monaco, movePath(tab.path), value(tab), tab.saved);
-        renamed.view = current === tab ? instance?.saveViewState() : tab.view;
-        return [tab, renamed] as const;
-      }));
+      const replacements = new Map(
+        oldTabs.map((tab) => {
+          const renamed = makeTab(monaco, movePath(tab.path), value(tab), tab.saved);
+          renamed.view = current === tab ? instance?.saveViewState() : tab.view;
+          return [tab, renamed] as const;
+        }),
+      );
       batch(() => {
         const selected = active();
         setTabs((old) => old.map((tab) => replacements.get(tab) ?? tab));
@@ -390,7 +752,7 @@ export default function ProjectFiles(props: Props) {
     clearDirectories(source);
     clearDirectories(target);
     const moved = [...expanded()].filter((path) => inEntry(path, source));
-    setExpanded((old) => new Set([...old].map((path) => inEntry(path, source) ? movePath(path) : path)));
+    setExpanded((old) => new Set([...old].map((path) => (inEntry(path, source) ? movePath(path) : path))));
     for (const path of moved) void list(movePath(path));
   }
 
@@ -401,8 +763,13 @@ export default function ProjectFiles(props: Props) {
     const entryName = name();
     const target = join(next.path, next.kind === "create" ? entryName : next.name);
     const affected = (path: string) => inEntry(path, target);
-    if (next.kind !== "create" && [...busy()].some((path) =>
-      affected(path) || next.kind === "rename" && inEntry(path, join(next.path, entryName)))) return;
+    if (
+      next.kind !== "create" &&
+      [...busy()].some(
+        (path) => affected(path) || (next.kind === "rename" && inEntry(path, join(next.path, entryName))),
+      )
+    )
+      return;
     setMutating(true);
     setActionError("");
     try {
@@ -426,126 +793,610 @@ export default function ProjectFiles(props: Props) {
       void list(next.path);
     } catch (err) {
       setActionError(describeError(t.actionError, err));
-    } finally { setMutating(false); }
+    } finally {
+      setMutating(false);
+    }
   }
+
+  function openRowMenu(event: MouseEvent, entry: Entry, parent: string, path: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    const menuWidth = 216;
+    const menuHeight = entry.directory ? 300 : 244;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const x = Math.max(8, Math.min(event.clientX, vw - menuWidth - 8));
+    const y = Math.max(8, Math.min(event.clientY, vh - menuHeight - 8));
+    setRowMenu({ x, y, path, parent, name: entry.name, directory: entry.directory });
+  }
+
+  // Close row context menu on outside click / Escape
+  createEffect(() => {
+    if (!rowMenu()) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest(".remote-context-menu")) return;
+      setRowMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setRowMenu(null);
+    };
+    const onScroll = () => setRowMenu(null);
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+    });
+  });
 
   function matches(parent: string, entry: Entry): boolean {
     const query = filter().trim().toLowerCase();
-    return !query || entry.name.toLowerCase().includes(query)
-      || entry.directory && children(join(parent, entry.name)).some((child) => matches(join(parent, entry.name), child));
+    return (
+      !query ||
+      entry.name.toLowerCase().includes(query) ||
+      (entry.directory && children(join(parent, entry.name)).some((child) => matches(join(parent, entry.name), child)))
+    );
   }
 
-  function Rows(props: { path: string; depth: number }) {
-    const visible = () => children(props.path).filter((entry) => matches(props.path, entry));
-    return <>
-      <Show when={directoryAt(props.path)?.error}><div class="remote-tree-note">{directoryAt(props.path)?.error} <button type="button" onClick={() => list(props.path)}>{t.retry}</button></div></Show>
-      <Show when={directoryAt(props.path)?.loading}><div class="remote-tree-note">{t.loading}</div></Show>
-      <Show when={directoryAt(props.path)?.entries && !visible().length}><div class="remote-tree-note">{filter().trim() ? t.noResults : t.emptyDirectory}</div></Show>
-      <For each={visible()}>{(entry) => {
-        const path = join(props.path, entry.name);
-        const isOpen = () => expanded().has(path) || !!filter().trim() && children(path).some((child) => matches(path, child));
-        return <>
-          <div class="remote-tree-row" classList={{ selected: active()?.path === path }} style={{ "padding-left": `${8 + props.depth * 14}px` }}>
-            <button type="button" class="remote-entry" title={entry.name} aria-expanded={entry.directory ? isOpen() : undefined}
-              onClick={() => entry.directory ? toggle(path, isOpen()) : void open(path)} disabled={!entry.directory && mutating()}>
-              <Show when={entry.directory} fallback={<><span class="remote-chevron" /><FileIcon name={entry.name} /></>}>
-                {isOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                {isOpen() ? <FolderOpen class="folder-icon" size={15} /> : <Folder class="folder-icon" size={15} />}
-              </Show>
-              <span class="remote-name">{entry.name}</span>
+  function Rows(rowProps: { path: string; depth: number }) {
+    const visible = () => children(rowProps.path).filter((entry) => matches(rowProps.path, entry));
+    return (
+      <>
+        <Show when={directoryAt(rowProps.path)?.error}>
+          <div class="remote-tree-note">
+            {directoryAt(rowProps.path)?.error}{" "}
+            <button type="button" onClick={() => list(rowProps.path)}>
+              {t.retry}
             </button>
-            <div class="remote-row-actions">
-              <Show when={entry.directory}>
-                <button type="button" class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ kind: "create", path, directory: false })}><FilePlus size={13} /></button>
-                <button type="button" class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ kind: "create", path, directory: true })}><FolderPlus size={13} /></button>
-              </Show>
-              <button type="button" class="remote-icon" title={t.rename} aria-label={t.rename + " " + entry.name} onClick={() => showAction({ kind: "rename", path: props.path, directory: entry.directory, name: entry.name })}><Pencil size={13} /></button>
-              <button type="button" class="remote-icon" title={t.delete} aria-label={t.delete + " " + entry.name} onClick={() => showAction({ kind: "delete", path: props.path, directory: entry.directory, name: entry.name })}><Trash2 size={13} /></button>
-            </div>
           </div>
-          <Show when={entry.directory && isOpen()}><Rows path={path} depth={props.depth + 1} /></Show>
-        </>;
-      }}</For>
-    </>;
+        </Show>
+        <Show when={directoryAt(rowProps.path)?.loading}>
+          <div class="remote-tree-note">{t.loading}</div>
+        </Show>
+        <Show when={directoryAt(rowProps.path)?.entries && !visible().length}>
+          <div class="remote-tree-note">{filter().trim() ? t.noResults : t.emptyDirectory}</div>
+        </Show>
+        <For each={visible()}>
+          {(entry) => {
+            const path = join(rowProps.path, entry.name);
+            const isOpen = () =>
+              expanded().has(path) ||
+              (!!filter().trim() && children(path).some((child) => matches(path, child)));
+            return (
+              <>
+                <div
+                  class="remote-tree-row"
+                  classList={{
+                    selected: active()?.path === path,
+                    "menu-open": rowMenu()?.path === path,
+                  }}
+                  style={{ "padding-left": `${8 + rowProps.depth * 14}px` }}
+                  onContextMenu={(e) => openRowMenu(e, entry, rowProps.path, path)}
+                >
+                  <button
+                    type="button"
+                    class="remote-entry"
+                    title={path}
+                    aria-expanded={entry.directory ? isOpen() : undefined}
+                    onClick={() => (entry.directory ? toggle(path, isOpen()) : void open(path))}
+                    disabled={!entry.directory && mutating()}
+                  >
+                    <Show
+                      when={entry.directory}
+                      fallback={
+                        <>
+                          <span class="remote-chevron" />
+                          <FileTypeIcon name={entry.name} size={15} />
+                        </>
+                      }
+                    >
+                      {isOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <FileTypeIcon name={entry.name} directory open={isOpen()} size={15} />
+                    </Show>
+                    <span class="remote-name">{entry.name}</span>
+                  </button>
+                  <div class="remote-row-actions">
+                    <Show when={entry.directory}>
+                      <button
+                        type="button"
+                        class="remote-icon"
+                        title={t.newFile}
+                        aria-label={t.newFile}
+                        onClick={() => showAction({ kind: "create", path, directory: false })}
+                      >
+                        <FilePlus size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="remote-icon"
+                        title={t.newFolder}
+                        aria-label={t.newFolder}
+                        onClick={() => showAction({ kind: "create", path, directory: true })}
+                      >
+                        <FolderPlus size={13} />
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="remote-icon"
+                      title="在对话中引用"
+                      aria-label={`引用 ${entry.name} 到对话`}
+                      onClick={() => emitCitation(`@${path}`)}
+                    >
+                      <AtSign size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="remote-icon"
+                      title="更多操作"
+                      aria-label={`${entry.name} 更多操作`}
+                      onClick={(e) => openRowMenu(e, entry, rowProps.path, path)}
+                    >
+                      <MoreHorizontal size={13} />
+                    </button>
+                  </div>
+                </div>
+                <Show when={entry.directory && isOpen()}>
+                  <Rows path={path} depth={rowProps.depth + 1} />
+                </Show>
+              </>
+            );
+          }}
+        </For>
+      </>
+    );
   }
 
   onCleanup(() => {
     alive = false;
+    if (highlightTimer) clearTimeout(highlightTimer);
+    if (hintTimer) clearTimeout(hintTimer);
     requests.clear();
+    highlightDecorations?.clear();
     instance?.dispose();
-    for (const tab of tabs()) { tab.listener.dispose(); tab.model.dispose(); }
+    for (const tab of tabs()) {
+      tab.listener.dispose();
+      tab.model.dispose();
+    }
   });
 
-  return <div class="remote-workbench" style={{ "--explorer-width": `${explorerWidth()}px` }} hidden={!props.visible || !props.connected}>
-    <aside class="remote-explorer" aria-label={t.explorer}>
-      <header class="remote-toolbar">
-        <strong>{t.explorer}</strong>
-        <button type="button" class="remote-icon" title={t.newFile} aria-label={t.newFile} onClick={() => showAction({ kind: "create", path: "", directory: false })}><FilePlus size={14} /></button>
-        <button type="button" class="remote-icon" title={t.newFolder} aria-label={t.newFolder} onClick={() => showAction({ kind: "create", path: "", directory: true })}><FolderPlus size={14} /></button>
-        <button type="button" class="remote-icon" title={t.refresh} aria-label={t.refresh} onClick={refresh}><RefreshCw size={14} /></button>
-      </header>
-      <div class="remote-filter"><input type="search" aria-label={t.filter} placeholder={t.filter} value={filter()} onInput={(e) => setFilter(e.currentTarget.value)} /></div>
-      <div class="remote-tree"><Rows path="" depth={0} /></div>
-    </aside>
-    <ResizeHandle
-      direction="horizontal"
-      onResize={(delta) => updateExplorerWidth(explorerWidth() + delta)}
-      onReset={() => updateExplorerWidth(EXPLORER_DEFAULT_WIDTH)}
-      ariaLabel={t.explorer}
-    />
-    <section class="remote-editor" aria-label={t.editor}>
-      <div class="remote-toolbar remote-editor-toolbar">
-        <div class="remote-tabstrip" role="tablist" aria-label={t.editor}>
-          <For each={tabs()}>{(tab) =>
-            <div class="remote-tab" classList={{ selected: active() === tab }}>
-              <button type="button" class="remote-entry" title={tab.path} aria-pressed={active() === tab} onClick={() => activate(tab)}>
-                <FileIcon name={tab.path} /><span class="remote-name">{filename(tab.path)}</span>
+  return (
+    <div
+      class="remote-workbench"
+      style={{ "--explorer-width": `${explorerWidth()}px` }}
+      hidden={!props.visible || !props.connected}
+    >
+      <aside class="remote-explorer" aria-label={t.explorer}>
+        <header class="remote-toolbar">
+          <strong>{t.explorer}</strong>
+          <button
+            type="button"
+            class="remote-icon"
+            title={t.newFile}
+            aria-label={t.newFile}
+            onClick={() => showAction({ kind: "create", path: "", directory: false })}
+          >
+            <FilePlus size={14} />
+          </button>
+          <button
+            type="button"
+            class="remote-icon"
+            title={t.newFolder}
+            aria-label={t.newFolder}
+            onClick={() => showAction({ kind: "create", path: "", directory: true })}
+          >
+            <FolderPlus size={14} />
+          </button>
+          <button type="button" class="remote-icon" title={t.refresh} aria-label={t.refresh} onClick={refresh}>
+            <RefreshCw size={14} />
+          </button>
+        </header>
+        <div class="remote-filter">
+          <input
+            type="search"
+            aria-label={t.filter}
+            placeholder={t.filter}
+            value={filter()}
+            onInput={(e) => setFilter(e.currentTarget.value)}
+          />
+        </div>
+        <div class="remote-tree">
+          <Rows path="" depth={0} />
+        </div>
+      </aside>
+      <ResizeHandle
+        direction="horizontal"
+        onResize={(delta) => updateExplorerWidth(explorerWidth() + delta)}
+        onReset={() => updateExplorerWidth(EXPLORER_DEFAULT_WIDTH)}
+        ariaLabel={t.explorer}
+      />
+      <section class="remote-editor" aria-label={t.editor}>
+        <div class="remote-toolbar remote-editor-toolbar">
+          <div class="remote-tabstrip" role="tablist" aria-label={t.editor}>
+            <For each={tabs()}>
+              {(tab) => (
+                <div class="remote-tab" classList={{ selected: active() === tab }}>
+                  <button
+                    type="button"
+                    class="remote-entry"
+                    title={tab.path}
+                    aria-pressed={active() === tab}
+                    onClick={() => activate(tab)}
+                  >
+                    <FileTypeIcon name={filename(tab.path)} size={14} />
+                    <span class="remote-name">{filename(tab.path)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="remote-icon remote-tab-close"
+                    title={dirty().has(tab) ? `${t.unsaved} (${t.close})` : t.close}
+                    aria-label={t.close + " " + filename(tab.path)}
+                    disabled={busy().has(tab.path) || mutating()}
+                    onClick={() => void close(tab)}
+                  >
+                    <Show when={dirty().has(tab)} fallback={<X size={13} />}>
+                      <span class="remote-dirty" />
+                    </Show>
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+          <Show when={activeIsMarkdown()}>
+            <div class="remote-md-toggle" role="group" aria-label="Markdown 预览模式">
+              <button
+                type="button"
+                class="remote-md-btn"
+                classList={{ active: mdMode() === "code" }}
+                title="纯源码编辑"
+                onClick={() => setMdMode("code")}
+              >
+                <Code2 size={13} />
+                <span>源码</span>
               </button>
-              <button type="button" class="remote-icon remote-tab-close" title={dirty().has(tab) ? t.unsaved + " · " + t.close : t.close} aria-label={t.close + " " + filename(tab.path)}
-                disabled={busy().has(tab.path) || mutating()} onClick={() => void close(tab)}>
-                <Show when={dirty().has(tab)} fallback={<X size={13} />}><span class="remote-dirty" /></Show>
+              <button
+                type="button"
+                class="remote-md-btn"
+                classList={{ active: mdMode() === "split" }}
+                title="左右分栏实时预览"
+                onClick={() => setMdMode("split")}
+              >
+                <Columns2 size={13} />
+                <span>分栏</span>
+              </button>
+              <button
+                type="button"
+                class="remote-md-btn"
+                classList={{ active: mdMode() === "preview" }}
+                title="仅查看渲染预览"
+                onClick={() => setMdMode("preview")}
+              >
+                <BookOpen size={13} />
+                <span>预览</span>
               </button>
             </div>
-          }</For>
+          </Show>
+          <button
+            type="button"
+            class="remote-icon remote-save"
+            title={t.save}
+            aria-label={t.save}
+            disabled={!active() || !dirty().has(active()!) || busy().has(active()!.path) || mutating()}
+            onClick={save}
+          >
+            <Save size={15} />
+          </button>
         </div>
-        <button type="button" class="remote-icon remote-save" title={t.save} aria-label={t.save}
-          disabled={!active() || !dirty().has(active()!) || busy().has(active()!.path) || mutating()} onClick={save}><Save size={15} /></button>
-      </div>
-      <Show when={active()}>{(tab) => <div class="remote-editor-path" title={tab().path}><span>{tab().path}</span><Show when={busy().has(tab().path)}><span class="remote-saving">{t.saving}</span></Show></div>}</Show>
-      <Show when={error()}><div class="remote-error" role="alert"><span>{error()}</span><button type="button" class="remote-icon" aria-label={t.close} onClick={() => setError("")}><X size={14} /></button></div></Show>
-      <Show when={!active()}><div class="remote-editor-empty"><div class="remote-editor-empty-icon"><FileCode size={24} /></div><strong>{busy().size ? t.loadingEditor : t.emptyEditor}</strong><span>{t.textOnly}</span></div></Show>
-      <div class="remote-monaco" hidden={!active()} ref={container} />
-    </section>
-    <Show when={props.visible && props.connected && action()}>{(next) =>
-      <div
-        class="overlay remote-overlay"
-        onClick={(e) => {
-          if (e.target === e.currentTarget && !mutating()) setAction(undefined);
-        }}
-      >
-        <form class="dialog remote-action-dialog" role="dialog" aria-modal="true" aria-label={actionTitle(next())}
-          onSubmit={submitAction} onKeyDown={(e) => { if (e.key === "Escape" && !mutating()) setAction(undefined); }}>
-          <h2>{actionTitle(next())}</h2>
-          {(() => {
-            const entry = next();
-            return entry.kind === "delete" ? <>
-              <p>{t.confirmDelete(entry.name, entry.directory)}</p>
-              <Show when={tabs().some((tab) => dirty().has(tab) && inEntry(tab.path, join(entry.path, entry.name)))}><p class="remote-action-warn">{t.unsaved}</p></Show>
-            </> : <label>{t.entryName}<input value={name()} autofocus onInput={(e) => setName(e.currentTarget.value)} /></label>;
-          })()}
-          <Show when={actionError()}><p class="notice error" role="alert">{actionError()}</p></Show>
-          <div class="dialog-buttons">
-            <button type="button" class="secondary" disabled={mutating()} onClick={() => setAction(undefined)}>{t.cancel}</button>
-            <button
-              type="submit"
-              class={next().kind === "delete" ? "primary danger-btn" : "primary"}
-              disabled={mutating() || next().kind !== "delete" && !name().trim()}
-            >
-              {next().kind === "create" ? t.create : actionTitle(next())}
+        <Show when={active()}>
+          {(tab) => (
+            <div class="remote-editor-path" title={tab().path}>
+              <span class="remote-editor-path-text">{tab().path}</span>
+              <div class="remote-editor-path-actions">
+                <Show when={statusHint()}>
+                  <span class="remote-status-hint" role="status">
+                    {statusHint()}
+                  </span>
+                </Show>
+                <Show when={busy().has(tab().path)}>
+                  <span class="remote-saving">{t.saving}</span>
+                </Show>
+                <button
+                  type="button"
+                  class="remote-icon"
+                  title="引用当前代码或文件到对话 (Ctrl+Shift+L)"
+                  aria-label="引用当前代码或文件到对话"
+                  onClick={citeCurrentEditorSelection}
+                >
+                  <AtSign size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="remote-icon"
+                  title="复制相对路径"
+                  aria-label="复制相对路径"
+                  onClick={() =>
+                    void copyText(tab().path).then((ok) => {
+                      if (ok) flashHint("已复制相对路径");
+                    })
+                  }
+                >
+                  <Copy size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="remote-icon"
+                  title="在外部编辑器中打开"
+                  aria-label="在外部编辑器中打开"
+                  onClick={() => void openExternal(tab().path, instance?.getPosition()?.lineNumber)}
+                >
+                  <ExternalLink size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="remote-icon"
+                  title="在文件管理器中显示"
+                  aria-label="在文件管理器中显示"
+                  onClick={() => void revealPath(tab().path)}
+                >
+                  <FolderOpen size={13} />
+                </button>
+              </div>
+            </div>
+          )}
+        </Show>
+        <Show when={error()}>
+          <div class="remote-error" role="alert">
+            <span>{error()}</span>
+            <button type="button" class="remote-icon" aria-label={t.close} onClick={() => setError("")}>
+              <X size={14} />
             </button>
           </div>
-        </form>
-      </div>
-    }</Show>
-  </div>;
+        </Show>
+        <Show when={!active()}>
+          <div class="remote-editor-empty">
+            <div class="remote-editor-empty-icon">
+              <FileCode size={24} />
+            </div>
+            <strong>{busy().size ? t.loadingEditor : t.emptyEditor}</strong>
+            <span>{t.textOnly}</span>
+          </div>
+        </Show>
+        <div
+          class="remote-editor-stage"
+          classList={{
+            "md-split": effectiveMdMode() === "split",
+            "md-preview-only": effectiveMdMode() === "preview",
+          }}
+          hidden={!active()}
+        >
+          <div
+            class="remote-monaco"
+            hidden={!active() || effectiveMdMode() === "preview"}
+            ref={container}
+          />
+          <Show when={active() && effectiveMdMode() !== "code"}>
+            <div class="remote-md-preview" aria-label="Markdown 实时预览">
+              <div class="remote-md-preview-inner">
+                <MarkdownMessage
+                  text={mdContent()}
+                  onOpenFile={(raw) => void openByRawPath(raw)}
+                />
+              </div>
+            </div>
+          </Show>
+        </div>
+      </section>
+
+      <Show when={rowMenu()}>
+        {(menu) => (
+          <div
+            class="remote-context-menu"
+            role="menu"
+            style={{ left: `${menu().x}px`, top: `${menu().y}px` }}
+          >
+            <Show when={menu().directory}>
+              <button
+                type="button"
+                role="menuitem"
+                class="remote-ctx-item"
+                onClick={() => {
+                  const target = menu();
+                  setRowMenu(null);
+                  showAction({ kind: "create", path: target.path, directory: false });
+                }}
+              >
+                <FilePlus size={13} />
+                <span>{t.newFile}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="remote-ctx-item"
+                onClick={() => {
+                  const target = menu();
+                  setRowMenu(null);
+                  showAction({ kind: "create", path: target.path, directory: true });
+                }}
+              >
+                <FolderPlus size={13} />
+                <span>{t.newFolder}</span>
+              </button>
+              <div class="remote-ctx-sep" role="separator" />
+            </Show>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                emitCitation(`@${target.path}`);
+              }}
+            >
+              <AtSign size={13} />
+              <span>在对话中引用 @文件</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                void openExternal(target.path);
+              }}
+            >
+              <ExternalLink size={13} />
+              <span>在外部编辑器中打开</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                void revealPath(target.path);
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>在文件管理器中显示</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                void copyText(target.path).then((ok) => {
+                  if (ok) flashHint("已复制相对路径");
+                });
+              }}
+            >
+              <Copy size={13} />
+              <span>复制相对路径</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                const full = toFullProjectPath(props.project, target.path);
+                void copyText(full).then((ok) => {
+                  if (ok) flashHint("已复制完整路径");
+                });
+              }}
+            >
+              <Copy size={13} />
+              <span>复制完整路径</span>
+            </button>
+            <div class="remote-ctx-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                showAction({
+                  kind: "rename",
+                  path: target.parent,
+                  directory: target.directory,
+                  name: target.name,
+                });
+              }}
+            >
+              <Pencil size={13} />
+              <span>{t.rename}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="remote-ctx-item danger"
+              onClick={() => {
+                const target = menu();
+                setRowMenu(null);
+                showAction({
+                  kind: "delete",
+                  path: target.parent,
+                  directory: target.directory,
+                  name: target.name,
+                });
+              }}
+            >
+              <Trash2 size={13} />
+              <span>{t.delete}</span>
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <Show when={props.visible && props.connected && action()}>
+        {(next) => (
+          <div
+            class="overlay remote-overlay"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !mutating()) setAction(undefined);
+            }}
+          >
+            <form
+              class="dialog remote-action-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label={actionTitle(next())}
+              onSubmit={submitAction}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && !mutating()) setAction(undefined);
+              }}
+            >
+              <h2>{actionTitle(next())}</h2>
+              {(() => {
+                const entry = next();
+                return entry.kind === "delete" ? (
+                  <>
+                    <p>{t.confirmDelete(entry.name, entry.directory)}</p>
+                    <Show
+                      when={tabs().some(
+                        (tab) => dirty().has(tab) && inEntry(tab.path, join(entry.path, entry.name)),
+                      )}
+                    >
+                      <p class="remote-action-warn">{t.unsaved}</p>
+                    </Show>
+                  </>
+                ) : (
+                  <label>
+                    {t.entryName}
+                    <input value={name()} autofocus onInput={(e) => setName(e.currentTarget.value)} />
+                  </label>
+                );
+              })()}
+              <Show when={actionError()}>
+                <p class="notice error" role="alert">
+                  {actionError()}
+                </p>
+              </Show>
+              <div class="dialog-buttons">
+                <button type="button" class="secondary" disabled={mutating()} onClick={() => setAction(undefined)}>
+                  {t.cancel}
+                </button>
+                <button
+                  type="submit"
+                  class={next().kind === "delete" ? "primary danger-btn" : "primary"}
+                  disabled={mutating() || (next().kind !== "delete" && !name().trim())}
+                >
+                  {next().kind === "create" ? t.create : actionTitle(next())}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </Show>
+    </div>
+  );
 }
