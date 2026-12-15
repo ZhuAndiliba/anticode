@@ -83,6 +83,7 @@ export type OfficialLsCandidate = {
   label: string;
   matchedVersion?: string | null;
   sizeBytes: number;
+  alreadyImported?: boolean;
 };
 
 export type LsStatus = {

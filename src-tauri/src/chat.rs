@@ -85,9 +85,46 @@ pub fn models(status: &Value) -> Vec<Model> {
     found
 }
 
+pub fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_windows_drive_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 pub fn workspace_uri(path: &str) -> Result<String> {
-    if !path.starts_with('/') || path.chars().any(char::is_control) {
-        bail!("Enter an absolute Linux project path such as /home/me/project.");
+    if path.is_empty() || path.chars().any(char::is_control) {
+        bail!("Enter an absolute project path such as /home/me/project or D:\\code\\project.");
+    }
+    if is_windows_drive_path(path) {
+        let drive = (path.as_bytes()[0] as char).to_ascii_uppercase();
+        let mut segments = Vec::new();
+        for segment in path[3..].split(['\\', '/']) {
+            match segment {
+                "" | "." => (),
+                ".." => {
+                    segments.pop();
+                }
+                _ => segments.push(segment),
+            }
+        }
+        let mut uri = Url::parse(&format!("file:///{drive}:/"))?;
+        if !segments.is_empty() {
+            uri.path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("Invalid file URI"))?
+                .pop_if_empty()
+                .extend(segments);
+        }
+        return Ok(uri.into());
+    }
+    if !path.starts_with('/') {
+        bail!("Enter an absolute project path such as /home/me/project or D:\\code\\project.");
     }
     let mut segments = Vec::new();
     for segment in path.split('/') {
@@ -112,11 +149,21 @@ pub fn workspace_path_from_uri(uri: &str) -> Option<String> {
     if parsed.scheme() != "file" {
         return None;
     }
-    let decoded = parsed
+    let mut decoded = parsed
         .path_segments()?
         .filter(|segment| !segment.is_empty())
         .map(|segment| percent_decode(segment))
         .collect::<Vec<_>>();
+    if let Some(first) = decoded.first_mut()
+        && is_windows_drive_segment(first)
+    {
+        let drive = (first.as_bytes()[0] as char).to_ascii_uppercase();
+        *first = format!("{drive}:");
+        if decoded.len() == 1 {
+            return Some(format!("{drive}:/"));
+        }
+        return Some(decoded.join("/"));
+    }
     Some(format!("/{}", decoded.join("/")))
 }
 
@@ -1171,6 +1218,33 @@ mod tests {
             "file:///tmp/100%2520"
         );
         assert!(workspace_uri("~/project").is_err());
+    }
+
+    #[test]
+    fn encodes_windows_drive_paths_and_normalizes_uri_case() {
+        assert_eq!(
+            workspace_uri(r"D:\code\antigravity-desktop").unwrap(),
+            "file:///D:/code/antigravity-desktop"
+        );
+        assert_eq!(
+            workspace_uri("d:/my project#1/sub/../a").unwrap(),
+            "file:///D:/my%20project%231/a"
+        );
+        assert_eq!(workspace_uri(r"C:\").unwrap(), "file:///C:/");
+        assert!(workspace_uri("D:relative").is_err());
+
+        assert_eq!(
+            workspace_path_from_uri("file:///d%3A/code/antigravity-desktop").as_deref(),
+            Some("D:/code/antigravity-desktop")
+        );
+        assert_eq!(
+            workspace_path_from_uri("file:///D:/").as_deref(),
+            Some("D:/")
+        );
+        assert_eq!(
+            normalize_uri_key("file:///d%3A/code/antigravity-desktop/"),
+            normalize_uri_key("file:///D:/code/antigravity-desktop")
+        );
     }
 
     #[test]

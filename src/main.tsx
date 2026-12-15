@@ -97,9 +97,15 @@ type HostKeyQueueItem = {
 };
 
 const NEW_CHAT_KEY = "__new__";
-const basename = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
+const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 const normalizePath = (path: string) => {
   const trimmed = path.trim();
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const slash = trimmed.replace(/\\/g, "/");
+    const drive = slash[0].toUpperCase();
+    const rest = slash.slice(2).replace(/\/+$/, "");
+    return rest ? `${drive}:${rest}` : `${drive}:/`;
+  }
   if (trimmed === "/") return "/";
   return trimmed.replace(/\/+$/, "");
 };

@@ -133,6 +133,8 @@ pub struct OfficialLsCandidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_version: Option<String>,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub already_imported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,7 +731,7 @@ impl LsManager {
             marker_version
         };
 
-        let official_candidates = self.scan_local_official_candidates().await;
+        let official_candidates = self.scan_local_official_candidates(&seen_versions).await;
 
         Ok(LsStatus {
             host: host.to_owned(),
@@ -744,7 +746,10 @@ impl LsManager {
         })
     }
 
-    async fn scan_local_official_candidates(&self) -> Vec<OfficialLsCandidate> {
+    async fn scan_local_official_candidates(
+        &self,
+        installed_versions: &HashSet<String>,
+    ) -> Vec<OfficialLsCandidate> {
         let mut candidates = Vec::new();
         let Ok(home) = self.local_home() else {
             return candidates;
@@ -774,16 +779,27 @@ impl LsManager {
                 if let Ok(meta) = fs::metadata(&path).await
                     && meta.is_file()
                 {
-                    let matched_version = sha256_file(&path)
-                        .await
-                        .ok()
-                        .and_then(|hash| match_verified_sha256(&hash))
-                        .map(str::to_owned);
+                    let hash = sha256_file(&path).await.ok();
+                    let matched_version = hash
+                        .as_deref()
+                        .and_then(match_verified_sha256)
+                        .map(str::to_owned)
+                        .or_else(|| detect_official_bundle_version(&path));
+                    let imported_fallback = hash
+                        .as_deref()
+                        .map(|h| format!("imported-{}", &h[..8.min(h.len())]));
+                    let already_imported = matched_version
+                        .as_deref()
+                        .is_some_and(|v| installed_versions.contains(v))
+                        || imported_fallback
+                            .as_deref()
+                            .is_some_and(|v| installed_versions.contains(v));
                     candidates.push(OfficialLsCandidate {
                         path: path.to_string_lossy().into_owned(),
                         label: label.to_owned(),
                         matched_version,
                         size_bytes: meta.len(),
+                        already_imported,
                     });
                 }
             }
@@ -808,16 +824,27 @@ impl LsManager {
                 if let Ok(meta) = fs::metadata(&path).await
                     && meta.is_file()
                 {
-                    let matched_version = sha256_file(&path)
-                        .await
-                        .ok()
-                        .and_then(|hash| match_verified_sha256(&hash))
-                        .map(str::to_owned);
+                    let hash = sha256_file(&path).await.ok();
+                    let matched_version = hash
+                        .as_deref()
+                        .and_then(match_verified_sha256)
+                        .map(str::to_owned)
+                        .or_else(|| detect_official_bundle_version(&path));
+                    let imported_fallback = hash
+                        .as_deref()
+                        .map(|h| format!("imported-{}", &h[..8.min(h.len())]));
+                    let already_imported = matched_version
+                        .as_deref()
+                        .is_some_and(|v| installed_versions.contains(v))
+                        || imported_fallback
+                            .as_deref()
+                            .is_some_and(|v| installed_versions.contains(v));
                     candidates.push(OfficialLsCandidate {
                         path: path.to_string_lossy().into_owned(),
                         label: label.to_owned(),
                         matched_version,
                         size_bytes: meta.len(),
+                        already_imported,
                     });
                 }
             }
@@ -840,16 +867,27 @@ impl LsManager {
                 if let Ok(meta) = fs::metadata(&path).await
                     && meta.is_file()
                 {
-                    let matched_version = sha256_file(&path)
-                        .await
-                        .ok()
-                        .and_then(|hash| match_verified_sha256(&hash))
-                        .map(str::to_owned);
+                    let hash = sha256_file(&path).await.ok();
+                    let matched_version = hash
+                        .as_deref()
+                        .and_then(match_verified_sha256)
+                        .map(str::to_owned)
+                        .or_else(|| detect_official_bundle_version(&path));
+                    let imported_fallback = hash
+                        .as_deref()
+                        .map(|h| format!("imported-{}", &h[..8.min(h.len())]));
+                    let already_imported = matched_version
+                        .as_deref()
+                        .is_some_and(|v| installed_versions.contains(v))
+                        || imported_fallback
+                            .as_deref()
+                            .is_some_and(|v| installed_versions.contains(v));
                     candidates.push(OfficialLsCandidate {
                         path: path.to_string_lossy().into_owned(),
                         label: label.to_owned(),
                         matched_version,
                         size_bytes: meta.len(),
+                        already_imported,
                     });
                 }
             }
@@ -1297,6 +1335,8 @@ trap - EXIT HUP INT TERM
             v.to_owned()
         } else if let Some(matched) = match_verified_sha256(&hash) {
             matched.to_owned()
+        } else if let Some(bundle_ver) = detect_official_bundle_version(candidate_path) {
+            bundle_ver
         } else {
             format!("imported-{}", &hash[..8.min(hash.len())])
         };
@@ -1567,6 +1607,38 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
     }
 }
 
+fn detect_official_bundle_version(bin_path: &Path) -> Option<String> {
+    let resources_dir = bin_path.parent()?.parent()?;
+    let candidates = [
+        resources_dir.join("app").join("package.json"),
+        resources_dir.join("app").join("product.json"),
+        resources_dir.join("package.json"),
+    ];
+    for file in candidates {
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        for key in ["antigravityVersion", "ideVersion", "version"] {
+            if let Some(raw) = json.get(key).and_then(Value::as_str)
+                && let Ok(ver) = validate_version(raw)
+                && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
 async fn write_local_marker(base: &Path, version: &str) -> Result<()> {
     fs::create_dir_all(base).await?;
     let marker = base.join("installed-version");
@@ -1655,11 +1727,22 @@ fn parse_remote_probe_output(host: &str, stdout: &str, host_cfg: &HostLsConfig) 
                 custom_size = size.parse().unwrap_or(0);
             }
             ["CANDIDATE", label, path, size, sha] => {
+                let matched_version = match_verified_sha256(sha).map(str::to_owned);
+                let sha_trimmed = sha.trim();
+                let imported_fallback = (!sha_trimmed.is_empty())
+                    .then(|| format!("imported-{}", &sha_trimmed[..8.min(sha_trimmed.len())]));
+                let already_imported = matched_version
+                    .as_deref()
+                    .is_some_and(|v| seen_versions.contains(v))
+                    || imported_fallback
+                        .as_deref()
+                        .is_some_and(|v| seen_versions.contains(v));
                 official_candidates.push(OfficialLsCandidate {
                     path: (*path).to_owned(),
                     label: (*label).to_owned(),
-                    matched_version: match_verified_sha256(sha).map(str::to_owned),
+                    matched_version,
                     size_bytes: size.parse().unwrap_or(0),
+                    already_imported,
                 });
             }
             _ => {}
@@ -1745,7 +1828,7 @@ async fn run_remote_shell(
     match target {
         RemoteShellTarget::Wsl(distro) => {
             let mut cmd = hidden_command("wsl.exe");
-            cmd.args(["-d", distro, "--", "sh", "-c", script, "antigravity-ls"])
+            cmd.args(["-d", distro, "--exec", "sh", "-c", script, "antigravity-ls"])
                 .args(args)
                 .kill_on_drop(true);
             let output = timeout(limit, cmd.output())
@@ -1787,7 +1870,7 @@ async fn run_remote_shell_streaming(
     match target {
         RemoteShellTarget::Wsl(distro) => {
             let mut cmd = hidden_command("wsl.exe");
-            cmd.args(["-d", distro, "--", "sh", "-c", script, "antigravity-ls"])
+            cmd.args(["-d", distro, "--exec", "sh", "-c", script, "antigravity-ls"])
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2022,6 +2105,24 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
             status.official_candidates[0].matched_version.as_deref(),
             Some("2.40.1")
         );
+        assert!(status.official_candidates[0].already_imported);
+    }
+
+    #[test]
+    fn detects_official_bundle_version_from_sibling_app_metadata() {
+        let root = std::env::temp_dir().join(format!("agd-bundle-ver-{}", Uuid::new_v4()));
+        let bin = root.join("resources").join("bin").join("language_server.exe");
+        let app_dir = root.join("resources").join("app");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(&bin, b"fake").unwrap();
+        std::fs::write(app_dir.join("package.json"), r#"{"version":"2.41.0"}"#).unwrap();
+
+        assert_eq!(
+            detect_official_bundle_version(&bin).as_deref(),
+            Some("2.41.0")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

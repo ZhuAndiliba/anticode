@@ -372,7 +372,7 @@ async fn read_certificate_wsl(distro: &str, port: u16) -> Result<Certificate> {
         .args([
             "-d",
             distro,
-            "--",
+            "--exec",
             "sh",
             "-c",
             &format!(
@@ -619,7 +619,7 @@ impl Remote {
         let csrf = Uuid::new_v4().to_string();
         let args = setup_args("launch", version, &csrf, custom_path.unwrap_or(""));
         let mut cmd = hidden_command("wsl.exe");
-        cmd.args(["-d", &distro, "--"])
+        cmd.args(["-d", &distro, "--exec"])
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -831,7 +831,7 @@ impl Remote {
                 let output = timeout(
                     Duration::from_secs(380),
                     hidden_command("wsl.exe")
-                        .args(["-d", distro, "--"])
+                        .args(["-d", distro, "--exec"])
                         .args(&args)
                         .kill_on_drop(true)
                         .output(),
@@ -933,7 +933,7 @@ impl Remote {
                 let output = timeout(
                     Duration::from_secs(30),
                     hidden_command("wsl.exe")
-                        .args(["-d", distro, "--", "sh", "-c", &shell_command])
+                        .args(["-d", distro, "--exec", "sh", "-c", &shell_command])
                         .kill_on_drop(true)
                         .output(),
                 )

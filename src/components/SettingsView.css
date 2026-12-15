@@ -574,6 +574,12 @@
   color: #935b14;
 }
 
+.ls-unsupported-box.info {
+  background: #f5f8ff;
+  border-color: #d6e1fc;
+  color: #36508a;
+}
+
 .ls-unsupported-box strong {
   display: block;
   font-size: 12px;

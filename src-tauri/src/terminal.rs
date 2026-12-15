@@ -432,7 +432,7 @@ fn build_local_shell_command(cwd: Option<&str>) -> CommandBuilder {
 
 fn build_wsl_shell_command(distro: &str, cwd: Option<&str>) -> CommandBuilder {
     let mut cmd = CommandBuilder::new("wsl.exe");
-    cmd.args(["-d", distro, "--", "sh", "-c"]);
+    cmd.args(["-d", distro, "--exec", "sh", "-c"]);
     if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
         cmd.arg(cwd_shell_command(dir));
     } else {

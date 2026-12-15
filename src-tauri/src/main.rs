@@ -665,16 +665,29 @@ async fn add_project(
 ) -> CommandResult<()> {
     Box::pin(async {
         let path = path.trim().to_owned();
-        chat::workspace_uri(&path)?;
-        if !state
-            .ssh
-            .list_targets()
-            .await?
+        let targets = state.ssh.list_targets().await?;
+        let target = targets
             .iter()
-            .any(|entry| entry.alias == host)
-        {
-            bail!("This target client is not configured.");
+            .find(|entry| entry.alias == host)
+            .context("This target client is not configured.")?;
+        match target.kind {
+            ssh::TargetKind::Wsl | ssh::TargetKind::Ssh => {
+                if !path.starts_with('/') {
+                    bail!("WSL / SSH 目标请输入 Linux 绝对路径，例如 /home/me/project。");
+                }
+            }
+            ssh::TargetKind::Local => {
+                #[cfg(windows)]
+                if !chat::is_windows_drive_path(&path) {
+                    bail!("Windows 本机请输入绝对路径，例如 D:\\code\\antigravity-desktop。");
+                }
+                #[cfg(not(windows))]
+                if !path.starts_with('/') {
+                    bail!("本机目标请输入绝对路径，例如 /home/me/project。");
+                }
+            }
         }
+        chat::workspace_uri(&path)?;
         let mut projects = state.projects.lock().await;
         let mut next = projects.clone();
         let paths = next.entry(host).or_default();

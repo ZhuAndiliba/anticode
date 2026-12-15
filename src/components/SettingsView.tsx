@@ -77,6 +77,11 @@ const stageLabel = (stage: LsInstallProgress["stage"]): string => {
   }
 };
 
+const formatLsVersion = (version: string): string => {
+  if (version === "custom") return "自定义路径";
+  return /^\d/.test(version) ? `v${version}` : version;
+};
+
 const sourceLabel = (source: InstalledLsVersion["source"]): string => {
   switch (source) {
     case "managed":
@@ -416,11 +421,12 @@ export function SettingsView(props: {
       );
       setLsStatuses(key, updated);
       const isOnline = props.sessions[key]?.phase === "online";
+      const displayVer = formatLsVersion(version);
       showNotice(
         "success",
         isOnline
-          ? `已将启用版本切换为 v${version}（重新连接该客户端后生效）。`
-          : `已将启用版本切换为 v${version}。`,
+          ? `已将启用版本切换为 ${displayVer}（重新连接该客户端后生效）。`
+          : `已将启用版本切换为 ${displayVer}。`,
       );
     } catch (err) {
       setLsError(key, `切换启用版本失败：${String(err)}`);
@@ -430,7 +436,8 @@ export function SettingsView(props: {
   }
 
   async function uninstallLsVersion(alias: string, version: string) {
-    if (!window.confirm(`确定删除语言服务器版本 v${version} 吗？删除后如需使用可重新下载。`)) {
+    const displayVer = formatLsVersion(version);
+    if (!window.confirm(`确定删除语言服务器版本 ${displayVer} 吗？删除后如需使用可重新下载或重新导入。`)) {
       return;
     }
     const key = hostKey(alias);
@@ -441,7 +448,7 @@ export function SettingsView(props: {
         invoke<LsStatus>("ls_uninstall", { host: alias, version }),
       );
       setLsStatuses(key, updated);
-      showNotice("success", `已卸载语言服务器 v${version}。`);
+      showNotice("success", `已卸载语言服务器 ${displayVer}。`);
     } catch (err) {
       setLsError(key, `卸载失败：${String(err)}`);
     } finally {
@@ -552,13 +559,13 @@ export function SettingsView(props: {
   function lsSummaryBadge(host: Host): { text: string; tone: "ok" | "warn" | "muted" } {
     const cached = lsStatuses[hostKey(host.alias)];
     if (cached) {
-      if (!cached.supported) return { text: "暂不支持 LS", tone: "warn" };
       if (cached.customPath) return { text: "自定义 LS", tone: "ok" };
-      if (cached.activeVersion) return { text: `LS v${cached.activeVersion}`, tone: "ok" };
+      if (cached.activeVersion) return { text: `LS ${formatLsVersion(cached.activeVersion)}`, tone: "ok" };
+      if (!cached.supported) return { text: "需导入/配置 LS", tone: "warn" };
       return { text: "LS 未安装", tone: "muted" };
     }
     const liveVer = props.sessions[hostKey(host.alias)]?.languageServerVersion;
-    if (liveVer) return { text: `LS v${liveVer}`, tone: "ok" };
+    if (liveVer) return { text: `LS ${formatLsVersion(liveVer)}`, tone: "ok" };
     return { text: "管理 LS", tone: "muted" };
   }
 
@@ -914,7 +921,7 @@ export function SettingsView(props: {
                               </div>
                               <div class="ls-stat-box">
                                 <span class="ls-stat-label">当前启用版本</span>
-                                <strong>{st().activeVersion ? `v${st().activeVersion}` : "未启用"}</strong>
+                                <strong>{st().activeVersion ? formatLsVersion(st().activeVersion!) : "未启用"}</strong>
                               </div>
                               <div class="ls-stat-box">
                                 <span class="ls-stat-label">自定义路径</span>
@@ -923,13 +930,22 @@ export function SettingsView(props: {
                             </div>
 
                             <Show when={!st().supported}>
-                              <div class="ls-unsupported-box">
+                              <div
+                                class="ls-unsupported-box"
+                                classList={{ info: st().installed.length > 0 || !!st().customPath }}
+                              >
                                 <AlertTriangle size={16} />
                                 <div>
-                                  <strong>当前平台暂不支持自动安装官方语言服务器</strong>
+                                  <strong>
+                                    {st().installed.length > 0 || st().customPath
+                                      ? "当前平台暂不支持在线直连下载裸二进制"
+                                      : "当前平台暂不支持在线直连下载语言服务器"}
+                                  </strong>
                                   <p>
-                                    {st().unsupportedReason ||
-                                      "官方语言服务器二进制当前未覆盖此操作系统或架构，你仍可在下方配置自定义 LS 路径。"}
+                                    {st().installed.length > 0 || st().customPath
+                                      ? "当前客户端已配置可用语言服务器；如需更新版本，可在下方重新免下载导入官方新版或调整自定义路径。"
+                                      : st().unsupportedReason ||
+                                        "官方语言服务器裸二进制当前未覆盖此操作系统或架构，可导入本机官方 Antigravity 或配置自定义 LS 路径。"}
                                   </p>
                                 </div>
                               </div>
@@ -991,28 +1007,35 @@ export function SettingsView(props: {
                                     {(cand) => (
                                       <div class="ls-candidate-row">
                                         <div class="ls-candidate-info">
-                                          <div class="ls-candidate-title">
-                                            <strong>{cand.label}</strong>
-                                            <Show when={cand.matchedVersion}>
-                                              {(ver) => <span class="pill-verified">匹配 v{ver()}</span>}
-                                            </Show>
-                                            <span class="ls-size-text">{formatBytes(cand.sizeBytes)}</span>
+                                            <div class="ls-candidate-title">
+                                              <strong>{cand.label}</strong>
+                                              <Show when={cand.matchedVersion}>
+                                                {(ver) => <span class="pill-verified">匹配 {formatLsVersion(ver())}</span>}
+                                              </Show>
+                                              <Show when={cand.alreadyImported}>
+                                                <span class="pill-installed">已导入</span>
+                                              </Show>
+                                              <span class="ls-size-text">{formatBytes(cand.sizeBytes)}</span>
+                                            </div>
+                                            <code class="ls-path-text" title={cand.path}>
+                                              {cand.path}
+                                            </code>
                                           </div>
-                                          <code class="ls-path-text" title={cand.path}>
-                                            {cand.path}
-                                          </code>
-                                        </div>
-                                        <button
-                                          type="button"
-                                          class="primary compact"
-                                          disabled={!!busy()}
-                                          onClick={() =>
-                                            void importOfficialLs(alias(), cand.path, cand.matchedVersion ?? null)
-                                          }
-                                        >
-                                          <FolderInput size={12} />
-                                          {busy() === `import:${cand.path}` ? "正在导入…" : "免下载导入"}
-                                        </button>
+                                          <button
+                                            type="button"
+                                            class={cand.alreadyImported ? "secondary compact" : "primary compact"}
+                                            disabled={!!busy()}
+                                            onClick={() =>
+                                              void importOfficialLs(alias(), cand.path, cand.matchedVersion ?? null)
+                                            }
+                                          >
+                                            <FolderInput size={12} />
+                                            {busy() === `import:${cand.path}`
+                                              ? "正在导入…"
+                                              : cand.alreadyImported
+                                                ? "重新导入"
+                                                : "免下载导入"}
+                                          </button>
                                       </div>
                                     )}
                                   </For>
@@ -1036,7 +1059,7 @@ export function SettingsView(props: {
                                       <div class="ls-version-row" classList={{ active: item.active }}>
                                         <div class="ls-version-info">
                                           <div class="ls-version-title">
-                                            <strong>v{item.version}</strong>
+                                            <strong>{formatLsVersion(item.version)}</strong>
                                             <span class={`source-pill source-${item.source}`}>
                                               {sourceLabel(item.source)}
                                             </span>
@@ -1070,7 +1093,7 @@ export function SettingsView(props: {
                                             title={
                                               item.active
                                                 ? "当前启用中的版本不能删除，请先切换至其他版本"
-                                                : `删除 v${item.version}`
+                                                : `删除 ${formatLsVersion(item.version)}`
                                             }
                                             onClick={() => void uninstallLsVersion(alias(), item.version)}
                                           >
@@ -1088,7 +1111,11 @@ export function SettingsView(props: {
                             {/* Available Releases Catalog */}
                             <div class="ls-subblock">
                               <div class="ls-subblock-head">
-                                <h4>可用版本目录 · 已验证稳定版</h4>
+                                <h4>
+                                  {st().supported
+                                    ? "可用版本目录 · 已验证稳定版"
+                                    : "可用版本目录 · 已验证稳定版（仅支持 Linux x86_64 在线下载）"}
+                                </h4>
                                 <span class="count">{mergedReleases().verified.length} 个版本</span>
                               </div>
                               <div class="ls-release-list">
@@ -1134,12 +1161,16 @@ export function SettingsView(props: {
                               <div class="ls-subblock-head">
                                 <div>
                                   <h4>官方新版（实验）</h4>
-                                  <span class="ls-subblock-note">未内置 SHA-256 白名单校验，仅供尝鲜测试</span>
+                                  <span class="ls-subblock-note">
+                                    {st().supported
+                                      ? "未内置 SHA-256 白名单校验，仅供尝鲜测试"
+                                      : "在线直连下载仅适用于 Linux x86_64 目标（如 WSL / SSH）"}
+                                  </span>
                                 </div>
                                 <button
                                   type="button"
                                   class="secondary compact"
-                                  disabled={fetchingReleases()}
+                                  disabled={!st().supported || fetchingReleases()}
                                   onClick={() => void fetchOfficialReleases()}
                                 >
                                   <RefreshCw size={12} classList={{ spin: fetchingReleases() }} />
@@ -1150,7 +1181,9 @@ export function SettingsView(props: {
                                 when={mergedReleases().experimental.length > 0}
                                 fallback={
                                   <p class="ls-muted-empty">
-                                    暂无额外官方实验版本，可点击右上角“拉取官方新版”在线检查。
+                                    {st().supported
+                                      ? "暂无额外官方实验版本，可点击右上角“拉取官方新版”在线检查。"
+                                      : "当前平台暂不支持在线拉取裸二进制，请使用上方「免下载导入」或切换至 WSL / SSH 目标。"}
                                   </p>
                                 }
                               >

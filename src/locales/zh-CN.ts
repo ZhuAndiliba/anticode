@@ -232,8 +232,13 @@ export const messages = {
       return `输入客户端 ${label} 上的项目绝对路径。`;
     },
     projectPathLabel: "项目绝对路径",
-    projectPathPlaceholder: (kind?: TargetKind) =>
-      kind === "local" ? "/path/to/my-app" : "/home/user/projects/my-app",
+    projectPathPlaceholder: (kind?: TargetKind) => {
+      if (kind === "local") {
+        const isWin = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+        return isWin ? "D:\\code\\my-app" : "/path/to/my-app";
+      }
+      return "/home/user/projects/my-app";
+    },
     cancel: "取消",
     addFolder: "添加目录",
   },

@@ -25,7 +25,10 @@ struct ProjectPath {
 }
 
 fn valid_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
+    !matches!(name, "" | "." | "..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
 }
 
 fn remote_path(uri: &Url) -> Option<String> {
@@ -33,8 +36,8 @@ fn remote_path(uri: &Url) -> Option<String> {
 }
 
 fn join_remote(parent: &str, name: &str) -> String {
-    if parent == "/" {
-        format!("/{name}")
+    if parent == "/" || parent.ends_with('/') {
+        format!("{parent}{name}")
     } else {
         format!("{parent}/{name}")
     }
@@ -45,7 +48,14 @@ fn split_remote(path: &str) -> Option<(&str, &str)> {
     if name.is_empty() {
         return None;
     }
-    Some((if parent.is_empty() { "/" } else { parent }, name))
+    if parent.is_empty() {
+        return Some(("/", name));
+    }
+    let bytes = parent.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some((&path[..=parent.len()], name));
+    }
+    Some((parent, name))
 }
 
 impl ProjectPath {
@@ -385,6 +395,34 @@ mod tests {
                 },
                 Entry {
                     name: "b%.txt".into(),
+                    directory: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_windows_drive_project_paths_and_entries() {
+        let path = ProjectPath::new(r"D:\code\my app", "src/main.rs").unwrap();
+        assert_eq!(path.root, "file:///D:/code/my%20app");
+        assert_eq!(path.parts, ["src", "main.rs"]);
+        assert!(ProjectPath::new(r"D:\code", r"src\main.rs").is_err());
+
+        let dir = Url::parse("file:///D:/").unwrap();
+        let listing = json!({ "entries": [
+            { "uri": "file:///d%3A/README.md", "fileType": FILE },
+            { "uri": "file:///D:/code", "fileType": DIR },
+            { "uri": "file:///D:/code/nested.txt", "fileType": FILE },
+        ] });
+        assert_eq!(
+            entries(&dir, &listing).unwrap(),
+            [
+                Entry {
+                    name: "code".into(),
+                    directory: true
+                },
+                Entry {
+                    name: "README.md".into(),
                     directory: false
                 },
             ]
