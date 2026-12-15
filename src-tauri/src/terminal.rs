@@ -460,12 +460,15 @@ impl TerminalManager {
         let cleanup_sessions = self.sessions.clone();
         let cleanup_id = id.clone();
         let host = target.host.alias.clone();
+        // The PTY reader runs on a plain OS thread, so the runtime handle must be captured here.
+        let runtime = tokio::runtime::Handle::current();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = done.clone();
         let on_done = move || {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    cleanup_sessions.lock().await.remove(&cleanup_id);
-                });
-            }
+            done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            runtime.spawn(async move {
+                cleanup_sessions.lock().await.remove(&cleanup_id);
+            });
         };
 
         let session = match target.transport {
@@ -495,10 +498,11 @@ impl TerminalManager {
             }
         };
 
-        self.sessions
-            .lock()
-            .await
-            .insert(id.clone(), Arc::new(session));
+        let mut sessions = self.sessions.lock().await;
+        // The shell may already have exited before the session was registered.
+        if !done.load(std::sync::atomic::Ordering::SeqCst) {
+            sessions.insert(id.clone(), Arc::new(session));
+        }
         Ok(id)
     }
 
@@ -581,6 +585,37 @@ mod tests {
         let out = decoder.push(&[b'a', 0xff, b'b']);
         assert_eq!(out, "a\u{FFFD}b");
         assert!(decoder.flush().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exited_pty_session_is_removed_from_manager() {
+        let manager = TerminalManager::default();
+        let target = ResolvedTarget {
+            host: crate::ssh::Host {
+                alias: "local".into(),
+                label: "local".into(),
+                kind: crate::ssh::TargetKind::Local,
+                hostname: String::new(),
+                user: String::new(),
+                port: 0,
+                wsl_distro: None,
+                auth_method: None,
+                private_key_path: None,
+                has_password: false,
+                has_passphrase: false,
+            },
+            transport: TargetTransport::Local,
+        };
+        let id = manager.open(target, None, 80, 24, |_| {}).await.unwrap();
+        let _ = manager.write(&id, b"exit\n").await;
+        for _ in 0..100 {
+            if manager.count().await == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("exited PTY session was never cleaned up");
     }
 
     #[test]

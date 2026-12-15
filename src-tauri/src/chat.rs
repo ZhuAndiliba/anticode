@@ -2274,7 +2274,8 @@ fn unix_seconds_to_iso8601(secs: i64) -> String {
 
 fn parse_iso8601_to_unix_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    // Byte-index slicing below would panic on a multi-byte character.
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
     let bytes = s.as_bytes();
@@ -5831,6 +5832,12 @@ mod tests {
         );
         assert_eq!(serialized["quotaPools"][0]["windowWeekly"]["isReset"], false);
         assert_eq!(serialized["quotaPools"][0]["modelLabels"][0], "Gemini 4 Neon");
+    }
+
+    #[test]
+    fn iso8601_parser_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_iso8601_to_unix_secs("2026-12-15T12:34:5\u{e9}"), None);
+        assert_eq!(parse_iso8601_to_unix_secs("2026-12-15T12:34:56+\u{e9}\u{e9}00"), None);
     }
 
     #[test]
