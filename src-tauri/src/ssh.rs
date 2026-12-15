@@ -1449,11 +1449,167 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
     }
 }
 
+const POOL_MAX_SESSIONS: usize = 8;
+const POOL_IDLE: Duration = Duration::from_secs(120);
+
+struct PooledConnection {
+    handle: Arc<client::Handle<VerifyHost>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    last_used: Arc<std::sync::Mutex<std::time::Instant>>,
+}
+
+type PoolSlot = Arc<Mutex<Option<PooledConnection>>>;
+
+static SHELL_POOL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PoolSlot>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A session channel on a shared SSH connection. Dropping it frees the slot.
+pub(crate) struct PooledChannel {
+    pub channel: russh::Channel<client::Msg>,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    _dedicated: Option<client::Handle<VerifyHost>>,
+}
+
+fn pool_key(settings: &SshSettings) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(
+        format!(
+            "{}\0{}\0{}\0{:?}\0{:?}",
+            settings.host.hostname,
+            settings.host.port,
+            settings.host.user,
+            settings.auth,
+            settings.expected_host_key
+        )
+        .as_bytes(),
+    );
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn connect_with_timeout(settings: &SshSettings) -> Result<client::Handle<VerifyHost>> {
+    timeout(Duration::from_secs(25), Box::pin(connect(settings.clone())))
+        .await
+        .context("Timed out connecting to SSH host")?
+}
+
+/// Opens a session channel for a short command, reusing one SSH connection per
+/// host instead of paying a full handshake and authentication for every command.
+pub(crate) async fn open_pooled_session(settings: &SshSettings) -> Result<PooledChannel> {
+    let key = pool_key(settings);
+    let slot: PoolSlot = SHELL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    for attempt in 0..2 {
+        let (handle, slots, last_used) = {
+            let mut guard = slot.lock().await;
+            if guard.as_ref().is_some_and(|conn| conn.handle.is_closed()) {
+                *guard = None;
+            }
+            if guard.is_none() {
+                let conn = PooledConnection {
+                    handle: Arc::new(connect_with_timeout(settings).await?),
+                    slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_SESSIONS)),
+                    last_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                };
+                spawn_pool_reaper(key.clone(), slot.clone(), &conn);
+                *guard = Some(conn);
+            }
+            let conn = guard.as_ref().expect("pooled connection was just set");
+            *conn.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+            (conn.handle.clone(), conn.slots.clone(), conn.last_used.clone())
+        };
+        let permit = slots.acquire_owned().await?;
+        *last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        match handle.channel_open_session().await {
+            Ok(channel) => {
+                return Ok(PooledChannel {
+                    channel,
+                    _slot: Some(permit),
+                    _dedicated: None,
+                });
+            }
+            Err(_) if handle.is_closed() && attempt == 0 => {
+                let mut guard = slot.lock().await;
+                if guard
+                    .as_ref()
+                    .is_some_and(|conn| Arc::ptr_eq(&conn.handle, &handle))
+                {
+                    *guard = None;
+                }
+            }
+            // The server refused another session on a live connection (for
+            // example a low MaxSessions): fall back to a dedicated connection.
+            Err(_) => break,
+        }
+    }
+    let dedicated = connect_with_timeout(settings).await?;
+    let channel = dedicated.channel_open_session().await?;
+    Ok(PooledChannel {
+        channel,
+        _slot: None,
+        _dedicated: Some(dedicated),
+    })
+}
+
+fn spawn_pool_reaper(key: String, slot: PoolSlot, conn: &PooledConnection) {
+    let handle = Arc::downgrade(&conn.handle);
+    let slots = conn.slots.clone();
+    let last_used = conn.last_used.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Some(handle) = handle.upgrade() else { return };
+            let idle = last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            let busy = slots.available_permits() < POOL_MAX_SESSIONS;
+            if !handle.is_closed() && (busy || idle < POOL_IDLE) {
+                continue;
+            }
+            let mut guard = slot.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|conn| Arc::ptr_eq(&conn.handle, &handle))
+            {
+                *guard = None;
+                drop(guard);
+                let mut pool = SHELL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.get(&key).is_some_and(|s| Arc::strong_count(s) <= 2) {
+                    pool.remove(&key);
+                }
+            }
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            return;
+        }
+    });
+}
+
+pub(crate) async fn exec_output_pooled(
+    settings: &SshSettings,
+    command: &str,
+    limit: Duration,
+) -> Result<(u32, String, String)> {
+    let mut pooled = open_pooled_session(settings).await?;
+    timeout(limit, exec_on_channel(&mut pooled.channel, command))
+        .await
+        .context("Timed out running SSH command")?
+}
+
 pub(crate) async fn exec_output(
     ssh: &client::Handle<VerifyHost>,
     command: &str,
 ) -> Result<(u32, String, String)> {
     let mut channel = ssh.channel_open_session().await?;
+    exec_on_channel(&mut channel, command).await
+}
+
+async fn exec_on_channel(
+    channel: &mut russh::Channel<client::Msg>,
+    command: &str,
+) -> Result<(u32, String, String)> {
     channel.exec(true, command).await?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

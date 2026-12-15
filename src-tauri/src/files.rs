@@ -430,36 +430,24 @@ pub(crate) async fn run_remote_shell(
             }
         }
         TargetTransport::Ssh(settings) => {
-            let handle = timeout(
-                Duration::from_secs(25),
-                Box::pin(ssh::connect(settings.clone())),
-            )
-            .await
-            .context("Timed out connecting to SSH host")??;
             let command = build_sh_command(script, args);
-            let result = if let Some(input) = stdin_data {
-                timeout(limit, exec_ssh_with_stdin(&handle, &command, input))
+            if let Some(input) = stdin_data {
+                let mut pooled = ssh::open_pooled_session(settings).await?;
+                timeout(limit, exec_ssh_with_stdin(&mut pooled.channel, &command, input))
                     .await
-                    .context("Timed out running SSH command")
+                    .context("Timed out running SSH command")?
             } else {
-                timeout(limit, ssh::exec_output(&handle, &command))
-                    .await
-                    .context("Timed out running SSH command")
-            };
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-            result?
+                ssh::exec_output_pooled(settings, &command, limit).await
+            }
         }
     }
 }
 
 async fn exec_ssh_with_stdin(
-    ssh_handle: &russh::client::Handle<ssh::VerifyHost>,
+    channel: &mut russh::Channel<russh::client::Msg>,
     command: &str,
     stdin_data: &[u8],
 ) -> Result<(u32, String, String)> {
-    let mut channel = ssh_handle.channel_open_session().await?;
     channel.exec(true, command).await?;
     for chunk in stdin_data.chunks(32 * 1024) {
         channel.data(chunk).await?;

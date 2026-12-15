@@ -2338,20 +2338,8 @@ async fn run_remote_shell(
             ))
         }
         RemoteShellTarget::Ssh(settings) => {
-            let handle = timeout(
-                Duration::from_secs(25),
-                Box::pin(ssh::connect(settings.clone())),
-            )
-            .await
-            .context("Timed out connecting to SSH host")??;
             let cmd = build_sh_command(script, args);
-            let result = timeout(limit, ssh::exec_output(&handle, &cmd))
-                .await
-                .context("Timed out running SSH command");
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-            result?
+            ssh::exec_output_pooled(settings, &cmd, limit).await
         }
     }
 }
