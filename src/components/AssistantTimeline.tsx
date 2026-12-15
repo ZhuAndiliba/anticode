@@ -311,13 +311,14 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
             <Match when={seg.kind === "text"}>
               {(() => {
                 const textSeg = seg as Extract<HistorySegment, { kind: "text" }>;
-                const isLast = () => idx() === lastTextIndex();
+                const isLastText = () => idx() === lastTextIndex();
+                const isTailSegment = () => idx() === props.segments.length - 1;
                 return (
                   <div class="ag-tl-text">
                     <MarkdownMessage
                       role="assistant"
                       text={textSeg.text}
-                      streaming={Boolean(props.streaming && isLast())}
+                      streaming={Boolean(props.streaming && isTailSegment())}
                       showSuggestions={false}
                       showActions={!props.streaming && Boolean(textSeg.text)}
                       onOpenFile={props.onOpenFile}
@@ -325,7 +326,7 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                       onFileLinkContextMenu={props.onFileLinkContextMenu}
                       onOpenSwarm={props.onOpenSwarm}
                       onOpenConversation={props.onOpenConversation}
-                      onForkHere={isLast() ? props.onForkHere : undefined}
+                      onForkHere={isLastText() ? props.onForkHere : undefined}
                       onQuote={props.onQuote}
                       onAskBtw={props.onAskBtw}
                     />

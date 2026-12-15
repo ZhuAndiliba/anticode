@@ -4162,7 +4162,7 @@ pub async fn subscribe_conversation(
             } else if !running {
                 Duration::from_secs(8)
             } else {
-                Duration::from_secs(30)
+                Duration::from_secs(10)
             };
 
             let next_ev = tokio::select! {
@@ -4203,64 +4203,71 @@ pub async fn subscribe_conversation(
                         }
                         continue;
                     }
-                    if !running {
-                        let check_res = tokio::select! {
-                            biased;
-                            _ = cancel.changed() => return,
-                            res = remote.unary("GetCascadeTrajectory", json!({"cascadeId": cascade})) => res,
-                        };
-                        if let Ok(meta) = check_res {
-                            let meta_running = meta["status"]
-                                .as_str()
-                                .is_some_and(is_active_run_status);
-                            let meta_steps = meta["numTotalSteps"]
-                                .as_u64()
-                                .or_else(|| meta["stepCount"].as_u64())
-                                .map(|n| n as usize)
-                                .unwrap_or(steps.len());
-                            if meta_running || meta_steps > steps.len() {
-                                let fresh_res = tokio::select! {
-                                    biased;
-                                    _ = cancel.changed() => return,
-                                    res = fetch_trajectory_steps_map(remote, &cascade, &mut image_cache) => res,
-                                };
-                                if let Ok(fresh) = fresh_res
-                                    && (fresh != steps || meta_running != running)
-                                {
-                                    let prev_turn = cached_turn_offset;
-                                    steps = fresh;
-                                    running = meta_running;
-                                    active_guard.set(running);
-                                    cached_turn_offset = latest_user_turn_offset(&steps);
-                                    if cached_turn_offset != prev_turn {
-                                        cached_prefix_count = count_prefix_messages(
-                                            &steps,
-                                            cached_turn_offset,
-                                            &image_cache,
-                                        );
-                                    }
-                                    let include_imgs =
-                                        sent_images_turn_offset != Some(cached_turn_offset);
-                                    sent_images_turn_offset = Some(cached_turn_offset);
-                                    let delta = build_turn_delta(
-                                        &cascade,
+                    // Safety reconciliation on quiet streams:
+                    // - when idle (!running): catch background task/subagent wakeups (every 8s)
+                    // - when active (running): catch dropped final status frames or silent completion (every 10s)
+                    let check_res = tokio::select! {
+                        biased;
+                        _ = cancel.changed() => return,
+                        res = remote.unary("GetCascadeTrajectory", json!({"cascadeId": cascade})) => res,
+                    };
+                    if let Ok(meta) = check_res {
+                        let meta_running = meta["status"]
+                            .as_str()
+                            .is_some_and(is_active_run_status);
+                        let meta_steps = meta["numTotalSteps"]
+                            .as_u64()
+                            .or_else(|| meta["stepCount"].as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(steps.len());
+                        if meta_running != running || meta_steps > steps.len() {
+                            let fresh_res = tokio::select! {
+                                biased;
+                                _ = cancel.changed() => return,
+                                res = fetch_trajectory_steps_map(remote, &cascade, &mut image_cache) => res,
+                            };
+                            if let Ok(fresh) = fresh_res
+                                && (fresh != steps || meta_running != running)
+                            {
+                                let prev_turn = cached_turn_offset;
+                                let finished_now = running && !meta_running;
+                                steps = fresh;
+                                running = meta_running;
+                                active_guard.set(running);
+                                cached_turn_offset = latest_user_turn_offset(&steps);
+                                if cached_turn_offset != prev_turn {
+                                    cached_prefix_count = count_prefix_messages(
                                         &steps,
-                                        &image_cache,
                                         cached_turn_offset,
-                                        cached_prefix_count,
-                                        include_imgs,
-                                        running,
-                                        &approvals,
-                                        None,
-                                        &telemetry,
-                                        last_error.clone(),
+                                        &image_cache,
                                     );
-                                    if stream.send(delta).is_err() {
-                                        return;
-                                    }
-                                    // Reopen a fresh stream if LS woke up without pushing on this socket
-                                    break;
                                 }
+                                let next_diffs = if finished_now && !effective_project.is_empty() {
+                                    get_diffs(remote, &cascade, &effective_project).await.ok()
+                                } else {
+                                    None
+                                };
+                                let include_imgs =
+                                    sent_images_turn_offset != Some(cached_turn_offset);
+                                sent_images_turn_offset = Some(cached_turn_offset);
+                                let delta = build_turn_delta(
+                                    &cascade,
+                                    &steps,
+                                    &image_cache,
+                                    cached_turn_offset,
+                                    cached_prefix_count,
+                                    include_imgs,
+                                    running,
+                                    &approvals,
+                                    next_diffs,
+                                    &telemetry,
+                                    last_error.clone(),
+                                );
+                                if stream.send(delta).is_err() {
+                                    return;
+                                }
+                                // Reopen a fresh stream if LS progressed without pushing on this socket
+                                break;
                             }
                         }
                     }

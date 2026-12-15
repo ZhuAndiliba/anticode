@@ -763,6 +763,10 @@ function App() {
   const [composerQuotes, setComposerQuotes] = createStore<Record<string, ComposerQuoteAttachment[]>>({});
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
+  const [pendingUserEcho, setPendingUserEcho] = createStore<
+    Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
+  >({});
+  const queueDrainInflight = new Set<string>();
   const [selectedEffort, setSelectedEffort] = createSignal<ReasoningEffort>("medium");
 
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
@@ -1870,6 +1874,13 @@ function App() {
         const prevError = prevChat?.error;
 
         if (event.type === "snapshot") {
+          const echo = pendingUserEcho[finalKey];
+          if (echo) {
+            const youCount = event.messages.filter((m) => m.role === "you").length;
+            if (youCount > echo.prevYouCount || (!event.running && Boolean(event.error))) {
+              setPendingUserEcho(finalKey, null);
+            }
+          }
           setChats(finalKey, {
             cascadeId: event.cascadeId,
             messages: event.messages,
@@ -1940,6 +1951,14 @@ function App() {
               error: event.error ?? undefined,
               lastActivityAt: Date.now(),
             });
+          }
+          const echoAfterDelta = pendingUserEcho[finalKey];
+          if (echoAfterDelta) {
+            const allMsgs = chats[finalKey]?.messages ?? [];
+            const youCount = allMsgs.filter((m) => m.role === "you").length;
+            if (youCount > echoAfterDelta.prevYouCount || (!event.running && Boolean(event.error))) {
+              setPendingUserEcho(finalKey, null);
+            }
           }
         }
 
@@ -2024,7 +2043,8 @@ function App() {
               lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
             );
             const pendingQueue = queues[finalKey];
-            if (pendingQueue && pendingQueue.length > 0) {
+            if (pendingQueue && pendingQueue.length > 0 && !queueDrainInflight.has(finalKey)) {
+              queueDrainInflight.add(finalKey);
               const [nextQueued, ...rest] = pendingQueue;
               setQueues(finalKey, rest);
               queueMicrotask(() => {
@@ -2036,6 +2056,8 @@ function App() {
                   images: nextQueued.images ?? [],
                   effort: selectedEffort(),
                   clearDraft: false,
+                }).finally(() => {
+                  queueDrainInflight.delete(finalKey);
                 });
               });
             }
@@ -3547,11 +3569,25 @@ function App() {
       base64: img.base64,
     }));
 
+    // Show instant 0ms user bubble echo without mutating LS-owned `messages` array.
+    const existingMsgs = chats[activeKey]?.messages ?? [];
+    const prevYouCount = existingMsgs.filter((m) => m.role === "you").length;
+    setPendingUserEcho(activeKey, {
+      text: text || displayText,
+      images: imageList.map((img, i) => ({
+        index: img.index || i + 1,
+        name: img.name,
+        mimeType: img.mimeType,
+        dataUrl: img.previewUrl || `data:${img.mimeType};base64,${img.base64}`,
+      })),
+      prevYouCount,
+    });
+
     // Mark sending immediately; messages themselves come strictly from the persistent
     // StreamAgentStateUpdates subscription so UI state can never diverge from LS.
     setChats(activeKey, {
       cascadeId: initialCascade || undefined,
-      messages: chats[activeKey]?.messages ?? [],
+      messages: existingMsgs,
       loading: false,
       error: undefined,
       lastErrorDiagnosis: null,
@@ -3586,6 +3622,12 @@ function App() {
       });
       if (epochs.get(host) !== epoch) return false;
       if (returnedCascadeId && returnedCascadeId !== initialCascade) {
+        const echoToMove = pendingUserEcho[activeKey];
+        setPendingUserEcho(activeKey, null);
+        if (echoToMove) {
+          const nextKey = makeChatKey(host, project, returnedCascadeId);
+          setPendingUserEcho(nextKey, echoToMove);
+        }
         migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
         setChats(activeKey, {
           messages: [],
@@ -3606,6 +3648,7 @@ function App() {
       return true;
     } catch (error) {
       const errStr = String(error);
+      setPendingUserEcho(activeKey, null);
       if (epochs.get(host) === epoch) {
         setChats(activeKey, { pending: false, stopping: false, error: errStr });
         void diagnoseAndStoreError(activeKey, errStr);
@@ -3896,9 +3939,57 @@ function App() {
     };
   });
 
+  // Safety net: automatically drain queued messages whenever the active chat settles to idle
+  // (covers reconnects or missed running->idle edges so items never get stranded in the queue).
+  createEffect(() => {
+    const key = chatKey();
+    const host = selectedHost();
+    const project = selectedPath();
+    const cid = selectedCascade();
+    const c = chat();
+    const q = queues[key];
+    if (
+      !key ||
+      !host ||
+      !ready() ||
+      !q ||
+      q.length === 0 ||
+      c?.pending ||
+      c?.loading ||
+      c?.error ||
+      c?.lastErrorDiagnosis ||
+      queueDrainInflight.has(key)
+    ) {
+      return;
+    }
+    const lastMsg = c?.messages?.[c.messages.length - 1];
+    if (lastMsg?.cancelled) return;
+    queueDrainInflight.add(key);
+    const [nextQueued, ...rest] = q;
+    setQueues(key, rest);
+    queueMicrotask(() => {
+      void sendMessageInternal({
+        host,
+        project,
+        initialCascade: cid,
+        text: nextQueued.text,
+        images: nextQueued.images ?? [],
+        effort: selectedEffort(),
+        clearDraft: false,
+      }).finally(() => {
+        queueDrainInflight.delete(key);
+      });
+    });
+  });
+
   const activeStallHint = createMemo<ComposerStallHint | null>(() => {
     const c = chat();
     if (!c?.pending || (c.approvals?.length ?? 0) > 0) return null;
+    // Do not warn about stalling while a background command task is actively running
+    const hasRunningBgTask = (c.messages ?? []).some((m) =>
+      (m.segments ?? []).some((seg) => seg.kind === "task" && seg.status === "running"),
+    );
+    if (hasRunningBgTask) return null;
     const thresholdMin = settings().stallHintMinutes ?? 5;
     if (thresholdMin <= 0) return null;
     const lastTs = c.lastActivityAt ?? stallNowMs();
@@ -4857,6 +4948,34 @@ function App() {
                                       );
                                     }}
                                   </For>
+                                  <Show when={pendingUserEcho[chatKey()]}>
+                                    {(echo) => (
+                                      <>
+                                        <article class="message you">
+                                          <div class="bubble">
+                                            <MarkdownMessage
+                                              role="user"
+                                              text={echo().text}
+                                              images={echo().images}
+                                              showSuggestions={false}
+                                              showActions={false}
+                                            />
+                                          </div>
+                                        </article>
+                                        <article class="message assistant">
+                                          <div class="msg-head">
+                                            <span class="msg-avatar" aria-hidden="true">
+                                              <OrbitMark />
+                                            </span>
+                                            <span class="msg-author">Antigravity</span>
+                                          </div>
+                                          <div class="bubble">
+                                            <ThinkingDots label={t.chat.thinking} />
+                                          </div>
+                                        </article>
+                                      </>
+                                    )}
+                                  </Show>
                                 </Show>
                               </Show>
                               <For each={chat()?.approvals?.map(approvalKey)}>
