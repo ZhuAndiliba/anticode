@@ -2081,8 +2081,7 @@ fn synthesize_5h_bucket_for_models(
             Some((_, best_frac, best_reset)) => {
                 clamped < best_frac - 1e-6
                     || ((clamped - best_frac).abs() <= 1e-6
-                        && reset_secs.is_some()
-                        && best_reset.is_none_or(|b| reset_secs.unwrap() < b))
+                        && reset_secs.is_some_and(|rs| best_reset.is_none_or(|b| rs < b)))
             }
         };
         if is_better {
@@ -2098,6 +2097,24 @@ fn synthesize_5h_bucket_for_models(
         reset_time: chosen.reset_time.clone(),
         is_reset,
     })
+}
+
+fn apply_bucket_to_pool(pool: &mut QuotaPoolItem, bucket: QuotaBucketItem) {
+    if bucket.window == "weekly" {
+        if pool
+            .window_weekly
+            .as_ref()
+            .is_none_or(|cur| prefer_bucket(cur, &bucket))
+        {
+            pool.window_weekly = Some(bucket);
+        }
+    } else if pool
+        .window_5h
+        .as_ref()
+        .is_none_or(|cur| prefer_bucket(cur, &bucket))
+    {
+        pool.window_5h = Some(bucket);
+    }
 }
 
 fn build_quota_pools(
@@ -2145,35 +2162,23 @@ fn build_quota_pools(
                         }
                     }
                 }
-                let pool = if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
-                    existing
+                if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
+                    for bucket in parsed_buckets {
+                        apply_bucket_to_pool(existing, bucket);
+                    }
                 } else {
-                    pools.push(QuotaPoolItem {
+                    let mut pool = QuotaPoolItem {
                         key: key.clone(),
                         label,
                         display_name: resolved_display,
                         window_5h: None,
                         window_weekly: None,
                         model_labels: Vec::new(),
-                    });
-                    pools.last_mut().unwrap()
-                };
-                for bucket in parsed_buckets {
-                    if bucket.window == "weekly" {
-                        if pool
-                            .window_weekly
-                            .as_ref()
-                            .is_none_or(|cur| prefer_bucket(cur, &bucket))
-                        {
-                            pool.window_weekly = Some(bucket);
-                        }
-                    } else if pool
-                        .window_5h
-                        .as_ref()
-                        .is_none_or(|cur| prefer_bucket(cur, &bucket))
-                    {
-                        pool.window_5h = Some(bucket);
+                    };
+                    for bucket in parsed_buckets {
+                        apply_bucket_to_pool(&mut pool, bucket);
                     }
+                    pools.push(pool);
                 }
             }
         } else if let Some(buckets) = extract_top_level_buckets(summary) {
@@ -2182,33 +2187,19 @@ fn build_quota_pools(
                     continue;
                 };
                 let (key, label) = quota_pool_identity("", &bucket.bucket_id, index);
-                let pool = if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
-                    existing
+                if let Some(existing) = pools.iter_mut().find(|p| p.key == key) {
+                    apply_bucket_to_pool(existing, bucket);
                 } else {
-                    pools.push(QuotaPoolItem {
+                    let mut pool = QuotaPoolItem {
                         key: key.clone(),
                         label: label.clone(),
                         display_name: label,
                         window_5h: None,
                         window_weekly: None,
                         model_labels: Vec::new(),
-                    });
-                    pools.last_mut().unwrap()
-                };
-                if bucket.window == "weekly" {
-                    if pool
-                        .window_weekly
-                        .as_ref()
-                        .is_none_or(|cur| prefer_bucket(cur, &bucket))
-                    {
-                        pool.window_weekly = Some(bucket);
-                    }
-                } else if pool
-                    .window_5h
-                    .as_ref()
-                    .is_none_or(|cur| prefer_bucket(cur, &bucket))
-                {
-                    pool.window_5h = Some(bucket);
+                    };
+                    apply_bucket_to_pool(&mut pool, bucket);
+                    pools.push(pool);
                 }
             }
         }
