@@ -1173,7 +1173,7 @@ code {
 
 .conflict-card {
   margin-top: 16px;
-  max-width: 480px;
+  max-width: 560px;
   width: 100%;
   text-align: left;
   padding: 14px 16px;
@@ -1198,6 +1198,19 @@ code {
   font-size: var(--text-sm);
   line-height: 1.6;
   color: var(--text-secondary);
+}
+
+.conflict-cmd {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  border: 1px solid var(--warn-border);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .conflict-card-actions {

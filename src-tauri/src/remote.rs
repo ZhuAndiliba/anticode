@@ -42,6 +42,20 @@ pub struct OfficialConflict {
     pub host: String,
     pub process: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    #[serde(default)]
+    pub can_stop_process: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetectedConflict {
+    process: String,
+    pid: Option<u32>,
+    command_preview: Option<String>,
+    can_stop_process: bool,
 }
 
 pub fn extract_official_conflict_error(err: &anyhow::Error) -> Option<String> {
@@ -50,16 +64,71 @@ pub fn extract_official_conflict_error(err: &anyhow::Error) -> Option<String> {
     Some(text[idx..].to_owned())
 }
 
-fn official_conflict_error(host: &str, process: &str) -> anyhow::Error {
+fn official_conflict_error(host: &str, detected: &DetectedConflict) -> anyhow::Error {
     let payload = OfficialConflict {
         host: host.to_owned(),
-        process: process.to_owned(),
+        process: detected.process.clone(),
         reason: format!(
-            "检测到官方 Antigravity（{process}）正在运行并占用官方数据目录，为防止历史记录与状态库并发写入冲突，已暂停共享模式连接。可关闭官方客户端后重试，或本次临时以隔离目录启动。"
+            "检测到官方 Antigravity（{}）正在运行并占用官方数据目录，为防止历史记录与状态库并发写入冲突，已暂停共享模式连接。可关闭官方客户端后重试，或使用隔离目录启动。",
+            detected.process
         ),
+        pid: detected.pid,
+        command_preview: detected.command_preview.clone(),
+        can_stop_process: detected.can_stop_process,
     };
     let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     anyhow::anyhow!("{OFFICIAL_CONFLICT_PREFIX}{encoded}")
+}
+
+fn sanitize_cmdline_preview(cmdline: &str) -> String {
+    let mut parts = Vec::new();
+    let mut redact_next = false;
+    for tok in cmdline.split_whitespace() {
+        if redact_next {
+            parts.push("***".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower == "--csrf_token" {
+            parts.push(tok.to_owned());
+            redact_next = true;
+        } else if lower.starts_with("--csrf_token=") {
+            parts.push("--csrf_token=***".to_owned());
+        } else {
+            parts.push(tok.to_owned());
+        }
+    }
+    let joined = parts.join(" ");
+    let mut preview: String = joined.chars().take(140).collect();
+    if joined.chars().count() > 140 {
+        preview.push('…');
+    }
+    preview
+}
+
+fn has_app_data_dir(lower: &str, name: &str) -> bool {
+    let patterns = [
+        format!("app_data_dir={name}"),
+        format!("app_data_dir {name}"),
+        format!("app_data_dir=\"{name}\""),
+        format!("app_data_dir \"{name}\""),
+    ];
+    for pat in patterns {
+        let mut search = lower;
+        while let Some(idx) = search.find(&pat) {
+            let after = &search[idx + pat.len()..];
+            let boundary_ok = match after.bytes().next() {
+                None => true,
+                Some(b) => b.is_ascii_whitespace() || matches!(b, b'"' | b'\''),
+            };
+            if boundary_ok {
+                return true;
+            }
+            search = &search[idx + pat.len()..];
+        }
+    }
+    false
 }
 
 pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool {
@@ -73,16 +142,22 @@ pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool 
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("antigravity-desktop") {
-        return false;
-    }
     if !lower.contains("language_server") {
         return false;
     }
-    lower.contains("app_data_dir=antigravity")
-        || lower.contains("app_data_dir antigravity")
-        || lower.contains("app_data_dir=\"antigravity\"")
-        || lower.contains(".antigravity-server")
+    if has_app_data_dir(&lower, "antigravity-desktop")
+        || has_app_data_dir(&lower, "antigravity-cli")
+        || has_app_data_dir(&lower, "antigravity-ide")
+    {
+        return false;
+    }
+    if has_app_data_dir(&lower, "antigravity") {
+        return true;
+    }
+    if lower.contains("app_data_dir") {
+        return false;
+    }
+    lower.contains(".antigravity-server")
         || lower.contains(".antigravity-hub-server")
         || lower.contains(".antigravity-ide-server")
         || lower.contains(r"\antigravity\resources\bin\language_server")
@@ -90,10 +165,26 @@ pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool 
         || lower.contains("antigravity.app/contents/resources/bin/language_server")
 }
 
+fn parse_ps_pid_and_cmdline(line: &str) -> Option<(u32, &str)> {
+    let trimmed = line.trim_start();
+    let idx = trimmed.find(char::is_whitespace)?;
+    let pid = trimmed[..idx].parse::<u32>().ok()?;
+    let cmdline = trimmed[idx..].trim();
+    (!cmdline.is_empty()).then_some((pid, cmdline))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_cim_pid_and_cmdline(line: &str) -> Option<(u32, &str)> {
+    let (pid_str, cmdline) = line.split_once('\t')?;
+    let pid = pid_str.trim().parse::<u32>().ok()?;
+    let cmdline = cmdline.trim();
+    (!cmdline.is_empty()).then_some((pid, cmdline))
+}
+
 async fn detect_official_conflict_local(
     own_csrf: Option<&str>,
     fast_runtime_only: bool,
-) -> Option<String> {
+) -> Option<DetectedConflict> {
     #[cfg(windows)]
     {
         if let Ok(Ok(out)) = timeout(
@@ -107,7 +198,12 @@ async fn detect_official_conflict_local(
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
             if stdout.to_ascii_lowercase().contains("antigravity.exe") {
-                return Some("Antigravity.exe".to_owned());
+                return Some(DetectedConflict {
+                    process: "Antigravity.exe".to_owned(),
+                    pid: None,
+                    command_preview: None,
+                    can_stop_process: false,
+                });
             }
         }
 
@@ -147,7 +243,7 @@ async fn detect_official_conflict_local(
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%'\" | ForEach-Object { $_.CommandLine }",
+                    "Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
                 ])
                 .kill_on_drop(true)
                 .output(),
@@ -156,8 +252,15 @@ async fn detect_official_conflict_local(
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
-                if is_conflicting_ls_cmdline(line, own_csrf) {
-                    return Some("language_server.exe".to_owned());
+                if let Some((pid, cmdline)) = parse_windows_cim_pid_and_cmdline(line)
+                    && is_conflicting_ls_cmdline(cmdline, own_csrf)
+                {
+                    return Some(DetectedConflict {
+                        process: "language_server.exe".to_owned(),
+                        pid: Some(pid),
+                        command_preview: Some(sanitize_cmdline_preview(cmdline)),
+                        can_stop_process: true,
+                    });
                 }
             }
         }
@@ -168,16 +271,16 @@ async fn detect_official_conflict_local(
     {
         let _ = fast_runtime_only;
         let own_csrf = own_csrf.map(str::to_owned);
-        tokio::task::spawn_blocking(move || -> Option<String> {
+        tokio::task::spawn_blocking(move || -> Option<DetectedConflict> {
             let entries = std::fs::read_dir("/proc").ok()?;
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                let Ok(pid) = name_str.parse::<u32>() else {
                     continue;
-                }
+                };
                 let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
                     continue;
                 };
@@ -191,7 +294,12 @@ async fn detect_official_conflict_local(
                     .collect::<Vec<_>>()
                     .join(" ");
                 if is_conflicting_ls_cmdline(&cmdline, own_csrf.as_deref()) {
-                    return Some("language_server".to_owned());
+                    return Some(DetectedConflict {
+                        process: "language_server".to_owned(),
+                        pid: Some(pid),
+                        command_preview: Some(sanitize_cmdline_preview(&cmdline)),
+                        can_stop_process: true,
+                    });
                 }
             }
             None
@@ -207,7 +315,7 @@ async fn detect_official_conflict_local(
         if let Ok(Ok(out)) = timeout(
             Duration::from_secs(3),
             hidden_command("ps")
-                .args(["-eo", "args="])
+                .args(["-eo", "pid=,args="])
                 .kill_on_drop(true)
                 .output(),
         )
@@ -215,8 +323,15 @@ async fn detect_official_conflict_local(
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
-                if is_conflicting_ls_cmdline(line, own_csrf) {
-                    return Some("language_server".to_owned());
+                if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
+                    && is_conflicting_ls_cmdline(cmdline, own_csrf)
+                {
+                    return Some(DetectedConflict {
+                        process: "language_server".to_owned(),
+                        pid: Some(pid),
+                        command_preview: Some(sanitize_cmdline_preview(cmdline)),
+                        can_stop_process: true,
+                    });
                 }
             }
         }
@@ -224,11 +339,14 @@ async fn detect_official_conflict_local(
     }
 }
 
-async fn detect_official_conflict_wsl(distro: &str, own_csrf: Option<&str>) -> Option<String> {
+async fn detect_official_conflict_wsl(
+    distro: &str,
+    own_csrf: Option<&str>,
+) -> Option<DetectedConflict> {
     let out = timeout(
         Duration::from_secs(4),
         hidden_command("wsl.exe")
-            .args(["-d", distro, "--exec", "sh", "-c", "ps -eo args= 2>/dev/null || true"])
+            .args(["-d", distro, "--exec", "sh", "-c", "ps -eo pid=,args= 2>/dev/null || true"])
             .kill_on_drop(true)
             .output(),
     )
@@ -237,8 +355,15 @@ async fn detect_official_conflict_wsl(distro: &str, own_csrf: Option<&str>) -> O
     .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines() {
-        if is_conflicting_ls_cmdline(line, own_csrf) {
-            return Some("language_server (WSL)".to_owned());
+        if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
+            && is_conflicting_ls_cmdline(cmdline, own_csrf)
+        {
+            return Some(DetectedConflict {
+                process: "language_server (WSL)".to_owned(),
+                pid: Some(pid),
+                command_preview: Some(sanitize_cmdline_preview(cmdline)),
+                can_stop_process: true,
+            });
         }
     }
     None
@@ -247,23 +372,291 @@ async fn detect_official_conflict_wsl(distro: &str, own_csrf: Option<&str>) -> O
 async fn detect_official_conflict_ssh(
     ssh: &client::Handle<ssh::VerifyHost>,
     own_csrf: Option<&str>,
-) -> Option<String> {
+) -> Option<DetectedConflict> {
     let (_, stdout, _) = timeout(
         Duration::from_secs(5),
-        ssh::exec_output(ssh, "ps -eo args= 2>/dev/null || true"),
+        ssh::exec_output(ssh, "ps -eo pid=,args= 2>/dev/null || true"),
     )
     .await
     .ok()?
     .ok()?;
     for line in stdout.lines() {
-        if is_conflicting_ls_cmdline(line, own_csrf) {
-            return Some("language_server (SSH)".to_owned());
+        if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
+            && is_conflicting_ls_cmdline(cmdline, own_csrf)
+        {
+            return Some(DetectedConflict {
+                process: "language_server (SSH)".to_owned(),
+                pid: Some(pid),
+                command_preview: Some(sanitize_cmdline_preview(cmdline)),
+                can_stop_process: true,
+            });
         }
     }
     None
 }
 
-fn parse_pb_conversation_ids(lines: &str, limit: usize) -> Vec<String> {
+pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result<()> {
+    if pid == 0 {
+        bail!("Invalid process ID.");
+    }
+    match &target.transport {
+        TargetTransport::Local => {
+            if pid == std::process::id() {
+                bail!("Refusing to stop the desktop application process.");
+            }
+            #[cfg(windows)]
+            {
+                let inspect = timeout(
+                    Duration::from_secs(4),
+                    hidden_command("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!(
+                                "Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\" | ForEach-Object {{ \"$($_.Name)`t$($_.CommandLine)\" }}"
+                            ),
+                        ])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .context("Timed out inspecting Windows process")??;
+                let line = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
+                if line.is_empty() {
+                    return Ok(());
+                }
+                let Some((name, cmdline)) = line.split_once('\t') else {
+                    bail!("Could not verify target Windows process {pid}.");
+                };
+                if !name.to_ascii_lowercase().starts_with("language_server")
+                    || !is_conflicting_ls_cmdline(cmdline, None)
+                {
+                    bail!("Process {pid} is no longer a conflicting official language_server.");
+                }
+                let _ = timeout(
+                    Duration::from_secs(4),
+                    hidden_command("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!("Stop-Process -Id {pid} -ErrorAction SilentlyContinue"),
+                        ])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let alive = timeout(
+                        Duration::from_secs(2),
+                        hidden_command("tasklist")
+                            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|out| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .contains(&format!("\"{pid}\""))
+                    });
+                    if !alive {
+                        return Ok(());
+                    }
+                }
+                bail!("Process {pid} did not exit within timeout. Please close it manually.");
+            }
+            #[cfg(unix)]
+            {
+                let cmdline = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        match std::fs::read(format!("/proc/{pid}/cmdline")) {
+                            Ok(bytes) => bytes
+                                .split(|&b| b == 0)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| String::from_utf8_lossy(s))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let out = timeout(
+                            Duration::from_secs(3),
+                            hidden_command("ps")
+                                .args(["-p", &pid.to_string(), "-o", "args="])
+                                .kill_on_drop(true)
+                                .output(),
+                        )
+                        .await
+                        .context("Timed out inspecting local process")??;
+                        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if text.is_empty() {
+                            return Ok(());
+                        }
+                        text
+                    }
+                };
+                if !is_conflicting_ls_cmdline(&cmdline, None) {
+                    bail!("Process {pid} is no longer a conflicting official language_server.");
+                }
+                let _ = timeout(
+                    Duration::from_secs(3),
+                    hidden_command("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let alive = hidden_command("kill")
+                        .args(["-0", &pid.to_string()])
+                        .kill_on_drop(true)
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success());
+                    if !alive {
+                        return Ok(());
+                    }
+                }
+                bail!("Process {pid} did not exit within timeout.");
+            }
+        }
+        TargetTransport::Wsl { distro } => {
+            let pid_str = pid.to_string();
+            let inspect = timeout(
+                Duration::from_secs(4),
+                hidden_command("wsl.exe")
+                    .args([
+                        "-d",
+                        distro,
+                        "--exec",
+                        "sh",
+                        "-c",
+                        r#"ps -p "$1" -o args= 2>/dev/null || true"#,
+                        "antigravity-stop",
+                        &pid_str,
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .context("Timed out inspecting WSL process")??;
+            let cmdline = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
+            if cmdline.is_empty() {
+                return Ok(());
+            }
+            if !is_conflicting_ls_cmdline(&cmdline, None) {
+                bail!("WSL process {pid} is no longer a conflicting official language_server.");
+            }
+            let _ = timeout(
+                Duration::from_secs(4),
+                hidden_command("wsl.exe")
+                    .args([
+                        "-d",
+                        distro,
+                        "--exec",
+                        "sh",
+                        "-c",
+                        r#"kill -TERM "$1" 2>/dev/null || true"#,
+                        "antigravity-stop",
+                        &pid_str,
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let check = timeout(
+                    Duration::from_secs(3),
+                    hidden_command("wsl.exe")
+                        .args([
+                            "-d",
+                            distro,
+                            "--exec",
+                            "sh",
+                            "-c",
+                            r#"kill -0 "$1" 2>/dev/null"#,
+                            "antigravity-stop",
+                            &pid_str,
+                        ])
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|s| s.success());
+                if !check {
+                    return Ok(());
+                }
+            }
+            bail!("WSL process {pid} did not exit within timeout.");
+        }
+        TargetTransport::Ssh(settings) => {
+            let ssh = timeout(Duration::from_secs(25), Box::pin(ssh::connect(settings.clone())))
+                .await
+                .context("Timed out connecting to SSH host")??;
+            let res: Result<()> = async {
+                let (_, stdout, _) = timeout(
+                    Duration::from_secs(5),
+                    ssh::exec_output(&ssh, &format!("ps -p {pid} -o args= 2>/dev/null || true")),
+                )
+                .await
+                .context("Timed out inspecting remote process")??;
+                let cmdline = stdout.trim();
+                if cmdline.is_empty() {
+                    return Ok(());
+                }
+                if !is_conflicting_ls_cmdline(cmdline, None) {
+                    bail!("Remote process {pid} is no longer a conflicting official language_server.");
+                }
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    ssh::exec_output(&ssh, &format!("kill -TERM {pid} 2>/dev/null || true")),
+                )
+                .await;
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let alive = timeout(
+                        Duration::from_secs(3),
+                        ssh::exec_output(&ssh, &format!("kill -0 {pid} 2>/dev/null")),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|(code, _, _)| code == 0);
+                    if !alive {
+                        return Ok(());
+                    }
+                }
+                bail!("Remote process {pid} did not exit within timeout.");
+            }
+            .await;
+            let _ = ssh
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            res
+        }
+    }
+}
+
+fn extract_disk_conversation_id(file_name: &str) -> Option<&str> {
+    let stem = file_name
+        .strip_suffix(".db")
+        .or_else(|| file_name.strip_suffix(".pb"))?;
+    chat::validate_cascade_id(stem).ok()
+}
+
+fn parse_disk_conversation_ids(lines: &str, limit: usize) -> Vec<String> {
     let mut ids = Vec::new();
     for raw in lines.lines() {
         let trimmed = raw.trim();
@@ -271,12 +664,15 @@ fn parse_pb_conversation_ids(lines: &str, limit: usize) -> Vec<String> {
             continue;
         }
         let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-        let Some(stem) = file_name.strip_suffix(".pb") else {
+        let candidate = extract_disk_conversation_id(file_name).or_else(|| {
+            Uuid::parse_str(file_name)
+                .ok()
+                .and_then(|_| chat::validate_cascade_id(file_name).ok())
+        });
+        let Some(valid) = candidate else {
             continue;
         };
-        if let Ok(valid) = chat::validate_cascade_id(stem)
-            && !ids.iter().any(|existing: &String| existing == valid)
-        {
+        if !ids.iter().any(|existing: &String| existing == valid) {
             ids.push(valid.to_owned());
             if ids.len() >= limit {
                 break;
@@ -284,6 +680,122 @@ fn parse_pb_conversation_ids(lines: &str, limit: usize) -> Vec<String> {
         }
     }
     ids
+}
+
+pub fn ide_version_for_launch(version: &str) -> &str {
+    let trimmed = version.trim();
+    if !trimmed.is_empty()
+        && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && trimmed.contains('.')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        trimmed
+    } else {
+        latest_version()
+    }
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::{ffi::c_void, sync::OnceLock};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 112);
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *mut c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+
+    fn job_handle() -> *mut c_void {
+        *JOB_HANDLE.get_or_init(|| unsafe {
+            let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if handle.is_null() {
+                crate::logging::error("CreateJobObjectW returned null");
+                return 0;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                crate::logging::error("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed");
+                let _ = CloseHandle(handle);
+                return 0;
+            }
+            handle as usize
+        }) as *mut c_void
+    }
+
+    pub fn assign_child(child: &tokio::process::Child) {
+        let job = job_handle();
+        if job.is_null() {
+            return;
+        }
+        let Some(raw) = child.raw_handle() else {
+            return;
+        };
+        let ok = unsafe { AssignProcessToJobObject(job, raw as *mut c_void) };
+        if ok == 0 {
+            crate::logging::info("AssignProcessToJobObject returned 0 (child remains managed via close/drop)");
+        }
+    }
 }
 
 pub fn latest_version() -> &'static str {
@@ -829,11 +1341,7 @@ impl Remote {
             .await?;
 
         let csrf = Uuid::new_v4().to_string();
-        let override_version = if resolved_version == "custom" {
-            latest_version()
-        } else {
-            resolved_version.as_str()
-        };
+        let override_version = ide_version_for_launch(&resolved_version);
 
         let mut cmd = hidden_command(&binary_path.to_string_lossy());
         cmd.args([
@@ -860,6 +1368,8 @@ impl Remote {
                 binary_path.display()
             )
         })?;
+        #[cfg(windows)]
+        windows_job::assign_child(&child);
         let stdin = child.stdin.take().context("Missing local LS stdin")?;
         let stdout = child.stdout.take().context("Missing local LS stdout")?;
         let stderr = child.stderr.take().context("Missing local LS stderr")?;
@@ -942,6 +1452,8 @@ impl Remote {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Launching language server in WSL '{distro}'"))?;
+        #[cfg(windows)]
+        windows_job::assign_child(&child);
         let stdin = child.stdin.take().context("Missing WSL LS stdin")?;
         let stdout = child.stdout.take().context("Missing WSL LS stdout")?;
         let stderr = child.stderr.take().context("Missing WSL LS stderr")?;
@@ -1137,7 +1649,7 @@ impl Remote {
         if self.data_dir_mode != DataDirMode::Shared {
             return None;
         }
-        let process = match &self.transport {
+        let detected = match &self.transport {
             RemoteTransport::Local { .. } => {
                 detect_official_conflict_local(Some(self.csrf.as_str()), true).await
             }
@@ -1150,10 +1662,14 @@ impl Remote {
         }?;
         Some(OfficialConflict {
             host: host_alias.to_owned(),
-            process: process.clone(),
+            process: detected.process.clone(),
             reason: format!(
-                "检测到官方 Antigravity（{process}）已启动，与当前共享模式共用官方数据目录。为避免历史记录库并发写冲突，建议安全断开当前客户端或关闭官方客户端。"
+                "检测到官方 Antigravity（{}）已启动，与当前共享模式共用官方数据目录。为避免历史记录库并发写冲突，建议安全断开当前客户端或关闭官方客户端。",
+                detected.process
             ),
+            pid: detected.pid,
+            command_preview: detected.command_preview,
+            can_stop_process: detected.can_stop_process,
         })
     }
 
@@ -1167,29 +1683,61 @@ impl Remote {
                 let Some(home) = std::env::home_dir() else {
                     return Vec::new();
                 };
-                let conv_dir = home.join(".gemini").join(dir_name).join("conversations");
+                let base_dir = home.join(".gemini").join(dir_name);
                 tokio::task::spawn_blocking(move || -> Vec<String> {
-                    let Ok(entries) = std::fs::read_dir(&conv_dir) else {
-                        return Vec::new();
-                    };
-                    let mut rows: Vec<(std::time::SystemTime, String)> = Vec::new();
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name_str) = name.to_str() else {
-                            continue;
-                        };
-                        let Some(stem) = name_str.strip_suffix(".pb") else {
-                            continue;
-                        };
-                        let Ok(id) = chat::validate_cascade_id(stem) else {
-                            continue;
-                        };
-                        let mtime = entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH);
-                        rows.push((mtime, id.to_owned()));
+                    let mut best: std::collections::HashMap<String, std::time::SystemTime> =
+                        std::collections::HashMap::new();
+                    let conv_dir = base_dir.join("conversations");
+                    if let Ok(entries) = std::fs::read_dir(&conv_dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let Some(name_str) = name.to_str() else {
+                                continue;
+                            };
+                            let Some(id) = extract_disk_conversation_id(name_str) else {
+                                continue;
+                            };
+                            let mtime = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH);
+                            best.entry(id.to_owned())
+                                .and_modify(|prev| {
+                                    if mtime > *prev {
+                                        *prev = mtime;
+                                    }
+                                })
+                                .or_insert(mtime);
+                        }
                     }
+                    let brain_dir = base_dir.join("brain");
+                    if let Ok(entries) = std::fs::read_dir(&brain_dir) {
+                        for entry in entries.flatten() {
+                            let Ok(meta) = entry.metadata() else {
+                                continue;
+                            };
+                            if !meta.is_dir() {
+                                continue;
+                            }
+                            let name = entry.file_name();
+                            let Some(name_str) = name.to_str() else {
+                                continue;
+                            };
+                            if Uuid::parse_str(name_str).is_err() {
+                                continue;
+                            }
+                            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            best.entry(name_str.to_owned())
+                                .and_modify(|prev| {
+                                    if mtime > *prev {
+                                        *prev = mtime;
+                                    }
+                                })
+                                .or_insert(mtime);
+                        }
+                    }
+                    let mut rows: Vec<(std::time::SystemTime, String)> =
+                        best.into_iter().map(|(id, mtime)| (mtime, id)).collect();
                     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     rows.into_iter().take(limit).map(|(_, id)| id).collect()
                 })
@@ -1197,7 +1745,7 @@ impl Remote {
                 .unwrap_or_default()
             }
             RemoteTransport::Wsl { distro, .. } => {
-                let script = r#"dir="$HOME/.gemini/$1/conversations"; [ -d "$dir" ] || exit 0; ls -1t -- "$dir"/*.pb 2>/dev/null | head -n "$2""#;
+                let script = r#"base="$HOME/.gemini/$1"; limit="$2"; dir="$base/conversations"; if [ -d "$dir" ]; then set --; for f in "$dir"/*.db "$dir"/*.pb; do [ -f "$f" ] && set -- "$@" "$f"; done; [ "$#" -gt 0 ] && ls -1t -- "$@" 2>/dev/null | head -n "$limit"; fi; brain="$base/brain"; if [ -d "$brain" ]; then ls -1t -- "$brain" 2>/dev/null | head -n "$limit"; fi"#;
                 let limit_str = limit.to_string();
                 let Ok(Ok(out)) = timeout(
                     Duration::from_secs(5),
@@ -1220,13 +1768,13 @@ impl Remote {
                 else {
                     return Vec::new();
                 };
-                parse_pb_conversation_ids(&String::from_utf8_lossy(&out.stdout), limit)
+                parse_disk_conversation_ids(&String::from_utf8_lossy(&out.stdout), limit)
             }
             RemoteTransport::Ssh { ssh, .. } => {
                 let cmd = shell_words::join([
                     "sh",
                     "-c",
-                    r#"dir="$HOME/.gemini/$1/conversations"; [ -d "$dir" ] || exit 0; ls -1t -- "$dir"/*.pb 2>/dev/null | head -n "$2""#,
+                    r#"base="$HOME/.gemini/$1"; limit="$2"; dir="$base/conversations"; if [ -d "$dir" ]; then set --; for f in "$dir"/*.db "$dir"/*.pb; do [ -f "$f" ] && set -- "$@" "$f"; done; [ "$#" -gt 0 ] && ls -1t -- "$@" 2>/dev/null | head -n "$limit"; fi; brain="$base/brain"; if [ -d "$brain" ]; then ls -1t -- "$brain" 2>/dev/null | head -n "$limit"; fi"#,
                     "antigravity-conv",
                     dir_name,
                     &limit.to_string(),
@@ -1236,7 +1784,7 @@ impl Remote {
                 else {
                     return Vec::new();
                 };
-                parse_pb_conversation_ids(&stdout, limit)
+                parse_disk_conversation_ids(&stdout, limit)
             }
         }
     }
@@ -1490,7 +2038,11 @@ impl Remote {
         }
     }
 
-    async fn request(&self, method: &str) -> Result<reqwest::RequestBuilder> {
+    async fn request_service(
+        &self,
+        service: &str,
+        method: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         if self.waiting_for_callback() {
             bail!("The language server starts serving HTTPS after sign-in.");
         }
@@ -1511,14 +2063,19 @@ impl Remote {
             })
             .await?;
         Ok(http
-            .post(format!("{}/{SERVICE}/{method}", self.base))
+            .post(format!("{}/{service}/{method}", self.base))
             .header("Connect-Protocol-Version", "1")
-            .header("x-codeium-csrf-token", &self.csrf))
+            .header("x-codeium-csrf-token", &self.csrf)
+            .header("x-antigravity-csrf-token", &self.csrf))
     }
 
-    pub async fn unary(&self, method: &str, body: Value) -> Result<Value> {
+    async fn request(&self, method: &str) -> Result<reqwest::RequestBuilder> {
+        self.request_service(SERVICE, method).await
+    }
+
+    pub async fn unary_service(&self, service: &str, method: &str, body: Value) -> Result<Value> {
         let response = self
-            .request(method)
+            .request_service(service, method)
             .await?
             .timeout(Duration::from_secs(20))
             .json(&body)
@@ -1528,14 +2085,18 @@ impl Remote {
         let data: Value = response
             .json()
             .await
-            .with_context(|| format!("{method} returned HTTP {status}"))?;
+            .with_context(|| format!("{service}/{method} returned HTTP {status}"))?;
         if !status.is_success() {
             bail!(
-                "{method}: {}",
+                "{service}/{method}: {}",
                 data["message"].as_str().unwrap_or(status.as_str())
             );
         }
         Ok(data)
+    }
+
+    pub async fn unary(&self, method: &str, body: Value) -> Result<Value> {
+        self.unary_service(SERVICE, method, body).await
     }
 
     pub async fn stream(&self, method: &str, body: Vec<u8>) -> Result<Response> {
@@ -1703,12 +2264,24 @@ mod tests {
             r#"C:\Users\me\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe --app_data_dir=antigravity --csrf_token=other"#,
             Some("mine-123"),
         ));
+        assert!(is_conflicting_ls_cmdline(
+            r#"C:\Users\me\AppData\Local\Programs\antigravity\resources\bin\language_server.exe --standalone --app_data_dir antigravity --enable_sidecars"#,
+            Some("mine-123"),
+        ));
+        assert!(is_conflicting_ls_cmdline(
+            r#"C:\Users\me\.antigravity-desktop\versions\2.40.1\language_server.exe --app_data_dir=antigravity --csrf_token=orphan-999"#,
+            Some("mine-123"),
+        ));
         assert!(!is_conflicting_ls_cmdline(
             r#"C:\Users\me\.antigravity-desktop\versions\2.40.1\language_server.exe --app_data_dir=antigravity --csrf_token=mine-123"#,
             Some("mine-123"),
         ));
         assert!(!is_conflicting_ls_cmdline(
-            r#"language_server.exe --app_data_dir=antigravity-desktop --csrf_token=other"#,
+            r#"C:\Users\me\.antigravity-desktop\versions\imported-ba3ffebc\language_server.exe --app_data_dir=antigravity-desktop --csrf_token=other"#,
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline(
+            r#"language_server.exe --app_data_dir antigravity-cli --csrf_token=other"#,
             Some("mine-123"),
         ));
         assert!(is_conflicting_ls_cmdline(
@@ -1719,13 +2292,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_pb_conversation_ids_deduped_and_bounded() {
+    fn parses_disk_conversation_ids_for_db_pb_and_brain_uuids() {
         let out = "\
-/home/u/.gemini/antigravity/conversations/aaa-111.pb\n\
+/home/u/.gemini/antigravity/conversations/177d3796-5618-44aa-9386-c7070043584a.db\n\
+/home/u/.gemini/antigravity/conversations/177d3796-5618-44aa-9386-c7070043584a.db-shm\n\
+/home/u/.gemini/antigravity/conversations/177d3796-5618-44aa-9386-c7070043584a.db-wal\n\
 /home/u/.gemini/antigravity/conversations/bbb-222.pb\n\
-/home/u/.gemini/antigravity/conversations/aaa-111.pb\n\
-/home/u/.gemini/antigravity/conversations/not-a-pb.txt\n\
-/home/u/.gemini/antigravity/conversations/ccc-333.pb\n";
-        assert_eq!(parse_pb_conversation_ids(out, 2), ["aaa-111", "bbb-222"]);
+/home/u/.gemini/antigravity/conversations/177d3796-5618-44aa-9386-c7070043584a.db\n\
+/home/u/.gemini/antigravity/conversations/not-a-conv.txt\n\
+23766c2d-6d64-408b-b8de-898d78a441f3\n";
+        assert_eq!(
+            parse_disk_conversation_ids(out, 4),
+            [
+                "177d3796-5618-44aa-9386-c7070043584a",
+                "bbb-222",
+                "23766c2d-6d64-408b-b8de-898d78a441f3",
+            ]
+        );
+        assert_eq!(
+            parse_disk_conversation_ids(out, 2),
+            ["177d3796-5618-44aa-9386-c7070043584a", "bbb-222"]
+        );
+    }
+
+    #[test]
+    fn sanitizes_ide_version_and_parses_process_lines() {
+        assert_eq!(ide_version_for_launch("2.40.1"), "2.40.1");
+        assert_eq!(ide_version_for_launch("2.42.0"), "2.42.0");
+        assert_eq!(ide_version_for_launch("imported-ba3ffebc"), latest_version());
+        assert_eq!(ide_version_for_launch("custom"), latest_version());
+        assert_eq!(ide_version_for_launch(""), latest_version());
+
+        assert_eq!(
+            parse_ps_pid_and_cmdline("  4123 /opt/language_server --app_data_dir antigravity"),
+            Some((4123, "/opt/language_server --app_data_dir antigravity"))
+        );
+        assert_eq!(
+            parse_windows_cim_pid_and_cmdline("39660\tC:\\ls.exe --app_data_dir antigravity"),
+            Some((39660, "C:\\ls.exe --app_data_dir antigravity"))
+        );
+        assert_eq!(
+            sanitize_cmdline_preview("ls.exe --csrf_token=secret-123 --app_data_dir antigravity"),
+            "ls.exe --csrf_token=*** --app_data_dir antigravity"
+        );
     }
 }

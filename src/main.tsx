@@ -55,6 +55,7 @@ import {
   hostKindLabel,
   parseOfficialConflictError,
   type AppSettings,
+  type DataDirMode,
   type Host,
   type HostReadiness,
   type HostSessionState,
@@ -204,7 +205,9 @@ function App() {
     autoConnect: true,
     defaultTarget: "local",
     dataDirMode: "shared",
+    hostDataDirModes: {},
   });
+  const [stoppingConflictHost, setStoppingConflictHost] = createSignal("");
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
@@ -788,6 +791,47 @@ function App() {
           setSessions(hostKey(host), { phase: "offline", conflict: null, error: String(error) });
         }
       }
+    }
+  }
+
+  async function stopOfficialConflictAndConnect(host: string, conflict: OfficialConflict) {
+    if (!conflict.canStopProcess || !conflict.pid) return;
+    const hostLabel = hosts().find((h) => h.alias === host)?.label ?? host;
+    const confirmed = await askConfirm({
+      title: "停止官方后台语言服务器",
+      message: `确定要停止 ${hostLabel} 上的官方后台语言服务器（${conflict.process}，PID ${conflict.pid}）并重试共享模式连接吗？\n\n仅会向该后台语言服务器进程发送终止信号，不会关闭你的其他应用窗口。`,
+      confirmLabel: "停止并连接",
+      tone: "warn",
+    });
+    if (!confirmed) return;
+    setStoppingConflictHost(host);
+    setSessions(hostKey(host), "error", undefined);
+    try {
+      await invoke("stop_official_conflict", { host, pid: conflict.pid });
+      setSessions(hostKey(host), "conflict", null);
+      await connect(host);
+    } catch (error) {
+      setSessions(hostKey(host), "error", `停止官方后台 LS 失败：${String(error)}`);
+    } finally {
+      setStoppingConflictHost((prev) => (prev === host ? "" : prev));
+    }
+  }
+
+  async function setHostDataDirMode(host: string, mode: DataDirMode | "default", connectNow = false) {
+    const currentSettings = settings();
+    const nextMap: Record<string, DataDirMode> = { ...(currentSettings.hostDataDirModes ?? {}) };
+    if (mode === "default") {
+      delete nextMap[host];
+    } else {
+      nextMap[host] = mode;
+    }
+    const saved = await invoke<AppSettings>("save_app_settings", {
+      settings: { ...currentSettings, hostDataDirModes: nextMap },
+    });
+    setSettings(saved);
+    if (connectNow) {
+      setSessions(hostKey(host), "conflict", null);
+      await connect(host);
     }
   }
 
@@ -1393,6 +1437,9 @@ function App() {
             onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
             onConnect={(alias, opts) => connect(alias, opts)}
             onDisconnect={(alias) => disconnect(alias)}
+            onStopConflict={(alias, conflict) => stopOfficialConflictAndConnect(alias, conflict)}
+            onSetHostMode={(alias, mode, connectNow) => setHostDataDirMode(alias, mode, connectNow)}
+            stoppingConflictHost={stoppingConflictHost()}
             onRefreshHosts={refresh}
             onAddSshHost={openAddSshModal}
             onEditSshHost={openEditSshModal}
@@ -1619,23 +1666,55 @@ function App() {
                             <div class="conflict-card" role="alert">
                               <div class="conflict-card-head">
                                 <AlertTriangle size={16} />
-                                <strong>检测到官方 Antigravity 正在运行（{conflict().process}）</strong>
+                                <strong>
+                                  检测到官方 Antigravity 正在运行（{conflict().process}
+                                  {conflict().pid ? ` / PID ${conflict().pid}` : ""}）
+                                </strong>
                               </div>
                               <p>{conflict().reason}</p>
+                              <Show when={conflict().commandPreview}>
+                                {(cmd) => (
+                                  <code class="conflict-cmd" title={cmd()}>
+                                    {cmd()}
+                                  </code>
+                                )}
+                              </Show>
                               <div class="conflict-card-actions">
                                 <button
                                   type="button"
                                   class="primary compact"
+                                  disabled={stoppingConflictHost() === selectedHost()}
                                   onClick={() => void connect(selectedHost())}
                                 >
                                   已关闭官方，重试共享连接
                                 </button>
+                                <Show when={conflict().canStopProcess && conflict().pid}>
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    disabled={stoppingConflictHost() === selectedHost()}
+                                    onClick={() => void stopOfficialConflictAndConnect(selectedHost(), conflict())}
+                                  >
+                                    {stoppingConflictHost() === selectedHost()
+                                      ? "正在停止后台 LS…"
+                                      : `停止后台 LS (PID ${conflict().pid}) 并连接`}
+                                  </button>
+                                </Show>
                                 <button
                                   type="button"
                                   class="secondary compact"
+                                  disabled={stoppingConflictHost() === selectedHost()}
+                                  onClick={() => void setHostDataDirMode(selectedHost(), "isolated", true)}
+                                >
+                                  将该客户端长期设为隔离模式
+                                </button>
+                                <button
+                                  type="button"
+                                  class="secondary compact"
+                                  disabled={stoppingConflictHost() === selectedHost()}
                                   onClick={() => void connect(selectedHost(), { isolated: true })}
                                 >
-                                  本次临时用隔离目录启动
+                                  仅本次临时隔离
                                 </button>
                               </div>
                             </div>

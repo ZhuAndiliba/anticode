@@ -60,9 +60,27 @@ pub fn verified_releases() -> Vec<LsReleaseItem> {
         .collect()
 }
 
+pub const VERIFIED_WINDOWS_SHA256: &[(&str, &str)] = &[(
+    "2.40.1",
+    "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb",
+)];
+
+pub fn windows_verified_sha256(version: &str) -> Option<&'static str> {
+    VERIFIED_WINDOWS_SHA256
+        .iter()
+        .find(|&&(v, _)| v == version)
+        .map(|&(_, sha)| sha)
+}
+
 pub fn linux_download_url(version: &str, execution_id: &str) -> String {
     format!(
         "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/unsigned/language_server-linux-x64"
+    )
+}
+
+pub fn windows_installer_url(version: &str, execution_id: &str) -> String {
+    format!(
+        "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/windows-x64/Antigravity-x64.exe"
     )
 }
 
@@ -72,6 +90,12 @@ pub fn match_verified_sha256(sha256: &str) -> Option<&'static str> {
         .iter()
         .find(|&&(_, _, expected, _)| expected == normalized)
         .map(|&(version, _, _, _)| version)
+        .or_else(|| {
+            VERIFIED_WINDOWS_SHA256
+                .iter()
+                .find(|&&(_, expected)| expected == normalized)
+                .map(|&(version, _)| version)
+        })
 }
 
 pub fn is_older_than_latest(current: &str) -> bool {
@@ -273,12 +297,12 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
     };
     let platform = format!("{os}/{arch}");
     match (os, arch) {
-        ("linux", "x86_64") => (platform, true, None),
+        ("linux", "x86_64") | ("windows", "x86_64") => (platform, true, None),
         ("windows", _) => (
             platform,
             false,
             Some(
-                "Windows 本机暂不支持直接下载内置语言服务器。请导入本机官方 Antigravity、配置自定义 LS 路径，或使用内置 WSL 目标。"
+                "当前 Windows 架构暂不支持在线自动提取语言服务器。请导入本机官方 Antigravity、配置自定义 LS 路径，或使用内置 WSL 目标。"
                     .to_owned(),
             ),
         ),
@@ -1000,13 +1024,28 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
 
         match &target.transport {
             TargetTransport::Local => {
-                Box::pin(self.install_local_from_url(
-                    &version,
-                    &url,
-                    expected_sha.as_deref(),
-                    on_progress.clone(),
-                ))
-                .await?;
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                {
+                    let win_url = windows_installer_url(&version, &exec_id);
+                    let win_sha = windows_verified_sha256(&version);
+                    Box::pin(self.install_local_windows_installer(
+                        &version,
+                        &win_url,
+                        win_sha,
+                        on_progress.clone(),
+                    ))
+                    .await?;
+                }
+                #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                {
+                    Box::pin(self.install_local_from_url(
+                        &version,
+                        &url,
+                        expected_sha.as_deref(),
+                        on_progress.clone(),
+                    ))
+                    .await?;
+                }
             }
             TargetTransport::Wsl { distro } => {
                 Box::pin(self.install_remote_shell(
@@ -1157,6 +1196,162 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
 
         if result.is_err() {
             let _ = fs::remove_file(&tmp_path).await;
+        }
+        result?;
+        Ok(final_path)
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "windows", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) async fn install_local_windows_installer(
+        &self,
+        version: &str,
+        url: &str,
+        expected_sha256: Option<&str>,
+        on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
+    ) -> Result<PathBuf> {
+        let base = self.local_base()?;
+        let version_dir = base.join("versions").join(version);
+        fs::create_dir_all(&version_dir).await?;
+        let installer_tmp = version_dir.join(format!("installer.{}.tmp", Uuid::new_v4()));
+        let bin_tmp = version_dir.join(format!("extract.{}.tmp", Uuid::new_v4()));
+        let final_path = version_dir.join("language_server.exe");
+
+        let result: Result<()> = async {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .build()?;
+            let mut response = client
+                .get(url)
+                .send()
+                .await
+                .context("Downloading official Windows Antigravity installer")?
+                .error_for_status()
+                .context("Official Windows installer download returned an HTTP error")?;
+
+            let total_bytes = response.content_length();
+            let mut file = fs::File::create(&installer_tmp).await?;
+            let mut downloaded: u64 = 0;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut last_percent: Option<u8> = None;
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Downloading,
+                version: version.to_owned(),
+                downloaded_bytes: 0,
+                total_bytes,
+                percent: calc_percent(0, total_bytes),
+                message: "正在下载官方 Windows 安装包…".to_owned(),
+            });
+
+            while let Some(chunk) = response.chunk().await.context("Reading installer download stream")? {
+                file.write_all(&chunk).await?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                let percent = calc_percent(downloaded, total_bytes);
+                if last_emit.elapsed() >= Duration::from_millis(120) || percent != last_percent {
+                    last_emit = Instant::now();
+                    last_percent = percent;
+                    on_progress(LsInstallProgress {
+                        stage: LsInstallStage::Downloading,
+                        version: version.to_owned(),
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        percent,
+                        message: "正在下载官方 Windows 安装包…".to_owned(),
+                    });
+                }
+            }
+            file.flush().await?;
+            drop(file);
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Extracting,
+                version: version.to_owned(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: None,
+                message: "正在从官方安装包提取 language_server.exe…".to_owned(),
+            });
+
+            let installer_for_task = installer_tmp.clone();
+            let bin_for_task = bin_tmp.clone();
+            let version_for_task = version.to_owned();
+            let progress_for_task = on_progress.clone();
+            let (extracted_bytes, actual_sha) = tokio::task::spawn_blocking(move || {
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let mut last_percent: Option<u8> = None;
+                extract_windows_ls_from_installer(
+                    &installer_for_task,
+                    &bin_for_task,
+                    |written, total| {
+                        let percent = calc_percent(written, total);
+                        if last_emit.elapsed() >= Duration::from_millis(120)
+                            || percent != last_percent
+                        {
+                            last_emit = Instant::now();
+                            last_percent = percent;
+                            progress_for_task(LsInstallProgress {
+                                stage: LsInstallStage::Extracting,
+                                version: version_for_task.clone(),
+                                downloaded_bytes: written,
+                                total_bytes: total,
+                                percent,
+                                message: "正在从官方安装包提取 language_server.exe…".to_owned(),
+                            });
+                        }
+                    },
+                )
+            })
+            .await
+            .context("Windows installer extraction task panicked")??;
+
+            let _ = fs::remove_file(&installer_tmp).await;
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Verifying,
+                version: version.to_owned(),
+                downloaded_bytes: extracted_bytes,
+                total_bytes: Some(extracted_bytes),
+                percent: Some(100),
+                message: "正在校验提取出的 language_server.exe…".to_owned(),
+            });
+
+            if let Some(expected) = expected_sha256
+                && !actual_sha.eq_ignore_ascii_case(expected)
+            {
+                bail!(
+                    "Extracted language_server.exe failed SHA-256 verification (expected {expected}, got {actual_sha})."
+                );
+            }
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Activating,
+                version: version.to_owned(),
+                downloaded_bytes: extracted_bytes,
+                total_bytes: Some(extracted_bytes),
+                percent: Some(100),
+                message: "正在写入版本目录…".to_owned(),
+            });
+
+            if fs::try_exists(&final_path).await.unwrap_or(false) {
+                let _ = fs::remove_file(&final_path).await;
+            }
+            fs::rename(&bin_tmp, &final_path).await?;
+            let _ = fs::remove_file(version_dir.join(".source")).await;
+
+            let marker = base.join("installed-version");
+            if !fs::try_exists(&marker).await.unwrap_or(false) {
+                write_local_marker(&base, version).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = fs::remove_file(&installer_tmp).await;
+        if result.is_err() {
+            let _ = fs::remove_file(&bin_tmp).await;
         }
         result?;
         Ok(final_path)
@@ -1585,26 +1780,327 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
             return Ok((legacy, version));
         }
 
-        // Auto-install on Linux x86_64 local if it is a verified release
+        // Auto-install on supported local platforms
         if let Some(&(_, exec_id, sha, _)) = VERIFIED_RELEASES.iter().find(|&&(v, _, _, _)| v == version) {
-            let url = linux_download_url(&version, exec_id);
-            let path = Box::pin(self.install_local_from_url(
-                &version,
-                &url,
-                Some(sha),
-                Arc::new(|_| {}),
-            ))
-            .await?;
-            if should_record {
-                write_local_marker(&base, &version).await?;
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                let _ = sha;
+                if requested_version.is_some() {
+                    let url = windows_installer_url(&version, exec_id);
+                    let path = Box::pin(self.install_local_windows_installer(
+                        &version,
+                        &url,
+                        windows_verified_sha256(&version),
+                        Arc::new(|_| {}),
+                    ))
+                    .await?;
+                    if should_record {
+                        write_local_marker(&base, &version).await?;
+                    }
+                    return Ok((path, version));
+                }
             }
-            return Ok((path, version));
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+            {
+                let url = linux_download_url(&version, exec_id);
+                let path = Box::pin(self.install_local_from_url(
+                    &version,
+                    &url,
+                    Some(sha),
+                    Arc::new(|_| {}),
+                ))
+                .await?;
+                if should_record {
+                    write_local_marker(&base, &version).await?;
+                }
+                return Ok((path, version));
+            }
         }
 
         bail!(
             "Language server version {version} is not installed locally. Open Settings -> Client Management to install, import an official copy, or configure a custom LS path."
         );
     }
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+struct SubFile {
+    file: std::fs::File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl SubFile {
+    fn new(mut file: std::fs::File, start: u64, len: u64) -> std::io::Result<Self> {
+        use std::io::Seek as _;
+        file.seek(std::io::SeekFrom::Start(start))?;
+        Ok(Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl std::io::Read for SubFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let remaining = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let read = self.file.read(&mut buf[..remaining])?;
+        self.pos += read as u64;
+        Ok(read)
+    }
+}
+
+impl std::io::Seek for SubFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            std::io::SeekFrom::Start(offset) => offset,
+            std::io::SeekFrom::End(offset) => {
+                let target = (self.len as i128) + i128::from(offset);
+                if target < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Seek before start of embedded archive",
+                    ));
+                }
+                target as u64
+            }
+            std::io::SeekFrom::Current(offset) => {
+                let target = (self.pos as i128) + i128::from(offset);
+                if target < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Seek before start of embedded archive",
+                    ));
+                }
+                target as u64
+            }
+        };
+        self.file
+            .seek(std::io::SeekFrom::Start(self.start.saturating_add(next)))?;
+        self.pos = next;
+        Ok(self.pos)
+    }
+}
+
+pub fn find_embedded_7z_slice(file: &mut std::fs::File) -> Result<(u64, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    const MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+    const CHUNK_SIZE: usize = 256 * 1024;
+    const MAX_NEXT_HEADER: u64 = 64 * 1024 * 1024;
+
+    let file_len = file.metadata()?.len();
+    if file_len < 32 {
+        bail!("Installer file is too small to contain an embedded 7z archive.");
+    }
+
+    let mut best: Option<(u64, u64)> = None;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut offset: u64 = 0;
+
+    while offset < file_len {
+        file.seek(SeekFrom::Start(offset))?;
+        let read = file.read(&mut buf)?;
+        if read < MAGIC.len() {
+            break;
+        }
+        let slice = &buf[..read];
+        let mut cursor = 0usize;
+        while cursor + MAGIC.len() <= slice.len() {
+            let Some(rel) = slice[cursor..].windows(MAGIC.len()).position(|w| w == MAGIC) else {
+                break;
+            };
+            let hit = cursor + rel;
+            let abs_off = offset + hit as u64;
+            if abs_off + 32 <= file_len {
+                let mut hdr = [0u8; 32];
+                file.seek(SeekFrom::Start(abs_off))?;
+                if file.read_exact(&mut hdr).is_ok() {
+                    let start_crc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                    let next_off = u64::from_le_bytes([
+                        hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
+                    ]);
+                    let next_sz = u64::from_le_bytes([
+                        hdr[20], hdr[21], hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27],
+                    ]);
+                    let next_crc = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+
+                    if crc32_ieee(&hdr[12..32]) == start_crc
+                        && next_sz <= MAX_NEXT_HEADER
+                        && let Some(total) = 32u64
+                            .checked_add(next_off)
+                            .and_then(|v| v.checked_add(next_sz))
+                        && abs_off.checked_add(total).is_some_and(|end| end <= file_len)
+                    {
+                        let mut next_hdr = vec![0u8; next_sz as usize];
+                        let next_abs = abs_off + 32 + next_off;
+                        if file.seek(SeekFrom::Start(next_abs)).is_ok()
+                            && file.read_exact(&mut next_hdr).is_ok()
+                            && crc32_ieee(&next_hdr) == next_crc
+                        {
+                            if best.is_none_or(|(_, best_len)| total > best_len) {
+                                best = Some((abs_off, total));
+                            }
+                        }
+                    }
+                }
+            }
+            cursor = hit + 1;
+        }
+        if read < CHUNK_SIZE {
+            break;
+        }
+        offset += (read - (MAGIC.len() - 1)) as u64;
+    }
+
+    best.context(
+        "Could not locate an embedded uncompressed 7z payload (app-64.7z) inside the Windows installer.",
+    )
+}
+
+fn windows_ls_archive_match_score(entry_name: &str) -> u8 {
+    let normalized = entry_name
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if normalized == "resources/bin/language_server.exe"
+        || normalized.ends_with("/resources/bin/language_server.exe")
+    {
+        2
+    } else if normalized == "language_server.exe" || normalized.ends_with("/language_server.exe") {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn extract_windows_ls_from_installer<F>(
+    installer_path: &Path,
+    out_path: &Path,
+    mut on_progress: F,
+) -> Result<(u64, String)>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use std::io::Write as _;
+
+    let mut file = std::fs::File::open(installer_path)
+        .with_context(|| format!("Opening installer {}", installer_path.display()))?;
+    let (archive_offset, archive_len) = find_embedded_7z_slice(&mut file)?;
+    let mut subfile = SubFile::new(file, archive_offset, archive_len)
+        .context("Seeking to embedded 7z archive")?;
+
+    let password = sevenz_rust2::Password::empty();
+    let archive = sevenz_rust2::Archive::read(&mut subfile, &password)
+        .context("Parsing embedded 7z archive from Windows installer")?;
+
+    let mut best_match: Option<(usize, u8)> = None;
+    for (idx, entry) in archive.files.iter().enumerate() {
+        if entry.is_directory() || !entry.has_stream || entry.size == 0 {
+            continue;
+        }
+        let score = windows_ls_archive_match_score(entry.name());
+        if score > 0 && best_match.is_none_or(|(_, prev)| score > prev) {
+            best_match = Some((idx, score));
+        }
+    }
+    let (target_index, _) = best_match.context(
+        "Embedded 7z archive did not contain resources/bin/language_server.exe.",
+    )?;
+    let target_entry = &archive.files[target_index];
+    let expected_size = target_entry.size;
+    let target_ptr = target_entry as *const sevenz_rust2::ArchiveEntry;
+    let block_index = archive
+        .stream_map
+        .file_block_index
+        .get(target_index)
+        .copied()
+        .flatten()
+        .context("Target language_server.exe entry has no compression block in 7z archive.")?;
+
+    let thread_count = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+
+    let mut extracted_bytes: u64 = 0;
+    let mut sha256_hex: Option<String> = None;
+    let mut header_check = [0u8; 2];
+    let mut header_filled = 0usize;
+
+    let decoder = sevenz_rust2::BlockDecoder::new(
+        thread_count,
+        block_index,
+        &archive,
+        &password,
+        &mut subfile,
+    );
+    let mut buf = vec![0u8; 64 * 1024];
+
+    decoder
+        .for_each_entries(&mut |entry, reader| {
+            if !std::ptr::eq(entry, target_ptr) {
+                loop {
+                    let read = reader.read(&mut buf)?;
+                    if read == 0 {
+                        break;
+                    }
+                }
+                return Ok(true);
+            }
+
+            let mut out = std::fs::File::create(out_path).map_err(|e| {
+                sevenz_rust2::Error::Other(
+                    format!("Creating {}: {e}", out_path.display()).into(),
+                )
+            })?;
+            let mut hasher = Sha256::new();
+            on_progress(0, Some(expected_size));
+
+            loop {
+                let read = reader.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                if header_filled < 2 {
+                    let take = (2 - header_filled).min(read);
+                    header_check[header_filled..header_filled + take]
+                        .copy_from_slice(&buf[..take]);
+                    header_filled += take;
+                }
+                out.write_all(&buf[..read])?;
+                hasher.update(&buf[..read]);
+                extracted_bytes = extracted_bytes.saturating_add(read as u64);
+                on_progress(extracted_bytes, Some(expected_size));
+            }
+            out.flush()?;
+            sha256_hex = Some(format_hex(&hasher.finalize()));
+            Ok(false)
+        })
+        .context("Extracting resources/bin/language_server.exe from embedded 7z")?;
+
+    let sha = sha256_hex.context("Target language_server.exe was not reached during extraction.")?;
+    if extracted_bytes < 1024 || &header_check[..header_filled] != b"MZ" {
+        bail!("Extracted language_server.exe is not a valid Windows PE executable.");
+    }
+    Ok((extracted_bytes, sha))
 }
 
 fn detect_official_bundle_version(bin_path: &Path) -> Option<String> {
@@ -2290,5 +2786,62 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
 
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn normalizes_windows_x86_64_and_validates_crc32_and_archive_paths() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let (platform, supported, reason) = normalize_platform("windows", "x86_64");
+        assert_eq!(platform, "windows/x86_64");
+        assert!(supported);
+        assert_eq!(reason, None);
+
+        let (arm_platform, arm_supported, _) = normalize_platform("windows", "aarch64");
+        assert_eq!(arm_platform, "windows/arm64");
+        assert!(!arm_supported);
+
+        assert_eq!(
+            windows_installer_url("2.40.1", "4785096906113024"),
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.1-4785096906113024/windows-x64/Antigravity-x64.exe"
+        );
+        assert_eq!(
+            windows_ls_archive_match_score(r"resources\bin\language_server.exe"),
+            2
+        );
+        assert_eq!(
+            windows_ls_archive_match_score("Antigravity/resources/bin/language_server.exe"),
+            2
+        );
+        assert_eq!(windows_ls_archive_match_score("language_server.exe"), 1);
+        assert_eq!(windows_ls_archive_match_score("resources/app/index.js"), 0);
+        assert_eq!(
+            match_verified_sha256(
+                "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb"
+            ),
+            Some("2.40.1")
+        );
+    }
+
+    #[test]
+    fn extracts_windows_ls_from_real_installer_when_env_set() {
+        let Ok(installer) = std::env::var("AGD_TEST_WIN_INSTALLER") else {
+            return;
+        };
+        let out = std::env::temp_dir().join(format!("agd-win-ls-extract-{}.exe", Uuid::new_v4()));
+        let started = Instant::now();
+        let mut progress_calls = 0usize;
+        let (bytes, sha) = extract_windows_ls_from_installer(Path::new(&installer), &out, |_, _| {
+            progress_calls += 1;
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "EXTRACTED_WIN_LS bytes={bytes} sha256={sha} elapsed_ms={} progress_calls={progress_calls}",
+            elapsed.as_millis()
+        );
+        assert!(bytes > 100 * 1024 * 1024);
+        assert!(progress_calls > 0);
+        let _ = std::fs::remove_file(&out);
     }
 }

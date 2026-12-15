@@ -70,6 +70,7 @@ struct Sidebar {
     projects: Projects,
     invalidated: Vec<String>,
     settings: ssh::AppSettings,
+    conversations: BTreeMap<String, Vec<chat::ConversationSummary>>,
 }
 
 #[derive(Serialize)]
@@ -231,11 +232,26 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
             state.terminals.close_host(alias).await;
         }
         let settings = state.ssh.get_settings().await.map_err(error)?;
+        let conversations = {
+            let guard = state.conversations.lock().await;
+            let mut per_host = BTreeMap::new();
+            for host in &hosts {
+                let mode = settings.effective_data_dir_mode(&host.alias);
+                let key = conversation_cache_key(&host.alias, mode.app_data_dir_name());
+                if let Some(items) = guard.get(&key)
+                    && !items.is_empty()
+                {
+                    per_host.insert(host.alias.clone(), items.clone());
+                }
+            }
+            per_host
+        };
         Ok(Sidebar {
             hosts,
             projects: state.projects.lock().await.clone(),
             invalidated,
             settings,
+            conversations,
         })
     })
     .await
@@ -757,7 +773,11 @@ async fn connect(
         let mode = if isolated == Some(true) {
             ssh::DataDirMode::Isolated
         } else {
-            state.ssh.get_settings().await?.data_dir_mode
+            state
+                .ssh
+                .get_settings()
+                .await?
+                .effective_data_dir_mode(&host)
         };
         logging::info(&format!("connect host={host} mode={mode:?}"));
         let (target, endpoint) = {
@@ -821,6 +841,23 @@ async fn check_official_conflict(
     Box::pin(async {
         let session = session(&state, &host).await?;
         Ok(session.remote.check_official_conflict(&host).await)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn stop_official_conflict(
+    state: State<'_, AppState>,
+    host: String,
+    pid: u32,
+) -> CommandResult<()> {
+    Box::pin(async {
+        logging::info(&format!("stop_official_conflict host={host} pid={pid}"));
+        let target = state.ssh.resolve_target(&host).await?;
+        remote::stop_official_conflict(&target, pid).await?;
+        logging::info(&format!("stop_official_conflict ok host={host} pid={pid}"));
+        Ok(())
     })
     .await
     .map_err(error)
@@ -972,6 +1009,19 @@ async fn model_catalog(
 }
 
 #[tauri::command]
+async fn get_user_quota(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<chat::UserQuotaSummary> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        chat::get_user_quota(&session.remote).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn list_conversations(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1074,6 +1124,119 @@ async fn load_conversation(
                 .insert(project, loaded.cascade_id.clone());
         }
         Ok(loaded)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn update_conversation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    title: Option<String>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+    starred: Option<bool>,
+) -> CommandResult<Option<chat::ConversationSummary>> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let input = chat::UpdateConversationInput {
+            title: title.clone(),
+            pinned,
+            archived,
+            starred,
+        };
+        let updated = chat::update_conversation(&session.remote, &cascade_id, &input).await?;
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        {
+            let mut guard = state.conversations.lock().await;
+            let list = guard.entry(cache_key).or_default();
+            if let Some(existing) = list.iter_mut().find(|item| item.cascade_id == cascade_id) {
+                if let Some(ref t) = title {
+                    existing.title = t.trim().to_owned();
+                }
+                if let Some(p) = pinned {
+                    existing.pinned = p;
+                }
+                if let Some(a) = archived {
+                    existing.archived = a;
+                }
+                if let Some(ref u) = updated {
+                    if !u.title.is_empty() {
+                        existing.title = u.title.clone();
+                    }
+                    existing.pinned = u.pinned;
+                    existing.archived = u.archived;
+                    if u.updated_at.is_some() {
+                        existing.updated_at = u.updated_at.clone();
+                    }
+                }
+            } else if let Some(ref u) = updated {
+                list.push(u.clone());
+            }
+            if let Ok(path) = conversations_file(&app).await {
+                let _ = save_conversations(&path, &guard).await;
+            }
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn search_conversations(
+    state: State<'_, AppState>,
+    host: String,
+    query: String,
+) -> CommandResult<Vec<chat::ConversationSummary>> {
+    Box::pin(async {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let live_remote = session(&state, &host).await.ok();
+        let app_data_dir = match live_remote.as_ref() {
+            Some(sess) => sess.remote.app_data_dir(),
+            None => state
+                .ssh
+                .get_settings()
+                .await?
+                .effective_data_dir_mode(&host)
+                .app_data_dir_name(),
+        };
+        let cache_key = conversation_cache_key(&host, app_data_dir);
+        let cached_matches: Vec<chat::ConversationSummary> = state
+            .conversations
+            .lock()
+            .await
+            .get(&cache_key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| {
+                item.title.to_ascii_lowercase().contains(&lower)
+                    || item
+                        .workspace_paths
+                        .iter()
+                        .any(|p| p.to_ascii_lowercase().contains(&lower))
+            })
+            .collect();
+
+        if let Some(sess) = live_remote
+            && let Ok(remote_matches) = chat::search_conversations(&sess.remote, trimmed).await
+            && !remote_matches.is_empty()
+        {
+            return Ok(chat::merge_conversation_summaries(
+                remote_matches,
+                &cached_matches,
+            ));
+        }
+        Ok(cached_matches)
     })
     .await
     .map_err(error)
@@ -1582,14 +1745,18 @@ fn main() {
             add_project,
             connect,
             check_official_conflict,
+            stop_official_conflict,
             disconnect,
             host_status,
             upgrade_language_server,
             open_login,
             submit_login,
             model_catalog,
+            get_user_quota,
             list_conversations,
             load_conversation,
+            update_conversation,
+            search_conversations,
             delete_conversation,
             send_message,
             swarm_snapshot,

@@ -20,12 +20,20 @@ export type AppSettings = {
   autoConnect: boolean;
   defaultTarget: string;
   dataDirMode: DataDirMode;
+  hostDataDirModes?: Record<string, DataDirMode>;
 };
+
+export function effectiveDataDirMode(settings: AppSettings, hostAlias: string): DataDirMode {
+  return settings.hostDataDirModes?.[hostAlias] ?? settings.dataDirMode;
+}
 
 export type OfficialConflict = {
   host: string;
   process: string;
   reason: string;
+  pid?: number | null;
+  commandPreview?: string | null;
+  canStopProcess?: boolean;
 };
 
 export function parseOfficialConflictError(err: unknown): OfficialConflict | null {
@@ -40,7 +48,14 @@ export function parseOfficialConflictError(err: unknown): OfficialConflict | nul
   try {
     const parsed = JSON.parse(raw.slice(start, end + 1)) as Partial<OfficialConflict>;
     if (typeof parsed.host === "string" && typeof parsed.process === "string" && typeof parsed.reason === "string") {
-      return { host: parsed.host, process: parsed.process, reason: parsed.reason };
+      return {
+        host: parsed.host,
+        process: parsed.process,
+        reason: parsed.reason,
+        pid: typeof parsed.pid === "number" ? parsed.pid : null,
+        commandPreview: typeof parsed.commandPreview === "string" ? parsed.commandPreview : null,
+        canStopProcess: parsed.canStopProcess === true,
+      };
     }
   } catch {
     // Ignore malformed payload

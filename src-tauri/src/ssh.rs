@@ -3,6 +3,7 @@ use russh::{ChannelMsg, client, keys};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -82,6 +83,17 @@ pub struct AppSettings {
     pub default_target: String,
     #[serde(default)]
     pub data_dir_mode: DataDirMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_data_dir_modes: BTreeMap<String, DataDirMode>,
+}
+
+impl AppSettings {
+    pub fn effective_data_dir_mode(&self, host: &str) -> DataDirMode {
+        self.host_data_dir_modes
+            .get(host)
+            .copied()
+            .unwrap_or(self.data_dir_mode)
+    }
 }
 
 impl Default for AppSettings {
@@ -90,6 +102,7 @@ impl Default for AppSettings {
             auto_connect: true,
             default_target: LOCAL_ALIAS.to_owned(),
             data_dir_mode: DataDirMode::Shared,
+            host_data_dir_modes: BTreeMap::new(),
         }
     }
 }
@@ -566,6 +579,14 @@ impl SshStore {
         } else {
             trimmed.to_owned()
         };
+        settings.host_data_dir_modes = settings
+            .host_data_dir_modes
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim();
+                (!k.is_empty()).then(|| (k.to_owned(), v))
+            })
+            .collect();
         let bytes = serde_json::to_vec_pretty(&settings)?;
         write_atomic(&self.settings_path(), &bytes, 0o644, false).await?;
         Ok(settings)
@@ -1202,6 +1223,7 @@ mod tests {
                 auto_connect: true,
                 default_target: "local".into(),
                 data_dir_mode: DataDirMode::Shared,
+                host_data_dir_modes: BTreeMap::new(),
             }
         );
 
@@ -1210,12 +1232,20 @@ mod tests {
                 auto_connect: false,
                 default_target: "prod-box".into(),
                 data_dir_mode: DataDirMode::Isolated,
+                host_data_dir_modes: BTreeMap::from([(
+                    "wsl:Ubuntu-24.04".into(),
+                    DataDirMode::Shared,
+                )]),
             })
             .await
             .unwrap();
         assert_eq!(updated.auto_connect, false);
         assert_eq!(updated.default_target, "prod-box");
         assert_eq!(updated.data_dir_mode, DataDirMode::Isolated);
+        assert_eq!(
+            updated.effective_data_dir_mode("wsl:Ubuntu-24.04"),
+            DataDirMode::Shared
+        );
         assert_eq!(store.get_settings().await.unwrap(), updated);
 
         std::fs::remove_dir_all(dir).unwrap();
@@ -1448,5 +1478,28 @@ mod tests {
         assert!(store.list_known_hosts().await.unwrap().is_empty());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn app_settings_supports_per_host_data_dir_modes_and_legacy_json() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"autoConnect":true,"defaultTarget":"local"}"#).unwrap();
+        assert_eq!(legacy.data_dir_mode, DataDirMode::Shared);
+        assert!(legacy.host_data_dir_modes.is_empty());
+        assert_eq!(legacy.effective_data_dir_mode("local"), DataDirMode::Shared);
+        assert_eq!(
+            legacy.effective_data_dir_mode("wsl:Ubuntu-24.04"),
+            DataDirMode::Shared
+        );
+
+        let mut custom = legacy;
+        custom
+            .host_data_dir_modes
+            .insert("wsl:Ubuntu-24.04".into(), DataDirMode::Isolated);
+        assert_eq!(custom.effective_data_dir_mode("local"), DataDirMode::Shared);
+        assert_eq!(
+            custom.effective_data_dir_mode("wsl:Ubuntu-24.04"),
+            DataDirMode::Isolated
+        );
     }
 }
