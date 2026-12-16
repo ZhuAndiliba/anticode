@@ -555,15 +555,15 @@ fn board(cascade: &str, trajectory: &Value) -> Board {
             if let Some(t) = non_empty_str(&result["title"]) {
                 title = Some(t.to_string());
             }
-        } else if matches!(status_field, "switched" | "model_switched" | "updated") {
-            if let Some(model) = extract_model(&result) {
-                match non_empty_str(&result["name"]) {
-                    Some("coordinator") | None => coordinator_model = Some(model),
-                    Some(name) => {
-                        for m in members.iter_mut() {
-                            if m.name.as_deref() == Some(name) && m.status != Status::Killed {
-                                m.model = Some(model.clone());
-                            }
+        } else if matches!(status_field, "switched" | "model_switched" | "updated")
+            && let Some(model) = extract_model(&result)
+        {
+            match non_empty_str(&result["name"]) {
+                Some("coordinator") | None => coordinator_model = Some(model),
+                Some(name) => {
+                    for m in members.iter_mut() {
+                        if m.name.as_deref() == Some(name) && m.status != Status::Killed {
+                            m.model = Some(model.clone());
                         }
                     }
                 }
@@ -648,15 +648,15 @@ fn board(cascade: &str, trajectory: &Value) -> Board {
 
     // Enrich each member with brief (from args or earliest @name board post) and latest post preview
     for member in &mut members {
-        if let Some(name) = member.name.as_deref() {
-            if member.brief.is_none() {
-                member.brief = brief_by_name.get(name).cloned().or_else(|| {
-                    ordered_messages.iter().find_map(|msg| {
-                        let body = strip_mention_prefix(&msg.text, name)?;
-                        summarize_line(body, 140)
-                    })
-                });
-            }
+        if let Some(name) = member.name.as_deref()
+            && member.brief.is_none()
+        {
+            member.brief = brief_by_name.get(name).cloned().or_else(|| {
+                ordered_messages.iter().find_map(|msg| {
+                    let body = strip_mention_prefix(&msg.text, name)?;
+                    summarize_line(body, 140)
+                })
+            });
         }
         let agent_key = member.name.as_deref().unwrap_or("coordinator");
         if let Some(latest) = ordered_messages

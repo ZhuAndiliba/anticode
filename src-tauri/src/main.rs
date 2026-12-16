@@ -1504,6 +1504,7 @@ async fn load_conversation(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_conversation(
     app: AppHandle,
     state: State<'_, AppState>,

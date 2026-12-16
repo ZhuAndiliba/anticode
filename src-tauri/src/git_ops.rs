@@ -1749,7 +1749,7 @@ mod tests {
         checkout(&target, &project, "main", false).await.unwrap();
 
         let status_json =
-            serde_json::to_value(&status_summary(&target, &project).await.unwrap()).unwrap();
+            serde_json::to_value(status_summary(&target, &project).await.unwrap()).unwrap();
         assert_eq!(status_json["isRepo"], true);
 
         // Reject traversal path on discard/stage/diff

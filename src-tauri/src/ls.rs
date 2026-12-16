@@ -1979,10 +1979,9 @@ pub fn find_embedded_7z_slice(file: &mut std::fs::File) -> Result<(u64, u64)> {
                         if file.seek(SeekFrom::Start(next_abs)).is_ok()
                             && file.read_exact(&mut next_hdr).is_ok()
                             && crc32_ieee(&next_hdr) == next_crc
+                            && best.is_none_or(|(_, best_len)| total > best_len)
                         {
-                            if best.is_none_or(|(_, best_len)| total > best_len) {
-                                best = Some((abs_off, total));
-                            }
+                            best = Some((abs_off, total));
                         }
                     }
                 }

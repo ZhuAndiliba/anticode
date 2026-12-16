@@ -2385,13 +2385,13 @@ mod tests {
                 has_password: true,
                 has_passphrase: false,
             },
-            transport: TargetTransport::Ssh(ssh::SshSettings {
+            transport: TargetTransport::Ssh(Box::new(ssh::SshSettings {
                 host: ssh::local_host(),
                 auth: ssh::ResolvedAuth::Password {
                     password: "x".into(),
                 },
                 expected_host_key: None,
-            }),
+            })),
         };
         assert!(
             reveal_in_explorer(&ssh_target, "/home/alice/app")

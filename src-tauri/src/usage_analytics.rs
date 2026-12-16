@@ -518,25 +518,25 @@ fn read_local_conversation_db(
     let mut covered_steps: HashSet<i64> = HashSet::new();
     let mut covered_request_ids: HashSet<String> = HashSet::new();
 
-    if let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx") {
-        if let Ok(rows) = stmt.query_map([], |row| {
+    if let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+        && let Ok(rows) = stmt.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        }) {
-            for row in rows.flatten() {
-                if let Ok(g) = decode_generation(row.0, &row.1) {
-                    if let Some(code) = g.model_enum
-                        && !g.model_name.is_empty()
-                    {
-                        enum_to_name.insert(code, g.model_name.clone());
-                    }
-                    for &si in &g.step_indices {
-                        covered_steps.insert(si);
-                    }
-                    if !g.request_id.is_empty() {
-                        covered_request_ids.insert(g.request_id.clone());
-                    }
-                    generations.push(g);
+        })
+    {
+        for row in rows.flatten() {
+            if let Ok(g) = decode_generation(row.0, &row.1) {
+                if let Some(code) = g.model_enum
+                    && !g.model_name.is_empty()
+                {
+                    enum_to_name.insert(code, g.model_name.clone());
                 }
+                for &si in &g.step_indices {
+                    covered_steps.insert(si);
+                }
+                if !g.request_id.is_empty() {
+                    covered_request_ids.insert(g.request_id.clone());
+                }
+                generations.push(g);
             }
         }
     }
@@ -1683,7 +1683,7 @@ pub async fn get_usage_dashboard(
             .await;
 
             match run {
-                Ok((code, stdout, _stderr)) if code == 0 => {
+                Ok((0, stdout, _stderr)) => {
                     let trimmed = stdout.trim();
                     let json_line = trimmed
                         .lines()
@@ -1801,7 +1801,7 @@ mod tests {
     }
 
     fn encode_field_varint(field: u32, v: u64, out: &mut Vec<u8>) {
-        encode_varint(((field as u64) << 3) | 0, out);
+        encode_varint((field as u64) << 3, out);
         encode_varint(v, out);
     }
 

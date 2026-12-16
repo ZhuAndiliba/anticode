@@ -236,10 +236,8 @@ pub(crate) fn parse_mcp_config_json(raw: &str, source_path: &str) -> Vec<McpServ
             .unwrap_or_default();
         let enabled = if let Some(disabled) = obj.get("disabled").and_then(Value::as_bool) {
             !disabled
-        } else if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
-            en
         } else {
-            true
+            obj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
         };
         let is_remote_url = obj.contains_key("serverUrl") || obj.contains_key("url");
         let status_note = if !enabled {
@@ -1559,15 +1557,16 @@ fn percent_decode_path(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

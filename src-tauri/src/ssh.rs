@@ -532,7 +532,7 @@ pub struct SshSettings {
 pub enum TargetTransport {
     Local,
     Wsl { distro: String },
-    Ssh(SshSettings),
+    Ssh(Box<SshSettings>),
 }
 
 #[derive(Clone, Debug)]
@@ -636,7 +636,7 @@ pub fn parse_wsl_list_output(bytes: &[u8]) -> Vec<String> {
 
     let mut distros = Vec::new();
     for line in decoded.trim_start_matches('\u{feff}').lines() {
-        let cleaned = line.replace('\0', "").replace('\r', "").trim().to_owned();
+        let cleaned = line.replace(['\0', '\r'], "").trim().to_owned();
         if !cleaned.is_empty() && !distros.iter().any(|existing| existing == &cleaned) {
             distros.push(cleaned);
         }
@@ -646,7 +646,9 @@ pub fn parse_wsl_list_output(bytes: &[u8]) -> Vec<String> {
 
 fn decode_utf16_le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();
     String::from_utf16_lossy(&units)
@@ -654,7 +656,9 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
 
 fn decode_utf16_be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
         .collect();
     String::from_utf16_lossy(&units)
@@ -1226,7 +1230,7 @@ impl SshStore {
         let settings = self.resolve_settings(alias).await?;
         Ok(ResolvedTarget {
             host: settings.host.clone(),
-            transport: TargetTransport::Ssh(settings),
+            transport: TargetTransport::Ssh(Box::new(settings)),
         })
     }
 
@@ -1714,7 +1718,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(updated.auto_connect, false);
+        assert!(!updated.auto_connect);
         assert_eq!(updated.default_target, "prod-box");
         assert_eq!(updated.data_dir_mode, DataDirMode::Isolated);
         assert_eq!(

@@ -384,7 +384,7 @@ impl Drop for TerminalSession {
             SessionBackend::Ssh {
                 owned_ssh, reader, ..
             } => {
-                if let Some(handle) = reader.lock().unwrap().take() {
+                if let Some(handle) = reader.get_mut().unwrap().take() {
                     handle.abort();
                 }
                 let ssh = owned_ssh.clone();
@@ -492,7 +492,7 @@ impl TerminalManager {
             }
             TargetTransport::Ssh(settings) => {
                 TerminalSession::open_dedicated_ssh(
-                    host, settings, cwd, cols, rows, on_event, on_done,
+                    host, *settings, cwd, cols, rows, on_event, on_done,
                 )
                 .await?
             }

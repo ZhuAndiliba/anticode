@@ -1182,7 +1182,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
         TargetTransport::Ssh(settings) => {
             let ssh = timeout(
                 Duration::from_secs(25),
-                Box::pin(ssh::connect(settings.clone())),
+                Box::pin(ssh::connect((**settings).clone())),
             )
             .await
             .context("Timed out connecting to SSH host")??;
@@ -1618,7 +1618,7 @@ fn parse_pem_certificate(text: &str) -> Result<Certificate> {
         .find("-----END CERTIFICATE-----")
         .context("Incomplete language server TLS certificate")?;
     Ok(Certificate::from_pem(
-        text[start..start + end + "-----END CERTIFICATE-----".len()].as_bytes(),
+        &text.as_bytes()[start..start + end + "-----END CERTIFICATE-----".len()],
     )?)
 }
 
@@ -1920,7 +1920,7 @@ impl Remote {
             }
             TargetTransport::Ssh(settings) => {
                 Box::pin(Self::connect_ssh_version(
-                    settings,
+                    *settings,
                     version,
                     custom_path,
                     data_dir_mode,

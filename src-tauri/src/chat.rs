@@ -240,13 +240,13 @@ pub fn models(status: &Value) -> Vec<Model> {
                 .pointer("/modelOrAlias/model")
                 .and_then(Value::as_str),
             config["label"].as_str(),
-        ) {
-            if id.starts_with("MODEL_") && !found.iter().any(|model: &Model| model.id == id) {
-                found.push(Model {
-                    id: id.to_owned(),
-                    label: label.to_owned(),
-                });
-            }
+        ) && id.starts_with("MODEL_")
+            && !found.iter().any(|model: &Model| model.id == id)
+        {
+            found.push(Model {
+                id: id.to_owned(),
+                label: label.to_owned(),
+            });
         }
     }
     found
@@ -319,7 +319,7 @@ pub fn workspace_path_from_uri(uri: &str) -> Option<String> {
     let mut decoded = parsed
         .path_segments()?
         .filter(|segment| !segment.is_empty())
-        .map(|segment| percent_decode(segment))
+        .map(percent_decode)
         .collect::<Vec<_>>();
     if let Some(first) = decoded.first_mut()
         && is_windows_drive_segment(first)
@@ -1950,7 +1950,7 @@ pub async fn list_conversations_hydrated(
         for id in product_items
             .iter()
             .map(|c| c.cascade_id.clone())
-            .chain(disk_ids.into_iter())
+            .chain(disk_ids)
             .chain(extra_known_ids.iter().cloned())
         {
             if !existing.contains(&id)
@@ -2068,10 +2068,8 @@ where
         }
     })
     .await;
-    for item in done {
-        if let Some(val) = item {
-            results.push(val);
-        }
+    for val in done.into_iter().flatten() {
+        results.push(val);
     }
     results
 }
@@ -2397,10 +2395,10 @@ fn parse_reset_timestamp(
             let secs = parse_iso8601_to_unix_secs(&s);
             return (Some(s), secs);
         }
-        if let Some(obj) = v.as_object() {
-            if let Some(secs) = obj.get("seconds").and_then(json_i64) {
-                return (Some(unix_seconds_to_iso8601(secs)), Some(secs));
-            }
+        if let Some(obj) = v.as_object()
+            && let Some(secs) = obj.get("seconds").and_then(json_i64)
+        {
+            return (Some(unix_seconds_to_iso8601(secs)), Some(secs));
         }
         if let Some(num) = json_i64(v) {
             let secs = if num.abs() >= 1_000_000_000_000 {
@@ -2538,15 +2536,16 @@ fn is_effort_tag(tag: &str) -> bool {
 fn strip_model_effort_suffix(label: &str) -> String {
     let mut cur = label.trim().to_owned();
     loop {
-        if let Some(open) = cur.rfind('(') {
-            if cur.ends_with(')') && open < cur.len() - 1 {
-                let inner = &cur[open + 1..cur.len() - 1];
-                if is_effort_tag(inner) {
-                    let candidate = cur[..open].trim_end();
-                    if !candidate.is_empty() {
-                        cur = candidate.to_owned();
-                        continue;
-                    }
+        if let Some(open) = cur.rfind('(')
+            && cur.ends_with(')')
+            && open < cur.len() - 1
+        {
+            let inner = &cur[open + 1..cur.len() - 1];
+            if is_effort_tag(inner) {
+                let candidate = cur[..open].trim_end();
+                if !candidate.is_empty() {
+                    cur = candidate.to_owned();
+                    continue;
                 }
             }
         }
@@ -2962,10 +2961,10 @@ fn build_quota_pools(
                     pool.window_5h = synthesize_5h_bucket_for_models(&pool.key, matched, now_secs);
                 }
             }
-            if pool.model_labels.is_empty() {
-                if let Some(desc_labels) = desc_labels_by_key.get(&pool.key) {
-                    pool.model_labels = desc_labels.clone();
-                }
+            if pool.model_labels.is_empty()
+                && let Some(desc_labels) = desc_labels_by_key.get(&pool.key)
+            {
+                pool.model_labels = desc_labels.clone();
             }
         }
         pools.sort_by_key(|p| pool_sort_rank(&p.key));
@@ -2989,10 +2988,10 @@ fn build_quota_pools(
         if model.remaining_fraction.is_some() {
             continue;
         }
-        if let Some(key) = resolve_model_pool_key(&model.label, false, false) {
-            if let Some(list) = grouped.get_mut(key) {
-                list.push(model);
-            }
+        if let Some(key) = resolve_model_pool_key(&model.label, false, false)
+            && let Some(list) = grouped.get_mut(key)
+        {
+            list.push(model);
         }
     }
 
@@ -3239,7 +3238,7 @@ fn error_message(error: &Value) -> Option<&str> {
         .find_map(|field| error[field].as_str().filter(|text| !text.is_empty()))
 }
 
-pub(crate) fn update_steps<'a>(update: &'a Value) -> impl Iterator<Item = (usize, &'a Value)> {
+pub(crate) fn update_steps(update: &Value) -> impl Iterator<Item = (usize, &Value)> {
     let table = &update["stepsUpdate"];
     table["indices"]
         .as_array()
@@ -6436,7 +6435,7 @@ mod tests {
                 }
             }
         });
-        let running_msgs = parse_history_steps(&[launch_step.clone()]);
+        let running_msgs = parse_history_steps(std::slice::from_ref(&launch_step));
         assert_eq!(running_msgs.len(), 1);
         assert!(matches!(
             &running_msgs[0].segments[0],
