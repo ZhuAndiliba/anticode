@@ -2541,6 +2541,77 @@ impl Remote {
         }
     }
 
+    /// Reads `~/.gemini/<app_data_dir>/brain/*/.system_generated/swarm/members.json` snapshots
+    /// so conversation lists can surface live Swarm working / standby counts without opening the board.
+    pub async fn list_swarm_members_snapshots(
+        &self,
+    ) -> std::collections::HashMap<String, serde_json::Value> {
+        let dir_name = self.app_data_dir();
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                let Some(home) = std::env::home_dir() else {
+                    return std::collections::HashMap::new();
+                };
+                let brain_dir = home.join(".gemini").join(dir_name).join("brain");
+                tokio::task::spawn_blocking(move || {
+                    let mut out = std::collections::HashMap::new();
+                    let Ok(entries) = std::fs::read_dir(&brain_dir) else {
+                        return out;
+                    };
+                    for entry in entries.flatten() {
+                        let cid = entry.file_name().to_string_lossy().trim().to_owned();
+                        if cid.is_empty() || cid.starts_with('.') {
+                            continue;
+                        }
+                        let path = entry
+                            .path()
+                            .join(".system_generated")
+                            .join("swarm")
+                            .join("members.json");
+                        if let Ok(raw) = std::fs::read_to_string(&path)
+                            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+                        {
+                            out.insert(cid, parsed);
+                        }
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default()
+            }
+            RemoteTransport::Wsl { distro, .. } => {
+                let script = r#"dir="$HOME/.gemini/$1/brain"; [ -d "$dir" ] || exit 0; for f in "$dir"/*/.system_generated/swarm/members.json; do [ -f "$f" ] || continue; cid="${f#$dir/}"; cid="${cid%%/*}"; printf '===SWARM:%s===\n' "$cid"; cat "$f"; printf '\n'; done"#;
+                let Ok(Ok(out)) = timeout(
+                    Duration::from_secs(4),
+                    hidden_command("wsl.exe")
+                        .args(["-d", distro, "--exec", "sh", "-c", script, "antigravity-swarm", dir_name])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                else {
+                    return std::collections::HashMap::new();
+                };
+                parse_swarm_members_stream(&String::from_utf8_lossy(&out.stdout))
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                let cmd = shell_words::join([
+                    "sh",
+                    "-c",
+                    r#"dir="$HOME/.gemini/$1/brain"; [ -d "$dir" ] || exit 0; for f in "$dir"/*/.system_generated/swarm/members.json; do [ -f "$f" ] || continue; cid="${f#$dir/}"; cid="${cid%%/*}"; printf '===SWARM:%s===\n' "$cid"; cat "$f"; printf '\n'; done"#,
+                    "antigravity-swarm",
+                    dir_name,
+                ]);
+                let Ok(Ok((_, stdout, _))) =
+                    timeout(Duration::from_secs(4), ssh::exec_output(ssh, &cmd)).await
+                else {
+                    return std::collections::HashMap::new();
+                };
+                parse_swarm_members_stream(&stdout)
+            }
+        }
+    }
+
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
         let app_data_dir = self.app_data_dir();
         match &self.transport {
@@ -2899,6 +2970,36 @@ impl Remote {
         .await??
         .error_for_status()?)
     }
+}
+
+fn parse_swarm_members_stream(raw: &str) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut out = std::collections::HashMap::new();
+    let mut current_id: Option<String> = None;
+    let mut buf = String::new();
+    let flush = |id_opt: &mut Option<String>,
+                 body: &mut String,
+                 map: &mut std::collections::HashMap<String, serde_json::Value>| {
+        if let Some(cid) = id_opt.take()
+            && !cid.is_empty()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim())
+        {
+            map.insert(cid, val);
+        }
+        body.clear();
+    };
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("===SWARM:")
+            && let Some(cid) = rest.strip_suffix("===")
+        {
+            flush(&mut current_id, &mut buf, &mut out);
+            current_id = Some(cid.trim().to_owned());
+        } else if current_id.is_some() {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    flush(&mut current_id, &mut buf, &mut out);
+    out
 }
 
 #[cfg(test)]

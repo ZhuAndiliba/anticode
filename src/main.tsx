@@ -1368,16 +1368,25 @@ function App() {
     const map: Record<string, ConversationStatusBadge> = {};
     const hostOnline = sessions[hostKey(host)]?.phase === "online";
     const unread = unreadMap();
+    const summaryById = new Map<string, ConversationSummary>();
 
     for (const conv of hostHistory(host).items) {
+      summaryById.set(conv.cascadeId, conv);
       if (hostOnline && conv.status === "waiting") {
         map[conv.cascadeId] = "awaitingApproval";
       } else if (hostOnline && conv.status === "running") {
         map[conv.cascadeId] = "running";
       } else if (hostOnline && conv.status === "background") {
         map[conv.cascadeId] = "background";
+      } else if (hostOnline && conv.status === "standby") {
+        map[conv.cascadeId] = "standby";
       }
-      if (unread[makeUnreadKey(host, conv.cascadeId)] && map[conv.cascadeId] !== "awaitingApproval" && map[conv.cascadeId] !== "running") {
+      if (
+        unread[makeUnreadKey(host, conv.cascadeId)] &&
+        map[conv.cascadeId] !== "awaitingApproval" &&
+        map[conv.cascadeId] !== "running" &&
+        map[conv.cascadeId] !== "background"
+      ) {
         map[conv.cascadeId] = "unread";
       }
     }
@@ -1400,15 +1409,22 @@ function App() {
       const hasRunningBgTask = (c.messages ?? []).some((m) =>
         (m.segments ?? []).some((seg) => seg.kind === "task" && seg.status === "running"),
       );
+      const summary = summaryById.get(cid);
+      const summaryHasBg =
+        hostOnline && (summary?.status === "background" || summary?.swarm?.state === "working");
+      const summaryHasStandby =
+        hostOnline && (summary?.status === "standby" || summary?.swarm?.state === "standby");
       if ((c.approvals?.length ?? 0) > 0) {
         map[cid] = "awaitingApproval";
       } else if (isSubscribedActive) {
         if (c.pending) {
           map[cid] = "running";
-        } else if (hasRunningBgTask) {
+        } else if (hasRunningBgTask || summaryHasBg) {
           map[cid] = "background";
+        } else if (summaryHasStandby) {
+          map[cid] = "standby";
         } else {
-          if (map[cid] === "running" || map[cid] === "background") {
+          if (map[cid] === "running" || map[cid] === "background" || map[cid] === "standby") {
             delete map[cid];
           }
           if (c.error && map[cid] !== "awaitingApproval") {
@@ -2537,7 +2553,10 @@ function App() {
       return false;
     });
 
-    const intervalMs = hasAnyActive ? 3500 : 12_000;
+    const hasAnyStandby = onlineHosts.some((alias) =>
+      hostHistory(alias).items.some((it) => it.status === "standby"),
+    );
+    const intervalMs = hasAnyActive ? 3500 : hasAnyStandby ? 6000 : 12_000;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       for (const alias of onlineHosts) {
@@ -2588,11 +2607,12 @@ function App() {
               if (cachedChat?.pending) {
                 setChats(cachedKey, "pending", false);
               }
-              if (conv.status !== "canceled") {
+              if (conv.status !== "canceled" && conv.status !== "standby") {
                 notifyIfNeeded("finished", host, projectPath, conv.cascadeId);
               }
             } else if (
               !isNowActive &&
+              conv.status !== "standby" &&
               prev &&
               conv.stepCount > prev.stepCount &&
               conv.updatedAt &&
@@ -4525,6 +4545,17 @@ function App() {
       });
   });
   const activeRecentFiles = createMemo<readonly string[]>(() => recentFilesByProject[activeProjectScope()] ?? []);
+  const activeConversationSummary = createMemo(() => {
+    const cid = selectedCascade();
+    if (!cid) return undefined;
+    return hostHistory(selectedHost()).items.find((item) => item.cascadeId === cid);
+  });
+
+  const activeSwarmBadge = createMemo(() => {
+    if (session().phase !== "online") return null;
+    return activeConversationSummary()?.swarm ?? null;
+  });
+
   const activeSlashCommands = createMemo<readonly SlashCommandItem[]>(
     () => slashCommandsByScope[activeProjectScope()] ?? slashCommandsByScope[makeProjectScopeKey(selectedHost(), "")] ?? [],
   );
@@ -5410,6 +5441,44 @@ function App() {
                           <div class="chat-header">
                             <MessageSquare size={14} />
                             <h1 title={activeTitle()}>{activeTitle()}</h1>
+                            <Show when={activeSwarmBadge()}>
+                              {(sw) => (
+                                <button
+                                  type="button"
+                                  class="chat-swarm-pill"
+                                  classList={{
+                                    "is-working": sw().state === "working",
+                                    "is-standby": sw().state === "standby",
+                                    "is-finished": sw().state === "finished",
+                                  }}
+                                  title={
+                                    sw().title
+                                      ? `${sw().title}（点击打开蜂群面板）`
+                                      : "点击打开蜂群面板"
+                                  }
+                                  onClick={() => selectPanel("Swarm")}
+                                >
+                                  <span
+                                    class="chat-swarm-pill-dot"
+                                    classList={{
+                                      "is-working": sw().state === "working",
+                                      "is-standby": sw().state === "standby",
+                                      "is-finished": sw().state === "finished",
+                                    }}
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {sw().state === "working"
+                                      ? sw().standbyCount > 0
+                                        ? `蜂群工作中 (${sw().workingCount} 工作 / ${sw().standbyCount} 待机)`
+                                        : `蜂群工作中 (${sw().workingCount})`
+                                      : sw().state === "standby"
+                                        ? `蜂群待机中 (${sw().standbyCount})`
+                                        : `蜂群已结束 (${sw().totalWorkers})`}
+                                  </span>
+                                </button>
+                              )}
+                            </Show>
                             <div class="chat-header-actions">
                               <button
                                 type="button"
@@ -5842,6 +5911,51 @@ function App() {
                             />
                           </div>
                           <div class="compose-wrap">
+                            <Show
+                              when={
+                                !chat()?.pending &&
+                                activeSwarmBadge() &&
+                                (activeSwarmBadge()!.state === "working" ||
+                                  activeSwarmBadge()!.state === "standby")
+                                  ? activeSwarmBadge()
+                                  : null
+                              }
+                            >
+                              {(sw) => (
+                                <div
+                                  class="chat-swarm-status-bar"
+                                  classList={{
+                                    "is-working": sw().state === "working",
+                                    "is-standby": sw().state === "standby",
+                                  }}
+                                  role="status"
+                                >
+                                  <span
+                                    class="chat-swarm-pill-dot"
+                                    classList={{
+                                      "is-working": sw().state === "working",
+                                      "is-standby": sw().state === "standby",
+                                    }}
+                                    aria-hidden="true"
+                                  />
+                                  <span class="chat-swarm-status-text">
+                                    {sw().state === "working"
+                                      ? sw().standbyCount > 0
+                                        ? `蜂群后台执行中：${sw().workingCount} 名成员工作中，${sw().standbyCount} 名待机`
+                                        : `蜂群后台执行中：${sw().workingCount} 名成员工作中`
+                                      : `蜂群待机中：${sw().standbyCount} 名成员挂起等待唤醒，可直接发消息继续协作`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    class="chat-swarm-status-btn"
+                                    onClick={() => selectPanel("Swarm")}
+                                  >
+                                    <LayoutGrid size={12} />
+                                    <span>查看蜂群</span>
+                                  </button>
+                                </div>
+                              )}
+                            </Show>
                             <SlotHost slotId="composer.status" />
                             <ChatComposer
                               value={drafts[chatKey()] ?? ""}

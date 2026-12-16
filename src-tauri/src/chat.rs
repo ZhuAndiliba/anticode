@@ -25,6 +25,18 @@ pub struct Model {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SwarmSummaryBadge {
+    /// "working" | "standby" | "finished"
+    pub state: String,
+    pub working_count: usize,
+    pub standby_count: usize,
+    pub total_workers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
     pub cascade_id: String,
     pub title: String,
@@ -38,6 +50,8 @@ pub struct ConversationSummary {
     pub project_id: Option<String>,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmSummaryBadge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +477,78 @@ fn collect_workspace_uris(entry: &Value) -> Vec<String> {
     uris
 }
 
+pub fn parse_swarm_summary_badge(
+    members_doc: &Value,
+    live_statuses: &std::collections::HashMap<String, String>,
+) -> Option<SwarmSummaryBadge> {
+    let members = members_doc["members"].as_object()?;
+    let mut working_count = 0usize;
+    let mut standby_count = 0usize;
+    let mut total_workers = 0usize;
+    let mut non_monitor_alive = 0usize;
+
+    for (name, entry) in members {
+        let is_coordinator = name.eq_ignore_ascii_case("coordinator")
+            || entry["role"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("coordinator"));
+        if is_coordinator {
+            continue;
+        }
+        total_workers += 1;
+        let killed = entry["killed"].as_bool() == Some(true)
+            || entry["phase"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("KILLED"));
+        if killed {
+            continue;
+        }
+        let cid = entry["conversation_id"].as_str().unwrap_or_default();
+        let is_working = if let Some(live) = live_statuses.get(cid) {
+            matches!(live.as_str(), "running" | "background" | "waiting")
+        } else {
+            entry["wake_mode"]
+                .as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("working"))
+                && entry["phase"]
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("RUNNING"))
+        };
+        if is_working {
+            working_count += 1;
+        } else {
+            standby_count += 1;
+        }
+        if !name.eq_ignore_ascii_case("monitor") {
+            non_monitor_alive += 1;
+        }
+    }
+
+    if total_workers == 0 {
+        return None;
+    }
+    let state = if working_count > 0 {
+        "working"
+    } else if non_monitor_alive > 0 {
+        "standby"
+    } else {
+        standby_count = 0;
+        "finished"
+    };
+    let title = members_doc["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(SwarmSummaryBadge {
+        state: state.to_owned(),
+        working_count,
+        standby_count,
+        total_workers,
+        title,
+    })
+}
+
 pub fn parse_conversations(
     response: &Value,
     project_uri: Option<&str>,
@@ -472,12 +558,49 @@ pub fn parse_conversations(
     let Some(map) = response["trajectorySummaries"].as_object() else {
         return items;
     };
+
+    // Pass 1: aggregate child/subagent/swarm-worker states up to their top-level parent conversation.
+    let mut parent_of: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut entry_statuses: std::collections::HashMap<&str, String> =
+        std::collections::HashMap::new();
     for (cascade_id, entry) in map {
-        if entry
+        let status = enrich_summary_status(normalize_status(entry["status"].as_str()), entry);
+        entry_statuses.insert(cascade_id.as_str(), status);
+        if let Some(parent) = entry
             .pointer("/trajectoryMetadata/parentConversationId")
             .and_then(Value::as_str)
-            .is_some_and(|parent| !parent.is_empty())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
         {
+            parent_of.insert(cascade_id.as_str(), parent);
+        }
+    }
+    let mut child_waiting: HashSet<&str> = HashSet::new();
+    let mut child_running: HashSet<&str> = HashSet::new();
+    for (&child_id, &direct_parent) in &parent_of {
+        let mut root = direct_parent;
+        for _ in 0..8 {
+            if let Some(&higher) = parent_of.get(root)
+                && higher != root
+            {
+                root = higher;
+            } else {
+                break;
+            }
+        }
+        match entry_statuses.get(child_id).map(String::as_str) {
+            Some("waiting") => {
+                child_waiting.insert(root);
+            }
+            Some("running" | "background") => {
+                child_running.insert(root);
+            }
+            _ => {}
+        }
+    }
+
+    for (cascade_id, entry) in map {
+        if parent_of.contains_key(cascade_id.as_str()) {
             continue;
         }
         let workspace_uris = collect_workspace_uris(entry);
@@ -523,11 +646,22 @@ pub fn parse_conversations(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| created_at.clone());
+        let mut status = entry_statuses
+            .get(cascade_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| "idle".to_owned());
+        if child_waiting.contains(cascade_id.as_str())
+            && !matches!(status.as_str(), "error" | "canceled")
+        {
+            status = "waiting".to_owned();
+        } else if child_running.contains(cascade_id.as_str()) && status == "idle" {
+            status = "background".to_owned();
+        }
         items.push(ConversationSummary {
             cascade_id: cascade_id.clone(),
             title,
             step_count,
-            status: enrich_summary_status(normalize_status(entry["status"].as_str()), entry),
+            status,
             created_at,
             updated_at,
             workspace_uris,
@@ -546,6 +680,7 @@ pub fn parse_conversations(
                 .pointer("/annotations/pinned")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            swarm: None,
         });
     }
     items.sort_by(|a, b| {
@@ -1988,6 +2123,7 @@ pub fn parse_single_product_conversation(entry: &Value) -> Option<ConversationSu
             .pointer("/annotations/pinned")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        swarm: None,
     })
 }
 
@@ -2128,10 +2264,7 @@ pub async fn list_conversations_hydrated(
 ) -> Result<Vec<ConversationSummary>> {
     let project_uri = project.map(workspace_uri).transpose()?;
     let mut response = remote
-        .unary(
-            "GetAllCascadeTrajectories",
-            json!({"excludeSubtrajectories": true}),
-        )
+        .unary("GetAllCascadeTrajectories", json!({}))
         .await?;
     let initial_traj_count = response["trajectorySummaries"]
         .as_object()
@@ -2202,10 +2335,7 @@ pub async fn list_conversations_hydrated(
             }
             if loaded_count > 0
                 && let Ok(refreshed) = remote
-                    .unary(
-                        "GetAllCascadeTrajectories",
-                        json!({"excludeSubtrajectories": true}),
-                    )
+                    .unary("GetAllCascadeTrajectories", json!({}))
                     .await
             {
                 response = refreshed;
@@ -2233,7 +2363,33 @@ pub async fn list_conversations_hydrated(
 
     let traj_items = parse_conversations(&response, None);
     let mut merged = merge_conversation_summaries(traj_items, &product_items);
+
+    let live_statuses: std::collections::HashMap<String, String> = response["trajectorySummaries"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(cid, entry)| {
+                    (
+                        cid.clone(),
+                        enrich_summary_status(normalize_status(entry["status"].as_str()), entry),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let swarm_docs = remote.list_swarm_members_snapshots().await;
+
     for item in &mut merged {
+        if let Some(doc) = swarm_docs.get(&item.cascade_id)
+            && let Some(badge) = parse_swarm_summary_badge(doc, &live_statuses)
+        {
+            if badge.state == "working" && item.status == "idle" {
+                item.status = "background".to_owned();
+            } else if badge.state == "standby" && item.status == "idle" {
+                item.status = "standby".to_owned();
+            }
+            item.swarm = Some(badge);
+        }
         if item.workspace_uris.is_empty()
             && let Some(ref pid) = item.project_id
         {
@@ -2314,6 +2470,9 @@ pub fn merge_conversation_summaries(
             }
             item.pinned |= prev.pinned;
             item.archived |= prev.archived;
+            if item.swarm.is_none() {
+                item.swarm = prev.swarm.clone();
+            }
         }
         merged.insert(item.cascade_id.clone(), item);
     }
@@ -6900,5 +7059,85 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, HistorySegment::Task { .. }))
         );
+    }
+
+    #[test]
+    fn bubbles_child_subagent_running_status_to_parent_and_classifies_swarm_states() {
+        let traj = json!({
+            "trajectorySummaries": {
+                "parent-active": {
+                    "summary": "Swarm Coordinator",
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 12
+                },
+                "worker-running": {
+                    "summary": "Worker 1",
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "trajectoryMetadata": {
+                        "parentConversationId": "parent-active"
+                    }
+                },
+                "parent-approval": {
+                    "summary": "Subagent Approval",
+                    "status": "CASCADE_RUN_STATUS_IDLE"
+                },
+                "worker-approval": {
+                    "summary": "Worker Waiting",
+                    "status": "CASCADE_RUN_STATUS_WAITING_FOR_USER",
+                    "trajectoryMetadata": {
+                        "parentConversationId": "parent-approval"
+                    }
+                }
+            }
+        });
+        let parsed = parse_conversations(&traj, None);
+        assert_eq!(parsed.len(), 2);
+        let active = parsed.iter().find(|c| c.cascade_id == "parent-active").unwrap();
+        assert_eq!(active.status, "background");
+        let approval = parsed.iter().find(|c| c.cascade_id == "parent-approval").unwrap();
+        assert_eq!(approval.status, "waiting");
+
+        let mut live = std::collections::HashMap::new();
+        live.insert("w-run".to_owned(), "running".to_owned());
+        live.insert("w-idle".to_owned(), "idle".to_owned());
+
+        let working_doc = json!({
+            "title": "Plugin Host v1",
+            "members": {
+                "coordinator": { "conversation_id": "root", "role": "coordinator", "killed": false, "phase": "RUNNING", "wake_mode": "mentions" },
+                "rust-host": { "conversation_id": "w-run", "role": "worker", "killed": false, "phase": "RUNNING", "wake_mode": "working" },
+                "frontend-host": { "conversation_id": "w-idle", "role": "worker", "killed": false, "phase": "RUNNING", "wake_mode": "mentions" }
+            }
+        });
+        let working = parse_swarm_summary_badge(&working_doc, &live).unwrap();
+        assert_eq!(working.state, "working");
+        assert_eq!(working.working_count, 1);
+        assert_eq!(working.standby_count, 1);
+        assert_eq!(working.total_workers, 2);
+
+        let standby_doc = json!({
+            "title": "Standby Swarm",
+            "members": {
+                "coordinator": { "conversation_id": "root", "role": "coordinator", "killed": false, "phase": "RUNNING", "wake_mode": "mentions" },
+                "rust-host": { "conversation_id": "w-idle", "role": "worker", "killed": false, "phase": "RUNNING", "wake_mode": "mentions" }
+            }
+        });
+        let standby = parse_swarm_summary_badge(&standby_doc, &live).unwrap();
+        assert_eq!(standby.state, "standby");
+        assert_eq!(standby.working_count, 0);
+        assert_eq!(standby.standby_count, 1);
+
+        // Leftover un-killed monitor after all real workers are killed counts as finished, not standby.
+        let finished_doc = json!({
+            "title": "Finished Swarm",
+            "members": {
+                "coordinator": { "conversation_id": "root", "role": "coordinator", "killed": false, "phase": "RUNNING", "wake_mode": "mentions" },
+                "rust-host": { "conversation_id": "w-done", "role": "worker", "killed": true, "phase": "KILLED", "wake_mode": "working" },
+                "monitor": { "conversation_id": "w-mon", "role": "worker", "killed": false, "phase": "RUNNING", "wake_mode": "anything" }
+            }
+        });
+        let finished = parse_swarm_summary_badge(&finished_doc, &live).unwrap();
+        assert_eq!(finished.state, "finished");
+        assert_eq!(finished.standby_count, 0);
     }
 }

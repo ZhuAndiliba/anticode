@@ -147,6 +147,14 @@ export function parseOfficialConflictError(err: unknown): OfficialConflict | nul
   return null;
 }
 
+export type SwarmSummaryBadge = {
+  state: "working" | "standby" | "finished" | string;
+  workingCount: number;
+  standbyCount: number;
+  totalWorkers: number;
+  title?: string | null;
+};
+
 export type ConversationSummary = {
   cascadeId: string;
   title: string;
@@ -158,6 +166,7 @@ export type ConversationSummary = {
   workspacePaths: string[];
   archived: boolean;
   pinned: boolean;
+  swarm?: SwarmSummaryBadge | null;
 };
 
 export type ModelQuotaItem = {

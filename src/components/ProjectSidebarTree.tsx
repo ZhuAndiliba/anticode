@@ -41,6 +41,7 @@ export type ConversationStatusBadge =
   | "idle"
   | "running"
   | "background"
+  | "standby"
   | "awaitingApproval"
   | "unread"
   | "error";
@@ -324,6 +325,9 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     }
     if (props.hostOnline && statusLower === "background") {
       return "background";
+    }
+    if (props.hostOnline && statusLower === "standby") {
+      return "standby";
     }
     if (setHas(props.unreadCascadeIds, conv.cascadeId)) {
       return "unread";
@@ -694,6 +698,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             classList={{
               "is-running": badge() === "running",
               "is-background": badge() === "background",
+              "is-standby": badge() === "standby",
               "is-approval": badge() === "awaitingApproval",
               "is-unread": badge() === "unread",
               "is-error": badge() === "error",
@@ -704,10 +709,16 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 : badge() === "running"
                   ? commonText.running
                   : badge() === "background"
-                    ? "后台任务运行中"
-                    : badge() === "unread"
-                      ? zh.agTreeStatusDot3
-                      : zh.agTreeStatusDot4
+                    ? conv.swarm?.state === "working"
+                      ? `蜂群工作中（${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机）`
+                      : "后台任务运行中"
+                    : badge() === "standby"
+                      ? conv.swarm?.state === "standby"
+                        ? `蜂群待机中（${conv.swarm.standbyCount} 名成员等待唤醒）`
+                        : "蜂群待机中"
+                      : badge() === "unread"
+                        ? zh.agTreeStatusDot3
+                        : zh.agTreeStatusDot4
             }
           />
         </Show>
@@ -742,6 +753,33 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             }}
             onBlur={() => commitConversationRename(conv)}
           />
+        </Show>
+
+        <Show
+          when={
+            !isEditing() &&
+            !multiSelectActive() &&
+            props.hostOnline &&
+            conv.swarm &&
+            (conv.swarm.state === "working" || conv.swarm.state === "standby")
+          }
+        >
+          <span
+            class="ag-tree-swarm-pill"
+            classList={{
+              "is-working": conv.swarm?.state === "working",
+              "is-standby": conv.swarm?.state === "standby",
+            }}
+            title={
+              conv.swarm?.state === "working"
+                ? `蜂群工作中：${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机`
+                : `蜂群待机中：${conv.swarm?.standbyCount ?? 0} 名成员挂起等待唤醒`
+            }
+          >
+            {conv.swarm?.state === "working"
+              ? `蜂群 ${conv.swarm.workingCount}/${conv.swarm.workingCount + conv.swarm.standbyCount}`
+              : "待机"}
+          </span>
         </Show>
 
         <Show when={!isEditing() && !multiSelectActive()}>
@@ -860,6 +898,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 if (st === "awaitingApproval") return "awaitingApproval";
                 if (st === "running") best = "running";
                 else if (st === "background" && best !== "running") best = "background";
+                else if (st === "standby" && best !== "running" && best !== "background") best = "standby";
                 else if (st === "unread" && best === "idle") best = "unread";
               }
               return best;
@@ -914,6 +953,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                             classList={{
                               "is-running": collapsedProjectBadge() === "running",
                               "is-background": collapsedProjectBadge() === "background",
+                              "is-standby": collapsedProjectBadge() === "standby",
                               "is-approval": collapsedProjectBadge() === "awaitingApproval",
                               "is-unread": collapsedProjectBadge() === "unread",
                             }}
@@ -924,7 +964,9 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                                   ? commonText.running
                                   : collapsedProjectBadge() === "background"
                                     ? "后台任务运行中"
-                                    : zh.agTreeStatusDot3
+                                    : collapsedProjectBadge() === "standby"
+                                      ? "蜂群待机中"
+                                      : zh.agTreeStatusDot3
                             }
                           />
                         </Show>

@@ -2239,6 +2239,7 @@ async fn dispatch_message(
                         project_id: None,
                         archived: false,
                         pinned: false,
+                        swarm: None,
                     },
                 );
                 list.truncate(80);
@@ -2433,6 +2434,7 @@ async fn send_message(
                         project_id: None,
                         archived: false,
                         pinned: false,
+                        swarm: None,
                     },
                 );
                 list.truncate(80);
@@ -2637,6 +2639,7 @@ async fn edit_and_resend(
                             project_id: None,
                             archived: false,
                             pinned: false,
+                            swarm: None,
                         },
                     );
                     list.truncate(80);
