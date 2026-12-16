@@ -175,6 +175,7 @@ function renderRichMessageText(
 export function SwarmBoard(props: {
   host: string;
   project: string;
+  cascadeId: string;
   busy: boolean;
   ready: boolean;
   onLaunch: (prompt: string) => Promise<boolean>;
@@ -209,7 +210,7 @@ export function SwarmBoard(props: {
   let loading = false;
   let timer: ReturnType<typeof setTimeout>;
 
-  const scope = () => ({ host: props.host, project: props.project });
+  const scope = () => ({ host: props.host, project: props.project, cascadeId: props.cascadeId });
   const member = createMemo(() => board.members.find((entry) => entry.id === active()));
   const hasTeam = createMemo(() => board.members.length > 0);
   const canLaunch = () =>
@@ -294,6 +295,17 @@ export function SwarmBoard(props: {
   async function refresh(manual = false) {
     if (disposed || loading) return;
     clearTimeout(timer);
+    if (!props.cascadeId.trim()) {
+      setBoard("title", null);
+      setBoard("goal", null);
+      setBoard("threads", []);
+      setBoard("members", []);
+      setBoard("messages", []);
+      setActive("");
+      setLoaded(true);
+      setError("");
+      return;
+    }
     loading = true;
     if (manual) setManualRefreshing(true);
     try {

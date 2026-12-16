@@ -5966,6 +5966,7 @@ function App() {
                   <SwarmBoard
                     host={selectedHost()}
                     project={selectedPath()}
+                    cascadeId={selectedCascade()}
                     ready={ready()}
                     busy={!!chat()?.pending}
                     embedded={true}

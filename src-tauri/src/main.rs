@@ -2735,15 +2735,34 @@ async fn active_cascade(session: &HostSession, project: &str) -> Option<String> 
     session.project_cascades.lock().await.get(project).cloned()
 }
 
+async fn resolve_swarm_cascade(
+    session: &HostSession,
+    project: &str,
+    cascade_id: Option<String>,
+) -> Result<Option<String>> {
+    match cascade_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(chat::validate_cascade_id(trimmed)?.to_owned()))
+            }
+        }
+        None => Ok(active_cascade(session, project).await),
+    }
+}
+
 #[tauri::command]
 async fn swarm_snapshot(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    cascade_id: Option<String>,
 ) -> CommandResult<swarm::Board> {
     async {
         let session = session(&state, &host).await?;
-        match active_cascade(&session, &project).await {
+        match resolve_swarm_cascade(&session, &project, cascade_id).await? {
             Some(cascade) => swarm::snapshot(&session.remote, &cascade).await,
             None => Ok(swarm::Board::default()),
         }
@@ -2757,13 +2776,14 @@ async fn swarm_transcript(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    cascade_id: Option<String>,
     member: String,
 ) -> CommandResult<Vec<swarm::Entry>> {
     async {
         let session = session(&state, &host).await?;
-        let cascade = active_cascade(&session, &project)
-            .await
-            .context("No project conversation")?;
+        let cascade = resolve_swarm_cascade(&session, &project, cascade_id)
+            .await?
+            .context("No active conversation")?;
         swarm::transcript(&session.remote, &cascade, &member).await
     }
     .await
@@ -2775,13 +2795,14 @@ async fn swarm_stop(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    cascade_id: Option<String>,
     member: String,
 ) -> CommandResult<()> {
     async {
         let session = session(&state, &host).await?;
-        let cascade = active_cascade(&session, &project)
-            .await
-            .context("No project conversation")?;
+        let cascade = resolve_swarm_cascade(&session, &project, cascade_id)
+            .await?
+            .context("No active conversation")?;
         swarm::stop(&session.remote, &cascade, &member).await
     }
     .await
