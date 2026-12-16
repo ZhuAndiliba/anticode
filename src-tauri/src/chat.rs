@@ -3773,23 +3773,34 @@ pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<
         .await?;
     let root = workspace_path_from_uri(&workspace_uri(project)?).context("Invalid project path")?;
     let prefix = format!("{}/", root.trim_end_matches('/'));
-    let mut diffs = Vec::new();
-    for diff in response["diffs"]
+    let raw_diffs: Vec<FileDiffItem> = response["diffs"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(file_diff)
-    {
-        let path = workspace_path_from_uri(&diff.uri);
-        if let Some(path) = path.as_deref().and_then(|path| path.strip_prefix(&prefix))
-            && !path.is_empty()
-        {
-            let disk = files::read(remote, project, path).await;
-            if !diff.matches_workspace(disk.as_deref()) {
-                continue;
-            }
+        .collect();
+    let mut diffs = Vec::with_capacity(raw_diffs.len());
+    for chunk in raw_diffs.chunks(6) {
+        let mut futs = Vec::with_capacity(chunk.len());
+        for diff in chunk {
+            let diff = diff.clone();
+            let prefix_ref = prefix.as_str();
+            futs.push(async move {
+                let path = workspace_path_from_uri(&diff.uri);
+                if let Some(rel) = path.as_deref().and_then(|p| p.strip_prefix(prefix_ref))
+                    && !rel.is_empty()
+                {
+                    let disk = files::read(remote, project, rel).await;
+                    if !diff.matches_workspace(disk.as_deref()) {
+                        return None;
+                    }
+                }
+                Some(diff)
+            });
         }
-        diffs.push(diff);
+        for kept in futures_join_small(futs).await.into_iter().flatten() {
+            diffs.push(kept);
+        }
     }
     Ok(diffs)
 }
@@ -4159,6 +4170,11 @@ pub enum ConversationStreamEvent {
         diffs: Option<Vec<FileDiffItem>>,
         telemetry: Option<StreamTelemetry>,
         error: Option<String>,
+    },
+    Diffs {
+        #[serde(rename = "cascadeId")]
+        cascade_id: String,
+        diffs: Vec<FileDiffItem>,
     },
     Reconnecting {
         #[serde(rename = "cascadeId")]
@@ -4697,10 +4713,15 @@ pub async fn subscribe_conversation(
     let mut turn_started: Option<std::time::Instant> = None;
     let mut first_token_ms: Option<u64> = None;
 
-    let initial_steps_res = tokio::select! {
+    let (initial_steps_res, mut meta_res) = tokio::select! {
         biased;
         _ = cancel.changed() => return,
-        res = fetch_trajectory_steps_map(remote, &cascade, &mut image_cache) => res,
+        pair = async {
+            tokio::join!(
+                fetch_trajectory_steps_map(remote, &cascade, &mut image_cache),
+                remote.unary("GetCascadeTrajectory", json!({"cascadeId": &cascade})),
+            )
+        } => pair,
     };
     if let Ok(initial_steps) = initial_steps_res {
         steps = initial_steps;
@@ -4709,11 +4730,22 @@ pub async fn subscribe_conversation(
         return;
     }
 
-    let meta_res = tokio::select! {
-        biased;
-        _ = cancel.changed() => return,
-        res = remote.unary("GetCascadeTrajectory", json!({"cascadeId": cascade})) => res,
+    // If this was a cold trajectory loaded from disk inside `fetch_trajectory_steps_map`,
+    // retry metadata once when the concurrent `GetCascadeTrajectory` raced before load.
+    let meta_incomplete = match &meta_res {
+        Ok(meta) => {
+            meta["status"].as_str().is_none_or(str::is_empty)
+                && string(&meta["trajectoryId"]).is_none()
+        }
+        Err(_) => true,
     };
+    if meta_incomplete && !steps.is_empty() {
+        meta_res = tokio::select! {
+            biased;
+            _ = cancel.changed() => return,
+            res = remote.unary("GetCascadeTrajectory", json!({"cascadeId": &cascade})) => res,
+        };
+    }
     if let Ok(meta) = meta_res {
         let uris = collect_workspace_uris(&meta);
         workspace_paths = uris
@@ -4730,22 +4762,6 @@ pub async fn subscribe_conversation(
         }
         if let Some(tid) = string(&meta["trajectoryId"]) {
             trajectory_id = tid.to_owned();
-        }
-    }
-    if *cancel.borrow() || remote.closed() {
-        return;
-    }
-
-    if !effective_project.is_empty() {
-        let diffs_res = tokio::select! {
-            biased;
-            _ = cancel.changed() => return,
-            res = get_diffs(remote, &cascade, &effective_project) => res,
-        };
-        if let Ok(initial_diffs) = diffs_res {
-            for (i, item) in initial_diffs.into_iter().enumerate() {
-                diffs.insert(i as u32, item);
-            }
         }
     }
     if *cancel.borrow() || remote.closed() {
@@ -4784,6 +4800,18 @@ pub async fn subscribe_conversation(
     if stream.send(initial_snap).is_err() {
         return;
     }
+
+    // Fetch workspace diffs asynchronously AFTER delivering initial chat messages so
+    // opening a conversation never stalls on per-file disk/WSL/SSH diff verification.
+    let mut initial_diffs_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<FileDiffItem>>> + Send + '_>>,
+    > = if !effective_project.is_empty() {
+        let c = cascade.clone();
+        let p = effective_project.clone();
+        Some(Box::pin(async move { get_diffs(remote, &c, &p).await }))
+    } else {
+        None
+    };
 
     let mut last_delta_emit = Instant::now();
     let mut pending_throttled_delta = false;
@@ -4837,6 +4865,30 @@ pub async fn subscribe_conversation(
             let next_ev = tokio::select! {
                 biased;
                 _ = cancel.changed() => None,
+                Some(diffs_res) = async {
+                    match initial_diffs_fut.as_mut() {
+                        Some(fut) => Some(fut.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    initial_diffs_fut = None;
+                    if let Ok(initial_diffs) = diffs_res {
+                        diffs.clear();
+                        for (i, item) in initial_diffs.into_iter().enumerate() {
+                            diffs.insert(i as u32, item);
+                        }
+                        if stream
+                            .send(ConversationStreamEvent::Diffs {
+                                cascade_id: cascade.clone(),
+                                diffs: diffs.values().cloned().collect(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 _ = tokio::time::sleep(timer_dur) => Some(Ok(None)),
                 res = response.chunk() => Some(res.map(Some)),
             };

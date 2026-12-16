@@ -301,7 +301,7 @@ export const chatComposer = {
   saveChanges: "保存修改",
   removeQueued: "移出队列",
   followUps: "快捷追问建议",
-  followUpHint: (suggestion: string) => `${suggestion}（点击发送，Shift+点击填入草稿）`,
+  followUpHint: (suggestion: string) => `${suggestion}（点击填入输入框，可多选并自动去重）`,
   dropImage: "松开鼠标添加图片附件",
   slashCommand: "快捷斜杠命令",
   slashInstructions: "斜杠命令 (↑↓ 选择  Enter / Tab 补全)",

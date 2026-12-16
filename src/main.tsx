@@ -2,6 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
+import { reconcileSnapshotMessages } from "./lib/chatMerge";
+import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
   AlertTriangle,
   ArrowRight,
@@ -245,6 +247,11 @@ type ConversationStreamEvent =
       diffs?: FileDiffItem[] | null;
       telemetry: StreamTelemetry | null;
       error: string | null;
+    }
+  | {
+      type: "diffs";
+      cascadeId: string;
+      diffs: FileDiffItem[];
     }
   | {
       type: "reconnecting";
@@ -878,7 +885,6 @@ function App() {
   let dialogTrigger: HTMLElement | undefined;
   let openProjectButton: HTMLButtonElement | undefined;
   let composerInputRef: HTMLElement | undefined;
-  const [dismissedSuggestions, setDismissedSuggestions] = createStore<Record<string, string[]>>({});
   let loadSeq = 0;
   let openFileNonce = 0;
   let btwLoadSeq = 0;
@@ -2152,6 +2158,13 @@ function App() {
           setReconnectingCascade(event.cascadeId);
           return;
         }
+        if (event.type === "diffs") {
+          const diffKey = makeChatKey(host, activeProject, event.cascadeId);
+          if (chats[diffKey]) {
+            setChats(diffKey, "diffs", event.diffs);
+          }
+          return;
+        }
 
         setReconnectingCascade("");
         setChatHydrating(false);
@@ -2179,22 +2192,47 @@ function App() {
               setPendingUserEcho(finalKey, null);
             }
           }
-          setChats(finalKey, {
-            cascadeId: event.cascadeId,
-            messages: event.messages,
-            loading: false,
-            pending: event.running,
-            stopping: event.running ? (prevChat?.stopping ?? false) : false,
-            approvals: event.approvals,
-            diffs: event.diffs,
-            liveActivities: event.liveActivities,
-            planSteps: event.planSteps,
-            telemetry: prevChat?.telemetry ?? null,
-            speedHistory: prevChat?.speedHistory ?? [],
-            lastErrorDiagnosis: event.running ? null : (prevChat?.lastErrorDiagnosis ?? null),
-            error: event.error ?? undefined,
-            lastActivityAt: Date.now(),
-          });
+          const prevMsgs = prevChat?.messages ?? [];
+          const mergedMsgs = reconcileSnapshotMessages(prevMsgs, event.messages);
+          const nextDiffs =
+            event.diffs.length > 0 || !resolvedProject ? event.diffs : (prevChat?.diffs ?? []);
+          if (prevChat && prevMsgs.length === mergedMsgs.length) {
+            for (let i = 0; i < mergedMsgs.length; i++) {
+              if (mergedMsgs[i] !== prevMsgs[i]) {
+                setChats(finalKey, "messages", i, mergedMsgs[i]);
+              }
+            }
+            setChats(finalKey, {
+              cascadeId: event.cascadeId,
+              loading: false,
+              pending: event.running,
+              stopping: event.running ? (prevChat.stopping ?? false) : false,
+              approvals: event.approvals,
+              diffs: nextDiffs,
+              liveActivities: event.liveActivities,
+              planSteps: event.planSteps,
+              lastErrorDiagnosis: event.running ? null : (prevChat.lastErrorDiagnosis ?? null),
+              error: event.error ?? undefined,
+              lastActivityAt: Date.now(),
+            });
+          } else {
+            setChats(finalKey, {
+              cascadeId: event.cascadeId,
+              messages: mergedMsgs,
+              loading: false,
+              pending: event.running,
+              stopping: event.running ? (prevChat?.stopping ?? false) : false,
+              approvals: event.approvals,
+              diffs: nextDiffs,
+              liveActivities: event.liveActivities,
+              planSteps: event.planSteps,
+              telemetry: prevChat?.telemetry ?? null,
+              speedHistory: prevChat?.speedHistory ?? [],
+              lastErrorDiagnosis: event.running ? null : (prevChat?.lastErrorDiagnosis ?? null),
+              error: event.error ?? undefined,
+              lastActivityAt: Date.now(),
+            });
+          }
         } else {
           // Fine-grained TurnDelta merge: preserves historical messages & base64 images in place!
           const prevMsgs = prevChat?.messages ?? [];
@@ -5441,6 +5479,12 @@ function App() {
                           <div class="chat-header">
                             <MessageSquare size={14} />
                             <h1 title={activeTitle()}>{activeTitle()}</h1>
+                            <Show when={chatHydrating() && (chat()?.messages?.length ?? 0) > 0}>
+                              <span class="chat-sync-pill" role="status" title="正在同步该会话的最新消息">
+                                <RefreshCw size={10} class="spin" />
+                                <span>同步中</span>
+                              </span>
+                            </Show>
                             <Show when={activeSwarmBadge()}>
                               {(sw) => (
                                 <button
@@ -6037,28 +6081,16 @@ function App() {
                                 const lastIdx = c.messages.length - 1;
                                 const lastMsg = c.messages[lastIdx];
                                 if (!lastMsg || lastMsg.role !== "assistant" || !lastMsg.text) return [];
-                                const all = extractNextButtons(lastMsg.text, false).suggestions;
-                                if (!all.length) return [];
-                                const turnKey = `${chatKey()}:${lastIdx}`;
-                                const dismissed = dismissedSuggestions[turnKey] ?? [];
-                                return all.filter((item) => !dismissed.includes(item));
+                                return extractNextButtons(lastMsg.text, false).suggestions;
                               })()}
-                              onSelectReplySuggestion={(suggestion, mode) => {
-                                const c = chat();
-                                if (c && c.messages.length > 0) {
-                                  const turnKey = `${chatKey()}:${c.messages.length - 1}`;
-                                  setDismissedSuggestions(turnKey, (prev) =>
-                                    prev?.includes(suggestion) ? prev : [...(prev ?? []), suggestion],
-                                  );
+                              onSelectReplySuggestion={(suggestion) => {
+                                const key = chatKey();
+                                const existing = drafts[key] ?? "";
+                                const { nextDraft, added } = appendReplySuggestion(existing, suggestion);
+                                if (added) {
+                                  setDrafts(key, nextDraft);
                                 }
-                                if (mode === "send" && ready() && !chat()?.pending) {
-                                  void send(suggestion);
-                                } else {
-                                  const key = chatKey();
-                                  const existing = drafts[key] ?? "";
-                                  setDrafts(key, existing.trim() ? `${existing.trimEnd()} ${suggestion}` : suggestion);
-                                  queueMicrotask(() => composerInputRef?.focus());
-                                }
+                                queueMicrotask(() => composerInputRef?.focus());
                               }}
                               placeholder={t.chat.inputPlaceholder}
                               inputAriaLabel={t.chat.inputAriaLabel}

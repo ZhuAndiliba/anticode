@@ -1048,6 +1048,9 @@
 
 .chat-composer-reply-chip {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   max-width: 100%;
   padding: 4px 12px;
   border-radius: var(--radius-pill);
@@ -1074,6 +1077,16 @@
   border-color: var(--accent-border);
   color: var(--accent);
   transform: translateY(-1px);
+}
+
+.chat-composer-reply-chip.is-selected {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-default));
+  color: var(--accent);
+}
+
+.chat-composer-reply-chip-check {
+  flex-shrink: 0;
 }
 
 .chat-composer-reply-chip:disabled {

@@ -43,6 +43,7 @@ import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { formatFileCitation } from "../lib/droppedFiles";
+import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
@@ -2956,20 +2957,27 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       <Show when={!props.pending && (props.replySuggestions?.length ?? 0) > 0}>
         <div class="chat-composer-reply-chips" role="group" aria-label={copy.followUps}>
           <For each={props.replySuggestions ?? []}>
-            {(suggestion) => (
-              <button
-                type="button"
-                class="chat-composer-reply-chip"
-                title={copy.followUpHint(suggestion)}
-                disabled={props.disabled}
-                onClick={(event) => {
-                  const mode = event.shiftKey ? "fill" : "send";
-                  props.onSelectReplySuggestion?.(suggestion, mode);
-                }}
-              >
-                <span>{suggestion}</span>
-              </button>
-            )}
+            {(suggestion) => {
+              const isAdded = () => draftContainsSuggestion(props.value ?? "", suggestion);
+              return (
+                <button
+                  type="button"
+                  class="chat-composer-reply-chip"
+                  classList={{ "is-selected": isAdded() }}
+                  aria-pressed={isAdded()}
+                  title={isAdded() ? `${suggestion}（已填入输入框）` : copy.followUpHint(suggestion)}
+                  disabled={props.disabled}
+                  onClick={() => {
+                    props.onSelectReplySuggestion?.(suggestion, "fill");
+                  }}
+                >
+                  <Show when={isAdded()}>
+                    <Check size={11} class="chat-composer-reply-chip-check" />
+                  </Show>
+                  <span>{suggestion}</span>
+                </button>
+              );
+            }}
           </For>
         </div>
       </Show>

@@ -1552,6 +1552,22 @@ main.chat-pane {
 }
 
 /* Swarm live status pill in chat header & slim banner above composer */
+.chat-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .chat-swarm-pill {
   appearance: none;
   display: inline-flex;
