@@ -874,6 +874,7 @@ function App() {
   let loadSeq = 0;
   let openFileNonce = 0;
   let btwLoadSeq = 0;
+  const btwCancelledTurns = new Set<string>();
   let toastSeq = 0;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let closeGuardBusy = false;
@@ -3312,10 +3313,18 @@ function App() {
     }
 
     const targetThread = currentList[targetIdx];
-    const promptForLs =
+    const userQuestionBody =
       targetThread.turns.length === 1 && targetThread.quotedContext?.trim()
         ? `${formatQuotedBlock(targetThread.quotedContext)}\n\n${trimmed}`
         : trimmed;
+    const btwGuardHeader =
+      "[旁路追问 /btw 模式 - 严格只读]\n" +
+      "你当前处于从主对话临时分叉出的旁路提问中，主对话仍在独立执行。请严格遵守：\n" +
+      "1. 只回答下方这一个具体问题，回答保持简短直接；\n" +
+      "2. 严禁接管或继续执行主对话中任何未完成的任务、计划、编译、测试、打包或 git 提交/推送；\n" +
+      "3. 严禁修改、创建或删除任何文件，严禁运行任何写入/构建/提交命令；如需核对代码，仅做最少量的只读读取。\n\n" +
+      "用户旁路问题：\n";
+    const promptForLs = `${btwGuardHeader}${userQuestionBody}`;
 
     setBtwThreads(key, currentList);
     scroll(true);
@@ -3324,6 +3333,8 @@ function App() {
       if (parentCascadeId) void persistBtwThreads(parentCascadeId, currentList);
       return;
     }
+
+    btwCancelledTurns.delete(turnId);
 
     const updateTurn = (patch: Partial<BtwTurn>, sideCascadeId?: string) => {
       setBtwThreads(key, (prev) =>
@@ -3355,14 +3366,26 @@ function App() {
       }
     }
 
+    if (btwCancelledTurns.has(turnId)) {
+      btwCancelledTurns.delete(turnId);
+      updateTurn({ streaming: false, error: zh.askBtwQuestionError });
+      if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
+      return;
+    }
+
     const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
       if (epochs.get(host) !== epoch) return;
       if (event.type === "started" && event.cascadeId) {
         sideCascadeId = event.cascadeId;
         updateTurn({}, event.cascadeId);
+        if (btwCancelledTurns.has(turnId)) {
+          void invoke("cancel_chat", { host, project: "", cascadeId: event.cascadeId }).catch(() => {});
+        }
       } else if (event.type === "reply") {
-        updateTurn({ answer: event.text, streaming: true });
+        if (!btwCancelledTurns.has(turnId)) {
+          updateTurn({ answer: event.text, streaming: true });
+        }
       } else if (event.type === "cancelled") {
         updateTurn({ streaming: false, error: zh.askBtwQuestionError });
       }
@@ -3376,14 +3399,19 @@ function App() {
         text: promptForLs,
         cascadeId: sideCascadeId,
         images: null,
-        effort: selectedEffort() || null,
+        effort: "low",
         onUpdate: channel,
       });
       if (epochs.get(host) !== epoch) return;
+      btwCancelledTurns.delete(turnId);
       updateTurn({ streaming: false }, returnedId || sideCascadeId || undefined);
     } catch (error) {
       if (epochs.get(host) !== epoch) return;
-      updateTurn({ streaming: false, error: String(error) });
+      const wasCancelled = btwCancelledTurns.delete(turnId);
+      updateTurn({
+        streaming: false,
+        error: wasCancelled ? zh.askBtwQuestionError : String(error),
+      });
     } finally {
       const latestThreads = btwThreads[key] ?? [];
       if (parentCascadeId) {
@@ -3392,9 +3420,53 @@ function App() {
     }
   }
 
+  async function stopBtwThread(threadId?: string) {
+    const key = chatKey();
+    const host = selectedHost();
+    const list = btwThreads[key] ?? [];
+    const targets = threadId ? list.filter((th) => th.id === threadId) : list;
+    if (targets.length === 0) return;
+
+    for (const th of targets) {
+      for (const turn of th.turns) {
+        if (turn.streaming) {
+          btwCancelledTurns.add(turn.id);
+        }
+      }
+    }
+
+    setBtwThreads(key, (prev) =>
+      (prev ?? []).map((th) => {
+        if (threadId && th.id !== threadId) return th;
+        return {
+          ...th,
+          turns: th.turns.map((turn) =>
+            turn.streaming ? { ...turn, streaming: false, error: turn.error || zh.askBtwQuestionError } : turn,
+          ),
+        };
+      }),
+    );
+
+    if (host) {
+      for (const th of targets) {
+        if (th.sideCascadeId) {
+          await invoke("cancel_chat", {
+            host,
+            project: "",
+            cascadeId: th.sideCascadeId,
+          }).catch(() => {});
+        }
+      }
+    }
+
+    const parentCascadeId = selectedCascade();
+    if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
+  }
+
   function deleteBtwThread(threadId?: string) {
     const key = chatKey();
     const parentCascadeId = selectedCascade();
+    void stopBtwThread(threadId);
     const next = threadId ? (btwThreads[key] ?? []).filter((th) => th.id !== threadId) : [];
     setBtwThreads(key, next);
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, next);
@@ -5253,6 +5325,7 @@ function App() {
                                   <BtwSideChat
                                     threads={activeBtwThreads()}
                                     onAsk={(question, threadId) => void askBtwQuestion(question, threadId)}
+                                    onStop={(threadId) => void stopBtwThread(threadId)}
                                     onSendSummaryToMain={(summaryMd) => {
                                       const key = chatKey();
                                       const existing = drafts[key] ?? "";
