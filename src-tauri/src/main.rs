@@ -87,6 +87,24 @@ impl ActiveSubscription {
     }
 }
 
+#[derive(Clone)]
+struct HtmlPreviewSession {
+    host: String,
+    base_dir: String,
+    entry_html: String,
+    project: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HtmlPreviewResponse {
+    path: String,
+    name: String,
+    preview_url: String,
+    raw_html: String,
+    size_bytes: u64,
+}
+
 struct AppState {
     ssh: ssh::SshStore,
     ls: ls::LsManager,
@@ -98,6 +116,7 @@ struct AppState {
     active_subscription: Mutex<Option<ActiveSubscription>>,
     next_subscription_id: std::sync::atomic::AtomicU64,
     last_restart_ms: Mutex<HashMap<String, u64>>,
+    html_previews: Mutex<std::collections::VecDeque<(String, HtmlPreviewSession)>>,
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
     force_closing: AtomicBool,
@@ -3180,13 +3199,106 @@ async fn read_html_preview(
     host: String,
     path: String,
     project: Option<String>,
-) -> CommandResult<diagnostics::HtmlPreviewContent> {
+) -> CommandResult<HtmlPreviewResponse> {
     Box::pin(async {
         let target = state.ssh.resolve_target(&host).await?;
-        diagnostics::read_html_preview(&target, &path, project.as_deref()).await
+        let entry = diagnostics::read_html_entry(&target, &path, project.as_deref()).await?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let session = HtmlPreviewSession {
+            host,
+            base_dir: entry.base_dir,
+            entry_html: entry.raw_html.clone(),
+            project,
+        };
+        {
+            let mut previews = state.html_previews.lock().await;
+            previews.push_back((token.clone(), session));
+            while previews.len() > 16 {
+                previews.pop_front();
+            }
+        }
+        #[cfg(windows)]
+        let preview_url = format!("http://agpreview.localhost/{token}/__agpreview_entry__.html");
+        #[cfg(not(windows))]
+        let preview_url = format!("agpreview://localhost/{token}/__agpreview_entry__.html");
+        Ok(HtmlPreviewResponse {
+            path: entry.path,
+            name: entry.name,
+            preview_url,
+            raw_html: entry.raw_html,
+            size_bytes: entry.size_bytes,
+        })
     })
     .await
     .map_err(error)
+}
+
+async fn serve_agpreview_request(
+    app: &AppHandle,
+    req_path: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let text_resp = |status: u16, msg: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
+    };
+
+    let trimmed = req_path.trim_start_matches('/');
+    let Some((token, rel_raw)) = trimmed.split_once('/') else {
+        return text_resp(404, "Missing preview token");
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return text_resp(500, "App state unavailable");
+    };
+    let session = {
+        let previews = state.html_previews.lock().await;
+        previews
+            .iter()
+            .rev()
+            .find(|(t, _)| t == token)
+            .map(|(_, s)| s.clone())
+    };
+    let Some(session) = session else {
+        return text_resp(404, "Preview session expired");
+    };
+
+    let rel_clean = rel_raw.split(['?', '#']).next().unwrap_or(rel_raw);
+    if rel_clean.is_empty() || rel_clean == "__agpreview_entry__.html" {
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
+            .header(
+                "Content-Security-Policy",
+                "default-src 'none'; img-src http://agpreview.localhost https://agpreview.localhost agpreview: data: blob:; style-src http://agpreview.localhost https://agpreview.localhost agpreview: 'unsafe-inline'; script-src http://agpreview.localhost https://agpreview.localhost agpreview: 'unsafe-inline'; font-src http://agpreview.localhost https://agpreview.localhost agpreview: data:; connect-src http://agpreview.localhost https://agpreview.localhost agpreview:;",
+            )
+            .body(session.entry_html.into_bytes())
+            .unwrap();
+    }
+
+    let Ok(target) = state.ssh.resolve_target(&session.host).await else {
+        return text_resp(404, "Preview host unavailable");
+    };
+    match diagnostics::read_preview_asset(
+        &target,
+        &session.base_dir,
+        rel_clean,
+        session.project.as_deref(),
+    )
+    .await
+    {
+        Ok((bytes, mime)) => tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", mime)
+            .header("Cache-Control", "private, max-age=30")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(bytes)
+            .unwrap(),
+        Err(err) => text_resp(404, &format!("Preview asset unavailable: {err}")),
+    }
 }
 
 #[tauri::command]
@@ -3326,6 +3438,7 @@ fn main() {
                 active_subscription: Mutex::new(None),
                 next_subscription_id: std::sync::atomic::AtomicU64::new(0),
                 last_restart_ms: Mutex::new(HashMap::new()),
+                html_previews: Mutex::new(std::collections::VecDeque::new()),
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 force_closing: AtomicBool::new(false),
@@ -3368,6 +3481,14 @@ fn main() {
                     );
                 }
             }
+        })
+        .register_asynchronous_uri_scheme_protocol("agpreview", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let req_path = request.uri().path().to_owned();
+            tauri::async_runtime::spawn(async move {
+                let response = serve_agpreview_request(&app_handle, &req_path).await;
+                responder.respond(response);
+            });
         })
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,

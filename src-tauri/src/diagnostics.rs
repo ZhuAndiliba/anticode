@@ -1551,19 +1551,17 @@ pub struct ArtifactFileContent {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HtmlPreviewContent {
+pub struct HtmlEntryData {
     pub path: String,
+    pub base_dir: String,
     pub name: String,
-    pub html: String,
     pub raw_html: String,
     pub size_bytes: u64,
-    pub inlined_assets: usize,
 }
 
 const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ARTIFACT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_HTML_ASSET_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_HTML_TOTAL_ASSET_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_PREVIEW_ASSET_BYTES: u64 = 15 * 1024 * 1024;
 
 fn percent_decode_path(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -1941,305 +1939,79 @@ fn resolve_and_validate_html_path(raw: &str, project: Option<&str>) -> Result<St
     Ok(normalized)
 }
 
-fn inject_preview_csp(html: &str) -> String {
-    const META: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:;">"#;
-    let lower = html.to_ascii_lowercase();
-    if let Some(head_idx) = lower.find("<head")
-        && let Some(gt_rel) = lower[head_idx..].find('>')
-    {
-        let insert_at = head_idx + gt_rel + 1;
-        let mut out = String::with_capacity(html.len() + META.len() + 2);
-        out.push_str(&html[..insert_at]);
-        out.push('\n');
-        out.push_str(META);
-        out.push_str(&html[insert_at..]);
-        return out;
+fn infer_preview_asset_mime(normalized: &str) -> &'static str {
+    if let Some(img) = infer_image_mime(normalized) {
+        return img;
     }
-    format!("{META}\n{html}")
-}
-
-fn resolve_local_asset_file(
-    base_dir: &Path,
-    asset_ref: &str,
-    project_root: Option<&str>,
-) -> Option<PathBuf> {
-    let trimmed = asset_ref.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("mailto:")
-    {
-        return None;
-    }
-    let clean = strip_file_uri_for_read(trimmed);
-    let candidate = if clean.starts_with('/')
-        || clean.starts_with("~/")
-        || is_windows_drive_str(&clean)
-    {
-        expand_local_tilde(&clean).ok()?
-    } else {
-        base_dir.join(clean.replace('\\', "/"))
-    };
-    let canon = std::fs::canonicalize(&candidate).ok()?;
-    if !canon.is_file() {
-        return None;
-    }
-    let canon_str = canon.to_string_lossy().replace('\\', "/");
-    let canon_str = canon_str.strip_prefix("//?/").unwrap_or(&canon_str);
-    let base_canon = std::fs::canonicalize(base_dir).ok().map(|p| {
-        let s = p.to_string_lossy().replace('\\', "/");
-        s.strip_prefix("//?/").unwrap_or(&s).to_owned()
-    });
-    let in_base = base_canon
-        .as_deref()
-        .is_some_and(|b| is_inside_project_root(canon_str, b));
-    let in_project = project_root.is_some_and(|p| {
-        let p_canon = std::fs::canonicalize(p)
-            .ok()
-            .map(|c| {
-                let s = c.to_string_lossy().replace('\\', "/");
-                s.strip_prefix("//?/").unwrap_or(&s).to_owned()
-            })
-            .unwrap_or_else(|| p.replace('\\', "/"));
-        is_inside_project_root(canon_str, &p_canon)
-    });
-    if in_base || in_project || is_brain_artifact_path(canon_str) {
-        Some(canon)
-    } else {
-        None
+    let ext = normalized
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
     }
 }
 
-fn inline_css_urls(
-    css: &str,
-    base_dir: &Path,
-    project_root: Option<&str>,
-    budget_remaining: &mut u64,
-    inlined: &mut usize,
-) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(pos) = rest.to_ascii_lowercase().find("url(") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 4..];
-        let Some(end) = after.find(')') else {
-            out.push_str(&rest[pos..]);
-            return out;
-        };
-        let inner = after[..end].trim();
-        let unquoted = inner
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(inner);
-        let mut replaced = None;
-        if let Some(asset_path) = resolve_local_asset_file(base_dir, unquoted, project_root) {
-            let norm = asset_path.to_string_lossy().replace('\\', "/");
-            if let Some(mime) = infer_image_mime(&norm)
-                && let Ok(meta) = std::fs::metadata(&asset_path)
-                && meta.len() <= MAX_HTML_ASSET_BYTES
-                && meta.len() <= *budget_remaining
-                && let Ok(bytes) = std::fs::read(&asset_path)
-            {
-                *budget_remaining = budget_remaining.saturating_sub(bytes.len() as u64);
-                *inlined += 1;
-                replaced = Some(format!(
-                    "url(\"data:{mime};base64,{}\")",
-                    STANDARD.encode(&bytes)
-                ));
-            }
-        }
-        if let Some(rep) = replaced {
-            out.push_str(&rep);
-        } else {
-            out.push_str(&rest[pos..pos + 4 + end + 1]);
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    out
+fn resolve_preview_asset_path(
+    base_dir: &str,
+    raw_rel: &str,
+    project: Option<&str>,
+) -> Result<(String, &'static str)> {
+    let no_frag = raw_rel.split(['#', '?']).next().unwrap_or(raw_rel);
+    let decoded = percent_decode_path(no_frag);
+    let trimmed = decoded.trim().replace('\\', "/");
+    let rel = trimmed.trim_start_matches('/').trim_start_matches("./");
+    ensure!(
+        !rel.is_empty() && !rel.contains('\0'),
+        "Invalid preview asset path."
+    );
+    ensure!(
+        !rel.split('/').any(|seg| seg == ".."),
+        "Path traversal is not allowed in preview asset path."
+    );
+    let base_clean = base_dir.replace('\\', "/");
+    let base_clean = base_clean.trim_end_matches('/');
+    let full = format!("{base_clean}/{rel}");
+    let allowed = is_inside_project_root(&full, base_clean)
+        || is_brain_artifact_path(&full)
+        || project.is_some_and(|p| is_inside_project_root(&full, p));
+    ensure!(allowed, "Preview asset outside allowed directory.");
+    let mime = infer_preview_asset_mime(&full);
+    Ok((full, mime))
 }
 
-fn extract_html_attr<'a>(tag: &'a str, attr: &str) -> Option<(usize, usize, &'a str)> {
-    let lower = tag.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(found) = lower[i..].find(attr) else {
-            break;
-        };
-        let start = i + found;
-        let before_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
-        let after_name = start + attr.len();
-        if !before_ok || after_name >= bytes.len() {
-            i = start + 1;
-            continue;
-        }
-        let mut j = after_name;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'=' {
-            i = start + 1;
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            return None;
-        }
-        let quote = bytes[j];
-        if quote == b'"' || quote == b'\'' {
-            let val_start = j + 1;
-            let rel_end = tag[val_start..].find(quote as char)?;
-            return Some((
-                val_start,
-                val_start + rel_end,
-                &tag[val_start..val_start + rel_end],
-            ));
-        }
-        let val_start = j;
-        let mut val_end = j;
-        while val_end < bytes.len()
-            && !bytes[val_end].is_ascii_whitespace()
-            && bytes[val_end] != b'>'
-        {
-            val_end += 1;
-        }
-        return Some((val_start, val_end, &tag[val_start..val_end]));
-    }
-    None
-}
-
-fn inline_local_html_assets(
-    raw_html: &str,
-    base_dir: &Path,
-    project_root: Option<&str>,
-) -> (String, usize) {
-    let mut budget = MAX_HTML_TOTAL_ASSET_BYTES;
-    let mut inlined = 0usize;
-    let mut out = String::with_capacity(raw_html.len());
-    let mut cursor = 0usize;
-    let bytes = raw_html.as_bytes();
-
-    while cursor < bytes.len() {
-        let Some(lt_rel) = raw_html[cursor..].find('<') else {
-            out.push_str(&raw_html[cursor..]);
-            break;
-        };
-        let lt = cursor + lt_rel;
-        out.push_str(&raw_html[cursor..lt]);
-        let Some(gt_rel) = raw_html[lt..].find('>') else {
-            out.push_str(&raw_html[lt..]);
-            break;
-        };
-        let gt = lt + gt_rel;
-        let tag = &raw_html[lt..=gt];
-        let tag_lower = tag.to_ascii_lowercase();
-
-        if tag_lower.starts_with("<img")
-            && tag.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace())
-        {
-            if let Some((vs, ve, val)) = extract_html_attr(tag, "src")
-                && let Some(asset_path) = resolve_local_asset_file(base_dir, val, project_root)
-            {
-                let norm = asset_path.to_string_lossy().replace('\\', "/");
-                if let Some(mime) = infer_image_mime(&norm)
-                    && let Ok(meta) = std::fs::metadata(&asset_path)
-                    && meta.len() <= MAX_HTML_ASSET_BYTES
-                    && meta.len() <= budget
-                    && let Ok(data) = std::fs::read(&asset_path)
-                {
-                    budget = budget.saturating_sub(data.len() as u64);
-                    inlined += 1;
-                    out.push_str(&tag[..vs]);
-                    out.push_str("data:");
-                    out.push_str(mime);
-                    out.push_str(";base64,");
-                    out.push_str(&STANDARD.encode(&data));
-                    out.push_str(&tag[ve..]);
-                    cursor = gt + 1;
-                    continue;
-                }
-            }
-        } else if tag_lower.starts_with("<link")
-            && tag.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace())
-            && tag_lower.contains("stylesheet")
-            && let Some((_, _, href)) = extract_html_attr(tag, "href")
-            && let Some(asset_path) = resolve_local_asset_file(base_dir, href, project_root)
-            && let Ok(meta) = std::fs::metadata(&asset_path)
-            && meta.len() <= MAX_HTML_ASSET_BYTES
-            && meta.len() <= budget
-            && let Ok(css_raw) = std::fs::read_to_string(&asset_path)
-        {
-            budget = budget.saturating_sub(css_raw.len() as u64);
-            inlined += 1;
-            let css_dir = asset_path.parent().unwrap_or(base_dir);
-            let css_inlined =
-                inline_css_urls(&css_raw, css_dir, project_root, &mut budget, &mut inlined);
-            out.push_str("<style>\n");
-            out.push_str(&css_inlined);
-            out.push_str("\n</style>");
-            cursor = gt + 1;
-            continue;
-        } else if tag_lower.starts_with("<script")
-            && tag.as_bytes().get(7).is_some_and(|b| b.is_ascii_whitespace())
-            && let Some((_, _, src)) = extract_html_attr(tag, "src")
-            && let Some(asset_path) = resolve_local_asset_file(base_dir, src, project_root)
-            && let Ok(meta) = std::fs::metadata(&asset_path)
-            && meta.len() <= MAX_HTML_ASSET_BYTES
-            && meta.len() <= budget
-            && let Ok(js_raw) = std::fs::read_to_string(&asset_path)
-        {
-            let after_open = &raw_html[gt + 1..];
-            let close_len = after_open
-                .to_ascii_lowercase()
-                .find("</script>")
-                .map(|p| p + "</script>".len());
-            if let Some(clen) = close_len {
-                budget = budget.saturating_sub(js_raw.len() as u64);
-                inlined += 1;
-                out.push_str("<script>\n");
-                out.push_str(&js_raw.replace("</script>", "<\\/script>"));
-                out.push_str("\n</script>");
-                cursor = gt + 1 + clen;
-                continue;
-            }
-        }
-
-        out.push_str(tag);
-        cursor = gt + 1;
-    }
-
-    let final_html = inline_css_urls(&out, base_dir, project_root, &mut budget, &mut inlined);
-    (inject_preview_csp(&final_html), inlined)
-}
-
-pub async fn read_html_preview(
+pub async fn read_html_entry(
     target: &ResolvedTarget,
     raw_path: &str,
     project: Option<&str>,
-) -> Result<HtmlPreviewContent> {
+) -> Result<HtmlEntryData> {
     let valid_path = resolve_and_validate_html_path(raw_path, project)?;
-    let name = valid_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&valid_path)
-        .to_owned();
+    let (base_dir, name) = match valid_path.rsplit_once('/') {
+        Some((dir, fname)) => (
+            if dir.is_empty() { "/".to_owned() } else { dir.to_owned() },
+            fname.to_owned(),
+        ),
+        None => (".".to_owned(), valid_path.clone()),
+    };
 
     match &target.transport {
         TargetTransport::Local => {
             let local_path = expand_local_tilde(&valid_path)?;
             let valid_owned = valid_path.clone();
+            let base_owned = base_dir.clone();
             let name_owned = name.clone();
-            let proj_owned = project.map(str::to_owned);
-            tokio::task::spawn_blocking(move || -> Result<HtmlPreviewContent> {
+            tokio::task::spawn_blocking(move || -> Result<HtmlEntryData> {
                 ensure!(
                     local_path.is_file(),
                     "HTML 文件不存在：{}",
@@ -2253,26 +2025,20 @@ pub async fn read_html_preview(
                     size_bytes
                 );
                 let raw_html = std::fs::read_to_string(&local_path)?;
-                let base_dir = local_path.parent().unwrap_or_else(|| Path::new("."));
-                let (html, inlined_assets) =
-                    inline_local_html_assets(&raw_html, base_dir, proj_owned.as_deref());
-                Ok(HtmlPreviewContent {
+                Ok(HtmlEntryData {
                     path: valid_owned,
+                    base_dir: base_owned,
                     name: name_owned,
-                    html,
                     raw_html,
                     size_bytes,
-                    inlined_assets,
                 })
             })
             .await
-            .context("read_html_preview worker panicked")?
+            .context("read_html_entry worker panicked")?
         }
         TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
-            let proj_arg = project.unwrap_or("");
-            let script = r##"
+            let script = r#"
 p="$1"
-proj="$2"
 case "$p" in
   "~/"*) p="$HOME/${p#\~/}" ;;
 esac
@@ -2280,163 +2046,18 @@ if [ ! -f "$p" ]; then
   printf 'ERR:NOT_FOUND\n'
   exit 0
 fi
-if command -v python3 >/dev/null 2>&1; then
-  exec python3 - "$p" "$proj" <<'PYEOF'
-import base64, json, os, re, sys
-
-html_path = os.path.realpath(sys.argv[1])
-proj_raw = sys.argv[2].strip()
-proj_real = os.path.realpath(os.path.expanduser(proj_raw)) if proj_raw else ""
-base_dir = os.path.dirname(html_path)
-
-sz = os.path.getsize(html_path)
-if sz > 2 * 1024 * 1024:
-    print(f"ERR:TOO_LARGE:{sz}")
-    sys.exit(0)
-
-with open(html_path, "r", encoding="utf-8", errors="replace") as f:
-    raw_html = f.read()
-
-MIME = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".svg": "image/svg+xml",
-    ".bmp": "image/bmp",
-    ".ico": "image/x-icon",
-}
-budget = 24 * 1024 * 1024
-inlined = 0
-
-def is_allowed(real_p):
-    norm = real_p.replace("\\", "/")
-    if "/.gemini/" in norm and "/brain/" in norm:
-        return True
-    for root in (base_dir, proj_real):
-        if root:
-            r = root.rstrip("/")
-            if norm == r or norm.startswith(r + "/"):
-                return True
-    return False
-
-def resolve_asset(ref, cur_dir):
-    ref = (ref or "").strip()
-    if not ref or ref.startswith(("data:", "http://", "https://", "//", "#", "javascript:", "mailto:")):
-        return None
-    ref = ref.split("#", 1)[0].split("?", 1)[0]
-    if ref.startswith("file://"):
-        ref = ref[7:]
-    cand = os.path.expanduser(ref) if (ref.startswith("/") or ref.startswith("~/")) else os.path.join(cur_dir, ref)
-    real_p = os.path.realpath(cand)
-    if not os.path.isfile(real_p) or not is_allowed(real_p):
-        return None
-    return real_p
-
-def load_img_data_url(real_p):
-    global budget, inlined
-    ext = os.path.splitext(real_p)[1].lower()
-    mime = MIME.get(ext)
-    if not mime:
-        return None
-    fsize = os.path.getsize(real_p)
-    if fsize > 4 * 1024 * 1024 or fsize > budget:
-        return None
-    with open(real_p, "rb") as f:
-        data = f.read()
-    budget -= len(data)
-    inlined += 1
-    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-
-def inline_css(css_text, cur_dir):
-    def repl(m):
-        raw_u = m.group(1).strip().strip('"').strip("'")
-        ap = resolve_asset(raw_u, cur_dir)
-        if not ap:
-            return m.group(0)
-        du = load_img_data_url(ap)
-        return f'url("{du}")' if du else m.group(0)
-    return re.sub(r'url\(([^)]+)\)', repl, css_text, flags=re.IGNORECASE)
-
-def repl_img(m):
-    tag = m.group(0)
-    def repl_src(sm):
-        q = sm.group(1) or '"'
-        val = sm.group(2)
-        ap = resolve_asset(val, base_dir)
-        if not ap:
-            return sm.group(0)
-        du = load_img_data_url(ap)
-        return f'src={q}{du}{q}' if du else sm.group(0)
-    return re.sub(r'\bsrc\s*=\s*(["\'])(.*?)\1', repl_src, tag, count=1, flags=re.IGNORECASE | re.DOTALL)
-
-def repl_link(m):
-    global budget, inlined
-    tag = m.group(0)
-    if "stylesheet" not in tag.lower():
-        return tag
-    hm = re.search(r'\bhref\s*=\s*(["\'])(.*?)\1', tag, flags=re.IGNORECASE | re.DOTALL)
-    if not hm:
-        return tag
-    ap = resolve_asset(hm.group(2), base_dir)
-    if not ap:
-        return tag
-    fsize = os.path.getsize(ap)
-    if fsize > 4 * 1024 * 1024 or fsize > budget:
-        return tag
-    with open(ap, "r", encoding="utf-8", errors="replace") as f:
-        css_raw = f.read()
-    budget -= len(css_raw.encode("utf-8"))
-    inlined += 1
-    return "<style>\n" + inline_css(css_raw, os.path.dirname(ap)) + "\n</style>"
-
-def repl_script(m):
-    global budget, inlined
-    tag = m.group(1)
-    sm = re.search(r'\bsrc\s*=\s*(["\'])(.*?)\1', tag, flags=re.IGNORECASE | re.DOTALL)
-    if not sm:
-        return m.group(0)
-    ap = resolve_asset(sm.group(2), base_dir)
-    if not ap:
-        return m.group(0)
-    fsize = os.path.getsize(ap)
-    if fsize > 4 * 1024 * 1024 or fsize > budget:
-        return m.group(0)
-    with open(ap, "r", encoding="utf-8", errors="replace") as f:
-        js_raw = f.read()
-    budget -= len(js_raw.encode("utf-8"))
-    inlined += 1
-    return "<script>\n" + js_raw.replace("</script>", "<\\/script>") + "\n</script>"
-
-html = re.sub(r'<img\b[^>]*>', repl_img, raw_html, flags=re.IGNORECASE | re.DOTALL)
-html = re.sub(r'<link\b[^>]*>', repl_link, html, flags=re.IGNORECASE | re.DOTALL)
-html = re.sub(r'(<script\b[^>]*>)\s*</script>', repl_script, html, flags=re.IGNORECASE | re.DOTALL)
-html = inline_css(html, base_dir)
-
-csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; font-src data:;">'
-hm = re.search(r'<head\b[^>]*>', html, flags=re.IGNORECASE)
-if hm:
-    html = html[:hm.end()] + "\n" + csp + html[hm.end():]
-else:
-    html = csp + "\n" + html
-
-print("JSON:" + json.dumps({
-    "html": html,
-    "rawHtml": raw_html,
-    "sizeBytes": sz,
-    "inlinedAssets": inlined,
-}))
-PYEOF
+sz=$(stat -c '%s' -- "$p" 2>/dev/null || stat -f '%z' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
+if [ "${sz:-0}" -gt 2097152 ]; then
+  printf 'ERR:TOO_LARGE:%s\n' "$sz"
+  exit 0
 fi
-sz=$(stat -c '%s' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
-printf 'RAW:%s\n' "${sz:-0}"
-head -c 2097152 -- "$p"
-"##;
+printf 'OK:%s\n' "${sz:-0}"
+cat -- "$p"
+"#;
             let (code, stdout, stderr) = run_remote_shell(
                 &target.transport,
                 script,
-                &[&valid_path, proj_arg],
+                &[&valid_path],
                 None,
                 DIAG_TIMEOUT,
             )
@@ -2450,41 +2071,117 @@ head -c 2097152 -- "$p"
             if let Some(rest) = stdout.strip_prefix("ERR:TOO_LARGE:") {
                 bail!("HTML 文件体积过大（{} 字节，上限 2 MB）", rest.trim());
             }
-            if let Some(json_str) = stdout.strip_prefix("JSON:") {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct RemoteHtmlPayload {
-                    html: String,
-                    raw_html: String,
-                    size_bytes: u64,
-                    inlined_assets: usize,
-                }
-                let parsed: RemoteHtmlPayload = serde_json::from_str(json_str.trim())
-                    .context("解析远端 HTML 预览结果失败")?;
-                return Ok(HtmlPreviewContent {
-                    path: valid_path,
-                    name,
-                    html: parsed.html,
-                    raw_html: parsed.raw_html,
-                    size_bytes: parsed.size_bytes,
-                    inlined_assets: parsed.inlined_assets,
+            let (header, body) = stdout
+                .split_once('\n')
+                .ok_or_else(|| anyhow::anyhow!("远端 HTML 输出格式异常"))?;
+            let size_bytes = header
+                .strip_prefix("OK:")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(body.len() as u64);
+            Ok(HtmlEntryData {
+                path: valid_path,
+                base_dir,
+                name,
+                raw_html: body.to_owned(),
+                size_bytes,
+            })
+        }
+    }
+}
+
+pub async fn read_preview_asset(
+    target: &ResolvedTarget,
+    base_dir: &str,
+    raw_rel: &str,
+    project: Option<&str>,
+) -> Result<(Vec<u8>, &'static str)> {
+    let (valid_path, mime) = resolve_preview_asset_path(base_dir, raw_rel, project)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let local_path = expand_local_tilde(&valid_path)?;
+            let base_local = expand_local_tilde(base_dir)?;
+            let proj_owned = project.map(str::to_owned);
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str)> {
+                let canon = std::fs::canonicalize(&local_path)
+                    .with_context(|| format!("Preview asset not found: {}", local_path.display()))?;
+                ensure!(canon.is_file(), "Preview asset is not a regular file.");
+                let canon_s = canon.to_string_lossy().replace('\\', "/");
+                let canon_s = canon_s.strip_prefix("//?/").unwrap_or(&canon_s);
+                let base_canon = std::fs::canonicalize(&base_local).ok().map(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    s.strip_prefix("//?/").unwrap_or(&s).to_owned()
                 });
-            }
-            if let Some(rest) = stdout.strip_prefix("RAW:") {
-                let (header, body) = rest
-                    .split_once('\n')
-                    .ok_or_else(|| anyhow::anyhow!("远端 HTML 输出格式异常"))?;
-                let size_bytes = header.trim().parse::<u64>().unwrap_or(body.len() as u64);
-                return Ok(HtmlPreviewContent {
-                    path: valid_path,
-                    name,
-                    html: inject_preview_csp(body),
-                    raw_html: body.to_owned(),
-                    size_bytes,
-                    inlined_assets: 0,
+                let in_base = base_canon
+                    .as_deref()
+                    .is_some_and(|b| is_inside_project_root(canon_s, b));
+                let in_proj = proj_owned.as_deref().is_some_and(|p| {
+                    let pc = std::fs::canonicalize(p)
+                        .ok()
+                        .map(|c| {
+                            let s = c.to_string_lossy().replace('\\', "/");
+                            s.strip_prefix("//?/").unwrap_or(&s).to_owned()
+                        })
+                        .unwrap_or_else(|| p.replace('\\', "/"));
+                    is_inside_project_root(canon_s, &pc)
                 });
+                ensure!(
+                    in_base || in_proj || is_brain_artifact_path(canon_s),
+                    "Preview asset symlink escapes allowed directory."
+                );
+                let meta = std::fs::metadata(&canon)?;
+                ensure!(
+                    meta.len() <= MAX_PREVIEW_ASSET_BYTES,
+                    "Preview asset exceeds 15 MB limit."
+                );
+                let bytes = std::fs::read(&canon)?;
+                Ok((bytes, mime))
+            })
+            .await
+            .context("read_preview_asset worker panicked")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let script = r#"
+p="$1"
+case "$p" in
+  "~/"*) p="$HOME/${p#\~/}" ;;
+esac
+if [ ! -f "$p" ]; then
+  printf 'ERR:NOT_FOUND\n'
+  exit 0
+fi
+sz=$(stat -c '%s' -- "$p" 2>/dev/null || stat -f '%z' -- "$p" 2>/dev/null || wc -c < "$p" | tr -d ' ')
+if [ "${sz:-0}" -gt 15728640 ]; then
+  printf 'ERR:TOO_LARGE:%s\n' "$sz"
+  exit 0
+fi
+printf 'OK\n'
+base64 < "$p" | tr -d '\r\n'
+"#;
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                script,
+                &[&valid_path],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if code != 0 {
+                bail!("读取远端预览资源失败：{}", stderr.trim());
             }
-            bail!("远端 HTML 预览返回了意外格式");
+            if stdout.starts_with("ERR:NOT_FOUND") {
+                bail!("预览资源不存在：{valid_path}");
+            }
+            if let Some(rest) = stdout.strip_prefix("ERR:TOO_LARGE:") {
+                bail!("预览资源过大（{} 字节）", rest.trim());
+            }
+            let (_, body) = stdout
+                .split_once('\n')
+                .ok_or_else(|| anyhow::anyhow!("远端预览资源输出异常"))?;
+            let bytes = STANDARD
+                .decode(body.trim())
+                .context("解码远端预览资源 base64 失败")?;
+            Ok((bytes, mime))
         }
     }
 }
@@ -3353,21 +3050,10 @@ sys.stdin.read()
     }
 
     #[test]
-    fn validates_and_inlines_local_html_preview_assets() {
+    fn validates_html_preview_entry_and_asset_paths() {
         let dir = std::env::temp_dir().join(format!("agd-html-preview-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir_str = dir.to_string_lossy().replace('\\', "/");
-
-        let html_file = dir.join("index.html");
-        let img_file = dir.join("icon.png");
-        let css_file = dir.join("style.css");
-        std::fs::write(&img_file, b"\x89PNG\r\n\x1a\nfake").unwrap();
-        std::fs::write(&css_file, "body { background: url('icon.png'); }").unwrap();
-        std::fs::write(
-            &html_file,
-            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><img src=\"icon.png\"></body></html>",
-        )
-        .unwrap();
 
         let valid = resolve_and_validate_html_path("index.html", Some(&dir_str)).unwrap();
         assert!(valid.ends_with("/index.html"));
@@ -3375,12 +3061,12 @@ sys.stdin.read()
         assert!(resolve_and_validate_html_path("notes.md", Some(&dir_str)).is_err());
         assert!(resolve_and_validate_html_path("../evil.html", Some(&dir_str)).is_err());
 
-        let raw = std::fs::read_to_string(&html_file).unwrap();
-        let (bundled, count) = inline_local_html_assets(&raw, &dir, Some(&dir_str));
-        assert!(count >= 2);
-        assert!(bundled.contains("Content-Security-Policy"));
-        assert!(bundled.contains("data:image/png;base64,"));
-        assert!(bundled.contains("<style>"));
+        let (asset_path, mime) =
+            resolve_preview_asset_path(&dir_str, "./g-mono-eclipse.jpg?v=1", Some(&dir_str))
+                .unwrap();
+        assert_eq!(asset_path, format!("{dir_str}/g-mono-eclipse.jpg"));
+        assert_eq!(mime, "image/jpeg");
+        assert!(resolve_preview_asset_path(&dir_str, "../../etc/passwd", Some(&dir_str)).is_err());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

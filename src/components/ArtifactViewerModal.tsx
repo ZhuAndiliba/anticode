@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Code2, Copy, Eye, FileCode, FileText, Globe, Image as ImageIcon, Loader2, X } from "lucide-solid";
-import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
@@ -25,24 +25,13 @@ type InlineImageData = {
 type HtmlPreviewContent = {
   path: string;
   name: string;
-  html: string;
+  previewUrl: string;
   rawHtml: string;
   sizeBytes: number;
-  inlinedAssets: number;
 };
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico)$/i;
 const HTML_EXT_RE = /\.html?$/i;
-
-function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
 
 export function isBrainArtifactPath(rawPath: string): boolean {
   const norm = String(rawPath || "")
@@ -86,11 +75,6 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
   const isHtml = () => Boolean(props.path && isHtmlFilePath(props.path));
   const canOpenInEditor = () =>
     Boolean(props.onOpenInEditor && props.path && props.project && !isBrainArtifactPath(props.path));
-  const htmlDataUrl = createMemo(() => {
-    const preview = htmlPreview();
-    if (!preview) return "";
-    return `data:text/html;charset=utf-8;base64,${utf8ToBase64(preview.html)}`;
-  });
   const titleName = () => {
     const p = props.path ?? "";
     const norm = p.replace(/^file:\/\//i, "").replace(/\\/g, "/");
@@ -307,7 +291,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                       class="artifact-html-iframe"
                       sandbox="allow-scripts"
                       title={titleName()}
-                      src={htmlDataUrl()}
+                      src={preview().previewUrl}
                     />
                   </Show>
                 )}
