@@ -110,6 +110,7 @@ import {
   defaultModelCacheWindowMs,
   type UsageDashboardData,
 } from "./lib/usageOverview";
+import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
 import { commonText, closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
 import { type OpenFileRequest } from "./project-files";
@@ -1053,6 +1054,9 @@ function App() {
     if (!host || sessions[hostKey(host)]?.phase !== "online") return;
     try {
       const data = await invoke<UserQuotaSummary>("get_user_quota", { host });
+      if (data?.email) {
+        sharedQuotaTracker.recordAccount(host, data.email);
+      }
       setQuotaByHost(hostKey(host), data);
     } catch {
       // Non-fatal quota poll error
@@ -1847,6 +1851,7 @@ function App() {
       if (event.payload?.signedIn) {
         void handleAccountSignedIn(host, false);
       } else {
+        sharedQuotaTracker.recordLogout(host);
         setQuotaByHost(hostKey(host), null);
         setSessions(hostKey(host), "models", []);
       }
@@ -2932,6 +2937,7 @@ function App() {
     setAccountBusyHost(alias);
     try {
       await invoke("logout_account", { host: alias });
+      sharedQuotaTracker.recordLogout(alias);
       setQuotaByHost(hostKey(alias), null);
       setSessions(hostKey(alias), "models", []);
       showToast("已退出登录，可随时重新登录或切换账号", "success");

@@ -1,5 +1,7 @@
 import type { QuotaPoolItem, UserQuotaSummary } from "../types";
 import { usageOverviewLibText as zh } from "../locales/zh-CN";
+import { requestQuotaPoolKey, resolveWeeklyQuotaWindow } from "./quotaTracker";
+export { requestQuotaPoolKey, resolveWeeklyQuotaWindow };
 
 export type UsageRequestEvent = {
   id: string;
@@ -165,6 +167,18 @@ export type WeeklyPoolEstimate = {
   estimateUsd: number | null;
   remainingUsd: number | null;
   resetTimeMs: number | null;
+  isolatedByAccount?: boolean;
+  hadGap?: boolean;
+  calibratedBySegments?: boolean;
+  calibratedDelta?: number;
+  calibratedReqs?: number;
+  suspectCrossAccount?: boolean;
+};
+
+export type WeeklyAccountFilter = {
+  email: string;
+  isolate: boolean;
+  emailAt: (timestampMs: number) => string;
 };
 
 export type SubscriptionPlanInfo = {
@@ -409,127 +423,6 @@ export function priceRequests(requests: UsageRequestEvent[]): PricedUsageRequest
   }));
 }
 
-export function requestQuotaPoolKey(
-  modelLabel = "",
-  hasArgonPool = false,
-  hasCarbonPool = false,
-  role = "",
-): string {
-  const raw = String(modelLabel || "").trim();
-  if (!raw) return "";
-  if (role === "execution" && /^orchestrator\b/i.test(raw)) return "gemini";
-  if (/claude|anthropic|opus|sonnet|haiku|fable|gpt|openai|\bo[134](?:[-_\s]|$)|\b3p\b/i.test(raw)) {
-    return "claude";
-  }
-  if (
-    hasCarbonPool &&
-    (/carbon/i.test(raw) ||
-      (/^(?:gemini-pro-)?orchestrator\b/i.test(raw) &&
-        !/neon|argon|hydrogen|helix|flash|worker/i.test(raw)))
-  ) {
-    return "carbon";
-  }
-  if (hasArgonPool && /argon/i.test(raw)) return "argon";
-  if (/gemini|orchestrator|carbon|argon|neon|hydrogen|helix/i.test(raw)) return "gemini";
-  return "";
-}
-
-export function resolveWeeklyQuotaWindow(
-  quotaPools: QuotaPoolItem[] | null | undefined,
-  now = Date.now(),
-): ResolvedDateRange {
-  const pools: WeeklyPoolWindow[] = [];
-  const poolMap = new Map<string, WeeklyPoolWindow>();
-
-  for (const qp of quotaPools ?? []) {
-    const bucket = qp.windowWeekly;
-    if (!bucket) continue;
-    const resetMs = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
-    const validReset = Number.isFinite(resetMs) ? resetMs : null;
-    const rawFrac =
-      typeof bucket.remainingFraction === "number" && Number.isFinite(bucket.remainingFraction)
-        ? Math.max(0, Math.min(1, bucket.remainingFraction))
-        : null;
-    let state: WeeklyPoolWindow["state"] = "unknown";
-    let startMs = now - WEEKLY_DURATION_MS;
-    if (validReset != null) {
-      if (validReset > now) {
-        state = "active";
-        startMs = validReset - WEEKLY_DURATION_MS;
-      } else {
-        state = "expired";
-        startMs = validReset;
-      }
-    } else if (rawFrac != null && rawFrac >= 1) {
-      state = "unstarted";
-      startMs = now;
-    }
-    const win: WeeklyPoolWindow = {
-      key: qp.key,
-      label: qp.label,
-      bucketId: bucket.bucketId,
-      remainingFraction: rawFrac,
-      resetTimeMs: validReset,
-      startMs,
-      state,
-    };
-    if (!poolMap.has(qp.key) || (state === "active" && poolMap.get(qp.key)!.state !== "active")) {
-      const idx = pools.findIndex((p) => p.key === qp.key);
-      if (idx >= 0) pools[idx] = win;
-      else pools.push(win);
-      poolMap.set(qp.key, win);
-    }
-  }
-
-  const activePools = pools.filter((p) => p.state === "active");
-  let status: "active" | "unstarted" | "fallback" = "fallback";
-  let start = now - WEEKLY_DURATION_MS;
-  let resetTimeMs: number | null = null;
-
-  if (activePools.length > 0) {
-    status = "active";
-    start = Math.min(...activePools.map((p) => p.startMs));
-    resetTimeMs = Math.min(...activePools.map((p) => p.resetTimeMs ?? Infinity));
-    if (!Number.isFinite(resetTimeMs)) resetTimeMs = null;
-  } else if (pools.length > 0 && pools.every((p) => p.state === "unstarted" || p.state === "expired")) {
-    status = "unstarted";
-    const candidates = pools.map((p) => p.startMs).filter((v) => Number.isFinite(v) && v <= now);
-    start = candidates.length ? Math.min(...candidates) : now;
-  }
-
-  const hasArgon = poolMap.has("argon");
-  const hasCarbon = poolMap.has("carbon");
-
-  const match = (request: PricedUsageRequest): boolean => {
-    if (request.timestampMs == null || !Number.isFinite(request.timestampMs)) return false;
-    if (request.timestampMs > now) return false;
-    const billedAt =
-      request.timestampMs +
-      (request.durationMs != null && request.durationMs > 0 ? request.durationMs : 0);
-    if (!pools.length) return billedAt >= start;
-    const pk = requestQuotaPoolKey(request.model, hasArgon, hasCarbon, request.role);
-    const pool = pk ? poolMap.get(pk) : null;
-    if (pool) {
-      if (pool.state === "active") return billedAt >= pool.startMs;
-      if (pool.state === "expired") return billedAt >= (pool.resetTimeMs ?? start);
-      if (pool.state === "unstarted") return false;
-      return billedAt >= pool.startMs;
-    }
-    if (status === "unstarted") return false;
-    return billedAt >= start;
-  };
-
-  return {
-    start,
-    end: now,
-    status,
-    resetTimeMs,
-    pools,
-    activePools,
-    match,
-  };
-}
-
 export function resolveDateRange(
   preset: DateRangePreset,
   now = Date.now(),
@@ -538,10 +431,11 @@ export function resolveDateRange(
     customEnd?: string;
     oldestTimestamp?: number | null;
     quotaPools?: QuotaPoolItem[] | null;
+    accountFilter?: WeeklyAccountFilter | null;
   } = {},
 ): ResolvedDateRange {
   if (preset === "weeklyQuota") {
-    return resolveWeeklyQuotaWindow(options.quotaPools, now);
+    return resolveWeeklyQuotaWindow(options.quotaPools, now, options.accountFilter);
   }
   const end = now;
   const startDate = new Date(now);

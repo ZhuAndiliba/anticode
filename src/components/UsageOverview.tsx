@@ -15,9 +15,11 @@ import {
   Maximize2,
   Plug,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Stethoscope,
   TrendingUp,
@@ -38,7 +40,6 @@ import {
   annotateCacheAnomalies,
   anomalyBadgeLabel,
   anomalyTooltip,
-  computeWeeklyPoolEstimates,
   distributionModels,
   formatCompactModelName,
   formatCompactNumber,
@@ -59,6 +60,7 @@ import {
   type UsageDashboardData,
   type WeeklyPoolEstimate,
 } from "../lib/usageOverview";
+import { sharedQuotaTracker } from "../lib/quotaTracker";
 import "./UsageOverview.css";
 import { commonText, usageOverviewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -523,6 +525,7 @@ export function UsageOverview(props: UsageOverviewProps) {
   const [loadingQuota, setLoadingQuota] = createSignal(false);
   const [dashError, setDashError] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const [trackerRev, setTrackerRev] = createSignal(0);
 
   let subbarRef: HTMLDivElement | undefined;
 
@@ -643,6 +646,21 @@ export function UsageOverview(props: UsageOverviewProps) {
   });
 
   const quotaPools = createMemo<QuotaPoolItem[]>(() => quota()?.quotaPools ?? []);
+  const currentAccountEmail = createMemo(() => (quota()?.email || "").trim());
+
+  createEffect(() => {
+    const host = selectedHost();
+    const email = currentAccountEmail();
+    if (host && email) {
+      sharedQuotaTracker.recordAccount(host, email);
+      setTrackerRev((v) => v + 1);
+    }
+  });
+
+  const accountIsolation = createMemo(() => {
+    trackerRev();
+    return sharedQuotaTracker.getIsolationContext(selectedHost(), currentAccountEmail());
+  });
 
   const range = createMemo(() =>
     resolveDateRange(preset(), nowMs(), {
@@ -650,15 +668,34 @@ export function UsageOverview(props: UsageOverviewProps) {
       customEnd: customEnd(),
       oldestTimestamp: oldestTimestamp(),
       quotaPools: quotaPools(),
+      accountFilter: accountIsolation(),
     }),
   );
 
   const summary = createMemo(() => summarizeRequests(pricedRequests(), range()));
   const anomalies = createMemo(() => annotateCacheAnomalies(summary().requests));
   const distEntries = createMemo(() => distributionModels(summary().models));
-  const weeklyEstimates = createMemo<WeeklyPoolEstimate[]>(() =>
-    computeWeeklyPoolEstimates(pricedRequests(), quotaPools(), nowMs()),
+  const weeklyEstimates = createMemo<WeeklyPoolEstimate[]>(() => {
+    trackerRev();
+    return sharedQuotaTracker.observeWeeklyPools(
+      selectedHost(),
+      currentAccountEmail(),
+      pricedRequests(),
+      quotaPools(),
+      nowMs(),
+      { recordTimeline: false },
+    );
+  });
+  const hasSuspectCrossAccount = createMemo(() =>
+    weeklyEstimates().some((e) => Boolean(e.suspectCrossAccount)),
   );
+  const resetCalibrationBaseline = () => {
+    const host = selectedHost();
+    const email = currentAccountEmail();
+    if (!host || !email) return;
+    sharedQuotaTracker.resetAccountCalibrationBaseline(host, email, Date.now());
+    setTrackerRev((v) => v + 1);
+  };
   const estimateByPoolKey = createMemo(() => {
     const m = new Map<string, WeeklyPoolEstimate>();
     for (const est of weeklyEstimates()) m.set(est.key, est);
@@ -1074,17 +1111,52 @@ export function UsageOverview(props: UsageOverviewProps) {
                         </span>
                         <span
                           class="ov-num"
-                          title={
-                            est()?.estimateUsd != null
-                              ? zh.ovNum(formatMoney(est()!.cycleCostUsd, currency()), ((est()!.usedFraction ?? 0) * 100).toFixed(1), formatMoney(est()!.estimateUsd, currency()))
-                              : zh.ovNum2
-                          }
+                          title={(() => {
+                            const e = est();
+                            if (!e) return zh.ovNum2;
+                            if (e.estimateUsd != null) {
+                              const pct = ((e.calibratedDelta ?? e.usedFraction ?? 0) * 100).toFixed(1);
+                              if (e.calibratedBySegments) {
+                                return `基于 ${e.calibratedReqs ?? 0} 笔干净增量请求（${formatMoney(e.cycleCostUsd, currency())} / ${pct}%）分段差分校准，推算满额约 ${formatMoney(e.estimateUsd, currency())}`;
+                              }
+                              return zh.ovNum(
+                                formatMoney(e.cycleCostUsd, currency()),
+                                pct,
+                                formatMoney(e.estimateUsd, currency()),
+                              );
+                            }
+                            if (e.suspectCrossAccount) {
+                              return "当前本轮消耗金额与剩余比例严重失衡，疑似包含切号前旧账号在本地库的历史记录；可点击下方「重置校准起点」从此刻起仅统计当前账号。";
+                            }
+                            if (e.hadGap) {
+                              const segPct = ((e.calibratedDelta ?? 0) * 100).toFixed(1);
+                              return `检测到跨设备或切号观测缺口，正收集本机干净增量（已采 ${segPct}%），满 1% 后自动校准`;
+                            }
+                            return zh.ovNum2;
+                          })()}
                         >
-                          {est()?.estimateUsd != null
-                            ? zh.ovNum3(formatMoney(est()!.remainingUsd, currency()), formatMoney(est()!.estimateUsd, currency()))
-                            : est() && est()!.cycleCostUsd > 0
-                              ? zh.ovNum4(formatMoney(est()!.cycleCostUsd, currency()))
-                              : zh.ovNum5}
+                          {(() => {
+                            const e = est();
+                            if (!e) return zh.ovNum5;
+                            if (e.estimateUsd != null) {
+                              return zh.ovNum3(
+                                formatMoney(e.remainingUsd, currency()),
+                                formatMoney(e.estimateUsd, currency()),
+                              );
+                            }
+                            if (e.suspectCrossAccount) {
+                              return "疑似含旧账号记录（待重置起点）";
+                            }
+                            if (e.hadGap) {
+                              const segPct = ((e.calibratedDelta ?? 0) * 100).toFixed(1);
+                              return e.cycleCostUsd > 0
+                                ? `增量校准中（${segPct}% / ${formatMoney(e.cycleCostUsd, currency())}）`
+                                : "跨设备/切号后待增量校准";
+                            }
+                            return e.cycleCostUsd > 0
+                              ? zh.ovNum4(formatMoney(e.cycleCostUsd, currency()))
+                              : zh.ovNum5;
+                          })()}
                         </span>
                       </div>
                     </div>
@@ -1177,7 +1249,39 @@ export function UsageOverview(props: UsageOverviewProps) {
               </div>
             </Show>
           </div>
-          <span class="ov-muted ov-range-note">{rangeSummaryLabel()}</span>
+          <div class="ov-range-meta">
+            <Show when={preset() === "weeklyQuota" && accountIsolation().isolate}>
+              <span
+                class="ov-acct-iso-badge"
+                title={
+                  accountIsolation().currentAccountSinceMs
+                    ? `已开启多账号隔离：本轮周限额仅统计 ${currentAccountEmail()} 自 ${formatShortDate(accountIsolation().currentAccountSinceMs!)} 起的请求`
+                    : `已开启多账号隔离：仅统计当前账号 ${currentAccountEmail()} 在线时段的请求`
+                }
+              >
+                <ShieldCheck size={12} />
+                <span>仅计当前账号</span>
+              </span>
+            </Show>
+            <Show
+              when={
+                Boolean(currentAccountEmail()) &&
+                (hasSuspectCrossAccount() || (preset() === "weeklyQuota" && isHostOnline()))
+              }
+            >
+              <button
+                type="button"
+                class="ov-baseline-btn"
+                classList={{ "is-warn": hasSuspectCrossAccount() }}
+                title="将当前时刻设为当前账号的新起算点（用于排除升级前切号残留的旧账号消费，不删除任何会话数据）"
+                onClick={resetCalibrationBaseline}
+              >
+                <RotateCcw size={11} />
+                <span>{hasSuspectCrossAccount() ? "重置校准起点" : "校准起点"}</span>
+              </button>
+            </Show>
+            <span class="ov-muted ov-range-note">{rangeSummaryLabel()}</span>
+          </div>
         </div>
 
         {/* 3 Sparkline KPI Cards */}
