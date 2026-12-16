@@ -111,6 +111,6 @@ get("focus").onclick = () => { const focused = get("app").classList.toggle("focu
 get("toggle").onclick = () => { flat = !flat; setMode(); };
 get("close").onclick = () => get<HTMLDialogElement>("session").close();
 media.addEventListener("change", setMode);
-const interval = setInterval(() => { if (!paused && !document.hidden && !media.matches) send(); }, 1700);
+const interval = setInterval(() => { if (!paused && !document.hidden && !media.matches && !flat && !unavailable) send(); }, 4200);
 window.addEventListener("pagehide", () => { scene?.dispose(); scene = undefined; clearInterval(interval); clearTimeout(toastTimer); });
 setMode();

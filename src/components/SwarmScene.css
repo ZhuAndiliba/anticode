@@ -5,14 +5,26 @@
 .swarm-scene-host { position:relative; height:400px; overflow:hidden; background:linear-gradient(180deg,#e3f1f4,#f1f6e6 68%,#e7edce); isolation:isolate; }
 .swarm-scene-host canvas { position:relative; z-index:0; display:block; width:100%; height:100%; touch-action:none; }
 .swarm-scene-labels { position:absolute; z-index:2; inset:0; pointer-events:none; overflow:hidden; transform:translateZ(0); }
-.swarm-bee-label,.swarm-flight-label { backface-visibility:hidden; will-change:transform; }
-.swarm-bee-label { position:absolute; left:0; top:0; max-width:145px; padding:4px 7px; border:1px solid #b7c38b; background:#fffff2ed; border-radius:3px; box-shadow:2px 2px 0 #4d693214; color:#58683e; font:10px/1.4 ui-monospace,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:auto; cursor:pointer; }
+.swarm-bee-label { backface-visibility:hidden; will-change:transform; position:absolute; left:0; top:0; box-sizing:border-box; width:120px; padding:4px 7px; border:1px solid #9aaf71; background:#fffff6f2; border-radius:4px; box-shadow:2px 2px 0 #4d693214; color:#58683e; font:10px/1.4 ui-monospace,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:auto; cursor:pointer; }
+.swarm-bee-label[data-role=from] { border-left:3px solid #bc8a33; }
+.swarm-bee-label[data-role=to] { border-left:3px solid #6c995c; }
+.swarm-bee-label[hidden],.swarm-message-dock [hidden] { display:none !important; }
 .swarm-bee-label:hover,.swarm-bee-label:focus-visible { border-color:#7c9960; color:#304822; outline:2px solid #a1bf79aa; }
 .swarm-bee-label[data-state=waiting] { color:#97712b; border-color:#dbbd69; background:#fff9d9ef; }
 .swarm-bee-label[data-state=done] { color:#5a805d; border-color:#9eba90; }
 .swarm-bee-label[data-state=error] { color:#b45b54; border-color:#dfa49a; background:#fff0e7ee; }
 .swarm-bee-label[data-state=ended],.swarm-bee-label[data-state=unknown] { color:#86877c; border-color:#c5c9b9; }
-.swarm-flight-label { position:absolute; left:0; top:0; padding:7px 10px; max-width:210px; background:#fffdf0f5; border:1px solid #d9c57c; border-radius:4px 4px 4px 0; color:#79612d; font:10px/1.5 system-ui,sans-serif; box-shadow:3px 3px 0 #6e803914; }
+.swarm-message-dock { position:absolute; z-index:3; bottom:0; left:0; right:0; box-sizing:border-box; height:108px; padding:13px 16px; border-top:1px solid #cbd8ad; background:#f4f6e5; color:#526442; font:11px/1.5 system-ui,sans-serif; }
+.swarm-message-route { display:flex; align-items:center; gap:8px; min-width:0; margin-bottom:7px; }
+.swarm-message-route button { min-width:0; max-width:32%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:3px 7px; border:1px solid #c5d0a5; border-radius:4px; background:#fffef2; color:#5b6d43; font:10px/1.5 ui-monospace,monospace; cursor:pointer; }
+.swarm-message-route button:first-child { border-left:3px solid #bc8a33; }
+.swarm-message-route button:nth-of-type(2) { border-left:3px solid #6c995c; }
+.swarm-message-state { margin-left:auto; flex-shrink:0; color:#9a752c; font-size:10px; }
+.swarm-message-text { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; color:#758462; }
+.swarm-message-dock[data-phase=idle] .swarm-message-route>span:not(.swarm-message-state) { display:none; }
+.swarm-message-dock[data-phase=idle] .swarm-message-state { margin-left:0; color:#7f8f6b; }
+.swarm-message-dock[data-phase=delivered] .swarm-message-state { color:#4d843c; }
+.swarm-message-dock[data-phase=delivered] .swarm-message-state::before { content:'✓ '; }
 .swarm-3d-legend { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; padding:10px 12px; color:#768165; font-size:10px; }
 .swarm-3d-legend span::before { content:''; display:inline-block; width:6px; height:6px; margin-right:5px; background:#e4b553; }
 .swarm-3d-legend span:nth-child(2)::before { background:#d3a954; }

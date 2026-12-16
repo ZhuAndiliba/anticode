@@ -106,29 +106,29 @@ export function pixelBee(seed: number) {
     }
   } else if (outfit === 1) {
     builder.box(coral, 1.6, 0.1, 0, 0.8, 4.6, 4.8);
-    builder.box(coral, 0.4, -1.8, 2.6, 3, 1, 0.7);
-    builder.box(coral, -1, -2.4, 2.6, 1, 1, 0.7);
   } else if (outfit === 2) {
-    builder.box(green, -1.4, -0.7, 2.9, 2.7, 2.6, 1);
-    builder.box(0xb7c497, -1.4, 0.4, 3.1, 3.1, 0.7, 1.3);
+    builder.box(green, -2.6, 0.2, 0, 2.4, 5.5, 6.3);
+    builder.box(0xb7c497, -2.6, 2.7, 0, 2.8, 0.8, 6.7);
     builder.box(0xd9c397, -0.5, 0.5, 2.5, 0.6, 3.5, 0.3);
     builder.box(white, -1.4, -0.4, 3.6, 0.5, 0.5, 0.2);
   } else {
     builder.box(lavender, 2.2, -1.6, 0, 0.6, 1.5, 1);
-    builder.box(lavender, 2.2, -1.6, -1, 0.6, 1.9, 1.2);
-    builder.box(lavender, 2.2, -1.6, 1, 0.6, 1.9, 1.2);
+    builder.box(lavender, 2.2, -1.6, -2.2, 1, 2.8, 2.4);
+    builder.box(lavender, 2.2, -1.6, 2.2, 1, 2.8, 2.4);
   }
   // Six readable silhouettes, not just a different color on the same hat.
   if (hat === 0) {
-    builder.box(0xe6b963, 2, 2.5, 0, 6, 0.8, 6);
+    builder.box(0xe6b963, 2, 2.5, 0, 8.5, 0.8, 8);
     builder.box(0xf4d58b, 2, 3.5, 0, 3.5, 1.5, 3.5);
     builder.box(green, 2, 3, 0, 3.7, 0.5, 3.7);
   } else if (hat === 1) {
     builder.box(coral, 2, 2.5, 0, 4.5, 1, 4.7);
     builder.box(coral, 1.8, 3.4, 0, 3.5, 1, 3.5);
-    builder.box(white, 1.5, 4.35, 0, 1.3, 1, 1.3);
+    builder.box(white, 1.5, 4.6, 0, 2.4, 1.8, 2.4);
+    for (const side of [-1, 1]) builder.box(coral, 0.5, 1.3, side * 3, 2, 3.2, 1.4);
   } else if (hat === 2) {
     builder.box(0x6f9c92, 2, 2.8, 0, 4.6, 1.5, 4.6);
+    for (const side of [-1, 1]) builder.box(0x6f9c92, 1.2, 1.2, side * 2.7, 2.4, 3.8, 1.3);
     for (const side of [-1, 1]) {
       builder.box(0xe5c28a, 4.25, 1, side * 1.1, 0.4, 1.5, 1.4);
       builder.box(blue, 4.5, 1, side * 1.1, 0.2, 0.8, 0.8);
@@ -136,22 +136,34 @@ export function pixelBee(seed: number) {
   } else if (hat === 3) {
     builder.box(green, 2, 2.6, 0, 4.5, 0.5, 4.5);
     for (const z of [-2, 0, 2]) {
-      builder.box(0xf4b4bc, 3, 3.3, z, 0.8, 2.3, 0.8);
-      builder.box(0xf4b4bc, 3, 3.3, z, 2.3, 0.8, 0.8);
+      builder.box(0xf4b4bc, 3, 3.7, z * 1.4, 1.3, 3, 1.3);
+      builder.box(0xf4b4bc, 3, 3.7, z * 1.4, 3, 1.3, 1.3);
       builder.box(0xffe9a0, 3.5, 3.3, z, 0.4, 0.8, 0.8);
     }
   } else if (hat === 4) {
-    builder.box(lavender, 2, 2.5, 0, 6, 0.6, 5.5);
+    builder.box(lavender, 2, 2.5, 0, 8, 0.6, 7.5);
     builder.box(lavender, 2, 3.5, 0, 3.5, 1.4, 3.5);
     builder.box(lavender, 1.6, 4.6, 0, 2, 1, 2);
-    builder.box(lavender, 1, 5.4, 0, 1.2, 0.8, 1.2);
+    builder.box(lavender, 0.3, 5.7, 0, 1.5, 1.4, 1.5);
+    builder.box(lavender, -0.5, 6.5, 0, 1.4, 0.8, 1.4);
     builder.box(0xffdf85, 3.9, 3.5, 0, 0.3, 0.7, 0.7);
   } else {
     builder.box(blue, 2, 3, 0, 4.4, 1.7, 4.4);
-    builder.box(blue, 4.5, 2.5, 0, 2, 0.6, 4.5);
+    builder.box(blue, 4.7, 2.5, 0, 3, 0.6, 6.7);
     builder.box(white, 4.3, 3.1, 0, 0.3, 0.8, 0.8);
   }
   const { group, materials } = builder.build();
+  let scarf: THREE.Group | undefined;
+  if (outfit === 1) {
+    const cloth = new VoxelBuilder();
+    cloth.box(coral, -2, 0, 0, 4, 1.5, 1.8);
+    cloth.box(coral, -5, 0.7, 0, 3, 1.5, 1.8);
+    cloth.box(coral, -7, 1.5, 0, 2, 1.5, 1.8);
+    cloth.box(0xffc3a4, -8, 1.8, 0, 1, 1.8, 2.2);
+    scarf = cloth.build().group;
+    scarf.position.set(0.08, 0.08, 0.29);
+    group.add(scarf);
+  }
   const wings: THREE.Mesh[] = [];
   for (const side of [-1, 1]) {
     const shape = new THREE.Shape();
@@ -165,5 +177,5 @@ export function pixelBee(seed: number) {
     wing.position.set(-0.12, 0.23, side * 0.12);
     group.add(wing); wings.push(wing);
   }
-  return { group, wings, body: materials.get(yellow)!, hat, outfit };
+  return { group, wings, scarf, body: materials.get(yellow)!, hat, outfit };
 }
