@@ -5493,6 +5493,7 @@ function App() {
                                                         role="user"
                                                         text={message.text}
                                                         images={message.images}
+                                                        slashCommands={activeSlashCommands()}
                                                         showActions={Boolean(message.text || message.images?.length)}
                                                         onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                         onOpenFileAtLine={(info) => openFileAtLine(info)}

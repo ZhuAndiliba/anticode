@@ -43,6 +43,11 @@ import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { formatFileCitation } from "../lib/droppedFiles";
+import {
+  lookupSlashCommandDescription,
+  parseLeadingSlashCommand,
+  shouldRenderComposerSlashChip,
+} from "../lib/slashCommand";
 
 export type ComposerModel = {
   id: string;
@@ -947,6 +952,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       if (fileCitation) {
         return fileCitation;
       }
+      const slashCmd = el.dataset.inlineSlashCommand;
+      if (slashCmd) {
+        return slashCmd;
+      }
       if (el.tagName === "BR") {
         return "\n";
       }
@@ -999,6 +1008,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
               } else if (el.dataset.inlineFileCitation) {
                 offset += el.dataset.inlineFileCitation.length;
+              } else if (el.dataset.inlineSlashCommand) {
+                offset += el.dataset.inlineSlashCommand.length;
               } else if (el.tagName === "BR") {
                 offset += 1;
               } else {
@@ -1026,6 +1037,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         }
         if (el.dataset.inlineFileCitation) {
           offset += el.dataset.inlineFileCitation.length;
+          return;
+        }
+        if (el.dataset.inlineSlashCommand) {
+          offset += el.dataset.inlineSlashCommand.length;
           return;
         }
         if (el.tagName === "BR") {
@@ -1065,12 +1080,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           remaining -= text.length;
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const el = child as HTMLElement;
-          if (el.dataset.inlineImgId || el.dataset.inlineQuoteId || el.dataset.inlineFileCitation) {
+          if (
+            el.dataset.inlineImgId ||
+            el.dataset.inlineQuoteId ||
+            el.dataset.inlineFileCitation ||
+            el.dataset.inlineSlashCommand
+          ) {
             const tokenLen = el.dataset.inlineImgId
               ? `[Image #${el.dataset.inlineImgIndex || "1"}]`.length
               : el.dataset.inlineQuoteId
                 ? `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length
-                : (el.dataset.inlineFileCitation ?? "").length;
+                : el.dataset.inlineFileCitation
+                  ? el.dataset.inlineFileCitation.length
+                  : (el.dataset.inlineSlashCommand ?? "").length;
             if (remaining <= tokenLen) {
               range.setStart(parent, remaining === 0 ? i : i + 1);
               range.collapse(true);
@@ -1273,6 +1295,52 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return chip;
   }
 
+  function createInlineSlashChipEl(token: string): HTMLSpanElement {
+    const cleanToken = token.startsWith("/") ? token : `/${token}`;
+    const name = cleanToken.slice(1);
+    const desc = lookupSlashCommandDescription(cleanToken, effectiveSlashCommands());
+
+    const chip = document.createElement("span");
+    chip.className = "chat-composer-inline-slash";
+    chip.contentEditable = "false";
+    chip.dataset.inlineSlashCommand = cleanToken;
+    chip.title = desc ? `${cleanToken} - ${desc}` : cleanToken;
+
+    const prefix = document.createElement("span");
+    prefix.className = "chat-composer-inline-slash-prefix";
+    prefix.setAttribute("aria-hidden", "true");
+    prefix.textContent = "/";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-composer-inline-slash-name";
+    nameEl.textContent = name;
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "chat-composer-inline-slash-del";
+    del.setAttribute("aria-label", `移除斜杠命令 ${cleanToken}`);
+    del.title = "移除斜杠命令";
+    del.textContent = "×";
+    del.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    del.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = chip.nextSibling;
+      if (next && next.nodeType === Node.TEXT_NODE && next.textContent?.startsWith(" ")) {
+        next.textContent = next.textContent.slice(1);
+      }
+      chip.remove();
+      syncFromEditor();
+      editorEl?.focus();
+    });
+
+    chip.append(prefix, nameEl, del);
+    return chip;
+  }
+
   function insertInlineFileChipAtCaret(citation: string) {
     if (!editorEl) return;
     editorEl.focus();
@@ -1336,6 +1404,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const tokenRe =
       /\[(Image|Quote) #(\d+)\]|(?:^|(?<=\s))(@(?:"[^"\r\n]+"|(?:\/[^\s]+|[A-Za-z]:[\\/][^\s]+|[^\s@]+\/[^\s]+|[^\s@]+\.[A-Za-z0-9]{1,8})))(?=\s|$)/g;
     let lastPos = 0;
+    const leadingSlash = shouldRenderComposerSlashChip(text, effectiveSlashCommands());
+    if (leadingSlash) {
+      frag.appendChild(createInlineSlashChipEl(leadingSlash.token));
+      lastPos = leadingSlash.tokenEnd;
+      tokenRe.lastIndex = lastPos;
+    }
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(text)) !== null) {
       if (match.index > lastPos) {
@@ -1475,6 +1549,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     const { text } = serializeEditor(editorEl);
+    if (!editorEl.querySelector("[data-inline-slash-command]")) {
+      const typedSlash = parseLeadingSlashCommand(text);
+      if (typedSlash && typedSlash.leadingWhitespace.length === 0 && typedSlash.hasTrailingWhitespace) {
+        const currentCaret = getEditorCaretOffset(editorEl);
+        renderEditorFromState(editorEl, text, finalImages, finalQuotes);
+        setEditorCaretOffset(editorEl, currentCaret);
+        setAcDismissed(false);
+        setCaretPos(currentCaret);
+        saveCurrentSelection();
+        props.onInput(text);
+        syncEditorHeight();
+        return;
+      }
+    }
     lastSyncedText = text;
     setIsEditorEmpty(text.length === 0 && finalImages.length === 0 && finalQuotes.length === 0);
     setAcDismissed(false);
@@ -2403,6 +2491,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
 
+    const isInlineAtomChip = (node: Node | null | undefined): node is HTMLElement =>
+      node instanceof HTMLElement &&
+      Boolean(
+        node.dataset.inlineImgId ||
+          node.dataset.inlineQuoteId ||
+          node.dataset.inlineFileCitation ||
+          node.dataset.inlineSlashCommand,
+      );
+
     if ((event.key === "Backspace" || event.key === "Delete") && editorEl) {
       const sel = window.getSelection();
       if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
@@ -2411,17 +2508,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         if (range.startContainer === editorEl) {
           const idx = event.key === "Backspace" ? range.startOffset - 1 : range.startOffset;
           const candidate = editorEl.childNodes[idx];
-          if (
-            candidate instanceof HTMLElement &&
-            (candidate.dataset.inlineImgId || candidate.dataset.inlineQuoteId)
-          ) {
+          if (isInlineAtomChip(candidate)) {
             targetChip = candidate;
           }
         } else if (range.startContainer.nodeType === Node.TEXT_NODE) {
           const textNode = range.startContainer;
           if (event.key === "Backspace" && range.startOffset === 0) {
             const prev = textNode.previousSibling;
-            if (prev instanceof HTMLElement && (prev.dataset.inlineImgId || prev.dataset.inlineQuoteId)) {
+            if (isInlineAtomChip(prev)) {
               targetChip = prev;
             }
           } else if (
@@ -2429,7 +2523,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             range.startOffset === (textNode.textContent?.length ?? 0)
           ) {
             const next = textNode.nextSibling;
-            if (next instanceof HTMLElement && (next.dataset.inlineImgId || next.dataset.inlineQuoteId)) {
+            if (isInlineAtomChip(next)) {
               targetChip = next;
             }
           }
@@ -2705,31 +2799,55 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     <span class="chat-composer-queue-idx">#{idx() + 1}</span>
                     <Show
                       when={isEditing()}
-                      fallback={
+                      fallback={(() => {
+                        const queueSlash = () => parseLeadingSlashCommand(item.text ?? "");
+                        const queueDisplayRest = () => {
+                          const cmd = queueSlash();
+                          if (cmd) return cmd.rest.replace(/\s+/g, " ").trim();
+                          return item.text ? item.text.replace(/\s+/g, " ").trim() : copy.imagesOnly;
+                        };
+                        return (
                         <div class="chat-composer-queue-content">
-                          <span
-                            class="chat-composer-queue-text"
-                            onMouseEnter={(e) => {
-                              const raw = item.text ?? "";
-                              if (!raw) return;
-                              const el = e.currentTarget;
-                              const truncated =
-                                raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
-                              if (!truncated) return;
-                              const rect = el.getBoundingClientRect();
-                              setHoveredQueueItem({
-                                id: item.id,
-                                index: idx() + 1,
-                                text: raw,
-                                imageCount: item.images?.length ?? 0,
-                                left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
-                                top: Math.max(12, rect.top - 8),
-                              });
-                            }}
-                            onMouseLeave={() => setHoveredQueueItem(null)}
-                          >
-                            {item.text ? item.text.replace(/\s+/g, " ").trim() : copy.imagesOnly}
-                          </span>
+                          <Show when={queueSlash()}>
+                            {(cmd) => (
+                              <span
+                                class="chat-composer-queue-slash-chip"
+                                title={
+                                  lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())
+                                    ? `${cmd().token} - ${lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())}`
+                                    : cmd().token
+                                }
+                              >
+                                <span class="chat-composer-queue-slash-prefix" aria-hidden="true">/</span>
+                                <span>{cmd().name}</span>
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={queueDisplayRest()}>
+                            <span
+                              class="chat-composer-queue-text"
+                              onMouseEnter={(e) => {
+                                const raw = item.text ?? "";
+                                if (!raw) return;
+                                const el = e.currentTarget;
+                                const truncated =
+                                  raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
+                                if (!truncated) return;
+                                const rect = el.getBoundingClientRect();
+                                setHoveredQueueItem({
+                                  id: item.id,
+                                  index: idx() + 1,
+                                  text: raw,
+                                  imageCount: item.images?.length ?? 0,
+                                  left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
+                                  top: Math.max(12, rect.top - 8),
+                                });
+                              }}
+                              onMouseLeave={() => setHoveredQueueItem(null)}
+                            >
+                              {queueDisplayRest()}
+                            </span>
+                          </Show>
                           <Show when={item.images && item.images.length > 0}>
                             <span class="chat-composer-queue-img-tag">
                               {item.images!.length}{copy.imageCountSuffix}
@@ -2739,7 +2857,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                             <span class="chat-composer-queue-failed-tag">{copy.queueDispatchFailed}</span>
                           </Show>
                         </div>
-                      }
+                        );
+                      })()}
                     >
                       <input
                         type="text"

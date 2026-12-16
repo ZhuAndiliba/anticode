@@ -5,6 +5,11 @@ import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import {
+  lookupSlashCommandDescription,
+  parseLeadingSlashCommand,
+  type SlashCommandMeta,
+} from "../lib/slashCommand";
 
 export type FileLinkInfo = {
   label: string;
@@ -32,6 +37,7 @@ export type MarkdownMessageProps = {
   project?: string;
   role?: "user" | "assistant" | "system";
   images?: readonly MessageImage[];
+  slashCommands?: readonly SlashCommandMeta[];
   codeCollapseLineThreshold?: number;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
@@ -113,6 +119,33 @@ function extractSkillTags(raw: string): {
   const prefixText = skills.map((s) => `/${s.name}`).join(" ");
   const plainCopy = [prefixText, cleanBody].filter(Boolean).join(" ").trim();
   return { skills, cleanBody, plainCopy };
+}
+
+type ExtractedSlashCommand = {
+  token: string;
+  name: string;
+};
+
+function extractUserDirectives(raw: string): {
+  slashCommand: ExtractedSlashCommand | null;
+  skills: ExtractedSkillTag[];
+  cleanBody: string;
+  plainCopy: string;
+} {
+  const { skills, cleanBody: afterSkills, plainCopy } = extractSkillTags(raw);
+  const leading = parseLeadingSlashCommand(afterSkills);
+  if (!leading) {
+    return { slashCommand: null, skills, cleanBody: afterSkills, plainCopy };
+  }
+  const duplicatedBySkill = skills.some(
+    (s) => s.name.toLowerCase() === leading.name.toLowerCase(),
+  );
+  return {
+    slashCommand: duplicatedBySkill ? null : { token: leading.token, name: leading.name },
+    skills,
+    cleanBody: leading.rest,
+    plainCopy,
+  };
 }
 
 function normalizeActionDirectives(raw: string): string {
@@ -2220,8 +2253,13 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   });
   const skillExtract = createMemo(() =>
     props.role === "user"
-      ? extractSkillTags(parsed().body)
-      : { skills: [] as ExtractedSkillTag[], cleanBody: parsed().body, plainCopy: parsed().body },
+      ? extractUserDirectives(parsed().body)
+      : {
+          slashCommand: null as ExtractedSlashCommand | null,
+          skills: [] as ExtractedSkillTag[],
+          cleanBody: parsed().body,
+          plainCopy: parsed().body,
+        },
   );
   const blocks = createMemo<BlockNode[]>((prev) =>
     reuseUnchangedBlocks(prev, parseMarkdown(skillExtract().cleanBody)),
@@ -2464,8 +2502,22 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
         }
       >
         <div class="md-message-content">
-          <Show when={skillExtract().skills.length > 0}>
+          <Show when={skillExtract().slashCommand || skillExtract().skills.length > 0}>
             <div class="md-user-skills">
+              <Show when={skillExtract().slashCommand}>
+                {(cmd) => {
+                  const desc = () => lookupSlashCommandDescription(cmd().token, props.slashCommands);
+                  return (
+                    <span
+                      class="md-slash-chip"
+                      title={desc() ? `${cmd().token} - ${desc()}` : cmd().token}
+                    >
+                      <span class="md-slash-chip-slash">/</span>
+                      <span class="md-slash-chip-name">{cmd().name}</span>
+                    </span>
+                  );
+                }}
+              </Show>
               <For each={skillExtract().skills}>
                 {(skill) => (
                   <span

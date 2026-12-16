@@ -788,13 +788,51 @@
   color: var(--text-primary);
 }
 
-/* User bubble skill chip (replaces raw <SKILL> injection block) */
+/* User bubble skill & slash-command chips */
 .md-user-skills {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
+}
+
+.md-user-skills:only-child {
+  margin-bottom: 0;
+}
+
+.md-slash-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-default));
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.md-slash-chip-slash {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.md-slash-chip-name {
+  letter-spacing: -0.01em;
 }
 
 .md-skill-chip {
