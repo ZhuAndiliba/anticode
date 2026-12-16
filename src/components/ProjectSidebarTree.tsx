@@ -32,7 +32,10 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import "./ProjectSidebarTree.css";
-import { projectSidebarTreeText as zh } from "../locales/zh-CN";
+import { compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
+import { pathBasename } from "../lib/paths";
+import { formatRelativeTime } from "../lib/time";
 
 export type ConversationStatusBadge =
   | "idle"
@@ -116,13 +119,6 @@ type MenuTarget =
 const DEFAULT_OVERFLOW_LIMIT = 6;
 const UNTITLED_LABEL = zh.untitledLabel;
 
-function pathBasename(rawPath: string): string {
-  const cleaned = rawPath.replace(/[\\/]+$/, "");
-  if (!cleaned) return rawPath || "/";
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : cleaned;
-}
-
 function normalizePathKey(rawPath: string): string {
   return rawPath.replace(/[\\/]+$/, "");
 }
@@ -134,34 +130,6 @@ function setHas(
   if (!collection) return false;
   if (collection instanceof Set) return collection.has(value);
   return (collection as readonly string[]).includes(value);
-}
-
-function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 45) return zh.formatRelativeTime;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return zh.formatRelativeTime2(diffMin);
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return zh.formatRelativeTime3(diffHour);
-  const diffDay = Math.floor(diffHour / 24);
-  if (diffDay === 1) return zh.formatRelativeTime4;
-  if (diffDay < 30) return zh.formatRelativeTime5(diffDay);
-  const date = new Date(ms);
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  return `${mm}-${dd}`;
-}
-
-async function copyTextFallback(text: string): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // Ignore clipboard write failures in restricted webviews.
-  }
 }
 
 export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element {
@@ -461,7 +429,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             if (props.onCopyProjectPath) {
               void props.onCopyProjectPath(project.path);
             } else {
-              void copyTextFallback(project.path);
+              void copyText(project.path);
             }
           },
         },
@@ -524,7 +492,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             if (props.onCopySessionId) {
               void props.onCopySessionId(conv);
             } else {
-              void copyTextFallback(conv.cascadeId);
+              void copyText(conv.cascadeId);
             }
           },
         },
@@ -604,7 +572,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
           if (props.onCopySessionId) {
             void props.onCopySessionId(conv);
           } else {
-            void copyTextFallback(conv.cascadeId);
+            void copyText(conv.cascadeId);
           }
         },
       },
@@ -643,7 +611,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     const isChecked = () => selectedIds().has(conv.cascadeId);
     const badge = () => resolveConversationStatus(conv);
     const displayTitle = () => conv.title || UNTITLED_LABEL;
-    const timeText = () => formatRelativeTime(conv.updatedAt ?? conv.createdAt);
+    const timeText = () => formatRelativeTime(conv.updatedAt ?? conv.createdAt, compactRelativeTime, 30);
 
     function handleRowClick(): void {
       if (isEditing()) return;

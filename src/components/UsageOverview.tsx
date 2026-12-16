@@ -60,6 +60,7 @@ import {
 } from "../lib/usageOverview";
 import "./UsageOverview.css";
 import { usageOverviewText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 export type OverviewSubTab = "charts" | "events" | "models";
 export type OverviewEventFilter = "all" | "error" | "cache-drop";
@@ -750,15 +751,11 @@ export function UsageOverview(props: UsageOverviewProps) {
   });
 
   const copyErrorText = async (row: PricedUsageRequest) => {
-    try {
-      await navigator.clipboard.writeText(row.error || "");
-      setCopiedId(row.id);
-      window.setTimeout(() => {
-        if (copiedId() === row.id) setCopiedId("");
-      }, 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    if (!(await copyText(row.error || ""))) return;
+    setCopiedId(row.id);
+    window.setTimeout(() => {
+      if (copiedId() === row.id) setCopiedId("");
+    }, 1800);
   };
 
   const accountInitial = createMemo(() => {

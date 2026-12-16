@@ -22,6 +22,8 @@ import {
 import { Portal } from "solid-js/web";
 import "./GlobalSearchModal.css";
 import { globalSearchModalText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
+import { escapeRegExp, pathBasename } from "../lib/paths";
 
 export type SearchableConversationItem = {
   cascadeId: string;
@@ -73,17 +75,6 @@ const DEFAULT_DEBOUNCE_MS = 220;
 const UNTITLED_LABEL = zh.untitledLabel;
 const MAX_EMPTY_RECENT = 8;
 
-function pathBasename(rawPath: string): string {
-  const cleaned = rawPath.replace(/[\\/]+$/, "");
-  if (!cleaned) return rawPath || "/";
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : cleaned;
-}
-
-function escapeRegExp(input: string): string {
-  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function renderHighlightedText(text: string, query: string): JSX.Element {
   const trimmed = query.trim();
   if (!trimmed) return text;
@@ -108,15 +99,6 @@ function renderHighlightedText(text: string, query: string): JSX.Element {
       })}
     </>
   );
-}
-
-async function copyToClipboard(text: string): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // Ignore clipboard write errors in restricted webview contexts.
-  }
 }
 
 export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
@@ -312,7 +294,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
     if (props.onCopySnippet) {
       void props.onCopySnippet(payload, result);
     } else {
-      void copyToClipboard(payload);
+      void copyText(payload);
     }
     setCopiedId(result.id);
     if (copyTimer !== undefined) {

@@ -15,6 +15,7 @@ import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./WorkspaceSearchPanel.css";
 import { workspaceSearchPanelText as zh } from "../locales/zh-CN";
+import { escapeRegExp, splitFilePath } from "../lib/paths";
 
 export type WorkspaceSearchMatch = {
   path: string;
@@ -47,17 +48,6 @@ type FileMatchGroup = {
 };
 
 const DEFAULT_MAX_RESULTS = 500;
-
-function splitFilePath(raw: string): { name: string; dir: string } {
-  const norm = raw.replace(/\\/g, "/");
-  const slash = norm.lastIndexOf("/");
-  if (slash < 0) return { name: norm, dir: "" };
-  return { name: norm.slice(slash + 1), dir: norm.slice(0, slash) };
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function renderMatchPreview(
   preview: string,

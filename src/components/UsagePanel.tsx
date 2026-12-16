@@ -39,6 +39,7 @@ import type {
 } from "../types";
 import "./UsagePanel.css";
 import { usagePanelText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 export type TokenGroup = {
   label: string;
@@ -803,13 +804,9 @@ export function UsagePanel(props: UsagePanelProps) {
     if (diag.raw) {
       lines.push(zh.copyDiagnosis(diag.raw));
     }
-    try {
-      await navigator.clipboard?.writeText(lines.join("\n"));
-      setCopiedDiag(true);
-      window.setTimeout(() => setCopiedDiag(false), 1800);
-    } catch {
-      // Ignore clipboard permission failure
-    }
+    if (!(await copyText(lines.join("\n")))) return;
+    setCopiedDiag(true);
+    window.setTimeout(() => setCopiedDiag(false), 1800);
   }
 
   return (

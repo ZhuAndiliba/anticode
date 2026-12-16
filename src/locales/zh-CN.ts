@@ -492,27 +492,7 @@ export const messages = {
     cancel: "取消",
     addFolder: "添加目录",
   },
-  time: {
-    justNow: "刚刚",
-    minutesAgo: (n: number) => `${n}分钟前`,
-    hoursAgo: (n: number) => `${n}小时前`,
-    daysAgo: (n: number) => `${n}天前`,
-  },
 } as const;
-
-export function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return "";
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return messages.time.justNow;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return messages.time.minutesAgo(diffMin);
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return messages.time.hoursAgo(diffHour);
-  const diffDay = Math.floor(diffHour / 24);
-  return messages.time.daysAgo(diffDay);
-}
 
 export const app = {
   appTitle: "Antigravity 工作室",
@@ -1888,13 +1868,25 @@ export const markdownMessageText = {
   title5: "从此分支",
 };
 
+export const relativeTime = {
+  justNow: "刚刚",
+  minutes: (n: number) => `${n} 分钟前`,
+  hours: (n: number) => `${n} 小时前`,
+  yesterday: "昨天",
+  days: (n: number) => `${n} 天前`,
+};
+
+// 侧边栏空间有限，省略“前”字。
+export const compactRelativeTime = {
+  justNow: "刚刚",
+  minutes: (n: number) => `${n}分钟`,
+  hours: (n: number) => `${n}小时`,
+  yesterday: "昨天",
+  days: (n: number) => `${n}天`,
+};
+
 export const priorityBellText = {
   untitledLabel: "未命名对话",
-  formatRelativeTime: "刚刚",
-  formatRelativeTime2: (diffMin: unknown) => `${diffMin} 分钟前`,
-  formatRelativeTime3: (diffHour: unknown) => `${diffHour} 小时前`,
-  formatRelativeTime4: "昨天",
-  formatRelativeTime5: (diffDay: unknown) => `${diffDay} 天前`,
   statusLabel: "等待审批",
   statusLabel2: "运行中",
   statusLabel3: "已完成",
@@ -1920,11 +1912,6 @@ export const selectionQuoteBarText = {
 
 export const projectSidebarTreeText = {
   untitledLabel: "未命名对话",
-  formatRelativeTime: "刚刚",
-  formatRelativeTime2: (diffMin: unknown) => `${diffMin}分钟`,
-  formatRelativeTime3: (diffHour: unknown) => `${diffHour}小时`,
-  formatRelativeTime4: "昨天",
-  formatRelativeTime5: (diffDay: unknown) => `${diffDay}天`,
   contextMenuItemsLabel: "新建对话",
   contextMenuItems: "取消置顶项目",
   contextMenuItems2: "置顶项目",

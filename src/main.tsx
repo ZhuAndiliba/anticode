@@ -161,6 +161,9 @@ const ProjectFiles = lazy(() => import("./project-files"));
 const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
 import "./style.css";
 import { mainViewText as zh } from "./locales/zh-CN";
+import { copyText } from "./lib/clipboard";
+import { hostKey } from "./lib/hostKey";
+import { basename } from "./lib/paths";
 
 type Model = { id: string; label: string };
 type HistoryActivityItem = { kind: string; text: string };
@@ -387,8 +390,6 @@ function StarterPromptIcon(props: { kind: "compass" | "code" | "bug" | "list" })
   }
 }
 
-const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
-
 const normalizePath = (path: string) => {
   const trimmed = path.trim();
   if (!trimmed) return "";
@@ -426,32 +427,6 @@ function resolveFullPath(project: string, rawPath: string): string {
   return `${base}${sep}${rel}`;
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.top = "-9999px";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function makeUid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -462,9 +437,6 @@ const makeChatKey = (host: string, path: string, cascadeId: string) =>
 const makeProjectScopeKey = (host: string, project: string) => JSON.stringify([host, normalizePath(project)]);
 
 const makeUnreadKey = (host: string, cascadeId: string) => `${host}::${cascadeId}`;
-
-// Encode host aliases so inherited and reserved Solid store keys remain usable.
-const hostKey = (alias: string) => JSON.stringify(alias);
 
 function formatQuotaResetShort(raw?: string | null): string | null {
   if (!raw) return null;

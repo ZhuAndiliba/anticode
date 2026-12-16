@@ -39,6 +39,7 @@ import { formatBytes } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import "./DiagnosticsPanel.css";
 import { diagnosticsPanelText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 export type DiagnosticsTab = "customizations" | "recovery" | "memory" | "logs";
 
@@ -301,16 +302,15 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     setNotice({ kind, text });
   }
 
-  async function copyText(id: string, text: string) {
-    try {
-      await navigator.clipboard?.writeText(text);
-      setCopiedId(id);
-      window.setTimeout(() => {
-        if (copiedId() === id) setCopiedId(null);
-      }, 1600);
-    } catch {
+  async function copyWithFeedback(id: string, text: string) {
+    if (!(await copyText(text))) {
       showBanner("error", zh.copyText);
+      return;
     }
+    setCopiedId(id);
+    window.setTimeout(() => {
+      if (copiedId() === id) setCopiedId(null);
+    }, 1600);
   }
 
   async function loadCustomizations(force = false) {
@@ -550,7 +550,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       }
 
       sections.push("", zh.copyFullDiagnosticReport3(logLines()), tail || zh.copyFullDiagnosticReport4);
-      await copyText("diag-report", sections.join("\n"));
+      await copyWithFeedback("diag-report", sections.join("\n"));
       showBanner("success", zh.copyFullDiagnosticReport5);
     } finally {
       setCopyingReport(false);
@@ -663,7 +663,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                       class="icon"
                       title={zh.renderCustomItemSectionTitle}
                       aria-label={zh.renderCustomItemSectionAriaLabel(item.name)}
-                      onClick={() => void copyText(`path:${item.path}`, item.path)}
+                      onClick={() => void copyWithFeedback(`path:${item.path}`, item.path)}
                     >
                       <Show when={copiedId() === `path:${item.path}`} fallback={<Copy size={12} />}>
                         <Check size={12} />
@@ -931,7 +931,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                                           title={zh.panelContentTitle3}
                                           aria-label={zh.panelContentTitle3}
                                           onClick={() =>
-                                            void copyText(`mcp:${srv.sourcePath}`, srv.sourcePath)
+                                            void copyWithFeedback(`mcp:${srv.sourcePath}`, srv.sourcePath)
                                           }
                                         >
                                           <Show
@@ -1022,7 +1022,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                       class="icon"
                       title={zh.panelContentTitle4}
                       aria-label={zh.panelContentTitle4}
-                      onClick={() => void copyText("snap", snap().snapshotPath)}
+                      onClick={() => void copyWithFeedback("snap", snap().snapshotPath)}
                     >
                       <Show when={copiedId() === "snap"} fallback={<Copy size={12} />}>
                         <Check size={12} />
@@ -1077,7 +1077,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                                   class="icon"
                                   title={zh.panelContentTitle5}
                                   aria-label={zh.panelContentTitle5}
-                                  onClick={() => void copyText(`id:${item.cascadeId}`, item.cascadeId)}
+                                  onClick={() => void copyWithFeedback(`id:${item.cascadeId}`, item.cascadeId)}
                                 >
                                   <Show
                                     when={copiedId() === `id:${item.cascadeId}`}

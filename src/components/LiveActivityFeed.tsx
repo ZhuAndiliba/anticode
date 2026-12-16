@@ -12,6 +12,7 @@ import {
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import "./LiveActivityFeed.css";
 import { liveActivityFeedText as zh } from "../locales/zh-CN";
+import { basename } from "../lib/paths";
 
 export type ActivityStatus =
   | "running"
@@ -65,11 +66,6 @@ function formatDuration(ms?: number): string | null {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return null;
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function baseFileName(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
 }
 
 function KindIcon(props: { kind: string }): JSX.Element {
@@ -260,7 +256,7 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
                           title={fp()}
                           onClick={() => props.onOpenFile?.(fp())}
                         >
-                          {baseFileName(fp())}
+                          {basename(fp())}
                         </button>
                       )}
                     </Show>

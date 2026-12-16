@@ -26,6 +26,7 @@ import { unifiedLines } from "./DiffReview";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./GitPanel.css";
 import { gitPanelText as zh } from "../locales/zh-CN";
+import { splitFilePath } from "../lib/paths";
 
 export type GitFileEntry = {
   path: string;
@@ -111,13 +112,6 @@ function refBadgeMeta(rawRef: string): { label: string; tone: "head" | "branch" 
     return { label: trimmed, tone: "remote" };
   }
   return { label: trimmed, tone: "branch" };
-}
-
-function splitFilePath(raw: string): { name: string; dir: string } {
-  const norm = raw.replace(/\\/g, "/");
-  const slash = norm.lastIndexOf("/");
-  if (slash < 0) return { name: norm, dir: "" };
-  return { name: norm.slice(slash + 1), dir: norm.slice(0, slash) };
 }
 
 function statusBadgeInfo(raw: string): { code: string; tone: "added" | "modified" | "deleted" | "renamed" | "untracked" } {

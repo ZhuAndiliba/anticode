@@ -4,6 +4,7 @@ import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 import { markdownMessageText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 export type FileLinkInfo = {
   label: string;
@@ -45,35 +46,6 @@ export type MarkdownMessageProps = {
 };
 
 const DEFAULT_CODE_COLLAPSE_LINES = 25;
-
-// ---------------------------------------------------------------------------
-// Clipboard helper (safe fallback when navigator.clipboard is unavailable)
-// ---------------------------------------------------------------------------
-async function copyPlainText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.top = "-9999px";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 type ParsedActionLink = {
   kind: "swarm" | "sidecar" | "conversation";
@@ -1650,7 +1622,7 @@ function FileLinkChip(props: {
       props.handlers.onOpenFile(props.path);
     } else {
       const target = props.lineRange ? `${props.path}#${props.lineRange}` : props.path;
-      const ok = await copyPlainText(target);
+      const ok = await copyText(target);
       if (ok) {
         setCopied(true);
         if (copyTimer !== undefined) clearTimeout(copyTimer);
@@ -1793,7 +1765,7 @@ function CodeBlockCard(props: {
   const isCollapsed = createMemo(() => isCollapsible() && !expanded());
 
   async function handleCopy() {
-    const ok = await copyPlainText(props.code);
+    const ok = await copyText(props.code);
     if (!ok) return;
     setCopied(true);
     if (timer !== undefined) clearTimeout(timer);
@@ -2315,7 +2287,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
 
   async function handleCopyMarkdown() {
     const raw = skillExtract().plainCopy;
-    const ok = await copyPlainText(raw);
+    const ok = await copyText(raw);
     if (ok) {
       setCopiedMd(true);
       if (copyTimer !== undefined) clearTimeout(copyTimer);

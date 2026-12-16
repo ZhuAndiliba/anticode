@@ -30,6 +30,7 @@ import { editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
 import "./project-files.css";
 import { projectFilesText as zh } from "./locales/zh-CN";
+import { copyText } from "./lib/clipboard";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -249,32 +250,6 @@ export function toProjectRelativePath(project: string, rawPath: string): string 
   const parts = relative.split("/");
   if (parts.some((seg) => !seg || seg === "." || seg === "..")) return null;
   return parts.join("/");
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.top = "-9999px";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 export default function ProjectFiles(props: ProjectFilesProps) {

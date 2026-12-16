@@ -66,6 +66,8 @@ import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
+import { hostKey } from "../lib/hostKey";
 
 export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
@@ -153,8 +155,6 @@ type TestState = {
   ok?: boolean;
   message?: string;
 };
-
-const hostKey = (alias: string) => JSON.stringify(alias);
 
 const stageLabel = (stage: LsInstallProgress["stage"]): string => {
   switch (stage) {
@@ -682,11 +682,10 @@ export function SettingsView(props: SettingsViewProps) {
   async function copyAppPublicKey() {
     const key = publicKey();
     if (!key) return;
-    try {
-      await navigator.clipboard?.writeText(key);
+    if (await copyText(key)) {
       setKeyCopied(true);
       setTimeout(() => setKeyCopied(false), 1800);
-    } catch {
+    } else {
       setSshTabError(zh.copyAppPublicKey);
     }
   }

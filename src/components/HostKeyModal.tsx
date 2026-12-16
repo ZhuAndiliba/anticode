@@ -2,18 +2,7 @@ import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
 import { Show } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
 import { hostKeyModalText as zh } from "../locales/zh-CN";
-
-function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
-  if (e.target !== e.currentTarget) return false;
-  const rect = e.currentTarget.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return true;
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isBackdropClick } from "../lib/dialog";
 
 function extractJsonObject(raw: string): string | null {
   const start = raw.indexOf("{");

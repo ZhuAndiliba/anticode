@@ -2,32 +2,7 @@ import { Check, Copy } from "lucide-solid";
 import { Show, createSignal, onCleanup, type JSX } from "solid-js";
 import "./ThinkingDots.css";
 import { thinkingDotsText as zh } from "../locales/zh-CN";
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.top = "-9999px";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
+import { copyText } from "../lib/clipboard";
 
 export function ThinkingDots(props: { label: string }): JSX.Element {
   return (

@@ -4,18 +4,7 @@ import { CircleArrowUp, Download, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, messages } from "../locales/zh-CN";
 import { appUpdaterText as zh } from "../locales/zh-CN";
-
-function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
-  if (e.target !== e.currentTarget) return false;
-  const rect = e.currentTarget.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return true;
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { isBackdropClick } from "../lib/dialog";
 
 export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;

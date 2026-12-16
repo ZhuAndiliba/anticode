@@ -15,6 +15,7 @@ import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, type J
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./AssistantTimeline.css";
 import { assistantTimelineText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 export type HistorySegment =
   | { kind: "text"; text: string }
@@ -199,13 +200,9 @@ function TaskCardRow(props: {
     e.stopPropagation();
     const content = displayedLog() || props.task.command || "";
     if (!content) return;
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
+    if (!(await copyText(content))) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   return (

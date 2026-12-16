@@ -3,18 +3,8 @@ import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 import { sshHostModalText as zh } from "../locales/zh-CN";
-
-function isBackdropClick(e: MouseEvent & { currentTarget: HTMLDialogElement }): boolean {
-  if (e.target !== e.currentTarget) return false;
-  const rect = e.currentTarget.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return true;
-  return (
-    e.clientX < rect.left ||
-    e.clientX > rect.right ||
-    e.clientY < rect.top ||
-    e.clientY > rect.bottom
-  );
-}
+import { copyText } from "../lib/clipboard";
+import { isBackdropClick } from "../lib/dialog";
 
 export function SshHostModal(props: {
   open: boolean;
@@ -70,11 +60,10 @@ export function SshHostModal(props: {
   async function copyPublicKey() {
     const key = appPublicKey();
     if (!key) return;
-    try {
-      await navigator.clipboard?.writeText(key);
+    if (await copyText(key)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
+    } else {
       setError(zh.copyPublicKey);
     }
   }

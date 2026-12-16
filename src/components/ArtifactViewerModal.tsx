@@ -5,6 +5,7 @@ import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
 import { artifactViewerModalText as zh } from "../locales/zh-CN";
+import { copyText } from "../lib/clipboard";
 
 type ArtifactFileContent = {
   path: string;
@@ -123,13 +124,9 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
   const handleCopy = async () => {
     const text = doc()?.content || props.path || "";
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
+    if (!(await copyText(text))) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   const isMarkdownDoc = () => /\.md$/i.test(titleName());

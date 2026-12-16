@@ -19,7 +19,9 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./PriorityBell.css";
-import { priorityBellText as zh } from "../locales/zh-CN";
+import { relativeTime, priorityBellText as zh } from "../locales/zh-CN";
+import { pathBasename } from "../lib/paths";
+import { formatRelativeTime } from "../lib/time";
 
 export type PriorityItemStatus =
   | "awaitingApproval"
@@ -57,28 +59,6 @@ const POPOVER_WIDTH = 344;
 const VIEWPORT_PAD = 10;
 const POPOVER_GAP = 8;
 const UNTITLED_LABEL = zh.untitledLabel;
-
-function pathBasename(rawPath: string): string {
-  const cleaned = rawPath.replace(/[\\/]+$/, "");
-  if (!cleaned) return rawPath || "/";
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : cleaned;
-}
-
-function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 45) return zh.formatRelativeTime;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return zh.formatRelativeTime2(diffMin);
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return zh.formatRelativeTime3(diffHour);
-  const diffDay = Math.floor(diffHour / 24);
-  if (diffDay === 1) return zh.formatRelativeTime4;
-  return zh.formatRelativeTime5(diffDay);
-}
 
 function statusRank(status: PriorityItemStatus): number {
   switch (status) {
@@ -357,7 +337,7 @@ export function PriorityBell(props: PriorityBellProps): JSX.Element {
                     const projectName = () =>
                       item.projectName || pathBasename(item.projectPath);
                     const hostText = () => item.hostLabel || item.hostAlias;
-                    const relTime = () => formatRelativeTime(item.updatedAt);
+                    const relTime = () => formatRelativeTime(item.updatedAt, relativeTime);
 
                     return (
                       <button
