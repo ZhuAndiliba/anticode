@@ -281,7 +281,7 @@ const STORAGE_IDE_CHAT_WIDTH = "ag-ide-chat-width";
 const STORAGE_GOAL_PREFIX = "ag.goal.v1:";
 const DEFAULT_RAIL_WIDTH = 252;
 const DEFAULT_INSPECTOR_WIDTH = 470;
-const DEFAULT_IDE_CHAT_WIDTH = 420;
+const DEFAULT_IDE_CHAT_WIDTH = 480;
 const SHORT_QUOTA_WINDOW_HOURS = 24;
 
 const WORKBENCH_TABS: readonly {
@@ -796,7 +796,7 @@ function App() {
     readStoredWidth(STORAGE_INSPECTOR_WIDTH, DEFAULT_INSPECTOR_WIDTH, 320, 860),
   );
   const [ideChatWidth, setIdeChatWidth] = createSignal<number>(
-    readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 320, 680),
+    readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 380, 680),
   );
   const [query, setQuery] = createSignal("");
   const [tab, setTab] = createSignal<WorkbenchTab>(readStoredMode() === "ide" ? "Files" : "Changes");
@@ -4136,7 +4136,10 @@ function App() {
     if (workspaceMode() !== "agent" || tab() !== "Changes") return;
     const c = chat();
     const hasDiffs = effectiveDiffItems().length > 0;
-    if (!hasDiffs && c && !c.loading && c.messages.length === 0 && !c.pending) {
+    const emptyNewChat = c
+      ? !c.loading && c.messages.length === 0 && !c.pending
+      : isConfiguredProject() && !selectedCascade();
+    if (!hasDiffs && emptyNewChat) {
       if (untrack(inspector)) {
         setInspector(false);
         panelAutoCollapsed = true;
@@ -5659,6 +5662,7 @@ function App() {
         <GlobalSearchModal
           open={globalSearchOpen()}
           onClose={() => setGlobalSearchOpen(false)}
+          shortcutCombo={shortcutCombo("globalSearch")}
           cachedConversations={allSearchableConversations()}
           onSearch={runGlobalConversationSearch}
           onSelectResult={(result) => {

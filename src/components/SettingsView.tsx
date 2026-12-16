@@ -31,7 +31,6 @@ import {
   Server,
   ShieldCheck,
   Sliders,
-  Sparkles,
   Trash2,
   Unplug,
   Wrench,
@@ -419,10 +418,6 @@ export function SettingsView(props: SettingsViewProps) {
   onMount(() => {
     if (props.initialLsHost) {
       void loadLsStatus(props.initialLsHost);
-    } else if (props.hosts.length > 0) {
-      const preferred = props.hosts.find((h) => h.alias === props.settings.defaultTarget)?.alias ?? props.hosts[0].alias;
-      setLsHostAlias(preferred);
-      void loadLsStatus(preferred);
     }
   });
 
@@ -515,10 +510,8 @@ export function SettingsView(props: SettingsViewProps) {
   async function openLsManager(alias: string) {
     setLsHostAlias(alias);
     setCustomPathOpen(false);
+    requestAnimationFrame(() => lsPanelRef?.focus({ preventScroll: true }));
     await loadLsStatus(alias);
-    requestAnimationFrame(() => {
-      lsPanelRef?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    });
   }
 
   async function loadLsStatus(alias: string) {
@@ -1210,30 +1203,30 @@ export function SettingsView(props: SettingsViewProps) {
                               </button>
                             </Show>
 
-                            <Show when={host.kind === "ssh"}>
+                            <div class="client-ssh-manage">
+                              <Show when={host.kind === "ssh"}>
+                                <button
+                                  type="button"
+                                  class="icon"
+                                  title={zh.secondary11}
+                                  aria-label={zh.secondary11}
+                                  disabled={!!testState()?.busy}
+                                  onClick={() => void testSshHost(host)}
+                                >
+                                  <RefreshCw size={13} classList={{ spin: !!testState()?.busy }} />
+                                </button>
+                              </Show>
                               <button
                                 type="button"
-                                class="secondary compact"
-                                disabled={!!testState()?.busy}
-                                onClick={() => void testSshHost(host)}
+                                class="icon"
+                                classList={{ active: isLsSelected() }}
+                                title={zh.lsSummaryBadgeText4}
+                                aria-label={zh.lsSummaryBadgeText4}
+                                onClick={() => void openLsManager(host.alias)}
                               >
-                                <RefreshCw size={12} classList={{ spin: !!testState()?.busy }} />
-                                {zh.secondary11}
+                                <Wrench size={13} />
                               </button>
-                            </Show>
-
-                            <button
-                              type="button"
-                              class="secondary compact"
-                              classList={{ "active-toggle": isLsSelected() }}
-                              onClick={() => void openLsManager(host.alias)}
-                            >
-                              <Wrench size={12} />
-                              {zh.lsSummaryBadgeText4}
-                            </button>
-
-                            <Show when={host.kind === "ssh"}>
-                              <div class="client-ssh-manage">
+                              <Show when={host.kind === "ssh"}>
                                 <button
                                   type="button"
                                   class="icon"
@@ -1253,8 +1246,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 >
                                   <Trash2 size={13} />
                                 </button>
-                              </div>
-                            </Show>
+                              </Show>
+                            </div>
                           </div>
                         </article>
                       );
@@ -1276,7 +1269,22 @@ export function SettingsView(props: SettingsViewProps) {
                   const installedVersions = createMemo(() => new Set(status()?.installed.map((i) => i.version) ?? []));
 
                   return (
-                    <div class="ls-detail-panel" ref={lsPanelRef}>
+                    <>
+                    <div class="ls-drawer-backdrop" onClick={() => setLsHostAlias("")} />
+                    <div
+                      class="ls-detail-panel"
+                      ref={lsPanelRef}
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={`${host().label}${zh.h3}`}
+                      tabindex={-1}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setLsHostAlias("");
+                        }
+                      }}
+                    >
                       <div class="ls-panel-header">
                         <div class="ls-panel-title">
                           <div class={`client-kind-icon small kind-${host().kind}`}>
@@ -1689,6 +1697,7 @@ export function SettingsView(props: SettingsViewProps) {
                         )}
                       </Show>
                     </div>
+                    </>
                   );
                 }}
               </Show>
@@ -1974,7 +1983,7 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
               </div>
 
-              {/* 外观与插件扩展（预留） */}
+              {/* 外观 */}
               <div class="settings-card">
                 <div class="settings-card-head">
                   <div class="settings-card-title">
@@ -1994,23 +2003,6 @@ export function SettingsView(props: SettingsViewProps) {
                   <ThemeToggle variant="segmented" />
                 </div>
 
-                <div class="general-reserved-card">
-                  <div class="general-reserved-head">
-                    <div class="general-reserved-title">
-                      <Sparkles size={14} />
-                      <strong>{zh.strong11}</strong>
-                    </div>
-                    <div class="general-reserved-pills">
-                      <span class="general-reserved-pill accent">{zh.generalReservedPill}</span>
-                      <span class="general-reserved-pill">
-                        {zh.generalReservedPill2}{props.settings.themePreset || "default"}
-                      </span>
-                    </div>
-                  </div>
-                  <p>
-                    {zh.p23}<code>--surface-alpha</code>、<code>--backdrop-blur</code>、<code>--user-bubble-bg</code>、<code>--ambient-gradient</code>、<code>--composer-beam</code>{zh.p24}<code>.ag-wallpaper-slot</code>{zh.p25}<code>applyCustomThemeTokens()</code>{zh.p26}
-                  </p>
-                </div>
               </div>
 
               {/* 启动、连接与数据目录 */}

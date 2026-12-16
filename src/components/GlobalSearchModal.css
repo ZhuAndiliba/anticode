@@ -350,3 +350,13 @@
   font-size: var(--text-xs);
   line-height: 1.3;
 }
+
+.ag-gsearch-enter-hint {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font: 500 11px/1.6 var(--font-mono);
+  white-space: nowrap;
+}

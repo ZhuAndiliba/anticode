@@ -87,3 +87,49 @@
   outline: 2px solid var(--border-focus);
   outline-offset: 2px;
 }
+
+.ag-theme-menu-root {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.ag-theme-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 80;
+  min-width: 132px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+}
+
+.ag-theme-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.ag-theme-menu button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ag-theme-menu button.active {
+  color: var(--accent);
+  font-weight: 600;
+}

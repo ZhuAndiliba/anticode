@@ -377,7 +377,7 @@ export const messages = {
     noHostDescription: "在设置中扫描本机 / WSL 客户端，或添加独立的 SSH 主机即可开始。",
     openSettings: "打开设置",
     addSshHost: "添加 SSH 主机",
-    manageClientLs: "管理客户端与 LS",
+    manageClientLs: "管理客户端与语言服务器",
     workspaceEyebrow: (kind?: TargetKind) =>
       kind === "local" ? "本机工作区" : kind === "wsl" ? "WSL 工作区" : "远程工作区",
     signInTitle: "登录 Antigravity",
@@ -986,6 +986,7 @@ export const themeToggleText = {
   modeOptionsLabel3: "暗色",
   modeOptionsTitle3: "主题：暗色",
   ariaLabel: "外观主题",
+  menuTitle: (current: string) => `外观主题（当前：${current}）`,
 };
 
 export const diffReviewText = {
@@ -1378,7 +1379,7 @@ export const diagnosticsPanelText = {
   panelContentAriaLabel: "诊断中心功能分类",
   panelContentLabel: "自定义与扩展",
   panelContentLabel2: "孤立会话找回",
-  panelContentLabel3: "LS 内存守护",
+  panelContentLabel3: "语言服务器内存守护",
   panelContentLabel4: "运行日志",
   panelContentAriaLabel2: "关闭提示",
   panelContentPlaceholder: "搜索 MCP、Skills、Rules、Workflows 或插件…",
@@ -1532,7 +1533,7 @@ export const hostKeyModalText = {
 };
 
 export const settingsViewText = {
-  settingsSearchIndexTitle: "客户端与 LS 版本管理",
+  settingsSearchIndexTitle: "客户端与语言服务器版本管理",
   settingsSearchIndexKeywords: "本机 wsl ssh language server ls 版本 安装 导入 目录",
   settingsSearchIndexTitle2: "SSH 密钥与主机指纹",
   settingsSearchIndexKeywords2: "ssh 公钥 私钥 known_hosts 指纹 认证",
@@ -1645,10 +1646,10 @@ export const settingsViewText = {
   lsSummaryBadgeText: "自定义 LS",
   lsSummaryBadgeText2: "需导入/配置 LS",
   lsSummaryBadgeText3: "LS 未安装",
-  lsSummaryBadgeText4: "管理 LS",
+  lsSummaryBadgeText4: "管理语言服务器",
   secondary: "返回工作区",
   h1: "配置中心",
-  span: "客户端与 LS、工作流偏好、自定义扩展与快捷键数据管理",
+  span: "客户端与语言服务器、工作流偏好、自定义扩展与快捷键数据管理",
   placeholder: "搜索设置项、MCP、工作流、快捷键...",
   ariaLabel: "搜索配置项",
   ariaLabel2: "清空搜索",
@@ -1656,7 +1657,7 @@ export const settingsViewText = {
   settingsSearchEmpty2: "」匹配的设置项",
   settingsSearchLabel: "快速跳转：",
   ariaLabel3: "设置导航",
-  span2: "客户端与 LS",
+  span2: "客户端与语言服务器",
   span3: "SSH 密钥与指纹",
   span4: "对话与工作流",
   span5: "自定义扩展",
@@ -1690,7 +1691,7 @@ export const settingsViewText = {
   h3: " · 语言服务器（LS）版本管理",
   span7: "按目标客户端独立下载、导入、切换或卸载语言服务器二进制",
   secondary12: "刷新状态",
-  title2: "收起面板",
+  title2: "关闭",
   span8: "尚未获取到该客户端的 LS 状态，请点击刷新。",
   span9: "正在检测 ",
   span10: " 上的语言服务器环境…",
@@ -1780,8 +1781,8 @@ export const settingsViewText = {
   strong9: "长粘贴文本自动折叠阈值",
   p20: "粘贴超过指定字数时自动收成紧凑文本胶囊，设为关闭则始终直接展开粘贴。",
   ariaLabel7: "长粘贴折叠阈值",
-  h35: "外观与插件扩展",
-  p21: "支持浅色、暗色与跟随系统三种内置模式，并已为后续插件体系预留主题扩展口子。",
+  h35: "外观",
+  p21: "支持浅色、暗色与跟随系统三种模式。",
   strong10: "外观主题",
   p22: "默认跟随系统外观，自动联动界面、代码编辑器与终端配色。",
   strong11: "主题与插件扩展口子已预留",

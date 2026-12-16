@@ -1361,7 +1361,7 @@ main.chat-pane {
 /* IDE Mode: Workbench primary on left/center, docked AI Chat on right */
 .workspace.mode-ide {
   grid-template-areas: "workbench handle chat";
-  grid-template-columns: minmax(360px, 1fr) auto clamp(320px, var(--ide-chat-width, 420px), 54%);
+  grid-template-columns: minmax(360px, 1fr) auto clamp(380px, var(--ide-chat-width, 480px), 54%);
 }
 
 .workspace.mode-ide .inspector {

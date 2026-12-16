@@ -636,16 +636,40 @@
 }
 
 /* LS Detail Management Panel */
+.ls-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: color-mix(in srgb, #000 28%, transparent);
+}
+
 .ls-detail-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 61;
+  width: min(720px, 94vw);
+  overflow-y: auto;
   background: var(--bg-surface);
-  border: 1px solid var(--accent-border);
-  border-radius: var(--radius-lg);
+  border-left: 1px solid var(--border-default);
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  box-shadow: var(--shadow-md);
-  animation: ag-slide-down var(--dur-slow) var(--ease-spring);
+  box-shadow: var(--shadow-lg, var(--shadow-md));
+  animation: ls-drawer-in var(--dur-slow) var(--ease-out);
+}
+
+.ls-detail-panel:focus {
+  outline: none;
+}
+
+@keyframes ls-drawer-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
 }
 
 .ls-panel-header {

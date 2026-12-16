@@ -1,5 +1,4 @@
 import {
-  ArrowUpRight,
   Check,
   Code2,
   Copy,
@@ -53,6 +52,8 @@ export type GlobalSearchModalProps = {
   open: boolean;
   onClose: () => void;
   onRequestOpen?: () => void;
+  /** Configured global-search shortcut, shown in the footer hint. */
+  shortcutCombo?: string;
   cachedConversations?: readonly SearchableConversationItem[];
   onSearch?: (
     query: string,
@@ -521,19 +522,9 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                             </button>
                           </Show>
 
-                          <button
-                            type="button"
-                            class="ag-gsearch-action-btn is-jump"
-                            title={zh.title2}
-                            aria-label={zh.title2}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              selectResult(item);
-                            }}
-                          >
-                            <span>{zh.span8}</span>
-                            <ArrowUpRight size={12} />
-                          </button>
+                          <Show when={isSelected()}>
+                            <kbd class="ag-gsearch-enter-hint" aria-hidden="true">Enter ↵</kbd>
+                          </Show>
                         </div>
                       </div>
                     );
@@ -553,9 +544,9 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 <span>{zh.span10}</span>
               </span>
               <span class="ag-gsearch-hint">
-                <kbd>Ctrl</kbd>
-                <kbd>Alt</kbd>
-                <kbd>F</kbd>
+                <For each={(props.shortcutCombo || "Ctrl+Alt+F").split("+")}>
+                  {(key) => <kbd>{key}</kbd>}
+                </For>
                 <span>{zh.span11}</span>
               </span>
             </div>
