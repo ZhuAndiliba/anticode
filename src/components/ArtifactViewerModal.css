@@ -179,6 +179,25 @@
   object-fit: contain;
 }
 
+.artifact-modal-card.is-html-preview {
+  width: min(1160px, 94vw);
+  height: min(88vh, 880px);
+}
+
+.artifact-modal-body.is-html-stage {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.artifact-html-iframe {
+  width: 100%;
+  height: 100%;
+  min-height: 60vh;
+  border: none;
+  background: #ffffff;
+}
+
 .artifact-doc-body {
   display: flex;
   flex-direction: column;

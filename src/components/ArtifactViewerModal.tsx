@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, FileText, Image as ImageIcon, Loader2, X } from "lucide-solid";
-import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Check, Code2, Copy, Eye, FileCode, FileText, Globe, Image as ImageIcon, Loader2, X } from "lucide-solid";
+import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
@@ -22,7 +22,27 @@ type InlineImageData = {
   resolvedPath: string;
 };
 
+type HtmlPreviewContent = {
+  path: string;
+  name: string;
+  html: string;
+  rawHtml: string;
+  sizeBytes: number;
+  inlinedAssets: number;
+};
+
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 export function isBrainArtifactPath(rawPath: string): boolean {
   const norm = String(rawPath || "")
@@ -37,12 +57,18 @@ export function isImageFilePath(rawPath: string): boolean {
   return IMAGE_EXT_RE.test(clean);
 }
 
+export function isHtmlFilePath(rawPath: string): boolean {
+  const clean = String(rawPath || "").trim().split(/[?#]/)[0];
+  return HTML_EXT_RE.test(clean);
+}
+
 export type ArtifactViewerModalProps = {
   host: string;
   project?: string;
   path: string | null;
   onClose: () => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
+  onOpenInEditor?: (path: string) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
 };
@@ -52,9 +78,19 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
   const [error, setError] = createSignal<string | null>(null);
   const [doc, setDoc] = createSignal<ArtifactFileContent | null>(null);
   const [image, setImage] = createSignal<InlineImageData | null>(null);
+  const [htmlPreview, setHtmlPreview] = createSignal<HtmlPreviewContent | null>(null);
+  const [htmlViewMode, setHtmlViewMode] = createSignal<"preview" | "source">("preview");
   const [copied, setCopied] = createSignal(false);
 
   const isImg = () => Boolean(props.path && isImageFilePath(props.path));
+  const isHtml = () => Boolean(props.path && isHtmlFilePath(props.path));
+  const canOpenInEditor = () =>
+    Boolean(props.onOpenInEditor && props.path && props.project && !isBrainArtifactPath(props.path));
+  const htmlDataUrl = createMemo(() => {
+    const preview = htmlPreview();
+    if (!preview) return "";
+    return `data:text/html;charset=utf-8;base64,${utf8ToBase64(preview.html)}`;
+  });
   const titleName = () => {
     const p = props.path ?? "";
     const norm = p.replace(/^file:\/\//i, "").replace(/\\/g, "/");
@@ -67,6 +103,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
     if (!path || !host) {
       setDoc(null);
       setImage(null);
+      setHtmlPreview(null);
       setError(null);
       return;
     }
@@ -75,6 +112,8 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
     setError(null);
     setDoc(null);
     setImage(null);
+    setHtmlPreview(null);
+    setHtmlViewMode("preview");
 
     if (isImageFilePath(path)) {
       void invoke<InlineImageData>("read_inline_image", {
@@ -84,6 +123,21 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
       })
         .then((res) => {
           if (!cancelled) setImage(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    } else if (isHtmlFilePath(path)) {
+      void invoke<HtmlPreviewContent>("read_html_preview", {
+        host,
+        path,
+        project: props.project || null,
+      })
+        .then((res) => {
+          if (!cancelled) setHtmlPreview(res);
         })
         .catch((err) => {
           if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -122,7 +176,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
   });
 
   const handleCopy = async () => {
-    const text = doc()?.content || props.path || "";
+    const text = doc()?.content || htmlPreview()?.rawHtml || props.path || "";
     if (!text) return;
     if (!(await copyText(text))) return;
     setCopied(true);
@@ -143,18 +197,27 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
             if (e.target === e.currentTarget) props.onClose();
           }}
         >
-          <div class="artifact-modal-card">
+          <div class="artifact-modal-card" classList={{ "is-html-preview": isHtml() }}>
             <header class="artifact-modal-head">
               <div class="artifact-modal-title-group">
                 <span class="artifact-modal-icon">
-                  <Show when={isImg()} fallback={<FileText size={15} />}>
+                  <Show
+                    when={isImg()}
+                    fallback={
+                      <Show when={isHtml()} fallback={<FileText size={15} />}>
+                        <Globe size={15} />
+                      </Show>
+                    }
+                  >
                     <ImageIcon size={15} />
                   </Show>
                 </span>
                 <div class="artifact-modal-titles">
                   <div class="artifact-modal-name-row">
                     <strong>{titleName()}</strong>
-                    <span class="artifact-ro-badge">{zh.artifactRoBadge}</span>
+                    <span class="artifact-ro-badge">
+                      {isHtml() ? "网页预览" : zh.artifactRoBadge}
+                    </span>
                   </div>
                   <span class="artifact-modal-path" title={props.path ?? ""}>
                     {props.path}
@@ -162,7 +225,36 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                 </div>
               </div>
               <div class="artifact-modal-actions">
-                <Show when={doc()}>
+                <Show when={htmlPreview()}>
+                  <button
+                    type="button"
+                    class="artifact-modal-btn"
+                    onClick={() =>
+                      setHtmlViewMode((m) => (m === "preview" ? "source" : "preview"))
+                    }
+                  >
+                    <Show when={htmlViewMode() === "preview"} fallback={<Eye size={13} />}>
+                      <Code2 size={13} />
+                    </Show>
+                    <span>{htmlViewMode() === "preview" ? "源码" : "预览"}</span>
+                  </button>
+                </Show>
+                <Show when={canOpenInEditor()}>
+                  <button
+                    type="button"
+                    class="artifact-modal-btn"
+                    onClick={() => {
+                      const p = props.path;
+                      if (!p) return;
+                      props.onClose();
+                      props.onOpenInEditor?.(p);
+                    }}
+                  >
+                    <FileCode size={13} />
+                    <span>打开文件</span>
+                  </button>
+                </Show>
+                <Show when={doc() || htmlPreview()}>
                   <button type="button" class="artifact-modal-btn" onClick={() => void handleCopy()}>
                     <Show when={copied()} fallback={<Copy size={13} />}>
                       <Check size={13} />
@@ -181,7 +273,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
               </div>
             </header>
 
-            <div class="artifact-modal-body">
+            <div class="artifact-modal-body" classList={{ "is-html-stage": isHtml() && htmlViewMode() === "preview" }}>
               <Show when={loading()}>
                 <div class="artifact-modal-state">
                   <Loader2 size={18} class="artifact-spin" />
@@ -202,6 +294,22 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                   <div class="artifact-img-stage">
                     <img src={img().dataUrl} alt={titleName()} />
                   </div>
+                )}
+              </Show>
+
+              <Show when={!loading() && htmlPreview()}>
+                {(preview) => (
+                  <Show
+                    when={htmlViewMode() === "preview"}
+                    fallback={<pre class="artifact-raw-pre">{preview().rawHtml}</pre>}
+                  >
+                    <iframe
+                      class="artifact-html-iframe"
+                      sandbox="allow-scripts"
+                      title={titleName()}
+                      src={htmlDataUrl()}
+                    />
+                  </Show>
                 )}
               </Show>
 

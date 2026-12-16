@@ -228,6 +228,7 @@ function fileChipBadge(labelOrPath: string): { tag: string; tone: string } {
     return { tag: "{}", tone: "data" };
   }
   if (clean.endsWith(".md")) return { tag: "MD", tone: "doc" };
+  if (clean.endsWith(".html") || clean.endsWith(".htm")) return { tag: "HTML", tone: "react" };
   if (/\.(?:png|jpe?g|webp|gif|svg|bmp|ico)$/.test(clean)) return { tag: "IMG", tone: "react" };
   if (clean.endsWith(".exe") || clean.endsWith(".sh") || clean.endsWith(".ps1")) return { tag: "BIN", tone: "bin" };
   return { tag: "FILE", tone: "plain" };

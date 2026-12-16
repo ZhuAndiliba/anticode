@@ -962,6 +962,9 @@ fn extract_task_completions(
 fn extract_step_output_text(step: &Value) -> Option<String> {
     for ptr in [
         "/generic/result/result",
+        "/generic/result/output",
+        "/generic/result/text",
+        "/generic/result/message",
         "/generic/result",
         "/generic/output",
         "/runCommand/combinedOutput/full",
@@ -979,6 +982,103 @@ fn extract_step_output_text(step: &Value) -> Option<String> {
     None
 }
 
+struct ExtractedTaskDetails {
+    task_id: Option<String>,
+    log_path: Option<String>,
+    log_output: Option<String>,
+    command: Option<String>,
+    title: Option<String>,
+}
+
+fn extract_task_details_obj(step: &Value) -> Option<ExtractedTaskDetails> {
+    let td = step
+        .get("taskDetails")
+        .or_else(|| step.get("task_details"))
+        .and_then(Value::as_object)?;
+    if td.is_empty() {
+        return None;
+    }
+
+    let pick_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            td.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+
+    let mut task_id = pick_str(&["taskId", "task_id", "id"]);
+    if task_id.is_none() {
+        task_id = td.values().find_map(|v| {
+            let s = v.as_str()?.trim();
+            if s.contains("/task-") && !s.contains('\n') && !s.contains(' ') {
+                Some(s.to_owned())
+            } else {
+                None
+            }
+        });
+    }
+
+    let mut log_path = pick_str(&[
+        "logUri",
+        "logFileUri",
+        "logPath",
+        "log_uri",
+        "log_file_uri",
+        "log_path",
+        "outputUri",
+    ]);
+    if log_path.is_none() {
+        log_path = td.values().find_map(|v| {
+            let s = v.as_str()?.trim();
+            if (s.starts_with("file://") || s.ends_with(".log")) && !s.contains('\n') {
+                Some(s.to_owned())
+            } else {
+                None
+            }
+        });
+    }
+
+    let log_output = pick_str(&[
+        "logOutput",
+        "recentOutput",
+        "output",
+        "log_output",
+        "recent_output",
+        "tail",
+    ])
+    .map(|s| truncate_tail_chars(&s, 4000));
+
+    let command = pick_str(&["commandLine", "command", "description", "command_line"]);
+    let title = pick_str(&["toolSummary", "summary", "title", "tool_summary"]);
+
+    if task_id.is_none() && log_path.is_none() && log_output.is_none() {
+        return None;
+    }
+
+    Some(ExtractedTaskDetails {
+        task_id,
+        log_path,
+        log_output,
+        command,
+        title,
+    })
+}
+
+fn is_generic_run_command_step(step: &Value) -> bool {
+    let tool_name = step
+        .pointer("/metadata/toolCall/name")
+        .or_else(|| step.pointer("/generic/toolCall/name"))
+        .or_else(|| step.pointer("/generic/toolName"))
+        .or_else(|| step.pointer("/generic/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    tool_name.eq_ignore_ascii_case("run_command")
+}
+
 fn extract_background_task_step(
     step_idx: usize,
     step: &Value,
@@ -986,15 +1086,21 @@ fn extract_background_task_step(
     last_restart_step: Option<usize>,
 ) -> Option<TaskChunkData> {
     let output_text = extract_step_output_text(step).unwrap_or_default();
+    let task_details = extract_task_details_obj(step);
     let bg_marker = "Tool is running as a background task with task id:";
     let step_status_upper = step["status"]
         .as_str()
         .unwrap_or_default()
         .to_ascii_uppercase();
-    let is_live_run_cmd = step.get("runCommand").is_some()
-        && (step_status_upper.contains("RUNNING") || step_status_upper.contains("WAITING"));
+    let is_running_or_waiting =
+        step_status_upper.contains("RUNNING") || step_status_upper.contains("WAITING");
+    let is_live_run_cmd =
+        (step.get("runCommand").is_some() || is_generic_run_command_step(step))
+            && is_running_or_waiting;
 
-    let task_id = if let Some(idx) = output_text.find(bg_marker) {
+    let task_id = if let Some(id) = task_details.as_ref().and_then(|td| td.task_id.clone()) {
+        id
+    } else if let Some(idx) = output_text.find(bg_marker) {
         let id = output_text[idx + bg_marker.len()..]
             .lines()
             .next()
@@ -1004,6 +1110,8 @@ fn extract_background_task_step(
             return None;
         }
         id.to_owned()
+    } else if task_details.is_some() {
+        format!("task-step-{step_idx}")
     } else if is_live_run_cmd {
         format!("run-cmd-step-{step_idx}")
     } else {
@@ -1036,6 +1144,7 @@ fn extract_background_task_step(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .or_else(|| task_details.as_ref().and_then(|td| td.command.clone()))
         .or_else(|| {
             args_val.as_ref().and_then(|v| {
                 v.get("CommandLine")
@@ -1048,11 +1157,16 @@ fn extract_background_task_step(
             })
         });
 
-    let title = args_val
+    let title = task_details
         .as_ref()
-        .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|td| td.title.as_deref())
+        .or_else(|| {
+            args_val
+                .as_ref()
+                .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             step.pointer("/metadata/toolCallSummary")
                 .or_else(|| step.pointer("/generic/summary"))
@@ -1064,20 +1178,25 @@ fn extract_background_task_step(
         .or_else(|| command.as_deref().map(|c| truncate_activity(c, 72)))
         .unwrap_or_else(|| "后台命令任务".to_owned());
 
-    let initial_log_path = extract_log_uri_from_text(&output_text).or_else(|| {
-        step.pointer("/generic/result/fullOutputUri")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
+    let initial_log_path = task_details
+        .as_ref()
+        .and_then(|td| td.log_path.clone())
+        .or_else(|| extract_log_uri_from_text(&output_text))
+        .or_else(|| {
+            step.pointer("/generic/result/fullOutputUri")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
     let initial_output = output_text
         .find("Log output:")
         .map(|idx| truncate_tail_chars(&output_text[idx + "Log output:".len()..], 4000))
         .filter(|s| !s.is_empty())
+        .or_else(|| task_details.as_ref().and_then(|td| td.log_output.clone()))
         .or_else(|| {
-            if is_live_run_cmd && !output_text.trim().is_empty() {
+            if !output_text.trim().is_empty() {
                 Some(truncate_tail_chars(&output_text, 4000))
             } else {
                 None
@@ -1094,6 +1213,34 @@ fn extract_background_task_step(
             exit_code: done.exit_code,
             log_path: done.log_path.clone().or(initial_log_path),
             output: done.output.clone().or(initial_output),
+        });
+    }
+
+    // If the language server already overwrote generic.result with the final command output
+    // (containing "Command exited with code N"), derive status/duration/exit_code directly.
+    if !is_running_or_waiting
+        && let Some(exit_code) = output_text.lines().find_map(|l| {
+            let t = l.trim();
+            let rest = t.strip_prefix("Command exited with code ")?;
+            rest.trim_end_matches('.').trim().parse::<i32>().ok()
+        })
+    {
+        let duration = output_text.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("Duration:")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+        let status = if exit_code != 0 { "failed" } else { "done" }.to_owned();
+        return Some(TaskChunkData {
+            task_id,
+            title,
+            command,
+            status,
+            duration,
+            exit_code: Some(exit_code),
+            log_path: initial_log_path,
+            output: initial_output,
         });
     }
 
@@ -6469,6 +6616,83 @@ mod tests {
                 output: Some(out),
                 ..
             } if status == "done" && dur == "1m20s" && out.contains("PE_OK")
+        ));
+    }
+
+    #[test]
+    fn extracts_background_task_from_task_details_and_live_generic_run_command() {
+        // Case 1: Live running generic run_command before taskDetails is even populated
+        let live_step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {
+                "toolCall": {
+                    "name": "run_command",
+                    "argumentsJson": "{\"CommandLine\":\"cargo build\",\"toolSummary\":\"Build release binary\"}"
+                }
+            }
+        });
+        let live_msgs = parse_history_steps(std::slice::from_ref(&live_step));
+        assert!(matches!(
+            &live_msgs[0].segments[0],
+            HistorySegment::Task {
+                title,
+                status,
+                ..
+            } if title == "Build release binary" && status == "running"
+        ));
+
+        // Case 2: Completed step whose generic.result was overwritten, relying on top-level taskDetails
+        let td_step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "toolCall": {
+                    "name": "run_command",
+                    "argumentsJson": "{\"CommandLine\":\"npm run tauri -- build\",\"toolSummary\":\"Build Windows x64\"}"
+                }
+            },
+            "taskDetails": {
+                "taskId": "conv-2/task-2505",
+                "logUri": "file:///root/.gemini/antigravity/brain/conv-2/.system_generated/tasks/task-2505.log",
+                "logOutput": "compiling crate...",
+                "toolSummary": "Build Windows x64"
+            },
+            "generic": {
+                "result": {
+                    "output": "The tool's output was truncated due to being too long."
+                }
+            }
+        });
+        let running_td = parse_history_steps(std::slice::from_ref(&td_step));
+        assert!(matches!(
+            &running_td[0].segments[0],
+            HistorySegment::Task {
+                task_id,
+                status,
+                log_path: Some(lp),
+                ..
+            } if task_id == "conv-2/task-2505"
+                && status == "running"
+                && lp.ends_with("task-2505.log")
+        ));
+
+        let done_td_event = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "systemMessage": {
+                "content": "<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv-2/task-2505\" finished with result:\nDuration: 1m48s\nCommand exited with code 0.\nCommand output:\nARCH=AMD64\nLog: file:///root/.gemini/antigravity/brain/conv-2/.system_generated/tasks/task-2505.log\n</SYSTEM_MESSAGE>"
+            }
+        });
+        let done_td = parse_history_steps(&[td_step, done_td_event]);
+        assert!(matches!(
+            &done_td[0].segments[0],
+            HistorySegment::Task {
+                task_id,
+                status,
+                duration: Some(dur),
+                exit_code: Some(0),
+                ..
+            } if task_id == "conv-2/task-2505" && status == "done" && dur == "1m48s"
         ));
     }
 }

@@ -41,6 +41,7 @@ import { AppUpdater } from "./components/AppUpdater";
 import {
   ArtifactViewerModal,
   isBrainArtifactPath,
+  isHtmlFilePath,
   isImageFilePath,
 } from "./components/ArtifactViewerModal";
 import { AssistantTimeline, type HistorySegment } from "./components/AssistantTimeline";
@@ -2854,13 +2855,9 @@ function App() {
   }
 
   // File Opening, Citation, Diff Navigation & Context Menu
-  function openFileAtLine(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
+  function openFileInEditor(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
     const host = selectedHost();
     const project = selectedPath();
-    if (host && (isBrainArtifactPath(info.path) || (isImageFilePath(info.path) && Boolean(project)))) {
-      setArtifactPreviewPath(info.path);
-      return;
-    }
     if (!host || !project || !isConfiguredProject()) {
       void copyText(info.path);
       showToast(zh.openFileAtLine);
@@ -2884,6 +2881,21 @@ function App() {
       const next = [info.path, ...(prev ?? []).filter((p) => p !== info.path)];
       return next.slice(0, 20);
     });
+  }
+
+  function openFileAtLine(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
+    const host = selectedHost();
+    const project = selectedPath();
+    if (
+      host &&
+      (isBrainArtifactPath(info.path) ||
+        (Boolean(project) &&
+          (isImageFilePath(info.path) || (isHtmlFilePath(info.path) && !info.startLine))))
+    ) {
+      setArtifactPreviewPath(info.path);
+      return;
+    }
+    openFileInEditor(info);
   }
 
   function appendCitationToDraft(citation: string) {
@@ -5322,6 +5334,7 @@ function App() {
                       onCiteSelection={(citation) => appendCitationToDraft(citation)}
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
+                      onPreviewHtml={(path) => setArtifactPreviewPath(path)}
                     />
                   )}
                 </For>
@@ -5609,14 +5622,19 @@ function App() {
           enableShortcut={false}
         />
 
-        {/* Read-only Brain Artifact & Image Preview Modal */}
+        {/* Read-only Brain Artifact, Image & HTML Preview Modal */}
         <ArtifactViewerModal
           host={selectedHost()}
           project={selectedPath() || undefined}
           path={artifactPreviewPath()}
           onClose={() => setArtifactPreviewPath(null)}
+          onOpenInEditor={(path) => openFileInEditor({ path })}
           onOpenFileAtLine={(info) => {
-            if (!isBrainArtifactPath(info.path) && !isImageFilePath(info.path)) {
+            if (
+              !isBrainArtifactPath(info.path) &&
+              !isImageFilePath(info.path) &&
+              !(isHtmlFilePath(info.path) && !info.startLine)
+            ) {
               setArtifactPreviewPath(null);
             }
             openFileAtLine(info);

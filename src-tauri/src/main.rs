@@ -3175,6 +3175,21 @@ async fn read_artifact_file(
 }
 
 #[tauri::command]
+async fn read_html_preview(
+    state: State<'_, AppState>,
+    host: String,
+    path: String,
+    project: Option<String>,
+) -> CommandResult<diagnostics::HtmlPreviewContent> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        diagnostics::read_html_preview(&target, &path, project.as_deref()).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 fn get_active_stream_count(state: State<'_, AppState>) -> usize {
     state.active_streams.load(Ordering::SeqCst)
 }
@@ -3454,6 +3469,7 @@ fn main() {
             read_task_log_tail,
             read_inline_image,
             read_artifact_file,
+            read_html_preview,
             get_active_stream_count,
             confirm_force_close,
             cancel_chat,

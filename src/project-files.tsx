@@ -12,6 +12,7 @@ import {
   FilePlus,
   FolderOpen,
   FolderPlus,
+  Globe,
   MoreHorizontal,
   Pencil,
   RefreshCw,
@@ -69,6 +70,7 @@ export type ProjectFilesProps = {
   onCiteSelection?: (citation: string) => void;
   onRevealInExplorer?: (path: string) => void;
   onOpenInExternalEditor?: (path: string, line?: number) => void;
+  onPreviewHtml?: (path: string) => void;
 };
 
 const EXPLORER_WIDTH_KEY = "ag-explorer-width";
@@ -289,6 +291,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const activeIsMarkdown = createMemo(() => {
     const tab = active();
     return tab ? isMarkdownPath(tab.path) : false;
+  });
+
+  const activeIsHtml = createMemo(() => {
+    const tab = active();
+    return tab ? /\.html?$/i.test(tab.path) : false;
   });
 
   const effectiveMdMode = createMemo<MdViewMode>(() => (activeIsMarkdown() ? mdMode() : "code"));
@@ -1052,6 +1059,22 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               >
                 <BookOpen size={13} />
                 <span>{zh.span3}</span>
+              </button>
+            </div>
+          </Show>
+          <Show when={activeIsHtml() && props.onPreviewHtml}>
+            <div class="remote-md-toggle" role="group" aria-label="网页预览">
+              <button
+                type="button"
+                class="remote-md-btn"
+                title="在内置预览框中查看渲染后的网页"
+                onClick={() => {
+                  const tab = active();
+                  if (tab) props.onPreviewHtml?.(tab.path);
+                }}
+              >
+                <Globe size={13} />
+                <span>预览网页</span>
               </button>
             </div>
           </Show>

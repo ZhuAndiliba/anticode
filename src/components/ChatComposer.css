@@ -676,9 +676,11 @@
 
 .chat-composer-img-preview-popover.is-portal {
   position: fixed;
+  bottom: auto;
   transform: translateY(-100%);
   z-index: 2600;
   pointer-events: none;
+  animation: none;
 }
 
 /* Inline quote chip inside the input flow (crisp blue ❝ preview style) */
