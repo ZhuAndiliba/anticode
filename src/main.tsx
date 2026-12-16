@@ -4920,7 +4920,7 @@ function App() {
                                 }
                               >
                                 <Show
-                                  when={chat()?.messages.length}
+                                  when={chat()?.messages.length || pendingUserEcho[chatKey()]}
                                   fallback={
                                     <div class="chat-empty">
                                       <OrbitMark />
@@ -5142,26 +5142,28 @@ function App() {
                                     {(echo) => (
                                       <>
                                         <article class="message you">
-                                          <div class="bubble">
-                                            <MarkdownMessage
-                                              host={selectedHost()}
-                                              project={selectedPath() || undefined}
-                                              role="user"
-                                              text={echo().text}
-                                              images={echo().images}
-                                              showSuggestions={false}
-                                              showActions={false}
-                                            />
+                                          <div class="message-user-wrap">
+                                            <div class="message-body">
+                                              <MarkdownMessage
+                                                host={selectedHost()}
+                                                project={selectedPath() || undefined}
+                                                role="user"
+                                                text={echo().text}
+                                                images={echo().images}
+                                                showSuggestions={false}
+                                                showActions={false}
+                                              />
+                                            </div>
                                           </div>
                                         </article>
                                         <article class="message assistant">
-                                          <div class="msg-head">
-                                            <span class="msg-avatar" aria-hidden="true">
-                                              <OrbitMark />
-                                            </span>
-                                            <span class="msg-author">Antigravity</span>
+                                          <div class="avatar assistant">
+                                            <OrbitMark />
                                           </div>
-                                          <div class="bubble">
+                                          <div class="message-body">
+                                            <div class="message-head">
+                                              <strong>{t.chat.roleAssistant}</strong>
+                                            </div>
                                             <ThinkingDots label={t.chat.thinking} />
                                           </div>
                                         </article>
