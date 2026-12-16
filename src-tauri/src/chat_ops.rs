@@ -912,22 +912,65 @@ pub fn build_media_parts(images: &[ImageAttachment]) -> Result<Vec<Value>> {
     Ok(media)
 }
 
-pub fn build_send_user_message_payload(
+pub fn parse_leading_slash_command(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let split_idx = rest
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(rest.len());
+    let name = &rest[..split_idx];
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    let trailing = rest[split_idx..].trim().to_owned();
+    Some((name.to_ascii_lowercase(), trailing))
+}
+
+pub fn build_send_user_message_payload_with_slash(
     cascade_id: &str,
     input: &str,
     config: Value,
     opts: &SendOptions,
+    slash_info: Option<&Value>,
+    trailing_text: Option<&str>,
 ) -> Result<Value> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
     if input.len() > MAX_MESSAGE_BYTES {
         bail!("Enter a non-empty message under 128 KiB.");
     }
     let media = build_media_parts(&opts.images)?;
-    if input.trim().is_empty() && media.is_empty() {
+    if slash_info.is_none() && input.trim().is_empty() && media.is_empty() {
         bail!("Enter a non-empty message under 128 KiB.");
     }
 
-    let items = if input.trim().is_empty() {
+    let items = if let Some(info) = slash_info {
+        let mut out = vec![json!({
+            "item": {
+                "slashCommand": {
+                    "info": info,
+                }
+            }
+        })];
+        let trailing = trailing_text.map(str::trim).unwrap_or("");
+        if !trailing.is_empty() {
+            out.push(json!({"text": format!(" {trailing}")}));
+        } else if !media.is_empty() {
+            let placeholders = (1..=media.len())
+                .map(|idx| format!("[Image #{idx}]"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(json!({"text": format!(" {placeholders}")}));
+        }
+        out
+    } else if input.trim().is_empty() {
         let placeholders = (1..=media.len())
             .map(|idx| format!("[Image #{idx}]"))
             .collect::<Vec<_>>()
@@ -946,6 +989,15 @@ pub fn build_send_user_message_payload(
         body["media"] = Value::Array(media);
     }
     Ok(body)
+}
+
+pub fn build_send_user_message_payload(
+    cascade_id: &str,
+    input: &str,
+    config: Value,
+    opts: &SendOptions,
+) -> Result<Value> {
+    build_send_user_message_payload_with_slash(cascade_id, input, config, opts, None, None)
 }
 
 pub fn is_effort_field_rejected_error(err: &anyhow::Error) -> bool {
@@ -2860,5 +2912,37 @@ side_question_cascade_ids: "../evil"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn parses_leading_slash_commands_and_builds_structured_payload() {
+        assert_eq!(
+            parse_leading_slash_command("/compact"),
+            Some(("compact".to_owned(), "".to_owned()))
+        );
+        assert_eq!(
+            parse_leading_slash_command("  /Code-Review   check diff  "),
+            Some(("code-review".to_owned(), "check diff".to_owned()))
+        );
+        // Must not treat POSIX file paths as slash commands
+        assert_eq!(parse_leading_slash_command("/code/antigravity-desktop/src"), None);
+        assert_eq!(parse_leading_slash_command("hello /compact"), None);
+
+        let info = json!({"name": "compact", "type": 1, "icon": "collapse_all"});
+        let cfg = build_cascade_config("MODEL_TEST", None).unwrap();
+        let payload = build_send_user_message_payload_with_slash(
+            "11111111-1111-4111-8111-111111111111",
+            "/compact",
+            cfg,
+            &SendOptions::default(),
+            Some(&info),
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(payload["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            payload["items"][0]["item"]["slashCommand"]["info"]["name"],
+            "compact"
+        );
     }
 }

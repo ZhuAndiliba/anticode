@@ -889,6 +889,7 @@ function App() {
   const epochs = new Map<string, number>();
   const mentionFetchInflight = new Set<string>();
   const slashFetchInflight = new Set<string>();
+  const historySyncInflight = new Set<string>();
 
   function showToast(text: string, kind: "info" | "success" | "error" = "info", action?: ToastAction) {
     const id = ++toastSeq;
@@ -1365,13 +1366,20 @@ function App() {
     const unread = unreadMap();
 
     for (const conv of hostHistory(host).items) {
-      if (hostOnline && conv.status === "running") {
+      if (hostOnline && conv.status === "waiting") {
+        map[conv.cascadeId] = "awaitingApproval";
+      } else if (hostOnline && conv.status === "running") {
         map[conv.cascadeId] = "running";
+      } else if (hostOnline && conv.status === "background") {
+        map[conv.cascadeId] = "background";
       }
-      if (unread[makeUnreadKey(host, conv.cascadeId)]) {
+      if (unread[makeUnreadKey(host, conv.cascadeId)] && map[conv.cascadeId] !== "awaitingApproval" && map[conv.cascadeId] !== "running") {
         map[conv.cascadeId] = "unread";
       }
     }
+
+    const activeHost = selectedHost();
+    const activeCid = selectedCascade();
 
     for (const key of Object.keys(chats)) {
       let parsed: [string, string, string];
@@ -1384,17 +1392,29 @@ function App() {
       const c = chats[key];
       const cid = c?.cascadeId || (parsed[2] !== NEW_CHAT_KEY ? parsed[2] : "");
       if (!cid || !c || c.loading) continue;
+      const isSubscribedActive = host === activeHost && cid === activeCid;
+      const hasRunningBgTask = (c.messages ?? []).some((m) =>
+        (m.segments ?? []).some((seg) => seg.kind === "task" && seg.status === "running"),
+      );
       if ((c.approvals?.length ?? 0) > 0) {
         map[cid] = "awaitingApproval";
-      } else if (c.pending) {
-        map[cid] = "running";
-      } else {
-        if (map[cid] === "running") {
-          delete map[cid];
+      } else if (isSubscribedActive) {
+        if (c.pending) {
+          map[cid] = "running";
+        } else if (hasRunningBgTask) {
+          map[cid] = "background";
+        } else {
+          if (map[cid] === "running" || map[cid] === "background") {
+            delete map[cid];
+          }
+          if (c.error && map[cid] !== "awaitingApproval") {
+            map[cid] = "error";
+          }
         }
-        if (c.error && map[cid] !== "awaitingApproval") {
-          map[cid] = "error";
-        }
+      } else if (hasRunningBgTask && map[cid] !== "running" && map[cid] !== "awaitingApproval") {
+        map[cid] = "background";
+      } else if (c.error && !map[cid]) {
+        map[cid] = "error";
       }
     }
 
@@ -1402,9 +1422,8 @@ function App() {
       typeof document !== "undefined" &&
       !document.hidden &&
       view() === "workspace" &&
-      host === selectedHost()
+      host === activeHost
     ) {
-      const activeCid = selectedCascade();
       if (activeCid && map[activeCid] === "unread") {
         delete map[activeCid];
       }
@@ -2022,6 +2041,11 @@ function App() {
       const h = selectedHost();
       const cid = selectedCascade();
       if (h && cid) clearUnread(h, cid);
+      for (const hostObj of hosts()) {
+        if (sessions[hostKey(hostObj.alias)]?.phase === "online") {
+          void loadHistory(hostObj.alias, epochs.get(hostObj.alias), false, true);
+        }
+      }
     };
     window.addEventListener("focus", onWindowFocusOrVisible);
     document.addEventListener("visibilitychange", onWindowFocusOrVisible);
@@ -2475,26 +2499,114 @@ function App() {
     }
   }
 
-  async function loadHistory(host: string, epoch = epochs.get(host), forceRefresh = false) {
+  // Adaptive global sidebar status sync for all online hosts so background conversations
+  // update live (running -> background -> unread/finished) even while viewing another chat.
+  createEffect(() => {
+    const onlineHosts = hosts()
+      .map((h) => h.alias)
+      .filter((alias) => sessions[hostKey(alias)]?.phase === "online");
+    if (onlineHosts.length === 0) return;
+
+    const hasAnyActive = onlineHosts.some((alias) => {
+      const items = hostHistory(alias).items;
+      if (items.some((it) => it.status === "running" || it.status === "background" || it.status === "waiting")) {
+        return true;
+      }
+      for (const key of Object.keys(chats)) {
+        if (!key.startsWith(`["${alias}",`)) continue;
+        const c = chats[key];
+        if (c?.pending) return true;
+        if ((c?.messages ?? []).some((m) => (m.segments ?? []).some((seg) => seg.kind === "task" && seg.status === "running"))) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    const intervalMs = hasAnyActive ? 3500 : 12_000;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      for (const alias of onlineHosts) {
+        if (sessions[hostKey(alias)]?.phase === "online") {
+          void loadHistory(alias, epochs.get(alias), false, true);
+        }
+      }
+    }, intervalMs);
+    onCleanup(() => window.clearInterval(timer));
+  });
+
+  async function loadHistory(
+    host: string,
+    epoch = epochs.get(host),
+    forceRefresh = false,
+    silent = false,
+  ) {
     if (epochs.get(host) !== epoch) return;
-    setHistory(hostKey(host), { items: hostHistory(host).items, loading: true, error: undefined });
+    if (silent && historySyncInflight.has(host)) return;
+    historySyncInflight.add(host);
+    const prevItems = hostHistory(host).items;
+    if (!silent) {
+      setHistory(hostKey(host), { items: prevItems, loading: true, error: undefined });
+    }
     try {
       const items = await invoke<ConversationSummary[]>("list_conversations", { host, forceRefresh });
       if (epochs.get(host) === epoch) {
-        setHistory(hostKey(host), { items, loading: false, error: undefined });
-        try {
-          const syncedProjects = await invoke<string[]>("list_host_projects", { host });
-          if (epochs.get(host) === epoch) {
-            setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+        // Detect background transitions on non-selected conversations to keep unread/notifications live
+        if (prevItems.length > 0) {
+          const prevById = new Map(prevItems.map((it) => [it.cascadeId, it]));
+          const activeHost = selectedHost();
+          const activeCid = selectedCascade();
+          for (const conv of items) {
+            const isSelected = host === activeHost && conv.cascadeId === activeCid;
+            if (isSelected) continue;
+            const prev = prevById.get(conv.cascadeId);
+            const projectPath = conv.workspacePaths[0] || "";
+            const cachedKey = makeChatKey(host, projectPath, conv.cascadeId);
+            const cachedChat = chats[cachedKey];
+            const wasActive =
+              prev?.status === "running" ||
+              prev?.status === "background" ||
+              Boolean(cachedChat?.pending);
+            const isNowActive = conv.status === "running" || conv.status === "background";
+            if (conv.status === "waiting" && prev?.status !== "waiting") {
+              notifyIfNeeded("approval", host, projectPath, conv.cascadeId);
+            } else if (wasActive && !isNowActive) {
+              if (cachedChat?.pending) {
+                setChats(cachedKey, "pending", false);
+              }
+              if (conv.status !== "canceled") {
+                notifyIfNeeded("finished", host, projectPath, conv.cascadeId);
+              }
+            } else if (
+              !isNowActive &&
+              prev &&
+              conv.stepCount > prev.stepCount &&
+              conv.updatedAt &&
+              conv.updatedAt !== prev.updatedAt
+            ) {
+              notifyIfNeeded("finished", host, projectPath, conv.cascadeId);
+            }
           }
-        } catch {
-          // Ignore non-fatal project sync refresh error
+        }
+
+        setHistory(hostKey(host), { items, loading: false, error: undefined });
+        if (!silent) {
+          try {
+            const syncedProjects = await invoke<string[]>("list_host_projects", { host });
+            if (epochs.get(host) === epoch) {
+              setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+            }
+          } catch {
+            // Ignore non-fatal project sync refresh error
+          }
         }
       }
     } catch (error) {
-      if (epochs.get(host) === epoch) {
+      if (epochs.get(host) === epoch && !silent) {
         setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: String(error) });
       }
+    } finally {
+      historySyncInflight.delete(host);
     }
   }
 

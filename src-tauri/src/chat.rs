@@ -381,6 +381,43 @@ fn normalize_status(raw: Option<&str>) -> String {
     }
 }
 
+fn enrich_summary_status(base: String, entry: &Value) -> String {
+    if matches!(base.as_str(), "running" | "error" | "canceled") {
+        return base;
+    }
+    let has_waiting = entry["waitingSteps"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty())
+        || entry
+            .pointer("/state/waitingSteps")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+    if has_waiting || base == "waiting" {
+        return "waiting".into();
+    }
+    let has_bg = entry["notFullyIdle"].as_bool() == Some(true)
+        || entry
+            .pointer("/state/notFullyIdle")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || entry["hasRunningSubagents"].as_bool() == Some(true)
+        || entry
+            .pointer("/state/hasRunningSubagents")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || entry["backgroundTaskCount"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        || entry
+            .pointer("/state/backgroundTaskCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
+    if has_bg {
+        return "background".into();
+    }
+    base
+}
+
 pub fn validate_cascade_id(cascade_id: &str) -> Result<&str> {
     let id = cascade_id.trim();
     if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
@@ -490,7 +527,7 @@ pub fn parse_conversations(
             cascade_id: cascade_id.clone(),
             title,
             step_count,
-            status: normalize_status(entry["status"].as_str()),
+            status: enrich_summary_status(normalize_status(entry["status"].as_str()), entry),
             created_at,
             updated_at,
             workspace_uris,
@@ -1862,6 +1899,7 @@ pub async fn list_discovered_projects(remote: &Remote) -> Vec<DiscoveredProject>
 fn normalize_product_run_state(raw: Option<&str>) -> String {
     match raw.unwrap_or_default() {
         "RUN_STATE_RUNNING" => "running".into(),
+        "RUN_STATE_WAITING_FOR_USER" | "RUN_STATE_AWAITING_APPROVAL" => "waiting".into(),
         "RUN_STATE_CANCELLING" | "RUN_STATE_CANCELLED" => "canceled".into(),
         _ => "idle".into(),
     }
@@ -1926,8 +1964,11 @@ pub fn parse_single_product_conversation(entry: &Value) -> Option<ConversationSu
         cascade_id: cascade_id.to_owned(),
         title,
         step_count: 0,
-        status: normalize_product_run_state(
-            entry.pointer("/state/runState").and_then(Value::as_str),
+        status: enrich_summary_status(
+            normalize_product_run_state(
+                entry.pointer("/state/runState").and_then(Value::as_str),
+            ),
+            entry,
         ),
         created_at,
         updated_at,
@@ -4187,6 +4228,193 @@ fn count_prefix_messages(
     parse_indexed_steps(&prefix, Some(image_cache), false).len()
 }
 
+enum ResolvedSlashDispatch {
+    AlreadyCompacted,
+    StructuredSlash {
+        info: Value,
+        trailing: String,
+        expanded_fallback: Option<String>,
+    },
+    PlainText(String),
+}
+
+async fn resolve_slash_command_dispatch(
+    remote: &Remote,
+    cascade: &str,
+    model: &str,
+    input: String,
+) -> Result<ResolvedSlashDispatch> {
+    let Some((cmd_name, trailing)) = chat_ops::parse_leading_slash_command(&input) else {
+        return Ok(ResolvedSlashDispatch::PlainText(input));
+    };
+
+    if cmd_name == "compact" && trailing.is_empty() {
+        if remote
+            .unary("CompactConversation", json!({"cascadeId": cascade}))
+            .await
+            .is_ok()
+        {
+            crate::logging::info(&format!(
+                "CompactConversation RPC succeeded for {cascade}"
+            ));
+            return Ok(ResolvedSlashDispatch::AlreadyCompacted);
+        }
+    }
+
+    let base_config = chat_ops::build_cascade_config(model, None)?;
+    let commands_resp = timeout(
+        Duration::from_secs(6),
+        remote.unary(
+            "GetSlashCommands",
+            json!({"cascadeId": cascade, "cascadeConfig": base_config}),
+        ),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    let matched_entry = commands_resp
+        .as_ref()
+        .and_then(|resp| resp["commands"].as_array().or_else(|| resp.as_array()))
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry
+                .pointer("/info/name")
+                .and_then(Value::as_str)
+                .map(|n| n.trim().trim_start_matches('/').to_ascii_lowercase())
+                .as_deref()
+                == Some(cmd_name.as_str())
+        });
+
+    if cmd_name == "compact" {
+        let info = matched_entry
+            .and_then(|entry| entry.get("info"))
+            .cloned()
+            .unwrap_or_else(|| json!({"name": "compact", "type": 1, "icon": "collapse_all"}));
+        return Ok(ResolvedSlashDispatch::StructuredSlash {
+            info,
+            trailing,
+            expanded_fallback: None,
+        });
+    }
+
+    if let Some(entry) = matched_entry {
+        let model_text = entry
+            .pointer("/info/modelFacingText")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expanded_fallback = model_text.map(|instruction| {
+            if trailing.is_empty() {
+                format!("/{cmd_name} {instruction}")
+            } else {
+                format!("/{cmd_name} {instruction}\n{trailing}")
+            }
+        });
+        if let Some(info) = entry.get("info").cloned() {
+            return Ok(ResolvedSlashDispatch::StructuredSlash {
+                info,
+                trailing,
+                expanded_fallback,
+            });
+        }
+        if let Some(expanded) = expanded_fallback {
+            return Ok(ResolvedSlashDispatch::PlainText(expanded));
+        }
+    } else if cmd_name == "swarm" {
+        bail!("This language server did not expose the native /swarm skill.");
+    }
+
+    Ok(ResolvedSlashDispatch::PlainText(input))
+}
+
+async fn send_user_message_with_slash_support(
+    remote: &Remote,
+    cascade: &str,
+    model: &str,
+    input: String,
+    config: Value,
+    opts: &SendOptions,
+) -> Result<bool> {
+    let resolved = resolve_slash_command_dispatch(remote, cascade, model, input).await?;
+    match resolved {
+        ResolvedSlashDispatch::AlreadyCompacted => Ok(true),
+        ResolvedSlashDispatch::PlainText(text) => {
+            let payload = chat_ops::build_send_user_message_payload(cascade, &text, config, opts)?;
+            if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
+                if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
+                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
+                    let fallback_payload = chat_ops::build_send_user_message_payload(
+                        cascade,
+                        &text,
+                        fallback_config,
+                        opts,
+                    )?;
+                    remote
+                        .unary("SendUserCascadeMessage", fallback_payload)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(false)
+        }
+        ResolvedSlashDispatch::StructuredSlash {
+            info,
+            trailing,
+            expanded_fallback,
+        } => {
+            let payload = chat_ops::build_send_user_message_payload_with_slash(
+                cascade,
+                &trailing,
+                config,
+                opts,
+                Some(&info),
+                Some(&trailing),
+            )?;
+            if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
+                if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
+                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
+                    let fallback_payload = chat_ops::build_send_user_message_payload_with_slash(
+                        cascade,
+                        &trailing,
+                        fallback_config,
+                        opts,
+                        Some(&info),
+                        Some(&trailing),
+                    )?;
+                    if remote
+                        .unary("SendUserCascadeMessage", fallback_payload)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(false);
+                    }
+                }
+                if let Some(fallback_text) = expanded_fallback {
+                    crate::logging::info(&format!(
+                        "Structured slashCommand rejected for {cascade} ({err:#}); falling back to expanded command text"
+                    ));
+                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
+                    let fallback_payload = chat_ops::build_send_user_message_payload(
+                        cascade,
+                        &fallback_text,
+                        fallback_config,
+                        opts,
+                    )?;
+                    remote
+                        .unary("SendUserCascadeMessage", fallback_payload)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
 pub async fn dispatch_message(
     remote: &Remote,
     cascade: &str,
@@ -4206,43 +4434,8 @@ pub async fn dispatch_message(
         let _ = load_trajectory(remote, cascade).await;
     }
 
-    let input = if let Some(prompt) = input.trim().strip_prefix("/swarm ") {
-        let base_config = chat_ops::build_cascade_config(model, None)?;
-        let commands = remote
-            .unary(
-                "GetSlashCommands",
-                json!({"cascadeId": cascade, "cascadeConfig": base_config}),
-            )
-            .await?;
-        let instruction = commands["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry.pointer("/info/name").and_then(Value::as_str) == Some("swarm"))
-            .and_then(|entry| entry.pointer("/info/modelFacingText"))
-            .and_then(Value::as_str)
-            .context("This language server did not expose the native /swarm skill.")?;
-        format!("/swarm {instruction}\n{prompt}")
-    } else {
-        input
-    };
-
-    let payload = chat_ops::build_send_user_message_payload(cascade, &input, config, &opts)?;
-    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
-        if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
-            crate::logging::info(&format!(
-                "SendUserCascadeMessage rejected effort config for {cascade}; retrying without reasoningConfig: {err:#}"
-            ));
-            let fallback_config = chat_ops::build_cascade_config(model, None)?;
-            let fallback_payload =
-                chat_ops::build_send_user_message_payload(cascade, &input, fallback_config, &opts)?;
-            remote
-                .unary("SendUserCascadeMessage", fallback_payload)
-                .await?;
-        } else {
-            return Err(err);
-        }
-    }
+    let _ = send_user_message_with_slash_support(remote, cascade, model, input, config, &opts)
+        .await?;
     Ok(())
 }
 
@@ -4997,41 +5190,8 @@ pub async fn send_message(
             }))?,
         )
         .await?;
-    let input = if let Some(prompt) = input.trim().strip_prefix("/swarm ") {
-        let base_config = chat_ops::build_cascade_config(model, None)?;
-        let commands = remote
-            .unary(
-                "GetSlashCommands",
-                json!({"cascadeId": cascade, "cascadeConfig": base_config}),
-            )
-            .await?;
-        let instruction = commands["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry.pointer("/info/name").and_then(Value::as_str) == Some("swarm"))
-            .and_then(|entry| entry.pointer("/info/modelFacingText"))
-            .and_then(Value::as_str)
-            .context("This language server did not expose the native /swarm skill.")?;
-        format!("/swarm {instruction}\n{prompt}")
-    } else {
-        input
-    };
-    let payload = chat_ops::build_send_user_message_payload(cascade, &input, config, &opts)?;
-    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
-        if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
-            crate::logging::info(&format!(
-                "SendUserCascadeMessage rejected effort config for {cascade}; retrying without reasoningConfig: {err:#}"
-            ));
-            let fallback_config = chat_ops::build_cascade_config(model, None)?;
-            let fallback_payload =
-                chat_ops::build_send_user_message_payload(cascade, &input, fallback_config, &opts)?;
-            remote
-                .unary("SendUserCascadeMessage", fallback_payload)
-                .await?;
-        } else {
-            return Err(err);
-        }
+    if send_user_message_with_slash_support(remote, cascade, model, input, config, &opts).await? {
+        return Ok(());
     }
 
     let turn = receive_turn(remote, cascade, project, response, offset, &stream).await;

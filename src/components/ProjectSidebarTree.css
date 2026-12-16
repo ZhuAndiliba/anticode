@@ -376,6 +376,16 @@
   animation: ag-pulse 1.35s ease-in-out infinite;
 }
 
+.ag-tree-status-dot.is-background {
+  width: 7px;
+  height: 7px;
+  background: transparent;
+  border: 1.5px solid var(--accent);
+  box-sizing: border-box;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  animation: ag-pulse 1.6s ease-in-out infinite;
+}
+
 .ag-tree-status-dot.is-approval {
   background: var(--warn);
   box-shadow: 0 0 0 3px var(--warn-soft);

@@ -40,6 +40,7 @@ import { formatRelativeTime } from "../lib/time";
 export type ConversationStatusBadge =
   | "idle"
   | "running"
+  | "background"
   | "awaitingApproval"
   | "unread"
   | "error";
@@ -314,12 +315,15 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     const statusLower = (conv.status ?? "").toLowerCase();
     if (
       props.hostOnline &&
-      (statusLower.includes("approval") || statusLower.includes("waiting_for_user"))
+      (statusLower.includes("approval") || statusLower.includes("waiting"))
     ) {
       return "awaitingApproval";
     }
     if (props.hostOnline && statusLower.includes("running")) {
       return "running";
+    }
+    if (props.hostOnline && statusLower === "background") {
+      return "background";
     }
     if (setHas(props.unreadCascadeIds, conv.cascadeId)) {
       return "unread";
@@ -689,6 +693,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             class="ag-tree-status-dot"
             classList={{
               "is-running": badge() === "running",
+              "is-background": badge() === "background",
               "is-approval": badge() === "awaitingApproval",
               "is-unread": badge() === "unread",
               "is-error": badge() === "error",
@@ -698,9 +703,11 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 ? commonText.awaitingApproval
                 : badge() === "running"
                   ? commonText.running
-                  : badge() === "unread"
-                    ? zh.agTreeStatusDot3
-                    : zh.agTreeStatusDot4
+                  : badge() === "background"
+                    ? "后台任务运行中"
+                    : badge() === "unread"
+                      ? zh.agTreeStatusDot3
+                      : zh.agTreeStatusDot4
             }
           />
         </Show>
@@ -845,6 +852,18 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               props.selectedProjectPath === project.path && !props.selectedCascadeId;
             const isRenamingProject = () => editingProjectPath() === project.path;
             const displayLabel = () => project.alias?.trim() || pathBasename(project.path);
+            const collapsedProjectBadge = createMemo<ConversationStatusBadge>(() => {
+              if (!collapsed()) return "idle";
+              let best: ConversationStatusBadge = "idle";
+              for (const c of convs()) {
+                const st = resolveConversationStatus(c);
+                if (st === "awaitingApproval") return "awaitingApproval";
+                if (st === "running") best = "running";
+                else if (st === "background" && best !== "running") best = "background";
+                else if (st === "unread" && best === "idle") best = "unread";
+              }
+              return best;
+            });
 
             return (
               <div class="ag-tree-project-block">
@@ -888,6 +907,26 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                         <span class="ag-tree-project-name">{displayLabel()}</span>
                         <Show when={project.pinned}>
                           <Pin size={10} class="ag-tree-project-pin" aria-label={zh.ariaLabel2} />
+                        </Show>
+                        <Show when={collapsedProjectBadge() !== "idle"}>
+                          <span
+                            class="ag-tree-status-dot"
+                            classList={{
+                              "is-running": collapsedProjectBadge() === "running",
+                              "is-background": collapsedProjectBadge() === "background",
+                              "is-approval": collapsedProjectBadge() === "awaitingApproval",
+                              "is-unread": collapsedProjectBadge() === "unread",
+                            }}
+                            title={
+                              collapsedProjectBadge() === "awaitingApproval"
+                                ? commonText.awaitingApproval
+                                : collapsedProjectBadge() === "running"
+                                  ? commonText.running
+                                  : collapsedProjectBadge() === "background"
+                                    ? "后台任务运行中"
+                                    : zh.agTreeStatusDot3
+                            }
+                          />
                         </Show>
                         <Show when={convs().length > 0}>
                           <span class="ag-tree-conv-count">{convs().length}</span>
