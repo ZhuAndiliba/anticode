@@ -75,6 +75,43 @@ export function voxelSurface(boxes: readonly VoxelBox[], unit: number) {
   return group;
 }
 
+export function pixelHive() {
+  const hive = new VoxelBuilder(0.16);
+  const radii = [1, 2, 3, 4, 5, 5, 4, 3, 2];
+  for (let layer = 0; layer < radii.length; layer++) {
+    const radius = radii[layer];
+    for (let x = -radius; x <= radius; x++) for (let z = -radius; z <= radius; z++) {
+      if (x * x + z * z > radius * radius) continue;
+      const color = (layer + x + z) % 4 === 0 ? 0xf2c267 : layer % 2 ? 0xeab15a : 0xffd684;
+      hive.box(color, x, layer - 4, z);
+    }
+  }
+  // Separate the entire doorway slab from the shell, then the dark inset from
+  // the slab. Previously its front was exactly coplanar with the shell at 5.5.
+  hive.box(0xbf803e, 0, -1.6, 5.8, 4, 4, 0.3);
+  hive.box(0x624636, 0, -1.6, 6.2, 2.8, 2.8, 0.3);
+  hive.box(0xf4c572, 0, -3.3, 5.7, 4.6, 0.6, 2);
+  hive.box(0x9e754b, 0, 5.4, 0, 0.8, 3, 0.8);
+  hive.box(0x9e754b, 1, 7, 0, 2.8, 0.8, 0.8);
+  return hive.build();
+}
+
+export function pixelHoney() {
+  const honey = new VoxelBuilder(0.1);
+  honey.box(0xc97e16, 0, 0, 0, 4, 3, 3);
+  honey.box(0xffc334, 0.2, 0.8, 0, 3.3, 2.6, 3.4);
+  honey.box(0xffdc6c, 0.5, 1.6, 0, 2.4, 1.4, 2.4);
+  honey.box(0xf5a91c, -2.1, 0.4, 0, 1.4, 1.7, 1.7);
+  honey.box(0xfff0ac, 1, 1.65, 1.75, 1.2, 0.7, 0.2);
+  const built = honey.build();
+  for (const material of built.materials.values()) {
+    material.roughness = 0.35;
+    material.emissive.setHex(0x6b3500);
+    material.emissiveIntensity = 0.2;
+  }
+  return built.group;
+}
+
 export function pixelBee(seed: number) {
   const yellow = 0xffc844, brown = 0x514538, white = 0xfffff2, blush = 0xf49c8a;
   const builder = new VoxelBuilder();

@@ -1,11 +1,12 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { appearanceSeed, pixelBee, VoxelBuilder, voxelSurface } from "./swarm-voxel";
+import { appearanceSeed, pixelBee, pixelHive, pixelHoney, VoxelBuilder, voxelSurface } from "./swarm-voxel";
+import { honeyArc } from "./swarm-ballistics";
 import { beeState, messageRoutes, type BeeState, type SwarmMember, type SwarmMessage } from "./swarm-model";
 import { swarmScene as t } from "../locales/zh-CN";
 
 type Bee = { member: SwarmMember; group: THREE.Group; wings: THREE.Mesh[]; scarf?: THREE.Group; body: THREE.MeshStandardMaterial; label: HTMLButtonElement; state: BeeState; index: number; born: number; receivedAt: number; initialized: boolean };
-type Flight = { from: string; to: string; text: string; start: number; arrivedAt?: number; dot: THREE.Sprite; trail: THREE.Line<THREE.BufferGeometry, THREE.LineBasicMaterial> };
+type Flight = { from: string; to: string; text: string; start: number; arrivedAt?: number; origin?: THREE.Vector3; target?: THREE.Vector3; lift: number; shell: THREE.Group; splash: THREE.Group };
 const colors: Record<BeeState, number> = { running: 0xffc844, waiting: 0xffd34d, done: 0xffc844, error: 0xf17b78, ended: 0xb2b0a3, unknown: 0xc5bd9d };
 
 /** One bounded, disposable scene shared by the native sidebar and offline demo. */
@@ -35,7 +36,6 @@ export class SwarmScene {
   private mailState = document.createElement("span");
   private hive = new THREE.Group();
   private hiveMaterials: THREE.MeshStandardMaterial[] = [];
-  private glow: THREE.Texture;
   private onSelect: (id: string) => void;
   private wardrobe = 0;
 
@@ -87,17 +87,6 @@ export class SwarmScene {
     const rim = new THREE.DirectionalLight(0xd9eaf3, 0.8);
     rim.position.set(-4, 6, -5);
     this.scene.add(rim);
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 64;
-    const ctx = canvas.getContext("2d")!;
-    const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
-    gradient.addColorStop(0, "rgba(255,225,158,1)");
-    gradient.addColorStop(0.15, "rgba(255,192,83,.8)");
-    gradient.addColorStop(0.5, "rgba(255,166,50,.15)");
-    gradient.addColorStop(1, "rgba(255,166,50,0)");
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, 64, 64);
-    this.glow = new THREE.CanvasTexture(canvas);
     this.buildHive();
     this.buildSpace();
     this.resize = new ResizeObserver(() => this.measure());
@@ -129,23 +118,7 @@ export class SwarmScene {
   };
   private contextLost = (event: Event) => { event.preventDefault(); this.setPaused(true); this.failure(); };
   private buildHive() {
-    // A tapered, hanging voxel nest with a real doorway, not a barrel or cylinder.
-    const hive = new VoxelBuilder(0.16);
-    const radii = [1, 2, 3, 4, 5, 5, 4, 3, 2];
-    for (let layer = 0; layer < radii.length; layer++) {
-      const radius = radii[layer];
-      for (let x = -radius; x <= radius; x++) for (let z = -radius; z <= radius; z++) {
-        if (x * x + z * z > radius * radius) continue;
-        const color = (layer + x + z) % 4 === 0 ? 0xf2c267 : layer % 2 ? 0xeab15a : 0xffd684;
-        hive.box(color, x, layer - 4, z);
-      }
-    }
-    hive.box(0xbf803e, 0, -1.6, 5.1, 4, 4, 0.3);
-    hive.box(0x624636, 0, -1.6, 5.35, 2.8, 2.8, 0.3);
-    hive.box(0xf4c572, 0, -3.3, 5.7, 4.6, 0.6, 2);
-    hive.box(0x9e754b, 0, 5.4, 0, 0.8, 3, 0.8);
-    hive.box(0x9e754b, 1, 7, 0, 2.8, 0.8, 0.8);
-    const built = hive.build();
+    const built = pixelHive();
     this.hive.add(built.group);
     this.hiveMaterials = [...built.materials.values()];
     this.scene.add(this.hive);
@@ -262,19 +235,17 @@ export class SwarmScene {
       for (const message of fresh) for (const route of messageRoutes(message, members)) {
         // Preserve the current delivery; bound only the waiting queue.
         if (this.flights.length >= 16) this.removeFlight(this.flights[1]);
-        const dot = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glow, color: 0xbe701d, transparent: true, depthWrite: false, depthTest: false }));
-        dot.scale.set(0.72, 0.72, 1);
-        dot.visible = false;
-        dot.renderOrder = 3;
-        this.scene.add(dot);
-        const geometry = new THREE.BufferGeometry();
-        geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(33 * 3), 3));
-        const trail = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0x896126, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }));
-        trail.frustumCulled = false;
-        trail.visible = false;
-        trail.renderOrder = 2;
-        this.scene.add(trail);
-        this.flights.push({ ...route, start: -1, dot, trail });
+        const shell = pixelHoney();
+        const makeDrops = (count: number) => {
+          const group = new THREE.Group();
+          const geometry = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+          const material = new THREE.MeshStandardMaterial({ color: 0xffba29, roughness: 0.4, emissive: 0x7c4100, emissiveIntensity: 0.25 });
+          for (let i = 0; i < count; i++) group.add(new THREE.Mesh(geometry, material));
+          return group;
+        };
+        const splash = makeDrops(14);
+        for (const effect of [shell, splash]) { effect.visible = false; this.scene.add(effect); }
+        this.flights.push({ ...route, start: -1, lift: 1.8, shell, splash });
       }
     }
     this.lastSeq = Math.max(this.lastSeq ?? 0, latest);
@@ -297,14 +268,17 @@ export class SwarmScene {
   private update(delta: number) {
     this.clock += delta;
     this.hive.position.y = Math.sin(this.clock * 0.8) * 0.055;
+    this.hive.scale.setScalar(1);
+    this.hive.rotation.z = 0;
     for (const material of this.hiveMaterials) material.emissiveIntensity = 0;
+    const active = this.flights[0];
     for (const bee of this.bees.values()) {
       const i = bee.index;
       const speed = (i % 2 ? 1 : -1) * (0.48 + i % 3 * 0.16);
       const a = i * 2.39996 + this.clock * speed;
       const r = 2.8 + i % 4 * 0.65;
       const target = new THREE.Vector3();
-      if (bee.member.name === null) target.set(0, 0.05, 0.7);
+      if (bee.member.name === null) target.set(0, -0.25, 1.18);
       else if (bee.state === "done" || bee.state === "ended") target.set(Math.cos(i * 2.4) * 0.7, -0.6 + i % 3 * 0.2, 0.65);
       else if (bee.state === "error") target.set(Math.cos(i * 2.4) * 2.2, -1.5 + Math.sin(this.clock) * 0.025, Math.sin(i * 2.4) * 2);
       else if (bee.state === "waiting" || bee.state === "unknown") target.set(Math.cos(i * 2.4) * r, 0.6 + Math.sin(this.clock * 1.7 + i) * 0.08, Math.sin(i * 2.4) * r);
@@ -315,6 +289,28 @@ export class SwarmScene {
       bee.initialized = true;
       if (bee.state === "running") bee.group.rotation.y = Math.atan2(-Math.cos(a * 1.13) * 1.13 * 0.7 * speed, -Math.sin(a) * speed);
       bee.group.rotation.z = bee.state === "error" ? -0.5 : Math.sin(this.clock * 4 + i) * 0.13;
+      if (active?.origin && active.target) {
+        const age = this.clock - active.start;
+        const sender = active.from === bee.member.id;
+        const receiver = active.to === bee.member.id;
+        // The recipient briefly holds still to catch the honey: no homing curve.
+        if (receiver || sender && age < 0.55) {
+          bee.group.position.copy(sender ? active.origin : active.target);
+          const aim = active.target.clone().sub(active.origin).normalize();
+          bee.group.rotation.y = Math.atan2(sender ? -aim.z : aim.z, sender ? aim.x : -aim.x);
+          if (sender) {
+            const kick = Math.max(0, 1 - Math.abs(age - 0.3) / 0.2);
+            bee.group.position.addScaledVector(aim, -kick * 0.28);
+            bee.group.rotation.z = age < 0.25 ? age * 1.2 : -kick * 0.18;
+            if (bee.member.name === null) {
+              this.hive.scale.setScalar(1 + Math.sin(Math.min(1, age / 0.25) * Math.PI) * 0.07 - kick * 0.025);
+              this.hive.rotation.z = kick * 0.045;
+            }
+          } else if (active.arrivedAt !== undefined) {
+            bee.group.rotation.z += Math.sin((this.clock - active.arrivedAt) * 22) * Math.max(0, 0.35 - (this.clock - active.arrivedAt));
+          }
+        }
+      }
       // Keep the wingbeat frequency unchanged; render every display frame instead.
       bee.wings.forEach((wing, n) => { wing.rotation.x = Math.sin(this.clock * 42 + n * Math.PI) * 0.8; });
       if (bee.scarf) {
@@ -329,6 +325,11 @@ export class SwarmScene {
         material.emissive.setHex(0xb7ff90);
         material.emissiveIntensity = received * 1.2;
       }
+      if (active?.from === bee.member.id && active.start >= 0 && this.clock - active.start < 0.25) {
+        const charge = (this.clock - active.start) / 0.25;
+        const materials = bee.member.name === null ? this.hiveMaterials : [bee.body];
+        for (const material of materials) { material.emissive.setHex(0xffb429); material.emissiveIntensity = charge * 0.4; }
+      }
       bee.label.hidden = true;
     }
     // One readable delivery at a time, instead of a pile of moving speech bubbles.
@@ -336,8 +337,15 @@ export class SwarmScene {
       const flight = this.flights[0];
       const from = this.bees.get(flight.from), to = this.bees.get(flight.to);
       if (!from || !to) { this.removeFlight(flight); continue; }
-      if (flight.start < 0) { flight.start = this.clock; this.showMail(flight, "flying"); }
-      const progress = Math.min(1, (this.clock - flight.start) / 2.8);
+      if (flight.start < 0) {
+        flight.start = this.clock;
+        flight.origin = from.group.position.clone();
+        flight.target = to.group.position.clone();
+        flight.lift = Math.min(3, 1.1 + flight.origin.distanceTo(flight.target) * 0.18);
+        this.showMail(flight, "flying");
+      }
+      const age = this.clock - flight.start;
+      const progress = THREE.MathUtils.clamp((age - 0.25) / 1.55, 0, 1);
       if (progress >= 1) {
         if (flight.arrivedAt === undefined) {
           flight.arrivedAt = this.clock;
@@ -348,18 +356,22 @@ export class SwarmScene {
         if (sinceArrival >= 0.35 && this.dock.dataset.phase !== "delivered") this.showMail(flight, "delivered");
         if (sinceArrival >= 1.15) { this.removeFlight(flight); continue; }
       }
-      flight.dot.visible = progress < 1;
-      flight.trail.visible = progress < 1;
-      const position = from.group.position.clone().lerp(to.group.position, progress);
-      position.y += Math.sin(progress * Math.PI) * 0.8;
-      flight.dot.position.copy(position);
-      const points = flight.trail.geometry.getAttribute("position") as THREE.BufferAttribute;
-      for (let i = 0; i <= 32; i++) {
-        const point = from.group.position.clone().lerp(to.group.position, i / 32);
-        point.y += Math.sin(i / 32 * Math.PI) * 0.8;
-        points.setXYZ(i, point.x, point.y, point.z);
-      }
-      points.needsUpdate = true;
+      const origin = flight.origin!, destination = flight.target!;
+      const point = honeyArc(origin, destination, progress, flight.lift);
+      flight.shell.visible = age >= 0.25 && progress < 1;
+      flight.shell.position.set(point.x, point.y + 0.15, point.z);
+      flight.shell.rotation.set(age * 5, age * 3, age * 6);
+      const squash = 1 + Math.sin(progress * Math.PI) * 0.18;
+      flight.shell.scale.set(1 / squash, squash, 1 / squash);
+      // No trajectory guide or persistent trail: only the flying honey blob.
+      const impactAge = flight.arrivedAt === undefined ? -1 : this.clock - flight.arrivedAt;
+      flight.splash.visible = impactAge >= 0 && impactAge < 0.65;
+      if (flight.splash.visible) flight.splash.children.forEach((drop, i) => {
+        const a = i * 2.39996, speed = 0.7 + i % 4 * 0.3;
+        drop.position.set(destination.x + Math.cos(a) * impactAge * speed, destination.y + 0.15 + impactAge * (1.5 + i % 3 * 0.35) - 3.6 * impactAge ** 2, destination.z + Math.sin(a) * impactAge * speed);
+        drop.scale.setScalar((1 - impactAge / 0.65) * (i % 3 === 0 ? 1.7 : 1));
+        drop.rotation.set(i + impactAge * 6, impactAge * 4, a);
+      });
       const names = [from, to].map((bee) => {
         const p = bee.group.position.clone().project(this.camera);
         return { bee, x: THREE.MathUtils.clamp((p.x * 0.5 + 0.5) * this.width, 65, Math.max(65, this.width - 65)), y: THREE.MathUtils.clamp((-p.y * 0.5 + 0.5) * this.height + (bee.member.name === null ? 42 : 34), 16, Math.max(16, this.height - 18)), visible: p.z >= -1 && p.z <= 1 };
@@ -388,11 +400,10 @@ export class SwarmScene {
     this.mailText.textContent = flight?.text ?? t.mailHint;
   }
   private removeFlight(flight: Flight) {
-    this.scene.remove(flight.dot);
-    flight.dot.material.dispose();
-    this.scene.remove(flight.trail);
-    flight.trail.geometry.dispose();
-    flight.trail.material.dispose();
+    for (const effect of [flight.shell, flight.splash]) {
+      this.scene.remove(effect);
+      this.disposeObject(effect);
+    }
     this.flights.splice(this.flights.indexOf(flight), 1);
   }
   private renderStatic = () => {
@@ -419,11 +430,15 @@ export class SwarmScene {
     if (!this.disposed && this.visible && !document.hidden) this.frame = requestAnimationFrame(this.tick);
   };
   private disposeObject(object: THREE.Object3D) {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
     object.traverse((child) => {
       const renderable = child as THREE.Mesh;
-      renderable.geometry?.dispose();
-      if (renderable.material) for (const mat of Array.isArray(renderable.material) ? renderable.material : [renderable.material]) mat.dispose();
+      if (renderable.geometry) geometries.add(renderable.geometry);
+      if (renderable.material) for (const mat of Array.isArray(renderable.material) ? renderable.material : [renderable.material]) materials.add(mat);
     });
+    geometries.forEach((geometry) => geometry.dispose());
+    materials.forEach((material) => material.dispose());
   }
   dispose() {
     if (this.disposed) return;
@@ -438,7 +453,6 @@ export class SwarmScene {
     this.renderer.domElement.removeEventListener("pointerdown", this.pointerDown);
     this.renderer.domElement.removeEventListener("pointerup", this.pointerUp);
     this.disposeObject(this.scene);
-    this.glow.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
