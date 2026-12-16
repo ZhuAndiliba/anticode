@@ -1,0 +1,59 @@
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { swarmScene as t } from "../locales/zh-CN";
+import type { SwarmMember, SwarmMessage } from "../lib/swarm-model";
+import type { SwarmScene as Scene } from "../lib/swarm-scene";
+import "./SwarmScene.css";
+
+export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessage[]; onSelect: (id: string) => void }) {
+  let host!: HTMLDivElement;
+  let scene: Scene | undefined;
+  let closed = false;
+  const [reduced, setReduced] = createSignal(false);
+  const [failed, setFailed] = createSignal(false);
+  const [paused, setPaused] = createSignal(false);
+  const [ready, setReady] = createSignal(false);
+  let generation = 0;
+
+  onMount(() => {
+    const media = matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = async () => {
+      const current = ++generation;
+      setReduced(media.matches);
+      scene?.dispose();
+      scene = undefined;
+      setReady(false);
+      if (media.matches) return;
+      try {
+        const { SwarmScene: Scene } = await import("../lib/swarm-scene");
+        if (closed || current !== generation || media.matches) return;
+        scene = new Scene(host, props.onSelect, () => setFailed(true));
+        scene.setData(props.members, props.messages);
+        scene.setPaused(paused());
+        setReady(true);
+      } catch { if (!closed && current === generation) setFailed(true); }
+    };
+    void sync();
+    media.addEventListener("change", sync);
+    onCleanup(() => media.removeEventListener("change", sync));
+  });
+  createEffect(() => { if (ready()) scene?.setData(props.members, props.messages); });
+  createEffect(() => {
+    if (failed()) { scene?.dispose(); scene = undefined; }
+    else scene?.setPaused(paused());
+  });
+  onCleanup(() => { closed = true; generation++; scene?.dispose(); });
+
+  return <section class="swarm-3d" aria-label={t.title}>
+    <div class="swarm-3d-toolbar"><strong>{t.title}</strong>
+      <Show when={!reduced() && !failed()}>
+        <button type="button" onClick={() => setPaused(!paused())} aria-pressed={paused()}>{paused() ? t.resume : t.pause}</button>
+        <button type="button" onClick={() => scene?.reset()}>{t.reset}</button>
+      </Show>
+    </div>
+    <div ref={host} class="swarm-scene-host" style={{ display: reduced() || failed() ? "none" : "block" }} />
+    <Show when={reduced() || failed()} fallback={<>
+      <div class="swarm-3d-legend"><For each={[t.orbiting, t.hovering, t.landed, t.sinking]}>{(label) => <span>{label}</span>}</For></div>
+      <p class="swarm-3d-hint">{t.hint}</p>
+    </>}><div class="swarm-3d-fallback" role="status">{reduced() ? t.reduced : t.unavailable}</div></Show>
+  </section>;
+}
