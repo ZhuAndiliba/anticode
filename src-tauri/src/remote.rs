@@ -2467,6 +2467,76 @@ impl Remote {
         }
     }
 
+    /// Scans `~/.gemini/<app_data_dir>/annotations/*.pbtxt` for official Antigravity
+    /// `side_question_cascade_ids` entries so native `/btw` side chats can be hidden cleanly.
+    pub async fn list_annotation_side_question_ids(&self) -> std::collections::HashSet<String> {
+        let dir_name = self.app_data_dir();
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                let Some(home) = std::env::home_dir() else {
+                    return std::collections::HashSet::new();
+                };
+                let ann_dir = home.join(".gemini").join(dir_name).join("annotations");
+                tokio::task::spawn_blocking(move || -> std::collections::HashSet<String> {
+                    let mut ids = std::collections::HashSet::new();
+                    let Ok(entries) = std::fs::read_dir(&ann_dir) else {
+                        return ids;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("pbtxt") {
+                            continue;
+                        }
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            for id in crate::chat_ops::extract_annotation_side_question_ids(&content) {
+                                ids.insert(id);
+                            }
+                        }
+                    }
+                    ids
+                })
+                .await
+                .unwrap_or_default()
+            }
+            RemoteTransport::Wsl { distro, .. } => {
+                let script = r#"dir="$HOME/.gemini/$1/annotations"; [ -d "$dir" ] && grep -h 'side_question_cascade_ids:' "$dir"/*.pbtxt 2>/dev/null || true"#;
+                let Ok(Ok(out)) = timeout(
+                    Duration::from_secs(4),
+                    hidden_command("wsl.exe")
+                        .args(["-d", distro, "--exec", "sh", "-c", script, "antigravity-ann", dir_name])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                else {
+                    return std::collections::HashSet::new();
+                };
+                crate::chat_ops::extract_annotation_side_question_ids(&String::from_utf8_lossy(
+                    &out.stdout,
+                ))
+                .into_iter()
+                .collect()
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                let cmd = shell_words::join([
+                    "sh",
+                    "-c",
+                    r#"dir="$HOME/.gemini/$1/annotations"; [ -d "$dir" ] && grep -h 'side_question_cascade_ids:' "$dir"/*.pbtxt 2>/dev/null || true"#,
+                    "antigravity-ann",
+                    dir_name,
+                ]);
+                let Ok(Ok((_, stdout, _))) =
+                    timeout(Duration::from_secs(5), ssh::exec_output(ssh, &cmd)).await
+                else {
+                    return std::collections::HashSet::new();
+                };
+                crate::chat_ops::extract_annotation_side_question_ids(&stdout)
+                    .into_iter()
+                    .collect()
+            }
+        }
+    }
+
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
         let app_data_dir = self.app_data_dir();
         match &self.transport {

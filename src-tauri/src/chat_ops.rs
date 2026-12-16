@@ -233,6 +233,91 @@ pub async fn save_btw_threads(path: &Path, threads: &[BtwSideThread]) -> Result<
     Ok(())
 }
 
+pub async fn remove_btw_threads_file(path: &Path) {
+    let _ = tokio::fs::remove_file(path).await;
+}
+
+pub async fn collect_btw_side_cascade_ids_for_parent(path: &Path) -> Vec<String> {
+    let Ok(threads) = load_btw_threads(path).await else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for thread in threads {
+        if let Some(id) = thread
+            .side_cascade_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub async fn collect_all_btw_side_cascade_ids(btw_dir: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(mut entries) = tokio::fs::read_dir(btw_dir).await else {
+        return ids;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(threads) = load_btw_threads(&path).await else {
+            continue;
+        };
+        for thread in threads {
+            if let Some(id) = thread
+                .side_cascade_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// Extracts `side_question_cascade_ids: "<uuid>"` entries from official Antigravity
+/// `annotations/*.pbtxt` text so native `/btw` side questions are also hidden from the sidebar.
+pub fn extract_annotation_side_question_ids(raw: &str) -> Vec<String> {
+    const KEY: &str = "side_question_cascade_ids:";
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find(KEY) {
+            let after_key = rest[pos + KEY.len()..].trim_start();
+            let Some(after_quote) = after_key.strip_prefix('"') else {
+                rest = after_key;
+                continue;
+            };
+            let Some(end_quote) = after_quote.find('"') else {
+                break;
+            };
+            let candidate = after_quote[..end_quote].trim();
+            if !candidate.is_empty()
+                && candidate.len() <= 128
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                && seen.insert(candidate.to_owned())
+            {
+                out.push(candidate.to_owned());
+            }
+            rest = &after_quote[end_quote + 1..];
+        }
+    }
+    out
+}
+
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2730,6 +2815,49 @@ mod tests {
 
         let reloaded = load_btw_threads(&file).await.unwrap();
         assert_eq!(reloaded, vec![thread]);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn collects_btw_side_ids_and_parses_official_annotations() {
+        let dir = std::env::temp_dir().join(format!("ag-btw-hide-test-{}", Uuid::new_v4()));
+        let parent_file = dir.join("parent-1.json");
+        let mut t1 = BtwSideThread::new("parent-1", "旁路问题一");
+        t1.side_cascade_id = Some("11111111-1111-4111-8111-111111111111".to_owned());
+        let mut t2 = BtwSideThread::new("parent-1", "旁路问题二");
+        t2.side_cascade_id = Some("22222222-2222-4222-8222-222222222222".to_owned());
+        save_btw_threads(&parent_file, &[t1, t2]).await.unwrap();
+
+        let parent_ids = collect_btw_side_cascade_ids_for_parent(&parent_file).await;
+        assert_eq!(
+            parent_ids,
+            vec![
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+            ]
+        );
+
+        let all_ids = collect_all_btw_side_cascade_ids(&dir).await;
+        assert!(all_ids.contains("11111111-1111-4111-8111-111111111111"));
+        assert!(all_ids.contains("22222222-2222-4222-8222-222222222222"));
+
+        remove_btw_threads_file(&parent_file).await;
+        assert!(collect_all_btw_side_cascade_ids(&dir).await.is_empty());
+
+        let pbtxt = r#"
+title: "Main"
+side_question_cascade_ids: "33333333-3333-4333-8333-333333333333"
+side_question_cascade_ids: "44444444-4444-4444-8444-444444444444"
+side_question_cascade_ids: "../evil"
+"#;
+        assert_eq!(
+            extract_annotation_side_question_ids(pbtxt),
+            vec![
+                "33333333-3333-4333-8333-333333333333",
+                "44444444-4444-4444-8444-444444444444",
+            ]
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

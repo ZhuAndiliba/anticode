@@ -30,6 +30,7 @@ struct HostSession {
     remote: Remote,
     authorized: Mutex<bool>,
     hydrated: Mutex<bool>,
+    annotation_btw_ids: Mutex<std::collections::HashSet<String>>,
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
@@ -41,6 +42,7 @@ impl HostSession {
             remote,
             authorized: Mutex::new(authorized),
             hydrated: Mutex::new(false),
+            annotation_btw_ids: Mutex::new(std::collections::HashSet::new()),
             project_cascades: Mutex::new(HashMap::new()),
             active_cascades: Mutex::new(HashMap::new()),
             file_mutations: Mutex::new(()),
@@ -276,10 +278,15 @@ fn sanitize_btw_cascade_id(cascade_id: &str) -> Result<String> {
     Ok(final_id.to_owned())
 }
 
-async fn btw_threads_file(app: &AppHandle, cascade_id: &str) -> Result<PathBuf> {
-    let safe_id = sanitize_btw_cascade_id(cascade_id)?;
+async fn btw_dir(app: &AppHandle) -> Result<PathBuf> {
     let dir = app.path().app_data_dir()?.join("btw");
     fs::create_dir_all(&dir).await?;
+    Ok(dir)
+}
+
+async fn btw_threads_file(app: &AppHandle, cascade_id: &str) -> Result<PathBuf> {
+    let safe_id = sanitize_btw_cascade_id(cascade_id)?;
+    let dir = btw_dir(app).await?;
     Ok(dir.join(format!("{safe_id}.json")))
 }
 
@@ -1787,7 +1794,7 @@ async fn list_conversations(
             !*hydrated || force_refresh.unwrap_or(false)
         };
 
-        let live = chat::list_conversations_hydrated(
+        let mut live = chat::list_conversations_hydrated(
             &session.remote,
             project.as_deref(),
             &known_ids,
@@ -1797,6 +1804,20 @@ async fn list_conversations(
 
         if should_hydrate {
             *session.hydrated.lock().await = true;
+            let ann_ids = session.remote.list_annotation_side_question_ids().await;
+            *session.annotation_btw_ids.lock().await = ann_ids;
+        }
+
+        // Hide /btw side-question cascades (both ours in app_data/btw/*.json and official annotations/*.pbtxt).
+        let mut hidden_btw_ids = if let Ok(dir) = btw_dir(&app).await {
+            chat_ops::collect_all_btw_side_cascade_ids(&dir).await
+        } else {
+            std::collections::HashSet::new()
+        };
+        hidden_btw_ids.extend(session.annotation_btw_ids.lock().await.iter().cloned());
+
+        if !hidden_btw_ids.is_empty() {
+            live.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
         }
 
         if project.is_some() {
@@ -1826,6 +1847,9 @@ async fn list_conversations(
         };
 
         let mut merged = chat::merge_conversation_summaries(live, &surviving_cached);
+        if !hidden_btw_ids.is_empty() {
+            merged.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
+        }
         merged.truncate(80);
         logging::info(&format!(
             "list_conversations host={host} data_dir={} hydrated={should_hydrate} count={}",
@@ -2066,18 +2090,41 @@ async fn delete_conversation(
             .context("This conversation currently has a message in progress")?;
         chat::delete_conversation(&session.remote, &cascade_id).await?;
         drop(_guard);
-        session.active_cascades.lock().await.remove(&cascade_id);
+
+        // Cascade-clean any /btw side-question forks recorded under this parent conversation.
+        let mut cleaned_ids = vec![cascade_id.clone()];
+        if let Ok(btw_path) = btw_threads_file(&app, &cascade_id).await {
+            let side_ids = chat_ops::collect_btw_side_cascade_ids_for_parent(&btw_path).await;
+            for side_id in side_ids {
+                if side_id == cascade_id {
+                    continue;
+                }
+                if let Ok(valid_side) = chat::validate_cascade_id(&side_id) {
+                    let _ = chat::cancel(&session.remote, valid_side).await;
+                    let _ = chat::delete_conversation(&session.remote, valid_side).await;
+                    cleaned_ids.push(valid_side.to_owned());
+                }
+            }
+            chat_ops::remove_btw_threads_file(&btw_path).await;
+        }
+
+        {
+            let mut active_guard = session.active_cascades.lock().await;
+            for id in &cleaned_ids {
+                active_guard.remove(id);
+            }
+        }
         session
             .project_cascades
             .lock()
             .await
-            .retain(|_, active| active != &cascade_id);
+            .retain(|_, active| !cleaned_ids.iter().any(|id| id == active));
         let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
         {
             let mut guard = state.conversations.lock().await;
             if let Some(list) = guard.get_mut(&cache_key) {
                 let before = list.len();
-                list.retain(|item| item.cascade_id != cascade_id);
+                list.retain(|item| !cleaned_ids.iter().any(|id| id == &item.cascade_id));
                 if list.len() != before
                     && let Ok(path) = conversations_file(&app).await
                 {
@@ -2281,6 +2328,7 @@ async fn send_message(
     cascade_id: Option<String>,
     images: Option<Vec<chat::ImageAttachment>>,
     effort: Option<String>,
+    ephemeral: Option<bool>,
     on_update: Channel<chat::ChatEvent>,
 ) -> CommandResult<String> {
     Box::pin(async {
@@ -2324,7 +2372,8 @@ async fn send_message(
             .try_lock()
             .context("This conversation already has a message in progress")?;
         let _stream_guard = ActiveStreamGuard::acquire(&state.active_streams);
-        if !project_trimmed.is_empty() {
+        let is_ephemeral = ephemeral.unwrap_or(false);
+        if !is_ephemeral && !project_trimmed.is_empty() {
             session
                 .project_cascades
                 .lock()
@@ -2335,10 +2384,10 @@ async fn send_message(
             cascade_id: cascade_id.clone(),
         });
 
-        let fallback_title = fallback_title_from_input(&text);
-        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
-        let now = logging::now_utc_iso8601();
-        {
+        if !is_ephemeral {
+            let fallback_title = fallback_title_from_input(&text);
+            let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+            let now = logging::now_utc_iso8601();
             let uri_and_path = (!project_trimmed.is_empty())
                 .then(|| chat::workspace_uri(&project_trimmed).ok())
                 .flatten()
@@ -2671,7 +2720,12 @@ async fn save_btw_threads(
 ) -> CommandResult<()> {
     Box::pin(async {
         let path = btw_threads_file(&app, &cascade_id).await?;
-        chat_ops::save_btw_threads(&path, &threads).await
+        if threads.is_empty() {
+            chat_ops::remove_btw_threads_file(&path).await;
+            Ok(())
+        } else {
+            chat_ops::save_btw_threads(&path, &threads).await
+        }
     })
     .await
     .map_err(error)

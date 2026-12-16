@@ -3497,6 +3497,8 @@ function App() {
         });
         sideCascadeId = forked.cascadeId;
         updateTurn({}, sideCascadeId);
+        // Persist immediately so list_conversations hides this side fork before any refresh fires.
+        void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
       } catch {
         // Fallback to a fresh side cascade in the same project
         sideCascadeId = null;
@@ -3505,7 +3507,12 @@ function App() {
 
     if (btwCancelledTurns.has(turnId)) {
       btwCancelledTurns.delete(turnId);
-      updateTurn({ streaming: false, error: zh.askBtwQuestionError });
+      const stillPresent = (btwThreads[key] ?? []).some((th) => th.id === threadId);
+      if (stillPresent) {
+        updateTurn({ streaming: false, error: zh.askBtwQuestionError });
+      } else if (sideCascadeId) {
+        void cleanupBtwSideCascades(host, [sideCascadeId]);
+      }
       if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
       return;
     }
@@ -3514,8 +3521,12 @@ function App() {
     channel.onmessage = (event) => {
       if (epochs.get(host) !== epoch) return;
       if (event.type === "started" && event.cascadeId) {
+        const changed = sideCascadeId !== event.cascadeId;
         sideCascadeId = event.cascadeId;
         updateTurn({}, event.cascadeId);
+        if (changed && parentCascadeId) {
+          void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
+        }
         if (btwCancelledTurns.has(turnId)) {
           void invoke("cancel_chat", { host, project: "", cascadeId: event.cascadeId }).catch(() => {});
         }
@@ -3537,6 +3548,7 @@ function App() {
         cascadeId: sideCascadeId,
         images: null,
         effort: "low",
+        ephemeral: true,
         onUpdate: channel,
       });
       if (epochs.get(host) !== epoch) return;
@@ -3600,26 +3612,69 @@ function App() {
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
   }
 
+  async function cleanupBtwSideCascades(host: string, sideIds: readonly string[]) {
+    const unique = [...new Set(sideIds.map((id) => id.trim()).filter(Boolean))];
+    if (!host || unique.length === 0) return;
+
+    const currentItems = hostHistory(host).items;
+    if (currentItems.some((item) => unique.includes(item.cascadeId))) {
+      setHistory(
+        hostKey(host),
+        "items",
+        currentItems.filter((item) => !unique.includes(item.cascadeId)),
+      );
+    }
+
+    for (const sideId of unique) {
+      await invoke("cancel_chat", { host, project: "", cascadeId: sideId }).catch(() => {});
+      try {
+        await invoke("delete_conversation", { host, cascadeId: sideId });
+      } catch {
+        // Stream lock may still be unwinding after cancel; retry once shortly.
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        await invoke("delete_conversation", { host, cascadeId: sideId }).catch(() => {});
+      }
+    }
+  }
+
   function deleteBtwThread(threadId?: string) {
     const key = chatKey();
+    const host = selectedHost();
     const parentCascadeId = selectedCascade();
+    const prevList = btwThreads[key] ?? [];
+    const removed = threadId ? prevList.filter((th) => th.id === threadId) : prevList;
+    const removedSideIds = removed
+      .map((th) => th.sideCascadeId ?? "")
+      .filter((id) => id && id !== parentCascadeId);
+    const next = threadId ? prevList.filter((th) => th.id !== threadId) : [];
+
     void stopBtwThread(threadId);
-    const next = threadId ? (btwThreads[key] ?? []).filter((th) => th.id !== threadId) : [];
     setBtwThreads(key, next);
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, next);
+    if (removedSideIds.length > 0) {
+      void cleanupBtwSideCascades(host, removedSideIds);
+    }
   }
 
   function deleteBtwTurn(turnId: string, threadId?: string) {
     const key = chatKey();
+    const host = selectedHost();
     const parentCascadeId = selectedCascade();
-    const next = (btwThreads[key] ?? [])
-      .map((th) => {
-        if (threadId && th.id !== threadId) return th;
-        return { ...th, turns: th.turns.filter((tItem) => tItem.id !== turnId) };
-      })
-      .filter((th) => th.turns.length > 0);
+    const prevList = btwThreads[key] ?? [];
+    const updated = prevList.map((th) => {
+      if (threadId && th.id !== threadId) return th;
+      return { ...th, turns: th.turns.filter((tItem) => tItem.id !== turnId) };
+    });
+    const emptiedSideIds = updated
+      .filter((th) => th.turns.length === 0)
+      .map((th) => th.sideCascadeId ?? "")
+      .filter((id) => id && id !== parentCascadeId);
+    const next = updated.filter((th) => th.turns.length > 0);
     setBtwThreads(key, next);
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, next);
+    if (emptiedSideIds.length > 0) {
+      void cleanupBtwSideCascades(host, emptiedSideIds);
+    }
   }
 
   // Scrolling (Preserve Instant Bottom Snap on Conversation Switch!)
