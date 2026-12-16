@@ -546,6 +546,8 @@ export const app = {
   Changes: "变更",
   Terminal: "终端",
   swarmTitle: "让多个智能体并肩协作",
+  swarmConnectClient: "请先连接此项目的客户端，再查看蜂群",
+  swarmSignIn: "请先登录 Antigravity，再查看蜂群",
   changesTitle: "每一处变更，尽在掌握",
   agent: "智能体",
   you: "你",

@@ -6393,7 +6393,13 @@ function App() {
                               ? ui("swarmTitle")
                               : ui("changesTitle")}
                     </h1>
-                    <p>{ui("selectProject")}</p>
+                    <p>
+                      {tab() !== "Swarm" || !isConfiguredProject()
+                        ? ui("selectProject")
+                        : session().phase === "signIn" || session().phase === "authorizing"
+                          ? ui("swarmSignIn")
+                          : ui("swarmConnectClient")}
+                    </p>
                   </div>
                 </Show>
               </aside>

@@ -4,6 +4,7 @@
 
 .plugin-settings-section {
   max-width: 1040px;
+  container: plugin-settings / inline-size;
 }
 
 .plugin-install-card {
@@ -89,9 +90,9 @@
   align-items: start;
 }
 
-@media (max-width: 860px) {
+@container plugin-settings (max-width: 660px) {
   .plugin-split-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
