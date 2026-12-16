@@ -3,8 +3,9 @@
 .swarm-3d-toolbar strong { margin-right:auto; color:#667848; letter-spacing:.04em; }
 .swarm-3d-toolbar button { color:#65725b; background:#fffef1; border:1px solid #d8dfc4; border-radius:5px; padding:4px 7px; font:inherit; cursor:pointer; }
 .swarm-scene-host { position:relative; height:400px; overflow:hidden; background:linear-gradient(180deg,#e3f1f4,#f1f6e6 68%,#e7edce); isolation:isolate; }
-.swarm-scene-host canvas { display:block; width:100%; height:100%; touch-action:none; image-rendering:pixelated; }
-.swarm-scene-labels { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
+.swarm-scene-host canvas { position:relative; z-index:0; display:block; width:100%; height:100%; touch-action:none; }
+.swarm-scene-labels { position:absolute; z-index:2; inset:0; pointer-events:none; overflow:hidden; transform:translateZ(0); }
+.swarm-bee-label,.swarm-flight-label { backface-visibility:hidden; will-change:transform; }
 .swarm-bee-label { position:absolute; left:0; top:0; max-width:145px; padding:4px 7px; border:1px solid #b7c38b; background:#fffff2ed; border-radius:3px; box-shadow:2px 2px 0 #4d693214; color:#58683e; font:10px/1.4 ui-monospace,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:auto; cursor:pointer; }
 .swarm-bee-label:hover,.swarm-bee-label:focus-visible { border-color:#7c9960; color:#304822; outline:2px solid #a1bf79aa; }
 .swarm-bee-label[data-state=waiting] { color:#97712b; border-color:#dbbd69; background:#fff9d9ef; }

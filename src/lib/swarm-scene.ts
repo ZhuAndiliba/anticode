@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { appearanceSeed, pixelBee, VoxelBuilder } from "./swarm-voxel";
+import { appearanceSeed, pixelBee, VoxelBuilder, voxelSurface } from "./swarm-voxel";
 import { beeState, messageRoutes, type BeeState, type SwarmMember, type SwarmMessage } from "./swarm-model";
 import { swarmScene as t } from "../locales/zh-CN";
 
@@ -140,9 +140,13 @@ export class SwarmScene {
     meadow.box(0xa58358, 11, 4, -5, 3, 2, 3);
     meadow.box(0x9d7c52, 6, 4.8, -2.5, 12, 1.4, 2);
     meadow.box(0x9d7c52, 1.3, 4.8, -0.8, 3, 1.4, 3);
-    for (const [x, y, z, size, color] of [[13, 10, -5, 8, 0x91b583], [9, 9, -5, 7, 0xacc996], [16, 8, -4, 6, 0xa4c18d], [12, 12, -5, 5, 0xbad39d], [9, 7, -4, 5, 0xc9dca6]]) {
-      meadow.box(color, x, y, z, size, size * 0.65, size);
-    }
+    this.scene.add(voxelSurface([
+      [0x91b583, 13, 10, -5, 8, 5, 8],
+      [0xacc996, 9, 9, -5, 7, 5, 7],
+      [0xa4c18d, 16, 8, -4, 6, 4, 6],
+      [0xbad39d, 12, 12, -5, 5, 3, 5],
+      [0xc9dca6, 9, 7, -4, 5, 3, 5],
+    ], 0.28));
     for (let i = 0; i < 28; i++) {
       const a = i * 2.399;
       const radius = 9 + i % 6;
@@ -249,7 +253,6 @@ export class SwarmScene {
       }
     }
     this.lastSeq = Math.max(this.lastSeq ?? 0, latest);
-    this.update(0);
     this.renderStatic();
   }
   setPaused(value: boolean) { this.paused = value; this.schedule(); }
@@ -267,7 +270,9 @@ export class SwarmScene {
   }
   private project(position: THREE.Vector3, element: HTMLElement, y = 0) {
     const projected = position.clone().project(this.camera);
-    element.style.transform = `translate(-50%, -50%) translate(${(projected.x * 0.5 + 0.5) * this.width}px, ${(-projected.y * 0.5 + 0.5) * this.height + y}px)`;
+    const x = Math.round((projected.x * 0.5 + 0.5) * this.width);
+    const top = Math.round((-projected.y * 0.5 + 0.5) * this.height + y);
+    element.style.transform = `translate3d(${x}px, ${top}px, 0) translate(-50%, -50%)`;
     element.hidden = projected.z > 1 || projected.z < -1;
   }
   private update(delta: number) {
@@ -291,7 +296,9 @@ export class SwarmScene {
       if (bee.state === "running") bee.group.rotation.y = Math.atan2(-Math.cos(a * 1.13) * 1.13 * 0.7 * speed, -Math.sin(a) * speed);
       bee.group.rotation.z = bee.state === "error" ? -0.5 : Math.sin(this.clock * 4 + i) * 0.13;
       bee.wings.forEach((wing, n) => { wing.rotation.x = Math.sin(this.clock * 42 + n * Math.PI) * 0.8; });
-      bee.label.style.opacity = bee.state === "waiting" ? String(0.72 + Math.sin(this.clock * 3) * 0.25) : "1";
+      // Keep the text opaque; pulse only the waiting bee, not its entire card.
+      bee.body.emissive.setHex(bee.state === "waiting" ? 0xeabc38 : 0x000000);
+      bee.body.emissiveIntensity = bee.state === "waiting" ? 0.1 + (Math.sin(this.clock * 3) + 1) * 0.1 : 0;
       this.project(bee.group.position, bee.label, bee.member.name === null ? -17 : 24);
     }
     for (const flight of [...this.flights]) {
@@ -322,24 +329,28 @@ export class SwarmScene {
   }
   private renderStatic = () => {
     if (this.disposed || !this.visible || document.hidden) return;
-    this.update(0);
-    this.renderer.render(this.scene, this.camera);
+    // Coalesce pointer changes with the animation frame instead of alternating
+    // immediate DOM projections and WebGL renders on separate frame clocks.
+    if (!this.frame) this.frame = requestAnimationFrame(this.tick);
   };
   private tick = (now: number) => {
     this.frame = 0;
-    if (this.disposed || this.paused || !this.visible || document.hidden) return;
-    if (now - this.lastTime >= 32) {
-      this.update(this.lastTime ? Math.min((now - this.lastTime) / 1000, 0.08) : 0);
+    if (this.disposed || !this.visible || document.hidden) return;
+    if (this.paused || now - this.lastTime >= 32) {
+      // OrbitControls changes position/quaternion before WebGL refreshes this
+      // matrix. Project labels only after updating it, never one camera behind.
+      this.camera.updateMatrixWorld();
+      this.update(!this.paused && this.lastTime ? Math.min((now - this.lastTime) / 1000, 0.08) : 0);
       this.lastTime = now;
       this.renderer.render(this.scene, this.camera);
     }
-    this.frame = requestAnimationFrame(this.tick);
+    if (!this.paused) this.frame = requestAnimationFrame(this.tick);
   };
   private schedule = () => {
     cancelAnimationFrame(this.frame);
     this.frame = 0;
     this.lastTime = 0;
-    if (!this.disposed && !this.paused && this.visible && !document.hidden) this.frame = requestAnimationFrame(this.tick);
+    if (!this.disposed && this.visible && !document.hidden) this.frame = requestAnimationFrame(this.tick);
   };
   private disposeObject(object: THREE.Object3D) {
     object.traverse((child) => {

@@ -10,7 +10,8 @@ export function appearanceSeed(id: string): number {
 /** Batch each color into one mesh: a pixel character is not hundreds of draw calls. */
 export class VoxelBuilder {
   private parts = new Map<number, THREE.BufferGeometry[]>();
-  constructor(private unit = 0.09) {}
+  private unit: number;
+  constructor(unit = 0.09) { this.unit = unit; }
   box(color: number, x: number, y: number, z: number, w = 1, h = 1, d = 1) {
     const geometry = new THREE.BoxGeometry(w * this.unit, h * this.unit, d * this.unit);
     geometry.translate(x * this.unit, y * this.unit, z * this.unit);
@@ -31,6 +32,47 @@ export class VoxelBuilder {
     }
     return { group, materials };
   }
+}
+
+export type VoxelBox = readonly [color: number, x: number, y: number, z: number, width: number, height: number, depth: number];
+
+/** Union overlapping foliage before meshing: only one exterior face per grid cell. */
+export function voxelSurface(boxes: readonly VoxelBox[], unit: number) {
+  const cells = new Map<string, { x: number; y: number; z: number; color: number }>();
+  const key = (x: number, y: number, z: number) => `${x},${y},${z}`;
+  for (const [color, cx, cy, cz, width, height, depth] of boxes) {
+    const left = Math.floor(cx - width / 2), bottom = Math.floor(cy - height / 2), back = Math.floor(cz - depth / 2);
+    for (let x = left; x < left + Math.round(width); x++)
+      for (let y = bottom; y < bottom + Math.round(height); y++)
+        for (let z = back; z < back + Math.round(depth); z++) cells.set(key(x, y, z), { x, y, z, color });
+  }
+  const source = new THREE.BoxGeometry(1, 1, 1);
+  const directions = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const batches = new Map<number, { positions: number[]; normals: number[]; indices: number[] }>();
+  const vertices = source.getAttribute("position"), normals = source.getAttribute("normal");
+  for (const cell of cells.values()) for (let face = 0; face < 6; face++) {
+    const [dx, dy, dz] = directions[face];
+    if (cells.has(key(cell.x + dx, cell.y + dy, cell.z + dz))) continue;
+    let batch = batches.get(cell.color);
+    if (!batch) { batch = { positions: [], normals: [], indices: [] }; batches.set(cell.color, batch); }
+    const offset = batch.positions.length / 3;
+    for (let v = 0; v < 4; v++) {
+      const index = face * 4 + v;
+      batch.positions.push((vertices.getX(index) + cell.x + 0.5) * unit, (vertices.getY(index) + cell.y + 0.5) * unit, (vertices.getZ(index) + cell.z + 0.5) * unit);
+      batch.normals.push(normals.getX(index), normals.getY(index), normals.getZ(index));
+    }
+    for (let v = 0; v < 6; v++) batch.indices.push(offset + source.index!.getX(face * 6 + v) - face * 4);
+  }
+  source.dispose();
+  const group = new THREE.Group();
+  for (const [color, batch] of batches) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(batch.positions, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(batch.normals, 3));
+    geometry.setIndex(batch.indices);
+    group.add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color, roughness: 1, flatShading: true })));
+  }
+  return group;
 }
 
 export function pixelBee(seed: number) {
