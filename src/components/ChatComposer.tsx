@@ -942,6 +942,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const idx = el.dataset.inlineQuoteIndex || "1";
         return `[Quote #${idx}]`;
       }
+      const fileCitation = el.dataset.inlineFileCitation;
+      if (fileCitation) {
+        return fileCitation;
+      }
       if (el.tagName === "BR") {
         return "\n";
       }
@@ -992,6 +996,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
               } else if (el.dataset.inlineQuoteId) {
                 offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
+              } else if (el.dataset.inlineFileCitation) {
+                offset += el.dataset.inlineFileCitation.length;
               } else if (el.tagName === "BR") {
                 offset += 1;
               } else {
@@ -1015,6 +1021,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         }
         if (el.dataset.inlineQuoteId) {
           offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
+          return;
+        }
+        if (el.dataset.inlineFileCitation) {
+          offset += el.dataset.inlineFileCitation.length;
           return;
         }
         if (el.tagName === "BR") {
@@ -1054,10 +1064,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           remaining -= text.length;
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const el = child as HTMLElement;
-          if (el.dataset.inlineImgId || el.dataset.inlineQuoteId) {
+          if (el.dataset.inlineImgId || el.dataset.inlineQuoteId || el.dataset.inlineFileCitation) {
             const tokenLen = el.dataset.inlineImgId
               ? `[Image #${el.dataset.inlineImgIndex || "1"}]`.length
-              : `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
+              : el.dataset.inlineQuoteId
+                ? `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length
+                : (el.dataset.inlineFileCitation ?? "").length;
             if (remaining <= tokenLen) {
               range.setStart(parent, remaining === 0 ? i : i + 1);
               range.collapse(true);
@@ -1202,6 +1214,95 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return chip;
   }
 
+  function extractCitationDisplayPath(citation: string): string {
+    const raw = citation.startsWith("@") ? citation.slice(1) : citation;
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+      return raw.slice(1, -1);
+    }
+    return raw;
+  }
+
+  function createInlineFileChipEl(citation: string): HTMLSpanElement {
+    const displayPath = extractCitationDisplayPath(citation);
+    const trimmed = displayPath.replace(/[\\/]+$/, "");
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    const baseName = parts[parts.length - 1] || displayPath;
+    const isDir = displayPath.endsWith("/") || displayPath.endsWith("\\");
+
+    const chip = document.createElement("span");
+    chip.className = "chat-composer-inline-file";
+    chip.contentEditable = "false";
+    chip.dataset.inlineFileCitation = citation;
+    chip.title = displayPath;
+
+    const icon = document.createElement("span");
+    icon.className = "chat-composer-inline-file-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = isDir
+      ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>'
+      : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-composer-inline-file-name";
+    nameEl.textContent = baseName;
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "chat-composer-inline-file-del";
+    del.setAttribute("aria-label", `移除文件引用 ${baseName}`);
+    del.title = "移除文件引用";
+    del.textContent = "×";
+    del.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    del.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = chip.nextSibling;
+      if (next && next.nodeType === Node.TEXT_NODE && next.textContent?.startsWith(" ")) {
+        next.textContent = next.textContent.slice(1);
+      }
+      chip.remove();
+      syncFromEditor();
+      editorEl?.focus();
+    });
+
+    chip.append(icon, nameEl, del);
+    return chip;
+  }
+
+  function insertInlineFileChipAtCaret(citation: string) {
+    if (!editorEl) return;
+    editorEl.focus();
+    const sel = window.getSelection();
+    let range: Range;
+    if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      range = sel.getRangeAt(0);
+    } else if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
+      range = savedRange.cloneRange();
+    } else {
+      range = document.createRange();
+      range.selectNodeContents(editorEl);
+      range.collapse(false);
+    }
+    range.deleteContents();
+    const frag = document.createDocumentFragment();
+    const chip = createInlineFileChipEl(citation);
+    const spacer = document.createTextNode(" ");
+    frag.append(chip, spacer);
+    range.insertNode(frag);
+    if (sel) {
+      const nextRange = document.createRange();
+      nextRange.setStartAfter(spacer);
+      nextRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      savedRange = nextRange.cloneRange();
+    }
+    syncFromEditor();
+  }
+
   function appendTextNodesWithBreaks(parent: Node, text: string) {
     const parts = text.split("\n");
     for (let i = 0; i < parts.length; i++) {
@@ -1231,30 +1332,35 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
     const usedImgIds = new Set<string>();
     const usedQuoteIds = new Set<string>();
-    const tokenRe = /\[(Image|Quote) #(\d+)\]/g;
+    const tokenRe =
+      /\[(Image|Quote) #(\d+)\]|(?:^|(?<=\s))(@(?:"[^"\r\n]+"|(?:\/[^\s]+|[A-Za-z]:[\\/][^\s]+|[^\s@]+\/[^\s]+|[^\s@]+\.[A-Za-z0-9]{1,8})))(?=\s|$)/g;
     let lastPos = 0;
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(text)) !== null) {
       if (match.index > lastPos) {
         appendTextNodesWithBreaks(frag, text.slice(lastPos, match.index));
       }
-      const kind = match[1];
-      const num = Number.parseInt(match[2], 10);
-      if (kind === "Image") {
-        const matched = imgByIndex.get(num);
-        if (matched) {
-          usedImgIds.add(matched.id);
-          frag.appendChild(createInlineImageChipEl(matched));
-        } else {
-          appendTextNodesWithBreaks(frag, match[0]);
-        }
+      if (match[3]) {
+        frag.appendChild(createInlineFileChipEl(match[3]));
       } else {
-        const matchedQ = quoteByIndex.get(num);
-        if (matchedQ) {
-          usedQuoteIds.add(matchedQ.id);
-          frag.appendChild(createInlineQuoteChipEl(matchedQ));
+        const kind = match[1];
+        const num = Number.parseInt(match[2], 10);
+        if (kind === "Image") {
+          const matched = imgByIndex.get(num);
+          if (matched) {
+            usedImgIds.add(matched.id);
+            frag.appendChild(createInlineImageChipEl(matched));
+          } else {
+            appendTextNodesWithBreaks(frag, match[0]);
+          }
         } else {
-          appendTextNodesWithBreaks(frag, match[0]);
+          const matchedQ = quoteByIndex.get(num);
+          if (matchedQ) {
+            usedQuoteIds.add(matchedQ.id);
+            frag.appendChild(createInlineQuoteChipEl(matchedQ));
+          } else {
+            appendTextNodesWithBreaks(frag, match[0]);
+          }
         }
       }
       lastPos = match.index + match[0].length;
@@ -1660,8 +1766,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const parsed = JSON.parse(rawProjFile) as { path?: string };
         const citation = parsed?.path ? formatFileCitation(parsed.path) : "";
         if (citation) {
-          insertPlainTextAtCaret(`${citation} `);
-          editorEl?.focus();
+          insertInlineFileChipAtCaret(citation);
         }
       } catch {
         // Ignore malformed drag payload
@@ -1917,7 +2022,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         ? `${option.displayName} `
         : option.kind === "conversation"
           ? formatConversationMention(option.item)
-          : `@${option.path} `;
+          : `${formatFileCitation(option.path)} `;
     const nextVal =
       text.slice(0, state.replaceStart) + insertion + text.slice(state.replaceEnd);
     const nextCaret = state.replaceStart + insertion.length;

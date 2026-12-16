@@ -757,6 +757,79 @@
   color: var(--danger);
 }
 
+/* Inline file citation capsule inside the input flow */
+.chat-composer-inline-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(260px, 78%);
+  padding: 2px 6px 2px 6px;
+  margin: 0 4px 1px 0;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-subtle));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border-default));
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.35;
+  vertical-align: middle;
+  user-select: none;
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.chat-composer-inline-file:hover {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg-subtle));
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-default));
+}
+
+.chat-composer-inline-file-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.chat-composer-inline-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chat-composer-inline-file-del {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.chat-composer-inline-file:hover .chat-composer-inline-file-del {
+  opacity: 1;
+}
+
+.chat-composer-inline-file-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .chat-composer-quote-preview-popover.is-portal {
   position: fixed;
   transform: translateY(-100%);
