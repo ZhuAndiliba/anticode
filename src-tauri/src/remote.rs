@@ -2981,6 +2981,83 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launches_imported_or_custom_ls_on_linux_arm64_and_blocks_x86_download() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = std::env::temp_dir().join(format!("agd-arm64-{}", Uuid::new_v4()));
+        let fake_bin = home.join("fake-bin");
+        let base = home.join(".antigravity-desktop");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+
+        let fake_uname = fake_bin.join("uname");
+        std::fs::write(
+            &fake_uname,
+            "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; elif [ \"$1\" = \"-m\" ]; then echo aarch64; else echo Linux; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_uname, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let run_arm64 = |custom_path: &str| {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    include_str!("install.sh"),
+                    "antigravity-desktop",
+                    "import sys; print(*sys.argv[1:])",
+                    "fake-csrf",
+                    "launch",
+                    "",
+                    "2.40.1",
+                    custom_path,
+                    "antigravity",
+                    "2.40.1",
+                    "https://example.invalid/ls",
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                ])
+                .env("HOME", &home)
+                .env("PATH", &test_path)
+                .output()
+                .unwrap()
+        };
+
+        // Without an imported or custom binary, trying to download x86_64 fails with clear guidance
+        let no_bin = run_arm64("");
+        assert!(!no_bin.status.success());
+        let stderr = String::from_utf8_lossy(&no_bin.stderr);
+        assert!(stderr.contains("aarch64"), "unexpected stderr: {stderr}");
+
+        // With an imported ARM64 binary marked active, launch succeeds cleanly
+        let imported_dir = base.join("versions/imported-e8d41217");
+        std::fs::create_dir_all(&imported_dir).unwrap();
+        std::fs::write(imported_dir.join("language_server"), "arm64-bin").unwrap();
+        std::fs::write(imported_dir.join(".source"), "imported\n").unwrap();
+        std::fs::write(base.join("installed-version"), "imported-e8d41217\n").unwrap();
+
+        let imported_out = run_arm64("");
+        assert!(
+            imported_out.status.success(),
+            "imported ARM64 launch failed: {}",
+            String::from_utf8_lossy(&imported_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&imported_out.stdout).contains("AGD_VERSION: imported-e8d41217"));
+
+        // With a custom executable path, launch also succeeds on ARM64
+        let custom = home.join("custom_arm64_ls");
+        std::fs::write(&custom, "custom-arm64").unwrap();
+        std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let custom_out = run_arm64(&custom.to_string_lossy());
+        assert!(custom_out.status.success());
+        assert!(String::from_utf8_lossy(&custom_out.stdout).contains("AGD_VERSION: custom"));
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn identifies_https_port_and_not_other_ports() {
         assert_eq!(

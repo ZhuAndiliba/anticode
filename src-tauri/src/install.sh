@@ -1,6 +1,6 @@
 set -eu
 umask 077
-[ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || { echo 'AGD_ERROR: This release requires a Linux x86_64 host.' >&2; exit 1; }
+[ "$(uname -s)" = Linux ] || { echo 'AGD_ERROR: Remote SSH/WSL language server currently requires a Linux host.' >&2; exit 1; }
 for command in openssl python3 timeout; do
     command -v "$command" >/dev/null || { echo "AGD_ERROR: Install $command on this host." >&2; exit 1; }
 done
@@ -75,6 +75,7 @@ if [ -n "$url" ] && ! is_imported; then
         if verified "$legacy"; then
             cp -- "$legacy" "$work/language_server"
         else
+            [ "$(uname -m)" = x86_64 ] || { echo "AGD_ERROR: 当前远端架构为 $(uname -m)，暂不支持在线直连下载 x86_64 预编译包；请在「管理客户端与语言服务器」中免下载导入官方版本或配置自定义路径。" >&2; exit 1; }
             command -v curl >/dev/null || { echo 'AGD_ERROR: Install curl on this host.' >&2; exit 1; }
             curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$work/language_server" "$url" ||
                 { echo 'AGD_ERROR: Could not download Antigravity on this host.' >&2; exit 1; }
