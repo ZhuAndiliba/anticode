@@ -4042,6 +4042,31 @@ function App() {
     );
   }
 
+  async function sendQueuedMessageNow(
+    key: string,
+    host: string,
+    project: string,
+    initialCascade: string,
+    item: QueuedMessage,
+  ) {
+    if (!host || !initialCascade) return;
+    setQueues(key, (prev) => (prev ?? []).filter((q) => q.id !== item.id));
+    const ok = await sendMessageInternal({
+      host,
+      project,
+      initialCascade,
+      text: item.text,
+      images: item.images,
+      effort: selectedEffort(),
+      clearDraft: false,
+      allowWhilePending: true,
+    });
+    if (!ok) {
+      setQueues(key, (prev) => [{ ...item, dispatchFailed: true }, ...(prev ?? [])]);
+      showToast("插队发送失败，消息已保留在队列顶部", "error");
+    }
+  }
+
   async function sendMessageInternal(params: {
     host: string;
     project: string;
@@ -4050,6 +4075,7 @@ function App() {
     images?: readonly ComposerImageAttachment[];
     effort?: ReasoningEffort;
     clearDraft?: boolean;
+    allowWhilePending?: boolean;
   }): Promise<boolean> {
     const { host, project, initialCascade } = params;
     const activeKey = makeChatKey(host, project, initialCascade);
@@ -4058,7 +4084,12 @@ function App() {
     const model = sessions[hostKey(host)]?.model;
     const hostOnline = sessions[hostKey(host)]?.phase === "online";
     const canSendToTarget = hostOnline && Boolean(model) && (projectPaths(host).includes(project) || Boolean(initialCascade));
-    if ((!text && imageList.length === 0) || !model || !canSendToTarget || chats[activeKey]?.pending) {
+    if (
+      (!text && imageList.length === 0) ||
+      !model ||
+      !canSendToTarget ||
+      (!params.allowWhilePending && chats[activeKey]?.pending)
+    ) {
       return false;
     }
 
@@ -4096,7 +4127,7 @@ function App() {
       lastErrorDiagnosis: null,
       pending: true,
       stopping: false,
-      approvals: [],
+      approvals: params.allowWhilePending ? (chats[activeKey]?.approvals ?? []) : [],
       diffs: chats[activeKey]?.diffs ?? [],
       liveActivities: chats[activeKey]?.liveActivities ?? [],
       planSteps: chats[activeKey]?.planSteps ?? [],
@@ -4153,8 +4184,10 @@ function App() {
       const errStr = String(error);
       setPendingUserEcho(activeKey, null);
       if (epochs.get(host) === epoch) {
-        setChats(activeKey, { pending: false, stopping: false, error: errStr });
-        void diagnoseAndStoreError(activeKey, errStr);
+        if (!params.allowWhilePending) {
+          setChats(activeKey, { pending: false, stopping: false, error: errStr });
+          void diagnoseAndStoreError(activeKey, errStr);
+        }
       }
       return false;
     }
@@ -5680,6 +5713,15 @@ function App() {
                               }
                               onRemoveQueuedMessage={(id) =>
                                 setQueues(chatKey(), (prev) => (prev ?? []).filter((item) => item.id !== id))
+                              }
+                              onSendQueuedNow={(item) =>
+                                void sendQueuedMessageNow(
+                                  chatKey(),
+                                  selectedHost(),
+                                  selectedPath(),
+                                  selectedCascade(),
+                                  item,
+                                )
                               }
                               onClearQueue={() => setQueues(chatKey(), [])}
                               gitStatus={composerGitStatus()}

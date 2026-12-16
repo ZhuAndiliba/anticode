@@ -257,6 +257,15 @@
   color: var(--text-primary);
 }
 
+.chat-composer-queue-icon-btn.is-send-now {
+  color: var(--accent);
+}
+
+.chat-composer-queue-icon-btn.is-send-now:not(:disabled):hover {
+  background: var(--accent-soft);
+  color: var(--accent-hover, var(--accent));
+}
+
 .chat-composer-queue-icon-btn.is-confirm:hover {
   background: var(--success-soft);
   color: var(--success);

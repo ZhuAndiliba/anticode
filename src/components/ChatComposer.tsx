@@ -233,6 +233,7 @@ export type ChatComposerProps = {
   onReorderQueue?: (next: QueuedMessage[]) => void;
   onUpdateQueuedMessage?: (id: string, text: string) => void;
   onRemoveQueuedMessage?: (id: string) => void;
+  onSendQueuedNow?: (item: QueuedMessage) => void;
   onClearQueue?: () => void;
 
   gitStatus?: ComposerGitStatus | null;
@@ -2758,6 +2759,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       />
                     </Show>
                     <div class="chat-composer-queue-actions">
+                      <Show when={props.onSendQueuedNow && !isEditing()}>
+                        <button
+                          type="button"
+                          class="chat-composer-queue-icon-btn is-send-now"
+                          title="立即插队发送"
+                          aria-label="立即插队发送"
+                          onClick={() => {
+                            setHoveredQueueItem(null);
+                            props.onSendQueuedNow?.(item);
+                          }}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                      </Show>
                       <Show when={item.dispatchFailed && !isEditing()}>
                         <button
                           type="button"
