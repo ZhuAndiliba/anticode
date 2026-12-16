@@ -864,6 +864,7 @@ function App() {
   const [btwThreads, setBtwThreads] = createStore<Record<string, ManagedBtwThread[]>>({});
   const [unreadMap, setUnreadMap] = createSignal<Record<string, UnreadEntry>>({});
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
+  const [chatHydrating, setChatHydrating] = createSignal(false);
   const [toast, setToast] = createSignal<ToastMessage | null>(null);
   const [nativeFileDragging, setNativeFileDragging] = createSignal(false);
 
@@ -1382,13 +1383,30 @@ function App() {
       if (parsed[0] !== host) continue;
       const c = chats[key];
       const cid = c?.cascadeId || (parsed[2] !== NEW_CHAT_KEY ? parsed[2] : "");
-      if (!cid) continue;
-      if ((c?.approvals?.length ?? 0) > 0) {
+      if (!cid || !c || c.loading) continue;
+      if ((c.approvals?.length ?? 0) > 0) {
         map[cid] = "awaitingApproval";
-      } else if (c?.pending) {
+      } else if (c.pending) {
         map[cid] = "running";
-      } else if (c?.error && map[cid] !== "awaitingApproval") {
-        map[cid] = "error";
+      } else {
+        if (map[cid] === "running") {
+          delete map[cid];
+        }
+        if (c.error && map[cid] !== "awaitingApproval") {
+          map[cid] = "error";
+        }
+      }
+    }
+
+    if (
+      typeof document !== "undefined" &&
+      !document.hidden &&
+      view() === "workspace" &&
+      host === selectedHost()
+    ) {
+      const activeCid = selectedCascade();
+      if (activeCid && map[activeCid] === "unread") {
+        delete map[activeCid];
       }
     }
     return map;
@@ -1999,12 +2017,23 @@ function App() {
       // Non-Tauri browser environment
     }
 
+    const onWindowFocusOrVisible = () => {
+      if (document.hidden || view() !== "workspace") return;
+      const h = selectedHost();
+      const cid = selectedCascade();
+      if (h && cid) clearUnread(h, cid);
+    };
+    window.addEventListener("focus", onWindowFocusOrVisible);
+    document.addEventListener("visibilitychange", onWindowFocusOrVisible);
+
     onCleanup(() => {
       mounted = false;
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("focus", onWindowFocusOrVisible);
+      document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
       unlistenClose?.();
       unlistenConvs?.();
       unlistenAccountAuth?.();
@@ -2026,9 +2055,11 @@ function App() {
     const phase = session().phase;
     setReconnectingCascade("");
     if (!host || !cascadeId || phase !== "online") {
+      setChatHydrating(false);
       void invoke("unsubscribe_conversation", { subscriptionId: null }).catch(() => {});
       return;
     }
+    setChatHydrating(true);
 
     let disposed = false;
     let subscriptionId: number | null = null;
@@ -2069,6 +2100,7 @@ function App() {
         }
 
         setReconnectingCascade("");
+        setChatHydrating(false);
         const resolvedProject =
           event.type === "snapshot"
             ? activeProject || event.workspacePaths?.[0] || ""
@@ -2230,6 +2262,22 @@ function App() {
         const transitionedToIdle = wasRunning && !event.running;
         wasRunning = event.running;
 
+        // Keep sidebar history status synced immediately with live stream truth (no stale running dots)
+        const hKey = hostKey(host);
+        const histItems = history[hKey]?.items;
+        if (histItems?.length) {
+          const idx = histItems.findIndex((it) => it.cascadeId === event.cascadeId);
+          if (idx >= 0) {
+            const desiredStatus = event.running ? "running" : "idle";
+            if (
+              (event.running && histItems[idx].status !== "running") ||
+              (!event.running && histItems[idx].status === "running")
+            ) {
+              setHistory(hKey, "items", idx, "status", desiredStatus);
+            }
+          }
+        }
+
         if (transitionedToIdle) {
           void loadHistory(host, epoch);
           void refreshHostQuota(host);
@@ -2287,6 +2335,7 @@ function App() {
     onCleanup(() => {
       disposed = true;
       setReconnectingCascade("");
+      setChatHydrating(false);
       if (subscriptionId !== null) {
         void invoke("unsubscribe_conversation", { subscriptionId }).catch(() => {});
       }
@@ -4445,8 +4494,9 @@ function App() {
   const awaitingApproval = createMemo(() => (chat()?.approvals?.length ?? 0) > 0);
 
   const activeStallHint = createMemo<ComposerStallHint | null>(() => {
+    if (chatHydrating()) return null;
     const c = chat();
-    if (!c?.pending || (c.approvals?.length ?? 0) > 0) return null;
+    if (!c?.pending || c.loading || !c.lastActivityAt || (c.approvals?.length ?? 0) > 0) return null;
     // Do not warn about stalling while a background command task is actively running
     const hasRunningBgTask = (c.messages ?? []).some((m) =>
       (m.segments ?? []).some((seg) => seg.kind === "task" && seg.status === "running"),
