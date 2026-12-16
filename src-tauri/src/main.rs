@@ -2476,13 +2476,21 @@ async fn discard_diff(
     state: State<'_, AppState>,
     host: String,
     project: String,
-    uris: Vec<String>,
+    diffs: Vec<chat::ReviewedDiff>,
 ) -> CommandResult<()> {
-    let (session, _) = require_cascade(&state, &host, &project)
+    let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
+    let lock = session
+        .active_cascades
+        .lock()
+        .await
+        .entry(cascade.clone())
+        .or_default()
+        .clone();
+    let _guard = lock.try_lock().map_err(|_| "请等待当前会话完成后再撤销。".to_owned())?;
     let _mutation = session.file_mutations.lock().await;
-    chat::discard_diff(&session.remote, &project, uris)
+    chat::discard_diff(&session.remote, &cascade, &project, diffs)
         .await
         .map_err(error)
 }

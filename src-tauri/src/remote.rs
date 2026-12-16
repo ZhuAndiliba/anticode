@@ -1861,6 +1861,25 @@ fn rename_local_windows(source: &str, target: &str, directory: bool) -> u32 {
 }
 
 impl Remote {
+    #[cfg(test)]
+    pub(crate) fn for_test_rpc(base: String) -> Self {
+        Self {
+            transport: RemoteTransport::Local {
+                child: Arc::new(AsyncMutex::new(None)),
+            },
+            stdin: RemoteStdin::Child(Arc::new(AsyncMutex::new(None))),
+            state: Arc::new(Mutex::new(LaunchState::default())),
+            reader: tokio::spawn(std::future::pending()),
+            http: OnceCell::new_with(Some(Client::builder().no_proxy().build().unwrap())),
+            base,
+            csrf: String::new(),
+            remote_port: 0,
+            version: String::new(),
+            data_dir_mode: DataDirMode::default(),
+            managed_pid: AtomicU32::new(0),
+        }
+    }
+
     pub async fn connect_target(
         target: ResolvedTarget,
         ls_manager: &LsManager,

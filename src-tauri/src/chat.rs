@@ -1,5 +1,5 @@
 use crate::{chat_ops, files, remote::Remote};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -3375,13 +3375,78 @@ pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<
     Ok(diffs)
 }
 
-pub async fn discard_diff(remote: &Remote, project: &str, uris: Vec<String>) -> Result<()> {
-    remote
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedDiff {
+    uri: String,
+    original_content: String,
+    modified_content: String,
+}
+
+impl ReviewedDiff {
+    fn path_in(&self, prefix: &str) -> Result<String> {
+        let uri = Url::parse(&self.uri)?;
+        ensure!(
+            uri.scheme() == "file" && uri.host_str().is_none()
+                && uri.query().is_none() && uri.fragment().is_none(),
+            "只能撤销工作区文件中的 agent 更改。"
+        );
+        let path = workspace_path_from_uri(&self.uri).context("无效的文件地址。")?;
+        let relative = path.strip_prefix(prefix).context("文件不在当前工作区内。")?;
+        files::validate_relative_path(relative)
+    }
+
+    fn matches(&self, diff: &Value) -> bool {
+        diff["uri"].as_str() == Some(&self.uri)
+            && diff["isNoop"].as_bool() != Some(true)
+            && diff["originalContent"].as_str() == Some(&self.original_content)
+            && diff["modifiedContent"].as_str() == Some(&self.modified_content)
+    }
+}
+
+pub async fn discard_diff(
+    remote: &Remote,
+    cascade: &str,
+    project: &str,
+    diffs: Vec<ReviewedDiff>,
+) -> Result<()> {
+    let root = files::normalize_project_root(project)?;
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let mut paths = HashSet::new();
+    let mut edits = Vec::new();
+    for diff in diffs {
+        let path = diff.path_in(&prefix)?;
+        ensure!(paths.insert(path.clone()), "不能重复撤销同一个文件。");
+        edits.push((path, diff));
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let response = remote
         .unary(
-            "DiscardFileChanges",
-            json!({"workspaceUri": workspace_uri(project)?, "uris": uris}),
+            "GetTrajectoryFileDiffs",
+            json!({"conversationId": cascade}),
         )
         .await?;
+    let current = response["diffs"].as_array().context("无法读取当前会话的文件差异。")?;
+    for (path, diff) in &edits {
+        ensure!(
+            current.iter().any(|item| diff.matches(item)),
+            "「{path}」的会话差异已变化，或缺少可安全撤销的文本快照。"
+        );
+        let disk = files::read(remote, project, path)
+            .await
+            .with_context(|| format!("无法验证「{path}」的当前内容，未撤销。"))?;
+        ensure!(
+            disk == diff.modified_content,
+            "「{path}」在 agent 编辑后又有更改，未撤销。"
+        );
+    }
+    for (path, diff) in edits {
+        files::write(remote, project, &path, &diff.original_content, &diff.modified_content)
+            .await
+            .with_context(|| format!("无法安全撤销「{path}」，请刷新差异。"))?;
+    }
     Ok(())
 }
 
@@ -5268,6 +5333,129 @@ mod tests {
         };
         assert!(deletion.matches_workspace(Err(&missing)));
         assert!(!deletion.matches_workspace(Ok("workspace baseline\n")));
+    }
+
+    #[tokio::test]
+    async fn undo_agent_edit_preserves_user_edits_in_git_worktree() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let root = std::env::temp_dir().join(format!("agd-undo-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let baseline = "user original\nagent original\n";
+        let user_edit = "user uncommitted\nagent original\n";
+        let agent_edit = "user uncommitted\nagent changed\n";
+        let later_edit = "user uncommitted\nuser edited agent line\n";
+        let file = root.join("fixture.txt");
+        git(&["init", "-q"]);
+        std::fs::write(&file, baseline).unwrap();
+        git(&["add", "fixture.txt"]);
+        git(&[
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "baseline",
+        ]);
+        std::fs::write(&file, user_edit).unwrap();
+        std::fs::write(&file, agent_edit).unwrap();
+
+        let project = root.to_str().unwrap();
+        let uri = workspace_uri(file.to_str().unwrap()).unwrap();
+        let diff = json!({"uri": uri, "originalContent": user_edit, "modifiedContent": agent_edit});
+        let reviewed = || vec![serde_json::from_value(diff.clone()).unwrap()];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+        let rpc_file = file.clone();
+        let snapshot = diff.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let request = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                let reply = match request.rsplit('/').next().unwrap() {
+                    "GetTrajectoryFileDiffs" => {
+                        assert_eq!(payload, json!({"conversationId": "cascade"}));
+                        json!({"diffs": [snapshot]})
+                    }
+                    "ReadDir" => json!({"entries": [
+                        {"uri": snapshot["uri"], "fileType": "FILE_TYPE_FILE"}
+                    ]}),
+                    "StatUri" => json!({
+                        "fileType": "FILE_TYPE_FILE",
+                        "size": std::fs::metadata(&rpc_file).unwrap().len()
+                    }),
+                    "ReadFile" => json!({
+                        "content": STANDARD.encode(std::fs::read(&rpc_file).unwrap())
+                    }),
+                    "WriteFile" => {
+                        assert_eq!(payload["uri"], snapshot["uri"]);
+                        let content = STANDARD.decode(payload["content"].as_str().unwrap()).unwrap();
+                        std::fs::write(&rpc_file, content).unwrap();
+                        json!({})
+                    }
+                    other => panic!("unexpected RPC: {other}"),
+                };
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        discard_diff(&remote, "cascade", project, reviewed()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), user_edit);
+        let remaining = git(&["diff", "--", "fixture.txt"]);
+        assert!(remaining.contains("+user uncommitted"));
+        assert!(!remaining.contains("agent changed"));
+        assert!(git(&["diff", "--cached"]).is_empty());
+
+        std::fs::write(&file, later_edit).unwrap();
+        let error = discard_diff(&remote, "cascade", project, reviewed()).await.unwrap_err();
+        assert!(error.to_string().contains("在 agent 编辑后又有更改"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), later_edit);
+        assert!(!server.is_finished());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn undo_rejects_git_preview_before_any_rpc() {
+        let remote = Remote::for_test_rpc("http://127.0.0.1:0".into());
+        let preview = ReviewedDiff {
+            uri: "git://working/fixture.txt".into(),
+            original_content: "user original".into(),
+            modified_content: "user edit".into(),
+        };
+        let error = discard_diff(&remote, "cascade", "/project", vec![preview]).await.unwrap_err();
+        assert_eq!(error.to_string(), "只能撤销工作区文件中的 agent 更改。");
     }
 
     #[test]

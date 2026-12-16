@@ -47,6 +47,10 @@ type DiffLine = { kind: "context" | "added" | "removed"; text: string };
 type NumberedDiffLine = DiffLine & { oldLine?: number; newLine?: number };
 type DiffViewMode = "split" | "inline";
 
+function canUndo(item: FileDiffItem) {
+  return /^file:\/\//i.test(item.uri);
+}
+
 type DiffTreeFolder = {
   kind: "folder";
   name: string;
@@ -263,6 +267,7 @@ export function DiffReview(props: DiffReviewProps) {
   });
 
   const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
+  const undoableItems = createMemo(() => props.items.filter(canUndo));
   const treeNodes = createMemo(() => buildDiffTree(props.items, props.project));
   const reviewedCount = createMemo(() => {
     const set = reviewed();
@@ -465,20 +470,24 @@ export function DiffReview(props: DiffReviewProps) {
     }
   }
 
-  async function discard(uris: string[]) {
-    if (busy() || !uris.length) return;
+  async function discard(items: readonly FileDiffItem[]) {
+    if (busy() || !items.length || !items.every(canUndo)) return;
+    const { host, project } = props;
+    const diffs = items.map(({ uri, originalContent, modifiedContent }) => ({
+      uri, originalContent, modifiedContent,
+    }));
     const confirmed = await askConfirm({
       title: t.diff.discard,
-      message: t.diff.confirmDiscard(uris.length),
+      message: t.diff.confirmDiscard(diffs.length),
       confirmLabel: t.diff.discard,
       tone: "danger",
     });
-    if (!confirmed || busy()) return;
+    if (!confirmed || !alive || busy() || host !== props.host || project !== props.project) return;
     setBusy("action");
     setError("");
     setApplied(false);
     try {
-      await invoke("discard_diff", { host: props.host, project: props.project, uris });
+      await invoke("discard_diff", { host, project, diffs });
       setApplied(true);
       await refreshItems();
     } catch (err) {
@@ -562,19 +571,21 @@ export function DiffReview(props: DiffReviewProps) {
                 >
                   <Check size={12} />
                 </button>
-                <button
-                  type="button"
-                  class="diff-mini-btn undo"
-                  title={zh.title2}
-                  aria-label={zh.ariaLabel(node.name)}
-                  disabled={!!busy()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void discard([item.uri]);
-                  }}
-                >
-                  <Undo2 size={12} />
-                </button>
+                <Show when={canUndo(item)}>
+                  <button
+                    type="button"
+                    class="diff-mini-btn undo"
+                    title={zh.title2}
+                    aria-label={zh.ariaLabel(node.name)}
+                    disabled={!!busy()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void discard([item]);
+                    }}
+                  >
+                    <Undo2 size={12} />
+                  </button>
+                </Show>
               </div>
             </div>
           );
@@ -721,15 +732,17 @@ export function DiffReview(props: DiffReviewProps) {
               <strong>
                 {t.diff.batchActions} ({reviewedCount()}/{props.items.length}{zh.strong}
               </strong>
-              <button
-                type="button"
-                class="diff-discard-all"
-                disabled={!!busy() || !props.items.length}
-                onClick={() => void discard(props.items.map((item) => item.uri))}
-              >
-                <Undo2 size={12} />
-                <span>{zh.span4}</span>
-              </button>
+              <Show when={undoableItems().length > 0}>
+                <button
+                  type="button"
+                  class="diff-discard-all"
+                  disabled={!!busy()}
+                  onClick={() => void discard(undoableItems())}
+                >
+                  <Undo2 size={12} />
+                  <span>{zh.span4}</span>
+                </button>
+              </Show>
               <button
                 type="button"
                 class="secondary diff-keep-btn"
@@ -769,15 +782,17 @@ export function DiffReview(props: DiffReviewProps) {
                   <Check size={13} />
                   <span>{reviewed().has(file().uri) ? zh.span5 : zh.span6}</span>
                 </button>
-                <button
-                  type="button"
-                  class="secondary compact diff-discard"
-                  disabled={!!busy()}
-                  onClick={() => void discard([file().uri])}
-                >
-                  <Undo2 size={13} />
-                  <span>{zh.span7}</span>
-                </button>
+                <Show when={canUndo(file())}>
+                  <button
+                    type="button"
+                    class="secondary compact diff-discard"
+                    disabled={!!busy()}
+                    onClick={() => void discard([file()])}
+                  >
+                    <Undo2 size={13} />
+                    <span>{zh.span7}</span>
+                  </button>
+                </Show>
               </div>
             </div>
           </>
