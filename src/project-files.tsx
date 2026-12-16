@@ -55,6 +55,8 @@ type RowMenuState = {
 };
 
 export type OpenFileRequest = {
+  host?: string;
+  project?: string;
   path: string;
   startLine?: number;
   endLine?: number;
@@ -644,6 +646,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     const req = props.openFileRequest;
     const isConnected = props.connected;
     if (!req || !isConnected || req.nonce === lastHandledNonce) return;
+    if (req.host && req.host !== props.host) return;
+    if (req.project && req.project !== props.project) return;
     lastHandledNonce = req.nonce;
     untrack(() => {
       void openByRawPath(req.path, req.startLine, req.endLine, req.column);

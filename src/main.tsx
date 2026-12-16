@@ -2304,6 +2304,9 @@ function App() {
   }
 
   function openInWorkspace(alias: string, path = "", cascadeId = "") {
+    if (alias !== selectedHost() || path !== selectedPath()) {
+      setOpenFileRequest(null);
+    }
     open(alias, path, cascadeId);
     setView("workspace");
   }
@@ -3134,6 +3137,8 @@ function App() {
     setTab("Files");
     setInspector(true);
     setOpenFileRequest({
+      host,
+      project,
       path: info.path,
       startLine: info.startLine,
       endLine: info.endLine,
@@ -4106,21 +4111,48 @@ function App() {
     }
   }
 
-  async function editAndResendMessage(msgIndex: number, stepIndex: number | undefined, nextText: string) {
+  async function editAndResendMessage(
+    msgIndex: number,
+    stepIndex: number | undefined,
+    nextText: string,
+    nextImages?: MessageImage[],
+  ) {
     const host = selectedHost();
     const project = selectedPath();
     const cascadeId = selectedCascade();
     const model = session().model;
-    const trimmed = nextText.trim();
-    if (!host || !cascadeId || !model || !trimmed || stepIndex == null) return;
     let activeKey = makeChatKey(host, project, cascadeId);
+    const prevMessages = chats[activeKey]?.messages ?? [];
+    const keptImages = (nextImages !== undefined ? nextImages : (prevMessages[msgIndex]?.images ?? [])).map(
+      (img, i) => ({ ...img, index: img.index || i + 1 }),
+    );
+    const trimmed =
+      nextText.trim() ||
+      (keptImages.length > 0 ? keptImages.map((img) => `[Image #${img.index}]`).join(" ") : "");
+    if (!host || !cascadeId || !model || (!trimmed && keptImages.length === 0) || stepIndex == null) return;
     if (chats[activeKey]?.pending) return;
 
+    const imagePayload = keptImages
+      .map((img) => {
+        const dataUrl = img.dataUrl || "";
+        const commaIdx = dataUrl.indexOf(",");
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : "";
+        return {
+          name: img.name || `image-${img.index}.png`,
+          mimeType: img.mimeType || "image/png",
+          base64,
+        };
+      })
+      .filter((img) => img.base64.length > 0);
+
     const epoch = epochs.get(host);
-    const prevMessages = chats[activeKey]?.messages ?? [];
     const truncated: Message[] = [
       ...prevMessages.slice(0, msgIndex),
-      { role: "you", text: trimmed },
+      {
+        role: "you",
+        text: trimmed,
+        images: keptImages.length > 0 ? keptImages : undefined,
+      },
       { role: "assistant", text: "" },
     ];
     setChats(activeKey, {
@@ -4199,7 +4231,7 @@ function App() {
         text: trimmed,
         model,
         project: project || null,
-        images: null,
+        images: imagePayload.length > 0 ? imagePayload : null,
         effort: selectedEffort() || null,
         channel,
       });
@@ -5266,7 +5298,7 @@ function App() {
                                                         role="user"
                                                         text={message.text}
                                                         images={message.images}
-                                                        showActions={Boolean(message.text)}
+                                                        showActions={Boolean(message.text || message.images?.length)}
                                                         onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                         onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
@@ -5282,7 +5314,13 @@ function App() {
                                                         }
                                                         onEditResend={
                                                           selectedCascade() && !chat()?.pending && ready() && message.stepIndex != null
-                                                            ? (nextText) => void editAndResendMessage(index(), message.stepIndex, nextText)
+                                                            ? (nextText, nextImages) =>
+                                                                void editAndResendMessage(
+                                                                  index(),
+                                                                  message.stepIndex,
+                                                                  nextText,
+                                                                  nextImages,
+                                                                )
                                                             : undefined
                                                         }
                                                         onQuote={(txt) => quoteTextToComposer(txt)}
@@ -5730,7 +5768,12 @@ function App() {
                         selectedPath() === item.project
                       }
                       openFileRequest={
-                        selectedHost() === item.host && selectedPath() === item.project ? openFileRequest() : null
+                        selectedHost() === item.host &&
+                        selectedPath() === item.project &&
+                        openFileRequest()?.host === item.host &&
+                        openFileRequest()?.project === item.project
+                          ? openFileRequest()
+                          : null
                       }
                       onCiteSelection={(citation) => appendCitationToDraft(citation)}
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
