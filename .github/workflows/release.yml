@@ -16,7 +16,7 @@ jobs:
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-22.04
     outputs:
-      id: ${{ steps.draft.outputs.id }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - name: 准备草稿发布
         id: draft
@@ -27,15 +27,16 @@ jobs:
         run: |
           release="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG)')"
           if [ -z "$release" ]; then
-            gh release create "$TAG" --verify-tag --draft --title "$TAG" \
-              --notes '未签名的桌面安装包，不提供自动更新。'
-            release="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG)')"
+            release="$(gh api --method POST "repos/$GH_REPO/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$TAG" \
+              -F draft=true -f body='未签名的桌面安装包，不提供自动更新。')"
           fi
-          id="$(jq -er 'select(.draft == true) | .id' <<< "$release")" || {
+          id="$(jq -r 'select(.draft == true) | .id' <<< "$release")"
+          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
             echo "::error::发布草稿不存在，或该标签已发布。"
             exit 1
-          }
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.target }}
@@ -91,8 +92,9 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=4096
         with:
-          releaseId: ${{ needs.release.outputs.id }}
+          releaseId: ${{ needs.release.outputs.release_id }}
           includeUpdaterJson: false
           args: >-
             --target ${{ matrix.target }}
