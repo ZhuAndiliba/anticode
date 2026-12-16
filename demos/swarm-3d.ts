@@ -20,9 +20,14 @@ document.body.innerHTML = `<div class="app" id="app">
   </main></div><div id="toast" class="toast" role="status" hidden></div><dialog id="session"><div class="eyebrow">${t.session}</div><div class="dialog-head"><h2 id="session-title"></h2><button class="secondary" id="close">${t.close}</button></div><p id="session-brief"></p><p>${t.sessionHint}</p><div class="transcript" id="transcript"></div></dialog>`;
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const restButton = document.createElement("button");
+restButton.type = "button";
+restButton.textContent = t.rest;
+restButton.setAttribute("aria-pressed", "false");
+get("finish").after(restButton);
 let members: SwarmMember[] = structuredClone(t.members) as SwarmMember[];
 let messages: SwarmMessage[] = structuredClone(t.initialMessages);
-let seq = 3, step = 0, spawnCount = 0, paused = false, flat = false;
+let seq = 3, step = 0, spawnCount = 0, paused = false, flat = false, resting = false;
 let scene: SwarmScene | undefined;
 let toastTimer: ReturnType<typeof setTimeout>;
 const media = matchMedia("(prefers-reduced-motion: reduce)");
@@ -69,6 +74,7 @@ function post(agent: string, text: string) { messages.push({ seq: ++seq, agent, 
 function send() {
   // Automatic chatter never replaces an idle worker's explicit result tag.
   const pool = t.messages.filter((message) => members.some((member) => (member.name ?? "coordinator") === message.agent && member.status === "running"));
+  if (!pool.length) return;
   const message = pool[step++ % pool.length];
   if (message) post(message.agent, message.text);
 }
@@ -104,8 +110,19 @@ function change(state: "approval" | "done" | "failed", text: string) {
 }
 get("approve").onclick = () => change("approval", t.awaiting);
 get("finish").onclick = () => change("done", t.completed);
+restButton.onclick = () => {
+  resting = !resting;
+  restButton.textContent = resting ? t.work : t.rest;
+  restButton.setAttribute("aria-pressed", String(resting));
+  for (const member of members) {
+    member.status = resting ? "idle" : "running";
+    if (resting && member.name !== null) messages.push({ seq: ++seq, agent: member.name, text: `[done] ${t.completed}` });
+  }
+  messages = messages.slice(-80);
+  update();
+};
 get("fail").onclick = () => change("failed", t.errored);
-get("reset").onclick = () => { members = structuredClone(t.members) as SwarmMember[]; messages = structuredClone(t.initialMessages); seq = 3; step = spawnCount = 0; setMode(); };
+get("reset").onclick = () => { members = structuredClone(t.members) as SwarmMember[]; messages = structuredClone(t.initialMessages); seq = 3; step = spawnCount = 0; resting = false; restButton.textContent = t.rest; restButton.setAttribute("aria-pressed", "false"); setMode(); };
 get("pause").onclick = () => { paused = !paused; scene?.setPaused(paused); get("pause").textContent = paused ? t.resume : t.pause; get("pause").setAttribute("aria-pressed", String(paused)); };
 get("focus").onclick = () => { const focused = get("app").classList.toggle("focused"); get("focus").textContent = focused ? t.unfocus : t.focus; get("focus").setAttribute("aria-pressed", String(focused)); };
 get("toggle").onclick = () => { flat = !flat; setMode(); };

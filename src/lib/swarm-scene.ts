@@ -1,13 +1,15 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { appearanceSeed, pixelBee, pixelHive, pixelHoney, VoxelBuilder, voxelSurface } from "./swarm-voxel";
+import { appearanceSeed, pixelBee, pixelHive, pixelHoney, pixelPerch, VoxelBuilder, voxelSurface } from "./swarm-voxel";
 import { honeyArc } from "./swarm-ballistics";
+import { assignBerths, berthPosition } from "./swarm-berths";
 import { beeState, messageRoutes, type BeeState, type SwarmMember, type SwarmMessage } from "./swarm-model";
 import { swarmScene as t } from "../locales/zh-CN";
 
-type Bee = { member: SwarmMember; group: THREE.Group; wings: THREE.Mesh[]; scarf?: THREE.Group; body: THREE.MeshStandardMaterial; label: HTMLButtonElement; state: BeeState; index: number; born: number; receivedAt: number; initialized: boolean };
+type Bee = { member: SwarmMember; group: THREE.Group; wings: THREE.Mesh[]; scarf?: THREE.Group; body: THREE.MeshStandardMaterial; perch?: ReturnType<typeof pixelPerch>; berth?: ReturnType<typeof berthPosition>; label: HTMLButtonElement; state: BeeState; index: number; born: number; receivedAt: number; initialized: boolean };
 type Flight = { from: string; to: string; text: string; start: number; arrivedAt?: number; origin?: THREE.Vector3; target?: THREE.Vector3; lift: number; shell: THREE.Group; splash: THREE.Group };
 const colors: Record<BeeState, number> = { running: 0xffc844, waiting: 0xffd34d, done: 0xffc844, error: 0xf17b78, ended: 0xb2b0a3, unknown: 0xc5bd9d };
+const statusColors: Record<BeeState, number> = { running: 0x27855f, waiting: 0x5963d6, done: 0x737d91, error: 0xc64949, ended: 0x737d91, unknown: 0x737d91 };
 
 /** One bounded, disposable scene shared by the native sidebar and offline demo. */
 export class SwarmScene {
@@ -16,6 +18,7 @@ export class SwarmScene {
   private renderer: THREE.WebGLRenderer;
   private controls: OrbitControls;
   private bees = new Map<string, Bee>();
+  private berths = new Map<string, number>();
   private flights: Flight[] = [];
   private frame = 0;
   private clock = 0;
@@ -148,11 +151,11 @@ export class SwarmScene {
       const a = i * 2.399;
       const radius = 9 + i % 6;
       const x = Math.cos(a) * radius, z = Math.sin(a) * radius * 0.65;
-      const color = [0xf0a9a1, 0xf4d378, 0xe7c0da, 0xf8f8e4][i % 4];
+      const color = [0xf0a9a1, 0xc6d1ef, 0xe7c0da, 0xf8f8e4][i % 4];
       meadow.box(0x83a96d, x, -6.9, z, 0.3, 1.8, 0.3);
       meadow.box(color, x, -5.9, z, 1.5, 0.5, 0.6);
       meadow.box(color, x, -5.9, z, 0.6, 0.5, 1.5);
-      meadow.box(0xe9bb62, x, -5.55, z, 0.5, 0.3, 0.5);
+      meadow.box(0xdde3c1, x, -5.55, z, 0.5, 0.3, 0.5);
     }
     this.scene.add(meadow.build().group);
     const clouds = new VoxelBuilder(0.32);
@@ -172,7 +175,7 @@ export class SwarmScene {
     }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    this.scene.add(new THREE.Points(geometry, new THREE.PointsMaterial({ color: 0xe1bd6f, size: 0.035, opacity: 0.45, transparent: true })));
+    this.scene.add(new THREE.Points(geometry, new THREE.PointsMaterial({ color: 0xe8eff1, size: 0.035, opacity: 0.45, transparent: true })));
   }
   private makeBee(member: SwarmMember, index: number, animate: boolean): Bee {
     const { group, wings, scarf, body } = pixelBee(appearanceSeed(`${member.id}:${this.wardrobe}`));
@@ -183,7 +186,14 @@ export class SwarmScene {
     label.addEventListener("click", () => this.onSelect(member.id));
     this.labels.append(label);
     this.scene.add(group);
-    return { member, group, wings, scarf, body, label, state: "running", index, born: animate ? this.clock : -10, receivedAt: -10, initialized: false };
+    const slot = this.berths.get(member.id);
+    const berth = slot === undefined ? undefined : berthPosition(slot);
+    const perch = berth ? pixelPerch(appearanceSeed(member.id)) : undefined;
+    if (perch && berth) {
+      perch.group.position.set(berth.x, berth.y - 0.4, berth.z);
+      this.scene.add(perch.group);
+    }
+    return { member, group, wings, scarf, body, perch, berth, label, state: "running", index, born: animate ? this.clock : -10, receivedAt: -10, initialized: false };
   }
 
   shuffleLooks() {
@@ -205,10 +215,12 @@ export class SwarmScene {
 
   setData(members: readonly SwarmMember[], messages: readonly SwarmMessage[]) {
     if (this.disposed) return;
+    this.berths = assignBerths(members.filter((member) => member.name !== null).map((member) => member.id), this.berths);
     const existing = new Set(members.map((m) => m.id));
     for (const [id, bee] of this.bees) if (!existing.has(id)) {
       this.scene.remove(bee.group);
       this.disposeObject(bee.group);
+      if (bee.perch) { this.scene.remove(bee.perch.group); this.disposeObject(bee.perch.group); }
       bee.label.remove();
       this.bees.delete(id);
     }
@@ -222,6 +234,10 @@ export class SwarmScene {
       bee.index = index++;
       bee.member = member;
       bee.state = beeState(member, messages);
+      if (bee.perch) {
+        bee.perch.group.visible = bee.state !== "running";
+        bee.perch.indicator.color.setHex(statusColors[bee.state]);
+      }
       bee.label.textContent = member.name ?? t.coordinator;
       bee.label.dataset.state = bee.state;
       bee.label.title = `${member.name ?? t.coordinator} · ${t.states[bee.state]} · ${t.openSession}`;
@@ -279,16 +295,19 @@ export class SwarmScene {
       const r = 2.8 + i % 4 * 0.65;
       const target = new THREE.Vector3();
       if (bee.member.name === null) target.set(0, -0.25, 1.18);
-      else if (bee.state === "done" || bee.state === "ended") target.set(Math.cos(i * 2.4) * 0.7, -0.6 + i % 3 * 0.2, 0.65);
-      else if (bee.state === "error") target.set(Math.cos(i * 2.4) * 2.2, -1.5 + Math.sin(this.clock) * 0.025, Math.sin(i * 2.4) * 2);
-      else if (bee.state === "waiting" || bee.state === "unknown") target.set(Math.cos(i * 2.4) * r, 0.6 + Math.sin(this.clock * 1.7 + i) * 0.08, Math.sin(i * 2.4) * r);
+      else if (bee.state !== "running" && bee.berth) {
+        const hovering = bee.state === "waiting" || bee.state === "unknown";
+        target.set(bee.berth.x, bee.berth.y + (hovering ? 0.38 + Math.sin(this.clock * 1.7 + i) * 0.045 : 0), bee.berth.z);
+      }
       else target.set(Math.cos(a) * r * 1.22, 0.35 + Math.sin(a * 1.8 + i) * 1.4, Math.sin(a * 1.13) * r * 0.7);
       const birth = Math.min(1, (this.clock - bee.born) / 1.6);
       target.multiplyScalar(1 - Math.pow(1 - birth, 3));
       bee.group.position.lerp(target, bee.initialized ? Math.min(1, delta * 3.5) : 1);
       bee.initialized = true;
       if (bee.state === "running") bee.group.rotation.y = Math.atan2(-Math.cos(a * 1.13) * 1.13 * 0.7 * speed, -Math.sin(a) * speed);
-      bee.group.rotation.z = bee.state === "error" ? -0.5 : Math.sin(this.clock * 4 + i) * 0.13;
+      else bee.group.rotation.y = -Math.PI / 2 + Math.sin(i * 2.4) * 0.3;
+      const resting = bee.state === "done" || bee.state === "ended";
+      bee.group.rotation.z = bee.state === "error" ? -0.3 : Math.sin(this.clock * 4 + i) * (resting ? 0.015 : 0.13);
       if (active?.origin && active.target) {
         const age = this.clock - active.start;
         const sender = active.from === bee.member.id;
@@ -312,15 +331,19 @@ export class SwarmScene {
         }
       }
       // Keep the wingbeat frequency unchanged; render every display frame instead.
-      bee.wings.forEach((wing, n) => { wing.rotation.x = Math.sin(this.clock * 42 + n * Math.PI) * 0.8; });
+      bee.wings.forEach((wing, n) => { wing.rotation.x = resting ? (n ? -1 : 1) * 0.18 : Math.sin(this.clock * 42 + n * Math.PI) * 0.8; });
       if (bee.scarf) {
         bee.scarf.rotation.y = Math.sin(this.clock * 6 + i) * 0.2;
         bee.scarf.rotation.z = Math.sin(this.clock * 7 + i) * 0.14;
       }
-      // Keep the text opaque; pulse only the waiting bee, not its entire card.
+      // Keep the text opaque; pulse the waiting flower, not the entire card.
       const received = Math.max(0, 1 - (this.clock - bee.receivedAt) / 0.35);
-      bee.body.emissive.setHex(received ? 0xb7ff90 : bee.state === "waiting" ? 0xeabc38 : 0x000000);
-      bee.body.emissiveIntensity = received ? received * 1.5 : bee.state === "waiting" ? 0.1 + (Math.sin(this.clock * 3) + 1) * 0.1 : 0;
+      bee.body.emissive.setHex(received ? 0xb7ff90 : 0x000000);
+      bee.body.emissiveIntensity = received ? received * 1.5 : 0;
+      if (bee.perch) {
+        bee.perch.indicator.emissive.setHex(statusColors[bee.state]);
+        bee.perch.indicator.emissiveIntensity = bee.state === "waiting" ? 0.12 + Math.sin(this.clock * 3) * 0.06 : 0;
+      }
       if (bee.member.name === null && received) for (const material of this.hiveMaterials) {
         material.emissive.setHex(0xb7ff90);
         material.emissiveIntensity = received * 1.2;
@@ -398,6 +421,9 @@ export class SwarmScene {
     this.mailTo.textContent = flight ? this.bees.get(flight.to)?.member.name ?? t.coordinator : "";
     this.mailState.textContent = t.mail[phase];
     this.mailText.textContent = flight?.text ?? t.mailHint;
+    this.mailText.title = this.mailText.textContent;
+    this.mailFrom.title = this.mailFrom.textContent;
+    this.mailTo.title = this.mailTo.textContent;
   }
   private removeFlight(flight: Flight) {
     for (const effect of [flight.shell, flight.splash]) {

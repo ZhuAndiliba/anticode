@@ -96,6 +96,19 @@ export function pixelHive() {
   return hive.build();
 }
 
+/** A little resting flower: the center carries status, not the bee's clothes. */
+export function pixelPerch(seed: number) {
+  const flower = new VoxelBuilder(0.1);
+  const petals = [0xf7eee8, 0xf2e4ef, 0xe8edf7][seed % 3];
+  flower.box(0x71956c, 0, -2.2, 0, 0.8, 4.2, 0.8);
+  flower.box(0x92b087, -1.2, -2.1, 0, 2.4, 0.6, 1.2);
+  flower.box(petals, 0, 0, 0, 10, 1.2, 3.6);
+  flower.box(petals, 0, 0, 0, 3.6, 1.2, 10);
+  flower.box(0x5963d6, 0, 0.65, 0, 3.8, 1, 3.8);
+  const built = flower.build();
+  return { group: built.group, indicator: built.materials.get(0x5963d6)! };
+}
+
 export function pixelHoney() {
   const honey = new VoxelBuilder(0.1);
   honey.box(0xc97e16, 0, 0, 0, 4, 3, 3);
