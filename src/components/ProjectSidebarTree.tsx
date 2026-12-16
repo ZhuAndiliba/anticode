@@ -778,31 +778,6 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               <button
                 type="button"
                 class="ag-tree-icon-btn"
-                classList={{ "is-pinned": conv.pinned }}
-                title={conv.pinned ? zh.contextMenuItems3 : zh.contextMenuItems4}
-                aria-label={conv.pinned ? zh.contextMenuItems3 : zh.contextMenuItems4}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void props.onTogglePinConversation?.(conv, !conv.pinned);
-                }}
-              >
-                <Pin size={11} />
-              </button>
-              <button
-                type="button"
-                class="ag-tree-icon-btn"
-                title={zh.contextMenuItems5}
-                aria-label={zh.contextMenuItems5}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void props.onArchiveConversation?.(conv, true);
-                }}
-              >
-                <Archive size={11} />
-              </button>
-              <button
-                type="button"
-                class="ag-tree-icon-btn"
                 title={zh.renderConversationRowTitle}
                 aria-label={zh.renderConversationRowTitle}
                 onClick={(e) =>

@@ -59,7 +59,7 @@
 }
 
 .diag-host-chip {
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   background: var(--bg-subtle);
@@ -244,7 +244,7 @@
 
 .diag-pill-num {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   opacity: 0.85;
   font-variant-numeric: tabular-nums;
 }
@@ -332,7 +332,7 @@
 
 .diag-count-pill {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   background: var(--bg-surface);
@@ -386,7 +386,7 @@
 .diag-kind-tag,
 .diag-note-tag,
 .diag-size-pill {
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
   background: var(--bg-subtle);
@@ -403,7 +403,7 @@
 .diag-status-pill {
   display: inline-flex;
   align-items: center;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
@@ -449,7 +449,7 @@
   background: var(--bg-code);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -466,7 +466,7 @@
 .diag-item-path {
   display: block;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-faint);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -579,7 +579,7 @@
 }
 
 .diag-snapshot-info code {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -608,7 +608,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -714,7 +714,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
 }
 
@@ -736,7 +736,7 @@
 }
 
 .diag-mem-stat span {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -813,7 +813,7 @@
 
 .diag-log-count {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -833,7 +833,7 @@
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11px;
   font-family: var(--font-mono);
 }
 

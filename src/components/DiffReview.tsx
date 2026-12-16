@@ -723,21 +723,21 @@ export function DiffReview(props: DiffReviewProps) {
               </strong>
               <button
                 type="button"
+                class="diff-discard-all"
+                disabled={!!busy() || !props.items.length}
+                onClick={() => void discard(props.items.map((item) => item.uri))}
+              >
+                <Undo2 size={12} />
+                <span>{zh.span4}</span>
+              </button>
+              <button
+                type="button"
                 class="secondary diff-keep-btn"
                 disabled={!!busy() || reviewedCount() === props.items.length}
                 onClick={keepAll}
               >
                 <CheckCheck size={13} />
                 <span>{zh.span3}</span>
-              </button>
-              <button
-                type="button"
-                class="secondary diff-discard"
-                disabled={!!busy() || !props.items.length}
-                onClick={() => void discard(props.items.map((item) => item.uri))}
-              >
-                <Undo2 size={13} />
-                <span>{zh.span4}</span>
               </button>
             </div>
 
@@ -759,9 +759,25 @@ export function DiffReview(props: DiffReviewProps) {
                     <ExternalLink size={13} />
                   </button>
                 </Show>
-                <span class="diff-mode-label">
-                  {monacoFailed() ? t.diff.unified : viewMode() === "split" ? zh.title5 : zh.title6}
-                </span>
+                <button
+                  type="button"
+                  class="secondary compact diff-keep-btn"
+                  classList={{ active: reviewed().has(file().uri) }}
+                  disabled={!!busy()}
+                  onClick={() => toggleKeep(file().uri, !reviewed().has(file().uri))}
+                >
+                  <Check size={13} />
+                  <span>{reviewed().has(file().uri) ? zh.span5 : zh.span6}</span>
+                </button>
+                <button
+                  type="button"
+                  class="secondary compact diff-discard"
+                  disabled={!!busy()}
+                  onClick={() => void discard([file().uri])}
+                >
+                  <Undo2 size={13} />
+                  <span>{zh.span7}</span>
+                </button>
               </div>
             </div>
           </>
@@ -810,35 +826,6 @@ export function DiffReview(props: DiffReviewProps) {
         </div>
       </Show>
 
-      <Show when={current()}>
-        {(file) => {
-          const isReviewed = () => reviewed().has(file().uri);
-          return (
-            <div class="diff-actions" role="group" aria-label={t.diff.fileActions}>
-              <strong>{t.diff.fileActions}</strong>
-              <button
-                type="button"
-                class="secondary diff-keep-btn"
-                classList={{ active: isReviewed() }}
-                disabled={!!busy()}
-                onClick={() => toggleKeep(file().uri, !isReviewed())}
-              >
-                <Check size={13} />
-                <span>{isReviewed() ? zh.span5 : zh.span6}</span>
-              </button>
-              <button
-                type="button"
-                class="secondary diff-discard"
-                disabled={!!busy()}
-                onClick={() => void discard([file().uri])}
-              >
-                <Undo2 size={13} />
-                <span>{zh.span7}</span>
-              </button>
-            </div>
-          );
-        }}
-      </Show>
     </aside>
   );
 }

@@ -264,10 +264,13 @@ type UnreadEntry = {
   updatedAt: string;
 };
 
+type ToastAction = { label: string; run: () => void };
+
 type ToastMessage = {
   id: number;
   kind: "info" | "success" | "error";
   text: string;
+  action?: ToastAction;
 };
 
 const NEW_CHAT_KEY = "__new__";
@@ -855,13 +858,13 @@ function App() {
   const mentionFetchInflight = new Set<string>();
   const slashFetchInflight = new Set<string>();
 
-  function showToast(text: string, kind: "info" | "success" | "error" = "info") {
+  function showToast(text: string, kind: "info" | "success" | "error" = "info", action?: ToastAction) {
     const id = ++toastSeq;
-    setToast({ id, kind, text });
+    setToast({ id, kind, text, action });
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
-    }, 2600);
+    }, action ? 6000 : 2600);
   }
 
   const projectPaths = (alias: string): string[] => (Object.hasOwn(projects(), alias) ? projects()[alias] : []);
@@ -1209,6 +1212,14 @@ function App() {
   }) {
     setOverviewInit(opts ?? {});
     setView("overview");
+  }
+
+  function shortcutCombo(id: (typeof SHORTCUT_DEFINITIONS)[number]["id"]): string {
+    return (
+      settings().customKeybindings?.[id] ||
+      SHORTCUT_DEFINITIONS.find((d) => d.id === id)?.defaultCombo ||
+      ""
+    );
   }
 
   function selectPanel(name: WorkbenchTab) {
@@ -1640,9 +1651,7 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       const lowerKey = event.key.toLowerCase();
-      const customKb = settings().customKeybindings ?? {};
-      const comboFor = (id: (typeof SHORTCUT_DEFINITIONS)[number]["id"]) =>
-        customKb[id] || SHORTCUT_DEFINITIONS.find((d) => d.id === id)?.defaultCombo || "";
+      const comboFor = shortcutCombo;
 
       if (matchesShortcutCombo(event, comboFor("globalSearch"))) {
         event.preventDefault();
@@ -2479,7 +2488,13 @@ function App() {
           : item,
       );
       setHistory(hostKey(host), "items", sortConversations(nextItems));
-      showToast(nextArchived ? zh.setConversationArchived : zh.setConversationArchived2, "success");
+      showToast(
+        nextArchived ? zh.setConversationArchived : zh.setConversationArchived2,
+        "success",
+        nextArchived
+          ? { label: zh.undoArchive, run: () => void setConversationArchived(host, conv, false) }
+          : undefined,
+      );
     } catch (error) {
       showToast(zh.setConversationArchived5(nextArchived ? zh.setConversationArchived3 : zh.setConversationArchived4, String(error)), "error");
     }
@@ -4114,6 +4129,24 @@ function App() {
     return [preview, ...agentDiffs];
   });
 
+  // An empty new conversation has nothing to review: fold the Changes panel away
+  // and bring it back once the agent produces changes.
+  let panelAutoCollapsed = false;
+  createEffect(() => {
+    if (workspaceMode() !== "agent" || tab() !== "Changes") return;
+    const c = chat();
+    const hasDiffs = effectiveDiffItems().length > 0;
+    if (!hasDiffs && c && !c.loading && c.messages.length === 0 && !c.pending) {
+      if (untrack(inspector)) {
+        setInspector(false);
+        panelAutoCollapsed = true;
+      }
+    } else if (hasDiffs && panelAutoCollapsed) {
+      panelAutoCollapsed = false;
+      setInspector(true);
+    }
+  });
+
   return (
     <div class="app-root">
       <div class="ag-wallpaper-slot" aria-hidden="true" />
@@ -4230,7 +4263,9 @@ function App() {
                               <HostKindIcon kind={host.kind} size={13} />
                             </span>
                             <span class="host-label">{host.label}</span>
-                            <span class={`kind-pill compact kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
+                            <Show when={hostKindLabel(host.kind) !== host.label}>
+                              <span class={`kind-pill compact kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
+                            </Show>
                           </button>
                           <button
                             class="icon host-add-btn"
@@ -4469,13 +4504,13 @@ function App() {
                 <button
                   type="button"
                   class="topbar-search-btn"
-                  title={zh.title}
+                  title={zh.globalSearchTitle(shortcutCombo("globalSearch"))}
                   aria-label={zh.ariaLabel}
                   onClick={() => setGlobalSearchOpen(true)}
                 >
                   <Search size={13} />
                   <span class="topbar-search-label">{zh.workbenchTabsLabel2}</span>
-                  <kbd class="topbar-kbd">Ctrl+Alt+F</kbd>
+                  <kbd class="topbar-kbd">{shortcutCombo("globalSearch")}</kbd>
                 </button>
                 <Show
                   when={session().upgrading}
@@ -4546,7 +4581,10 @@ function App() {
                     title={inspector() ? ui("hideDetails") : ui("showDetails")}
                     aria-label={inspector() ? ui("hideDetails") : ui("showDetails")}
                     aria-expanded={inspector()}
-                    onClick={() => setInspector(!inspector())}
+                    onClick={() => {
+                      panelAutoCollapsed = false;
+                      setInspector(!inspector());
+                    }}
                   >
                     {inspector() ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
                   </button>
@@ -4751,16 +4789,6 @@ function App() {
                               >
                                 <RefreshCw size={13} classList={{ spin: !!hostHistory(selectedHost()).loading }} />
                               </button>
-                              <Show when={isConfiguredProject()}>
-                                <button
-                                  class="icon"
-                                  title={t.sidebar.newChat}
-                                  aria-label={t.sidebar.newChat}
-                                  onClick={() => startNewChat()}
-                                >
-                                  <Plus size={15} />
-                                </button>
-                              </Show>
                             </div>
                           </div>
                           <Show when={selectedCascade() && selectedPath() && !isConfiguredProject()}>
@@ -5329,17 +5357,6 @@ function App() {
                       </button>
                     )}
                   </For>
-                  <Show when={workspaceMode() === "agent"}>
-                    <button
-                      type="button"
-                      class="icon panel-close"
-                      title={ui("hideDetails")}
-                      aria-label={ui("hideDetails")}
-                      onClick={() => setInspector(false)}
-                    >
-                      <X size={14} />
-                    </button>
-                  </Show>
                 </nav>
 
                 {/* Files (ProjectFiles workbenches preserved per host+project) */}
@@ -5702,8 +5719,27 @@ function App() {
         {/* Subtle Non-Intrusive Action Toast */}
         <Show when={toast()}>
           {(item) => (
-            <div class={`ag-toast is-${item().kind}`} role="status" aria-live="polite">
+            <div
+              class={`ag-toast is-${item().kind}`}
+              classList={{ "has-action": Boolean(item().action) }}
+              role="status"
+              aria-live="polite"
+            >
               <span>{item().text}</span>
+              <Show when={item().action}>
+                {(action) => (
+                  <button
+                    type="button"
+                    class="ag-toast-action"
+                    onClick={() => {
+                      setToast(null);
+                      action().run();
+                    }}
+                  >
+                    {action().label}
+                  </button>
+                )}
+              </Show>
             </div>
           )}
         </Show>

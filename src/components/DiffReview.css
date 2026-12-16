@@ -224,8 +224,8 @@
 }
 
 .diff-panel .diff-mini-btn {
-  width: 21px;
-  height: 21px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
@@ -425,4 +425,31 @@
   color: var(--text-muted);
   font-size: var(--text-sm);
   line-height: 1.6;
+}
+
+/* Destructive "discard all" sits apart from "keep all" and stays quiet until hovered. */
+.diff-panel .diff-batch-bar strong {
+  margin-right: 4px;
+}
+
+.diff-panel .diff-discard-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.diff-panel .diff-discard-all:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.diff-panel .diff-preview-file-actions button.compact {
+  padding: 3px 8px;
+  font-size: var(--text-xs);
 }

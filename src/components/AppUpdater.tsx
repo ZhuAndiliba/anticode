@@ -1,6 +1,6 @@
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { Download, RefreshCw } from "lucide-solid";
+import { CircleArrowUp, Download, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, messages } from "../locales/zh-CN";
 import { appUpdaterText as zh } from "../locales/zh-CN";
@@ -162,7 +162,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     >
       <>
         <button type="button" class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
-          <RefreshCw size={13} />
+          <CircleArrowUp size={13} />
         </button>
         <dialog
           class="dialog"

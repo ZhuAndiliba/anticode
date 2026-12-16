@@ -172,7 +172,7 @@
 
 .live-activity-row-dur {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
   flex-shrink: 0;
 }

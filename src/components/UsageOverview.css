@@ -717,7 +717,7 @@
   height: 16px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--danger-soft);
   color: var(--danger);
@@ -775,7 +775,7 @@
   align-items: center;
   justify-content: space-between;
   min-width: 460px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1089,7 +1089,7 @@
   align-items: center;
   padding: 1px 5px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--danger-soft);
   color: var(--danger);
@@ -1101,7 +1101,7 @@
   align-items: center;
   padding: 1px 5px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--accent-soft);
   color: var(--accent);
@@ -1158,7 +1158,7 @@
 }
 
 .ov-effort {
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 15px;
   padding: 0 5px;
   border: 1px solid var(--border-default);
