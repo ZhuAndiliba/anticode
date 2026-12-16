@@ -118,6 +118,7 @@ struct AppState {
     last_restart_ms: Mutex<HashMap<String, u64>>,
     html_previews: Mutex<std::collections::VecDeque<(String, HtmlPreviewSession)>>,
     account_logins: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    dropped_paths: std::sync::Mutex<std::collections::VecDeque<PathBuf>>,
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
     force_closing: AtomicBool,
@@ -3709,6 +3710,26 @@ async fn serve_agpreview_request(
 }
 
 #[tauri::command]
+async fn read_local_dropped_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> CommandResult<diagnostics::LocalDroppedFileData> {
+    Box::pin(async {
+        let requested = PathBuf::from(path.trim());
+        let allowed = {
+            let guard = state.dropped_paths.lock().unwrap();
+            guard.iter().any(|p| p == &requested)
+        };
+        if !allowed {
+            bail!("只允许读取刚刚拖入窗口的本地文件。");
+        }
+        diagnostics::read_local_dropped_file(requested).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 fn get_active_stream_count(state: State<'_, AppState>) -> usize {
     state.active_streams.load(Ordering::SeqCst)
 }
@@ -3847,6 +3868,7 @@ fn main() {
                 last_restart_ms: Mutex::new(HashMap::new()),
                 html_previews: Mutex::new(std::collections::VecDeque::new()),
                 account_logins: Mutex::new(HashMap::new()),
+                dropped_paths: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 force_closing: AtomicBool::new(false),
@@ -3856,6 +3878,17 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event
+                && let Some(state) = window.try_state::<AppState>()
+                && let Ok(mut guard) = state.dropped_paths.lock()
+            {
+                for p in paths {
+                    guard.push_back(p.clone());
+                    while guard.len() > 64 {
+                        guard.pop_front();
+                    }
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let Some(state) = window.try_state::<AppState>() else {
                     return;
@@ -4006,6 +4039,7 @@ fn main() {
             read_inline_image,
             read_artifact_file,
             read_html_preview,
+            read_local_dropped_file,
             get_active_stream_count,
             confirm_force_close,
             cancel_chat,

@@ -42,6 +42,7 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { formatFileCitation } from "../lib/droppedFiles";
 
 export type ComposerModel = {
   id: string;
@@ -81,6 +82,7 @@ export type ComposerQuoteAttachment = {
 export type PastedTextCapsule = {
   id: string;
   index: number;
+  label?: string;
   text: string;
   charCount: number;
   lineCount: number;
@@ -210,6 +212,7 @@ export type ChatComposerProps = {
   onPastedBlocksChange?: (blocks: PastedTextCapsule[]) => void;
   longPasteThreshold?: number;
   sendShortcut?: "enter" | "ctrl_enter";
+  externalDraggingFiles?: boolean;
   onSendPayload?: (payload: ComposerSendPayload) => void;
 
   mentionFiles?: readonly string[];
@@ -608,7 +611,9 @@ function composeFinalText(
     }
   }
   if (pastes.length === 0) return out;
-  const pasteBody = pastes.map((p) => p.text).join("\n\n");
+  const pasteBody = pastes
+    .map((p) => (p.label ? `[附件文件: ${p.label}]\n${p.text}` : p.text))
+    .join("\n\n");
   if (!out.trim()) return pasteBody;
   return `${out.trimEnd()}\n\n${pasteBody}`;
 }
@@ -639,6 +644,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // UI interaction state
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [draggingConversation, setDraggingConversation] = createSignal(false);
+  const [draggingProjectFile, setDraggingProjectFile] = createSignal(false);
   const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
     img: ComposerImageAttachment;
     left: number;
@@ -1552,29 +1558,58 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return zh.formatConversationMention(cleanTitle, item.cascadeId);
   }
 
+  async function ingestDroppedTextFiles(files: readonly File[]) {
+    const MAX_TEXT_BYTES = 512 * 1024;
+    const existing = [...activePastes()];
+    const added: PastedTextCapsule[] = [];
+    for (const file of files) {
+      if (file.size <= 0 || file.size > MAX_TEXT_BYTES) continue;
+      try {
+        const text = await file.text();
+        if (!text || text.slice(0, 8192).includes("\0")) continue;
+        added.push({
+          id: uid("file"),
+          index: existing.length + added.length + 1,
+          label: file.name || "file.txt",
+          text,
+          charCount: text.length,
+          lineCount: text.split(/\r?\n/).length,
+        });
+      } catch {
+        // Ignore unreadable dropped file
+      }
+    }
+    if (added.length > 0) {
+      updatePastes([...existing, ...added]);
+    }
+  }
+
   function handleDragEnter(event: DragEvent) {
     if (props.disabled) return;
     const types = event.dataTransfer?.types;
     if (!types) return;
     const isConv = types.includes("application/x-antigravity-conversation");
+    const isProjFile = types.includes("application/x-antigravity-file");
     const isFiles = types.includes("Files");
-    if (!isConv && !isFiles) return;
+    if (!isConv && !isProjFile && !isFiles) return;
     event.preventDefault();
     dragDepth += 1;
-    if (isConv) {
-      setDraggingConversation(true);
-      setDraggingFiles(false);
-    } else {
-      setDraggingFiles(true);
-      setDraggingConversation(false);
-    }
+    setDraggingConversation(isConv);
+    setDraggingProjectFile(!isConv && isProjFile);
+    setDraggingFiles(!isConv && !isProjFile && isFiles);
   }
 
   function handleDragOver(event: DragEvent) {
     if (props.disabled) return;
     const types = event.dataTransfer?.types;
     if (!types) return;
-    if (!types.includes("Files") && !types.includes("application/x-antigravity-conversation")) return;
+    if (
+      !types.includes("Files") &&
+      !types.includes("application/x-antigravity-conversation") &&
+      !types.includes("application/x-antigravity-file")
+    ) {
+      return;
+    }
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = "copy";
@@ -1582,12 +1617,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleDragLeave(event: DragEvent) {
-    if (!draggingFiles() && !draggingConversation()) return;
+    if (!draggingFiles() && !draggingConversation() && !draggingProjectFile()) return;
     event.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) {
       setDraggingFiles(false);
       setDraggingConversation(false);
+      setDraggingProjectFile(false);
     }
   }
 
@@ -1599,6 +1635,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       dragDepth = 0;
       setDraggingFiles(false);
       setDraggingConversation(false);
+      setDraggingProjectFile(false);
       try {
         const parsed = JSON.parse(rawConv) as MentionConversationItem;
         if (parsed?.cascadeId) {
@@ -1611,17 +1648,44 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
 
+    const rawProjFile = event.dataTransfer?.getData("application/x-antigravity-file");
+    if (rawProjFile) {
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepth = 0;
+      setDraggingFiles(false);
+      setDraggingConversation(false);
+      setDraggingProjectFile(false);
+      try {
+        const parsed = JSON.parse(rawProjFile) as { path?: string };
+        const citation = parsed?.path ? formatFileCitation(parsed.path) : "";
+        if (citation) {
+          insertPlainTextAtCaret(`${citation} `);
+          editorEl?.focus();
+        }
+      } catch {
+        // Ignore malformed drag payload
+      }
+      return;
+    }
+
     if (!draggingFiles() && !event.dataTransfer?.files?.length) return;
-    const files = Array.from(event.dataTransfer?.files ?? []).filter((f) =>
-      f.type.startsWith("image/"),
-    );
+    const allFiles = Array.from(event.dataTransfer?.files ?? []);
     dragDepth = 0;
     setDraggingFiles(false);
     setDraggingConversation(false);
-    if (files.length === 0) return;
+    setDraggingProjectFile(false);
+    if (allFiles.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
-    void ingestImageFiles(files);
+    const imgFiles = allFiles.filter((f) => f.type.startsWith("image/"));
+    const otherFiles = allFiles.filter((f) => !f.type.startsWith("image/"));
+    if (imgFiles.length > 0) {
+      void ingestImageFiles(imgFiles);
+    }
+    if (otherFiles.length > 0) {
+      void ingestDroppedTextFiles(otherFiles);
+    }
   }
 
   // Long-paste capsule modal actions
@@ -2677,7 +2741,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         classList={{
           "is-disabled": props.disabled,
           "is-pending": props.pending,
-          "is-dragging-files": draggingFiles() || draggingConversation(),
+          "is-dragging-files":
+            draggingFiles() ||
+            draggingConversation() ||
+            draggingProjectFile() ||
+            Boolean(props.externalDraggingFiles),
         }}
         onSubmit={handleSubmit}
         onDragEnter={handleDragEnter}
@@ -2686,13 +2754,31 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         onDrop={handleDrop}
       >
         {/* Drag-and-drop overlay */}
-        <Show when={draggingFiles() || draggingConversation()}>
+        <Show
+          when={
+            draggingFiles() ||
+            draggingConversation() ||
+            draggingProjectFile() ||
+            Boolean(props.externalDraggingFiles)
+          }
+        >
           <div class="chat-composer-drop-overlay" aria-hidden="true">
-            <Show when={draggingConversation()} fallback={<ImagePlus size={18} />}>
+            <Show
+              when={draggingConversation()}
+              fallback={
+                <Show when={draggingProjectFile()} fallback={<ImagePlus size={18} />}>
+                  <FileText size={18} />
+                </Show>
+              }
+            >
               <MessageSquare size={18} />
             </Show>
             <span>
-              {draggingConversation() ? zh.span : copy.dropImage}
+              {draggingConversation()
+                ? zh.span
+                : draggingProjectFile()
+                  ? "松开以引用文件"
+                  : "松开以添加图片或文件"}
             </span>
           </div>
         </Show>
@@ -2806,7 +2892,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   >
                     <FileText size={12} />
                     <span>
-                      {copy.pasteSummaryStart}{capsule.charCount}{copy.charactersBetween}{capsule.lineCount}{copy.linesEnd}
+                      {capsule.label
+                        ? `${capsule.label} (${capsule.lineCount}${copy.linesEnd})`
+                        : `${copy.pasteSummaryStart}${capsule.charCount}${copy.charactersBetween}${capsule.lineCount}${copy.linesEnd}`}
                     </span>
                   </button>
                   <button
@@ -3323,7 +3411,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <div class="chat-composer-paste-modal-header">
                   <div class="chat-composer-paste-modal-title">
                     <FileText size={15} />
-                    <span>{copy.pasteNumberPrefix}{capsule().index}</span>
+                    <span>{capsule().label || `${copy.pasteNumberPrefix}${capsule().index}`}</span>
                     <span class="chat-composer-paste-modal-meta">
                       {pasteModalDraft().length}{copy.pasteCharactersBetween}{pasteModalDraft().split(/\r?\n/).length}{copy.pasteLineSuffix}
                     </span>

@@ -1559,9 +1559,24 @@ pub struct HtmlEntryData {
     pub size_bytes: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDroppedFileData {
+    pub kind: String, // "image" | "text" | "path_only"
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub mime_type: Option<String>,
+    pub base64: Option<String>,
+    pub data_url: Option<String>,
+    pub text: Option<String>,
+    pub truncated: bool,
+}
+
 const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ARTIFACT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_ASSET_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_DROPPED_TEXT_BYTES: u64 = 512 * 1024;
 
 fn percent_decode_path(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -2184,6 +2199,98 @@ base64 < "$p" | tr -d '\r\n'
             Ok((bytes, mime))
         }
     }
+}
+
+pub async fn read_local_dropped_file(local_path: PathBuf) -> Result<LocalDroppedFileData> {
+    tokio::task::spawn_blocking(move || -> Result<LocalDroppedFileData> {
+        let meta = std::fs::metadata(&local_path)
+            .with_context(|| format!("无法访问拖入的文件：{}", local_path.display()))?;
+        let name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| local_path.display().to_string());
+        if meta.is_dir() {
+            return Ok(LocalDroppedFileData {
+                kind: "path_only".to_owned(),
+                name,
+                size_bytes: 0,
+                is_dir: true,
+                mime_type: None,
+                base64: None,
+                data_url: None,
+                text: None,
+                truncated: false,
+            });
+        }
+        let size_bytes = meta.len();
+        let norm = local_path.to_string_lossy().replace('\\', "/");
+        if let Some(mime) = infer_image_mime(&norm) {
+            ensure!(
+                size_bytes <= MAX_INLINE_IMAGE_BYTES,
+                "拖入的图片过大（{} 字节，上限 10 MB）",
+                size_bytes
+            );
+            let bytes = std::fs::read(&local_path)?;
+            let b64 = STANDARD.encode(&bytes);
+            let data_url = format!("data:{mime};base64,{b64}");
+            return Ok(LocalDroppedFileData {
+                kind: "image".to_owned(),
+                name,
+                size_bytes,
+                is_dir: false,
+                mime_type: Some(mime.to_owned()),
+                base64: Some(b64),
+                data_url: Some(data_url),
+                text: None,
+                truncated: false,
+            });
+        }
+
+        if size_bytes == 0 || size_bytes > MAX_DROPPED_TEXT_BYTES {
+            return Ok(LocalDroppedFileData {
+                kind: "path_only".to_owned(),
+                name,
+                size_bytes,
+                is_dir: false,
+                mime_type: None,
+                base64: None,
+                data_url: None,
+                text: None,
+                truncated: false,
+            });
+        }
+
+        let bytes = std::fs::read(&local_path)?;
+        // Reject binary files containing NUL bytes
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            return Ok(LocalDroppedFileData {
+                kind: "path_only".to_owned(),
+                name,
+                size_bytes,
+                is_dir: false,
+                mime_type: None,
+                base64: None,
+                data_url: None,
+                text: None,
+                truncated: false,
+            });
+        }
+
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(LocalDroppedFileData {
+            kind: "text".to_owned(),
+            name,
+            size_bytes,
+            is_dir: false,
+            mime_type: Some("text/plain".to_owned()),
+            base64: None,
+            data_url: None,
+            text: Some(text),
+            truncated: false,
+        })
+    })
+    .await
+    .context("read_local_dropped_file worker panicked")?
 }
 
 fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
@@ -3067,6 +3174,43 @@ sys.stdin.read()
         assert_eq!(asset_path, format!("{dir_str}/g-mono-eclipse.jpg"));
         assert_eq!(mime, "image/jpeg");
         assert!(resolve_preview_asset_path(&dir_str, "../../etc/passwd", Some(&dir_str)).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_local_dropped_files_safely() {
+        let dir = std::env::temp_dir().join(format!("agd-drop-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let text_path = dir.join("notes.ts");
+        std::fs::write(&text_path, "export const x = 42;\n").unwrap();
+        let text_res = read_local_dropped_file(text_path).await.unwrap();
+        assert_eq!(text_res.kind, "text");
+        assert_eq!(text_res.name, "notes.ts");
+        assert!(!text_res.is_dir);
+        assert_eq!(text_res.text.as_deref(), Some("export const x = 42;\n"));
+
+        let png_path = dir.join("pixel.png");
+        std::fs::write(&png_path, [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+        let img_res = read_local_dropped_file(png_path).await.unwrap();
+        assert_eq!(img_res.kind, "image");
+        assert_eq!(img_res.mime_type.as_deref(), Some("image/png"));
+        assert!(img_res
+            .data_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("data:image/png;base64,"));
+
+        let bin_path = dir.join("blob.bin");
+        std::fs::write(&bin_path, [0x01u8, 0x00, 0x02, 0x03]).unwrap();
+        let bin_res = read_local_dropped_file(bin_path).await.unwrap();
+        assert_eq!(bin_res.kind, "path_only");
+        assert!(bin_res.text.is_none());
+
+        let dir_res = read_local_dropped_file(dir.clone()).await.unwrap();
+        assert_eq!(dir_res.kind, "path_only");
+        assert!(dir_res.is_dir);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

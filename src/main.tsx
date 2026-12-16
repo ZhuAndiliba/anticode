@@ -1,5 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import {
   AlertTriangle,
   ArrowRight,
@@ -863,6 +865,7 @@ function App() {
   const [unreadMap, setUnreadMap] = createSignal<Record<string, UnreadEntry>>({});
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
   const [toast, setToast] = createSignal<ToastMessage | null>(null);
+  const [nativeFileDragging, setNativeFileDragging] = createSignal(false);
 
   const panelOpen = () => workspaceMode() === "ide" || inspector();
   const filesVisible = () => view() === "workspace" && panelOpen() && tab() === "Files";
@@ -1797,10 +1800,11 @@ function App() {
     };
     window.addEventListener("contextmenu", onContextMenu);
 
-    // Tauri close-guard & conversations:updated events
+    // Tauri close-guard, drag-drop & conversations:updated events
     let unlistenClose: UnlistenFn | undefined;
     let unlistenConvs: UnlistenFn | undefined;
     let unlistenAccountAuth: UnlistenFn | undefined;
+    let unlistenDragDrop: UnlistenFn | undefined;
     let mounted = true;
 
     void listen<{ activeStreams?: number }>("app:close-requested", async (event) => {
@@ -1863,6 +1867,138 @@ function App() {
       })
       .catch(() => {});
 
+    type LocalDroppedFileData = {
+      kind: "image" | "text" | "path_only";
+      name: string;
+      sizeBytes: number;
+      isDir: boolean;
+      mimeType?: string | null;
+      base64?: string | null;
+      dataUrl?: string | null;
+      text?: string | null;
+      truncated: boolean;
+    };
+
+    const appendDraftToken = (key: string, token: string) => {
+      const prev = drafts[key] ?? "";
+      const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+      setDrafts(key, `${prev}${needsSpace ? " " : ""}${token} `);
+    };
+
+    const handleNativeDroppedFiles = async (paths: readonly string[]) => {
+      if (view() !== "workspace" || !canChat() || paths.length === 0) return;
+      const hostObj = current();
+      const hostKind = hostObj?.kind ?? "local";
+      const wslDistro =
+        hostKind === "wsl"
+          ? hostObj?.wslDistro || hostObj?.alias.replace(/^wsl:/i, "")
+          : undefined;
+      const key = chatKey();
+      const project = selectedPath();
+
+      let imgCount = 0;
+      let citeCount = 0;
+      let attachCount = 0;
+      let skippedCount = 0;
+      let lastError = "";
+
+      for (const rawPath of paths) {
+        if (!rawPath || !rawPath.trim()) continue;
+        if (isDroppedImagePath(rawPath)) {
+          try {
+            const res = await invoke<LocalDroppedFileData>("read_local_dropped_file", { path: rawPath });
+            if (res.kind === "image" && res.base64 && res.dataUrl) {
+              const prevImgs = composerImages[key] ?? [];
+              const nextIndex = prevImgs.length + 1;
+              const nextImg: ComposerImageAttachment = {
+                id: `drop-img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                index: nextIndex,
+                name: res.name || `image-${nextIndex}.png`,
+                mimeType: res.mimeType || "image/png",
+                base64: res.base64,
+                previewUrl: res.dataUrl,
+              };
+              setComposerImages(key, [...prevImgs, nextImg]);
+              appendDraftToken(key, `[Image #${nextIndex}]`);
+              imgCount += 1;
+            } else {
+              skippedCount += 1;
+            }
+          } catch (err) {
+            skippedCount += 1;
+            lastError = String(err instanceof Error ? err.message : err);
+          }
+          continue;
+        }
+
+        const resolved = resolveDroppedPathForHost(rawPath, hostKind, wslDistro, project);
+        if (resolved.kind === "citation") {
+          appendDraftToken(key, resolved.citation);
+          citeCount += 1;
+          continue;
+        }
+
+        try {
+          const res = await invoke<LocalDroppedFileData>("read_local_dropped_file", { path: rawPath });
+          if (res.kind === "text" && res.text) {
+            const prevPastes = composerPastes[key] ?? [];
+            const nextCapsule: PastedTextCapsule = {
+              id: `drop-file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              index: prevPastes.length + 1,
+              label: res.name || "file.txt",
+              text: res.text,
+              charCount: res.text.length,
+              lineCount: res.text.split(/\r?\n/).length,
+            };
+            setComposerPastes(key, [...prevPastes, nextCapsule]);
+            attachCount += 1;
+          } else {
+            skippedCount += 1;
+          }
+        } catch (err) {
+          skippedCount += 1;
+          lastError = String(err instanceof Error ? err.message : err);
+        }
+      }
+
+      if (imgCount > 0 || citeCount > 0 || attachCount > 0) {
+        queueMicrotask(() => composerInputRef?.focus());
+        const parts: string[] = [];
+        if (imgCount > 0) parts.push(`${imgCount} 张图片`);
+        if (citeCount > 0) parts.push(`${citeCount} 个文件引用`);
+        if (attachCount > 0) parts.push(`${attachCount} 个文本附件`);
+        const suffix = skippedCount > 0 ? `，另有 ${skippedCount} 项因体积过大或为二进制/目录已跳过` : "";
+        showToast(`已添加 ${parts.join("、")}${suffix}`, "success");
+      } else if (skippedCount > 0) {
+        showToast(
+          lastError || "远程主机仅支持拖入图片或 512 KB 以内的文本文件",
+          "info",
+        );
+      }
+    };
+
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setNativeFileDragging(view() === "workspace" && canChat());
+          } else if (payload.type === "leave") {
+            setNativeFileDragging(false);
+          } else if (payload.type === "drop") {
+            setNativeFileDragging(false);
+            void handleNativeDroppedFiles(payload.paths);
+          }
+        })
+        .then((fn) => {
+          if (mounted) unlistenDragDrop = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri browser environment
+    }
+
     onCleanup(() => {
       mounted = false;
       window.removeEventListener("error", onWindowError);
@@ -1872,6 +2008,7 @@ function App() {
       unlistenClose?.();
       unlistenConvs?.();
       unlistenAccountAuth?.();
+      unlistenDragDrop?.();
     });
   });
 
@@ -5382,6 +5519,7 @@ function App() {
                               onPastedBlocksChange={(next) => setComposerPastes(chatKey(), next)}
                               longPasteThreshold={settings().pasteCollapseThreshold ?? 600}
                               sendShortcut={settings().sendShortcut === "ctrl_enter" ? "ctrl_enter" : "enter"}
+                              externalDraggingFiles={nativeFileDragging()}
                               mentionFiles={activeMentionFiles()}
                               mentionConversations={activeMentionConversations()}
                               onOpenBtw={() => openBtwCard()}

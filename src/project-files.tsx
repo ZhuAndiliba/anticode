@@ -32,6 +32,7 @@ import { resolvedTheme } from "./theme";
 import "./project-files.css";
 import { projectFilesText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
+import { formatFileCitation } from "./lib/droppedFiles";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -857,6 +858,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     "menu-open": rowMenu()?.path === path,
                   }}
                   style={{ "padding-left": `${8 + rowProps.depth * 14}px` }}
+                  draggable={true}
+                  onDragStart={(e) => {
+                    if (!e.dataTransfer) return;
+                    e.dataTransfer.effectAllowed = "copy";
+                    e.dataTransfer.setData(
+                      "application/x-antigravity-file",
+                      JSON.stringify({ path, name: entry.name, directory: entry.directory }),
+                    );
+                    e.dataTransfer.setData("text/plain", formatFileCitation(path));
+                  }}
                   onContextMenu={(e) => openRowMenu(e, entry, rowProps.path, path)}
                 >
                   <button
@@ -907,7 +918,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       class="remote-icon"
                       title={zh.title}
                       aria-label={zh.ariaLabel(entry.name)}
-                      onClick={() => emitCitation(`@${path}`)}
+                      onClick={() => emitCitation(formatFileCitation(path))}
                     >
                       <AtSign size={13} />
                     </button>
