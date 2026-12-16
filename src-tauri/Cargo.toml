@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-desktop"
-version = "0.3.1"
+version = "0.3.2"
 license = "GPL-3.0-only"
 description = "A desktop workspace for Antigravity over SSH"
 edition = "2024"
