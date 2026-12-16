@@ -358,11 +358,7 @@ pub(crate) fn parse_porcelain_v2(
                 let mut xy = parts[1].chars();
                 let x = xy.next().unwrap_or('.');
                 let y = xy.next().unwrap_or('.');
-                let path = parts[9]
-                    .split('\t')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
+                let path = parts[9].split('\t').next().unwrap_or_default().to_owned();
                 if !path.is_empty() {
                     if x != '.' {
                         let (additions, deletions) =
@@ -390,8 +386,7 @@ pub(crate) fn parse_porcelain_v2(
             let parts: Vec<&str> = line.splitn(11, ' ').collect();
             if parts.len() == 11 {
                 let path = parts[10].to_owned();
-                let (additions, deletions) =
-                    unstaged_numstat.get(&path).copied().unwrap_or((0, 0));
+                let (additions, deletions) = unstaged_numstat.get(&path).copied().unwrap_or((0, 0));
                 unstaged.push(GitFileEntry {
                     path,
                     status: "U".to_owned(),
@@ -545,7 +540,11 @@ GIT_TERMINAL_PROMPT=0 git -c core.quotepath=false --no-optional-locks diff --num
                 .unwrap_or((rest, ""));
             let staged_stats = parse_numstat(staged_raw);
             let unstaged_stats = parse_numstat(unstaged_raw);
-            Ok(parse_porcelain_v2(porcelain, &staged_stats, &unstaged_stats))
+            Ok(parse_porcelain_v2(
+                porcelain,
+                &staged_stats,
+                &unstaged_stats,
+            ))
         }
     }
 }
@@ -583,7 +582,10 @@ fn read_local_worktree_file(project_root: &str, rel_path: &str) -> Result<String
     if !meta.is_file() {
         return Ok(String::new());
     }
-    ensure!(meta.len() <= MAX_DIFF_BYTES as u64, "File is too large to diff.");
+    ensure!(
+        meta.len() <= MAX_DIFF_BYTES as u64,
+        "File is too large to diff."
+    );
     let canonical_file = std::fs::canonicalize(&full)?;
     ensure!(
         canonical_file.starts_with(&canonical_root),
@@ -995,8 +997,7 @@ pub async fn checkout(
 
 pub async fn push(target: &ResolvedTarget, project: &str) -> Result<String> {
     let project_root = normalize_project_root(project)?;
-    let (code, stdout, stderr) =
-        run_git(target, &project_root, &["push"], GIT_NET_TIMEOUT).await?;
+    let (code, stdout, stderr) = run_git(target, &project_root, &["push"], GIT_NET_TIMEOUT).await?;
     if code != 0 {
         return Err(format_git_error("push", &stderr, &stdout));
     }
@@ -1014,8 +1015,7 @@ pub async fn push(target: &ResolvedTarget, project: &str) -> Result<String> {
 
 pub async fn pull(target: &ResolvedTarget, project: &str) -> Result<String> {
     let project_root = normalize_project_root(project)?;
-    let (code, stdout, stderr) =
-        run_git(target, &project_root, &["pull"], GIT_NET_TIMEOUT).await?;
+    let (code, stdout, stderr) = run_git(target, &project_root, &["pull"], GIT_NET_TIMEOUT).await?;
     if code != 0 {
         return Err(format_git_error("pull", &stderr, &stdout));
     }
@@ -1462,7 +1462,12 @@ pub async fn stash_list(target: &ResolvedTarget, project: &str) -> Result<Vec<Gi
     let (code, stdout, stderr) = run_git(
         target,
         &project_root,
-        &["--no-optional-locks", "stash", "list", "--format=%x1e%gd%x00%gs"],
+        &[
+            "--no-optional-locks",
+            "stash",
+            "list",
+            "--format=%x1e%gd%x00%gs",
+        ],
         GIT_READ_TIMEOUT,
     )
     .await?;
@@ -1530,7 +1535,10 @@ mod tests {
             assert!(validate_git_path(bad).is_err(), "{bad:?}");
         }
 
-        assert_eq!(validate_git_branch_name("feat/ide-git").unwrap(), "feat/ide-git");
+        assert_eq!(
+            validate_git_branch_name("feat/ide-git").unwrap(),
+            "feat/ide-git"
+        );
         for bad_branch in [
             "",
             "-b",
@@ -1576,7 +1584,9 @@ mod tests {
             "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\n",
             "? notes/todo list.md\n",
         );
-        let staged_stats = parse_numstat("5\t2\tsrc/my file.rs\n10\t0\tsrc/added.rs\n1\t1\tsrc/{old.rs => new.rs}\n");
+        let staged_stats = parse_numstat(
+            "5\t2\tsrc/my file.rs\n10\t0\tsrc/added.rs\n1\t1\tsrc/{old.rs => new.rs}\n",
+        );
         let unstaged_stats = parse_numstat("7\t4\tsrc/my file.rs\n2\t0\tconflict.txt\n");
 
         let summary = parse_porcelain_v2(porcelain, &staged_stats, &unstaged_stats);
@@ -1738,23 +1748,33 @@ mod tests {
         assert!(list[0].current && list[0].name == "feat/test");
         checkout(&target, &project, "main", false).await.unwrap();
 
-        let status_json = serde_json::to_value(&status_summary(&target, &project).await.unwrap()).unwrap();
+        let status_json =
+            serde_json::to_value(&status_summary(&target, &project).await.unwrap()).unwrap();
         assert_eq!(status_json["isRepo"], true);
 
         // Reject traversal path on discard/stage/diff
-        assert!(stage(&target, &project, &["../escape.txt".into()]).await.is_err());
-        assert!(discard_file(&target, &project, "../escape.txt", true).await.is_err());
-        assert!(file_diff(&target, &project, "../escape.txt", false).await.is_err());
+        assert!(
+            stage(&target, &project, &["../escape.txt".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            discard_file(&target, &project, "../escape.txt", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            file_diff(&target, &project, "../escape.txt", false)
+                .await
+                .is_err()
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn validates_commit_hashes_and_stash_refs_strictly() {
-        assert_eq!(
-            validate_git_commit_hash("1763721").unwrap(),
-            "1763721"
-        );
+        assert_eq!(validate_git_commit_hash("1763721").unwrap(), "1763721");
         assert_eq!(
             validate_git_commit_hash("DEADBEEF0123456789ABCDEF").unwrap(),
             "deadbeef0123456789abcdef"
@@ -1811,7 +1831,10 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].hash, "176372157acc8d40b471eb6f36ca44fdd08bf7b5");
         assert_eq!(parsed[0].short_hash, "1763721");
-        assert_eq!(parsed[0].summary, "fix: handle | pipes \t and tabs | cleanly");
+        assert_eq!(
+            parsed[0].summary,
+            "fix: handle | pipes \t and tabs | cleanly"
+        );
         assert_eq!(parsed[0].author, "Alice");
         assert_eq!(parsed[0].relative_time, "2 hours ago");
         assert_eq!(
@@ -1950,7 +1973,9 @@ mod tests {
         std::fs::remove_file(dir.join("remove_me.txt")).unwrap();
         std::fs::write(dir.join("b.txt"), "new file\n").unwrap();
         stage(&target, &project, &[]).await.unwrap();
-        commit(&target, &project, "fix: second commit").await.unwrap();
+        commit(&target, &project, "fix: second commit")
+            .await
+            .unwrap();
 
         let commits = log_commits(&target, &project, 10).await.unwrap();
         assert_eq!(commits.len(), 2);
@@ -2027,13 +2052,21 @@ mod tests {
 
         // Injection guards
         assert!(commit_files(&target, &project, "--all").await.is_err());
-        assert!(commit_file_diff(&target, &project, "HEAD~1", "a.txt").await.is_err());
+        assert!(
+            commit_file_diff(&target, &project, "HEAD~1", "a.txt")
+                .await
+                .is_err()
+        );
         assert!(
             commit_file_diff(&target, &project, &commits[0].hash, "../escape.txt")
                 .await
                 .is_err()
         );
-        assert!(stash_apply(&target, &project, "stash@{0};id").await.is_err());
+        assert!(
+            stash_apply(&target, &project, "stash@{0};id")
+                .await
+                .is_err()
+        );
         assert!(stash_drop(&target, &project, "--all").await.is_err());
 
         std::fs::remove_dir_all(dir).unwrap();

@@ -142,10 +142,7 @@ pub(crate) fn format_utc_date(secs: u64) -> String {
 }
 
 fn system_time_to_iso8601(ts: SystemTime) -> String {
-    let secs = ts
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let secs = ts.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     format_unix_secs_iso8601(secs)
 }
 
@@ -374,11 +371,7 @@ fn scan_markdown_items(
     }
 }
 
-fn scan_plugins_dir(
-    dir: &Path,
-    seen_paths: &mut HashSet<String>,
-    out: &mut Vec<CustomItem>,
-) {
+fn scan_plugins_dir(dir: &Path, seen_paths: &mut HashSet<String>, out: &mut Vec<CustomItem>) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
     };
@@ -410,7 +403,11 @@ fn scan_plugins_dir(
             if let Some(raw) = read_small_text(&manifest_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
-                if let Some(n) = val.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(n) = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     display_name = n.to_owned();
                 }
                 if let Some(d) = val
@@ -781,14 +778,9 @@ for pair in \
   fi
 done
 "##;
-            let (code, stdout, stderr) = run_remote_shell(
-                &target.transport,
-                script,
-                &[&data_dir],
-                None,
-                DIAG_TIMEOUT,
-            )
-            .await?;
+            let (code, stdout, stderr) =
+                run_remote_shell(&target.transport, script, &[&data_dir], None, DIAG_TIMEOUT)
+                    .await?;
             if code != 0 {
                 bail!("Failed to scan remote customizations: {}", stderr.trim());
             }
@@ -940,14 +932,9 @@ rm -f -- "$tmp"
 exit 1
 "#;
             for rel in &rel_paths {
-                let (rc, b64_out, _) = run_remote_shell(
-                    &target.transport,
-                    read_script,
-                    &[rel],
-                    None,
-                    DIAG_TIMEOUT,
-                )
-                .await?;
+                let (rc, b64_out, _) =
+                    run_remote_shell(&target.transport, read_script, &[rel], None, DIAG_TIMEOUT)
+                        .await?;
                 if rc == 3 {
                     continue;
                 }
@@ -1156,7 +1143,10 @@ fi
             match code {
                 0 => Ok(Some(stdout)),
                 3 => Ok(None),
-                _ => bail!("Could not read the conversation summary database: {}", stderr.trim()),
+                _ => bail!(
+                    "Could not read the conversation summary database: {}",
+                    stderr.trim()
+                ),
             }
         }
     }
@@ -1178,15 +1168,19 @@ async fn query_local_summary_db(db: &Path, sql: &str) -> Result<Option<String>> 
         }
         cmd.arg(db).arg(sql).kill_on_drop(true);
         match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => {
-                return Ok(Some(String::from_utf8(out.stdout)?))
-            }
-            Ok(Ok(out)) => errors.push(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(Ok(out)) if out.status.success() => return Ok(Some(String::from_utf8(out.stdout)?)),
+            Ok(Ok(out)) => errors.push(format!(
+                "{program}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
             Ok(Err(err)) => errors.push(format!("{program}: {err}")),
             Err(err) => errors.push(format!("{program}: {err}")),
         }
     }
-    bail!("Could not read the conversation summary database: {}", errors.join("; "))
+    bail!(
+        "Could not read the conversation summary database: {}",
+        errors.join("; ")
+    )
 }
 
 const SUMMARY_TABLES_QUERY: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
@@ -1200,7 +1194,10 @@ fn subagent_query(tables: &str) -> Result<String> {
     if tables.contains("conversation_parents") {
         queries.push("SELECT conversation_id FROM conversation_parents");
     }
-    ensure!(!queries.is_empty(), "Unrecognized conversation summary database schema.");
+    ensure!(
+        !queries.is_empty(),
+        "Unrecognized conversation summary database schema."
+    );
     if tables.contains("conversations_fts") {
         queries.push("SELECT conversation_id FROM conversations_fts WHERE archived != 0");
     }
@@ -1214,12 +1211,20 @@ pub async fn scan_orphan_conversations(
 ) -> Result<Vec<OrphanConversation>> {
     let data_dir = validate_data_dir_name(data_dir_name)?;
     let mut known_ids = known_ids.to_vec();
-    if let Some(tables) = query_summary_db(&target.transport, &data_dir, SUMMARY_TABLES_QUERY).await? {
+    if let Some(tables) =
+        query_summary_db(&target.transport, &data_dir, SUMMARY_TABLES_QUERY).await?
+    {
         let sql = subagent_query(&tables)?;
         let subagents = query_summary_db(&target.transport, &data_dir, &sql)
             .await?
             .context("The conversation summary database disappeared during the scan")?;
-        known_ids.extend(subagents.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned));
+        known_ids.extend(
+            subagents
+                .lines()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        );
     }
 
     match &target.transport {
@@ -1251,14 +1256,9 @@ for f in "$dir"/*.db "$dir"/*.pb; do
   fi
 done
 "#;
-            let (code, stdout, stderr) = run_remote_shell(
-                &target.transport,
-                script,
-                &[&data_dir],
-                None,
-                DIAG_TIMEOUT,
-            )
-            .await?;
+            let (code, stdout, stderr) =
+                run_remote_shell(&target.transport, script, &[&data_dir], None, DIAG_TIMEOUT)
+                    .await?;
             if code != 0 {
                 bail!("Failed scanning remote conversations: {}", stderr.trim());
             }
@@ -1599,7 +1599,11 @@ fn strip_file_uri_for_read(raw: &str) -> String {
             return decoded;
         }
     }
-    trimmed.split(['#', '?']).next().unwrap_or(trimmed).to_owned()
+    trimmed
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_owned()
 }
 
 fn is_windows_drive_str(path: &str) -> bool {
@@ -1722,7 +1726,11 @@ pub async fn read_inline_image(
             let local_path = expand_local_tilde(&valid_path)?;
             let valid_owned = valid_path.clone();
             tokio::task::spawn_blocking(move || -> Result<InlineImageData> {
-                ensure!(local_path.is_file(), "图片文件不存在：{}", local_path.display());
+                ensure!(
+                    local_path.is_file(),
+                    "图片文件不存在：{}",
+                    local_path.display()
+                );
                 let meta = std::fs::metadata(&local_path)?;
                 let size_bytes = meta.len();
                 ensure!(
@@ -1814,7 +1822,11 @@ pub async fn read_artifact_file(
             let valid_owned = valid_path.clone();
             let name_owned = name.clone();
             tokio::task::spawn_blocking(move || -> Result<ArtifactFileContent> {
-                ensure!(local_path.is_file(), "文档文件不存在：{}", local_path.display());
+                ensure!(
+                    local_path.is_file(),
+                    "文档文件不存在：{}",
+                    local_path.display()
+                );
                 let meta = std::fs::metadata(&local_path)?;
                 let size_bytes = meta.len();
                 let truncated = size_bytes > MAX_ARTIFACT_FILE_BYTES;
@@ -2176,7 +2188,11 @@ pub async fn probe_mcp_server(
                 let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 return Ok(McpProbeResult {
                     ok: exists,
-                    resolved_path: if exists { cmd.to_owned() } else { String::new() },
+                    resolved_path: if exists {
+                        cmd.to_owned()
+                    } else {
+                        String::new()
+                    },
                     message: if exists {
                         "可执行文件存在".into()
                     } else {
@@ -2326,7 +2342,10 @@ pub async fn clear_app_caches(
     let dir = app_data_dir.to_path_buf();
     let log_owned = log_path.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || -> Result<()> {
-        if clear_logs && let Some(lp) = log_owned.as_deref() && lp.exists() {
+        if clear_logs
+            && let Some(lp) = log_owned.as_deref()
+            && lp.exists()
+        {
             let _ = std::fs::write(lp, b"");
         }
         if clear_conversation_cache {
@@ -2394,7 +2413,10 @@ mod tests {
         assert_eq!(parsed["customTopLevel"]["keep"], true);
         assert_eq!(parsed["mcpServers"]["filesystem"]["disabled"], true);
         assert_eq!(parsed["mcpServers"]["filesystem"]["command"], "npx");
-        assert_eq!(parsed["mcpServers"]["filesystem"]["env"]["LOG_LEVEL"], "debug");
+        assert_eq!(
+            parsed["mcpServers"]["filesystem"]["env"]["LOG_LEVEL"],
+            "debug"
+        );
         assert_eq!(parsed["mcpServers"]["filesystem"]["timeoutMs"], 30000);
         assert_eq!(parsed["mcpServers"]["other"]["disabled"], true);
         assert_eq!(
@@ -2407,7 +2429,10 @@ mod tests {
             .unwrap();
         let parsed2: Value = serde_json::from_str(&re_enabled).unwrap();
         assert_eq!(parsed2["mcpServers"]["filesystem"]["disabled"], false);
-        assert_eq!(parsed2["mcpServers"]["filesystem"]["args"][1], "@modelcontextprotocol/server-filesystem");
+        assert_eq!(
+            parsed2["mcpServers"]["filesystem"]["args"][1],
+            "@modelcontextprotocol/server-filesystem"
+        );
 
         assert!(
             toggle_mcp_server_in_json(original, "nonexistent", false)
@@ -2523,7 +2548,11 @@ mod tests {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let Ok(available) = hidden_command("python3").args(["-c", "import sqlite3"]).output().await else {
+        let Ok(available) = hidden_command("python3")
+            .args(["-c", "import sqlite3"])
+            .output()
+            .await
+        else {
             return;
         };
         if !available.status.success() {
@@ -2551,11 +2580,18 @@ sys.stdin.read()
             .unwrap();
         let mut stdout = BufReader::new(writer.stdout.take().unwrap()).lines();
         assert_eq!(stdout.next_line().await.unwrap().as_deref(), Some("ready"));
-        let tables = query_local_summary_db(&db, SUMMARY_TABLES_QUERY).await.unwrap().unwrap();
+        let tables = query_local_summary_db(&db, SUMMARY_TABLES_QUERY)
+            .await
+            .unwrap()
+            .unwrap();
         let sql = subagent_query(&tables).unwrap();
         let ids = query_local_summary_db(&db, &sql).await.unwrap().unwrap();
         assert_eq!(ids.trim(), "child");
-        assert!(query_local_summary_db(&db, "SELECT id FROM missing_table").await.is_err());
+        assert!(
+            query_local_summary_db(&db, "SELECT id FROM missing_table")
+                .await
+                .is_err()
+        );
         assert!(subagent_query("unrecognized_table").is_err());
         drop(writer.stdin.take());
         assert!(writer.wait().await.unwrap().success());
@@ -2605,9 +2641,8 @@ sys.stdin.read()
 
     #[test]
     fn parses_remote_customization_fallback_and_camel_case_json() {
-        let mcp_b64 = STANDARD.encode(
-            r#"{"mcpServers":{"docs":{"command":"node","args":["mcp.js"]}}}"#,
-        );
+        let mcp_b64 =
+            STANDARD.encode(r#"{"mcpServers":{"docs":{"command":"node","args":["mcp.js"]}}}"#);
         let fallback = format!(
             "MCP_FILE:/home/u/.gemini/antigravity/mcp_config.json\n{mcp_b64}\n\
              ITEM:skill\t/home/u/.gemini/skills/refactor\n\
@@ -2678,26 +2713,44 @@ sys.stdin.read()
         assert_eq!(m2, "image/webp");
 
         // Relative image resolved under active project
-        let (p3, m3) = resolve_and_validate_image_path(
-            "./assets/logo.svg",
-            Some("/code/antigravity-desktop"),
-        )
-        .unwrap();
+        let (p3, m3) =
+            resolve_and_validate_image_path("./assets/logo.svg", Some("/code/antigravity-desktop"))
+                .unwrap();
         assert_eq!(p3, "/code/antigravity-desktop/assets/logo.svg");
         assert_eq!(m3, "image/svg+xml");
 
         // Reject traversal, outside-project paths, and non-image extensions
-        assert!(resolve_and_validate_image_path("/etc/passwd", Some("/code/antigravity-desktop")).is_err());
-        assert!(resolve_and_validate_image_path("/root/.gemini/antigravity/brain/a/../../secret.png", None).is_err());
-        assert!(resolve_and_validate_image_path("/root/.gemini/antigravity/brain/a/notes.md", None).is_err());
+        assert!(
+            resolve_and_validate_image_path("/etc/passwd", Some("/code/antigravity-desktop"))
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_image_path(
+                "/root/.gemini/antigravity/brain/a/../../secret.png",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_and_validate_image_path("/root/.gemini/antigravity/brain/a/notes.md", None)
+                .is_err()
+        );
         assert!(resolve_and_validate_image_path("./assets/logo.png", None).is_err());
 
         // Artifact preview allows brain docs only
         assert_eq!(
-            resolve_and_validate_artifact_path("file:///root/.gemini/antigravity/brain/abc/my%20plan.md#L12-L30").unwrap(),
+            resolve_and_validate_artifact_path(
+                "file:///root/.gemini/antigravity/brain/abc/my%20plan.md#L12-L30"
+            )
+            .unwrap(),
             "/root/.gemini/antigravity/brain/abc/my plan.md"
         );
         assert!(resolve_and_validate_artifact_path("/code/antigravity-desktop/README.md").is_err());
-        assert!(resolve_and_validate_artifact_path("/root/.gemini/antigravity/brain/a/../../etc/passwd").is_err());
+        assert!(
+            resolve_and_validate_artifact_path(
+                "/root/.gemini/antigravity/brain/a/../../etc/passwd"
+            )
+            .is_err()
+        );
     }
 }

@@ -918,7 +918,14 @@ async fn detect_official_conflict_wsl(
     let out = timeout(
         Duration::from_secs(4),
         hidden_command("wsl.exe")
-            .args(["-d", distro, "--exec", "sh", "-c", "ps -eo pid=,args= 2>/dev/null || true"])
+            .args([
+                "-d",
+                distro,
+                "--exec",
+                "sh",
+                "-c",
+                "ps -eo pid=,args= 2>/dev/null || true",
+            ])
             .kill_on_drop(true)
             .output(),
     )
@@ -1032,8 +1039,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
                     .ok()
                     .and_then(Result::ok)
                     .is_some_and(|out| {
-                        String::from_utf8_lossy(&out.stdout)
-                            .contains(&format!("\"{pid}\""))
+                        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
                     });
                     if !alive {
                         return Ok(());
@@ -1174,9 +1180,12 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
             bail!("WSL process {pid} did not exit within timeout.");
         }
         TargetTransport::Ssh(settings) => {
-            let ssh = timeout(Duration::from_secs(25), Box::pin(ssh::connect(settings.clone())))
-                .await
-                .context("Timed out connecting to SSH host")??;
+            let ssh = timeout(
+                Duration::from_secs(25),
+                Box::pin(ssh::connect(settings.clone())),
+            )
+            .await
+            .context("Timed out connecting to SSH host")??;
             let res: Result<()> = async {
                 let (_, stdout, _) = timeout(
                     Duration::from_secs(5),
@@ -1189,7 +1198,9 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
                     return Ok(());
                 }
                 if !is_conflicting_ls_cmdline(cmdline, None) {
-                    bail!("Remote process {pid} is no longer a conflicting official language_server.");
+                    bail!(
+                        "Remote process {pid} is no longer a conflicting official language_server."
+                    );
                 }
                 let _ = timeout(
                     Duration::from_secs(5),
@@ -1259,9 +1270,7 @@ pub fn ide_version_for_launch(version: &str) -> &str {
     if !trimmed.is_empty()
         && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
         && trimmed.contains('.')
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.')
+        && trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
         trimmed
     } else {
@@ -1315,10 +1324,7 @@ mod windows_job {
     const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 112);
 
     unsafe extern "system" {
-        fn CreateJobObjectW(
-            lp_job_attributes: *mut c_void,
-            lp_name: *const u16,
-        ) -> *mut c_void;
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             h_job: *mut c_void,
             job_object_information_class: u32,
@@ -1365,7 +1371,9 @@ mod windows_job {
         };
         let ok = unsafe { AssignProcessToJobObject(job, raw as *mut c_void) };
         if ok == 0 {
-            crate::logging::info("AssignProcessToJobObject returned 0 (child remains managed via close/drop)");
+            crate::logging::info(
+                "AssignProcessToJobObject returned 0 (child remains managed via close/drop)",
+            );
         }
     }
 }
@@ -1460,10 +1468,7 @@ impl RemoteStdin {
                 writer.flush().await?;
                 Ok(())
             }
-            RemoteStdin::Ssh(writer) => writer
-                .data_bytes(bytes)
-                .await
-                .map_err(anyhow::Error::from),
+            RemoteStdin::Ssh(writer) => writer.data_bytes(bytes).await.map_err(anyhow::Error::from),
         }
     }
 
@@ -1579,7 +1584,9 @@ fn oauth_stdin_input<'a>(oauth: &str, callback: &'a str) -> Result<&'a str> {
     if expected.as_str() == "https://antigravity.google/oauth-callback" {
         ensure!(
             !callback.is_empty()
-                && callback.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"-._~/".contains(&ch)),
+                && callback
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"-._~/".contains(&ch)),
             "Paste only the authorization code shown on the Antigravity sign-in page."
         );
         return Ok(callback);
@@ -1694,11 +1701,11 @@ async fn read_certificate_local_tls(port: u16) -> Result<Certificate> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
-    .context("Configuring TLS probe")?
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_no_client_auth();
+        .with_safe_default_protocol_versions()
+        .context("Configuring TLS probe")?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
     let tcp = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1965,10 +1972,7 @@ impl Remote {
         .kill_on_drop(true);
 
         let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Launching local language server {}",
-                binary_path.display()
-            )
+            format!("Launching local language server {}", binary_path.display())
         })?;
         #[cfg(windows)]
         windows_job::assign_child(&child);
@@ -2001,7 +2005,9 @@ impl Remote {
                     .error
                     .as_deref()
                     .or(guard.last_stderr.as_deref())
-                    .unwrap_or("The local language server exited before opening its HTTPS listener.");
+                    .unwrap_or(
+                        "The local language server exited before opening its HTTPS listener.",
+                    );
                 bail!("{message}");
             }
         };
@@ -2473,12 +2479,11 @@ impl Remote {
                 while let Some(event) = channel.wait().await {
                     match event {
                         ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
-                        ChannelMsg::ExitStatus { .. }
-                        | ChannelMsg::Failure
-                        | ChannelMsg::Close => break,
+                        ChannelMsg::ExitStatus { .. } | ChannelMsg::Failure | ChannelMsg::Close => {
+                            break;
+                        }
                         ChannelMsg::ExtendedData { data, .. } if errors.len() < 4096 => {
-                            errors
-                                .extend_from_slice(&data[..data.len().min(4096 - errors.len())]);
+                            errors.extend_from_slice(&data[..data.len().min(4096 - errors.len())]);
                         }
                         _ => {}
                     }
@@ -2537,7 +2542,11 @@ impl Remote {
         }
     }
 
-    pub async fn activate_version(&self, ls_manager: &LsManager, target: &ResolvedTarget) -> Result<()> {
+    pub async fn activate_version(
+        &self,
+        ls_manager: &LsManager,
+        target: &ResolvedTarget,
+    ) -> Result<()> {
         match &self.transport {
             RemoteTransport::Local { .. } => {
                 ls_manager.write_active_marker(target, self.version()).await
@@ -2572,7 +2581,8 @@ impl Remote {
     }
 
     pub fn closed(&self) -> bool {
-        let ssh_closed = matches!(&self.transport, RemoteTransport::Ssh { ssh, .. } if ssh.is_closed());
+        let ssh_closed =
+            matches!(&self.transport, RemoteTransport::Ssh { ssh, .. } if ssh.is_closed());
         ssh_closed || self.state.lock().unwrap().closed
     }
 
@@ -2651,7 +2661,10 @@ impl Remote {
             RemoteTransport::Local { child } | RemoteTransport::Wsl { child, .. } => {
                 if let Some(mut proc) = child.lock().await.take() {
                     // Allow language_server a brief moment after stdin EOF to flush .pb/DB state cleanly.
-                    if timeout(Duration::from_millis(700), proc.wait()).await.is_err() {
+                    if timeout(Duration::from_millis(700), proc.wait())
+                        .await
+                        .is_err()
+                    {
                         let _ = proc.kill().await;
                         let _ = proc.wait().await;
                     }
@@ -2928,9 +2941,18 @@ mod tests {
     #[test]
     fn hosted_antigravity_callback_uses_the_authorization_code() {
         let oauth = "https://accounts.google.com/o/oauth2/auth?state=abcd&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";
-        assert_eq!(oauth_stdin_input(oauth, "4/0Ab-example_").unwrap(), "4/0Ab-example_");
+        assert_eq!(
+            oauth_stdin_input(oauth, "4/0Ab-example_").unwrap(),
+            "4/0Ab-example_"
+        );
         assert!(oauth_stdin_input(oauth, "").is_err());
-        assert!(oauth_stdin_input(oauth, "https://antigravity.google/oauth-callback?code=example").is_err());
+        assert!(
+            oauth_stdin_input(
+                oauth,
+                "https://antigravity.google/oauth-callback?code=example"
+            )
+            .is_err()
+        );
         assert!(oauth_stdin_input(oauth, "4/example second").is_err());
     }
 
@@ -3005,7 +3027,10 @@ mod tests {
     fn sanitizes_ide_version_and_parses_process_lines() {
         assert_eq!(ide_version_for_launch("2.40.1"), "2.40.1");
         assert_eq!(ide_version_for_launch("2.42.0"), "2.42.0");
-        assert_eq!(ide_version_for_launch("imported-ba3ffebc"), latest_version());
+        assert_eq!(
+            ide_version_for_launch("imported-ba3ffebc"),
+            latest_version()
+        );
         assert_eq!(ide_version_for_launch("custom"), latest_version());
         assert_eq!(ide_version_for_launch(""), latest_version());
 
@@ -3078,14 +3103,20 @@ RssAnon:\t 200000 kB
             parse_proc_status_vm_rss_bytes("VmRSS:\t2 GB\n"),
             Some(2 * 1024 * 1024 * 1024)
         );
-        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS:\t4096 B\n"), Some(4096));
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\t4096 B\n"),
+            Some(4096)
+        );
         assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tfoo\n"), None);
         assert_eq!(parse_proc_status_vm_rss_bytes(""), None);
     }
 
     #[test]
     fn parses_ps_rss_and_selects_managed_ls_excluding_supervisor_wrappers() {
-        assert_eq!(parse_ps_rss_kb_to_bytes("   131072 \n"), Some(131_072 * 1024));
+        assert_eq!(
+            parse_ps_rss_kb_to_bytes("   131072 \n"),
+            Some(131_072 * 1024)
+        );
         assert_eq!(parse_ps_rss_kb_to_bytes("  \n"), None);
         assert_eq!(parse_ps_rss_kb_to_bytes("not-a-number"), None);
 
@@ -3200,7 +3231,12 @@ RssAnon:\t 200000 kB
             Ok(())
         );
         assert_eq!(
-            can_smooth_restart(0, Some(last), last + SMOOTH_RESTART_COOLDOWN_MS + 30_000, false),
+            can_smooth_restart(
+                0,
+                Some(last),
+                last + SMOOTH_RESTART_COOLDOWN_MS + 30_000,
+                false
+            ),
             Ok(())
         );
 

@@ -282,10 +282,7 @@ fn normalize_optional_effort(effort: Option<String>) -> Option<String> {
 }
 
 fn fallback_title_from_input(text: &str) -> String {
-    let clean = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = clean.chars().take(48).collect();
     if clean.chars().count() > 48 {
         title.push('…');
@@ -302,7 +299,11 @@ async fn stop_subscription_for_host(state: &AppState, host: &str) {
     }
 }
 
-async fn disconnect_host_internal(state: &AppState, host: &str, close_terminals: bool) -> Result<()> {
+async fn disconnect_host_internal(
+    state: &AppState,
+    host: &str,
+    close_terminals: bool,
+) -> Result<()> {
     stop_subscription_for_host(state, host).await;
     let session = {
         let mut hosts = state.hosts.lock().await;
@@ -555,9 +556,7 @@ async fn ls_status(state: State<'_, AppState>, host: String) -> CommandResult<ls
 
 #[tauri::command]
 async fn ls_fetch_official_releases() -> CommandResult<Vec<ls::LsReleaseItem>> {
-    Box::pin(ls::fetch_official_releases())
-        .await
-        .map_err(error)
+    Box::pin(ls::fetch_official_releases()).await.map_err(error)
 }
 
 #[tauri::command]
@@ -573,9 +572,14 @@ async fn ls_install(
         let target = state.ssh.resolve_target(&host).await?;
         state
             .ls
-            .install(&target, &version, execution_id.as_deref(), move |progress| {
-                let _ = on_progress.send(progress);
-            })
+            .install(
+                &target,
+                &version,
+                execution_id.as_deref(),
+                move |progress| {
+                    let _ = on_progress.send(progress);
+                },
+            )
             .await
     })
     .await
@@ -610,9 +614,7 @@ async fn switch_connected_version(
 ) -> Result<()> {
     let (endpoint, previous, was_authorized) = {
         let mut hosts = state.hosts.lock().await;
-        let connection = hosts
-            .get_mut(host)
-            .context("Connect to the host first.")?;
+        let connection = hosts.get_mut(host).context("Connect to the host first.")?;
         let ConnectionPhase::Open(previous) = &connection.phase else {
             bail!("Wait for host startup to finish.");
         };
@@ -741,10 +743,8 @@ async fn switch_connected_version(
                 .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
             {
                 if let Some(restored) = rollback_remote {
-                    connection.phase = ConnectionPhase::Open(Arc::new(HostSession::new(
-                        restored,
-                        was_authorized,
-                    )));
+                    connection.phase =
+                        ConnectionPhase::Open(Arc::new(HostSession::new(restored, was_authorized)));
                 } else if stopping {
                     hosts.remove(host);
                 } else {
@@ -810,12 +810,14 @@ async fn ls_uninstall(
         logging::info(&format!("ls_uninstall host={host} version={version}"));
         let running_version = {
             let hosts = state.hosts.lock().await;
-            hosts.get(&host).and_then(|connection| match &connection.phase {
-                ConnectionPhase::Open(session) if !session.remote.closed() => {
-                    Some(session.remote.version().to_owned())
-                }
-                _ => None,
-            })
+            hosts
+                .get(&host)
+                .and_then(|connection| match &connection.phase {
+                    ConnectionPhase::Open(session) if !session.remote.closed() => {
+                        Some(session.remote.version().to_owned())
+                    }
+                    _ => None,
+                })
         };
         let target = state.ssh.resolve_target(&host).await?;
         state
@@ -1177,10 +1179,18 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
         let session = session(&state, &host).await?;
         let mut authorized = session.authorized.lock().await;
         if *authorized {
-            return Ok(HostReadiness::new(HostStatus::Online, true, &session.remote));
+            return Ok(HostReadiness::new(
+                HostStatus::Online,
+                true,
+                &session.remote,
+            ));
         }
         if session.remote.waiting_for_callback() {
-            return Ok(HostReadiness::new(HostStatus::SignIn, false, &session.remote));
+            return Ok(HostReadiness::new(
+                HostStatus::SignIn,
+                false,
+                &session.remote,
+            ));
         }
         let files_ready = session.remote.unary("GetStatus", json!({})).await.is_ok();
         if files_ready
@@ -1188,7 +1198,11 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
             && chat::catalog_ready(&status)
         {
             *authorized = true;
-            return Ok(HostReadiness::new(HostStatus::Online, true, &session.remote));
+            return Ok(HostReadiness::new(
+                HostStatus::Online,
+                true,
+                &session.remote,
+            ));
         }
         if session.remote.closed() {
             bail!("The language server stopped. Reconnect to start it again.");
@@ -1230,7 +1244,10 @@ async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> Co
             true,
         ))
         .await?;
-        let _ = state.ls.activate_marker_only(&target, latest_version()).await;
+        let _ = state
+            .ls
+            .activate_marker_only(&target, latest_version())
+            .await;
         Ok(())
     })
     .await
@@ -1777,10 +1794,7 @@ async fn subscribe_conversation(
                 .await
                 .insert(project_trimmed.clone(), cascade_id.clone());
         }
-        let sub_id = state
-            .next_subscription_id
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
+        let sub_id = state.next_subscription_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = tokio::sync::watch::channel(false);
         let active_streams = Arc::clone(&state.active_streams);
         let host_name = host.clone();
@@ -2056,11 +2070,7 @@ async fn edit_and_resend(
         let _stream_guard = ActiveStreamGuard::acquire(&state.active_streams);
 
         let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
-        let resolved_project = match project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let resolved_project = match project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => p.to_owned(),
             None => state
                 .conversations
@@ -2423,7 +2433,11 @@ async fn cancel_chat(
     project: String,
     cascade_id: Option<String>,
 ) -> CommandResult<()> {
-    if let Some(cid) = cascade_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cid) = cascade_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let sess = session(&state, &host).await.map_err(error)?;
         let valid = chat::validate_cascade_id(cid).map_err(error)?;
         return chat::cancel(&sess.remote, valid).await.map_err(error);
@@ -2442,7 +2456,11 @@ async fn respond_approval(
     cascade_id: Option<String>,
     response: chat::ApprovalResponse,
 ) -> CommandResult<()> {
-    if let Some(cid) = cascade_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cid) = cascade_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let sess = session(&state, &host).await.map_err(error)?;
         let valid = chat::validate_cascade_id(cid).map_err(error)?;
         return chat::respond_approval(&sess.remote, valid, response)
@@ -2488,7 +2506,9 @@ async fn discard_diff(
         .entry(cascade.clone())
         .or_default()
         .clone();
-    let _guard = lock.try_lock().map_err(|_| "请等待当前会话完成后再撤销。".to_owned())?;
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| "请等待当前会话完成后再撤销。".to_owned())?;
     let _mutation = session.file_mutations.lock().await;
     chat::discard_diff(&session.remote, &cascade, &project, diffs)
         .await
@@ -2520,11 +2540,7 @@ async fn terminal_open(
 }
 
 #[tauri::command]
-async fn terminal_write(
-    state: State<'_, AppState>,
-    id: String,
-    data: String,
-) -> CommandResult<()> {
+async fn terminal_write(state: State<'_, AppState>, id: String, data: String) -> CommandResult<()> {
     state
         .terminals
         .write(&id, data.as_bytes())
@@ -2539,11 +2555,7 @@ async fn terminal_resize(
     cols: u32,
     rows: u32,
 ) -> CommandResult<()> {
-    state
-        .terminals
-        .resize(&id, cols, rows)
-        .await
-        .map_err(error)
+    state.terminals.resize(&id, cols, rows).await.map_err(error)
 }
 
 #[tauri::command]
@@ -3266,17 +3278,18 @@ fn main() {
                 };
                 let conv_path = config_dir.join("conversations.json");
                 let conversations = match fs::read(conv_path).await {
-                    Ok(json) => serde_json::from_slice::<ConversationCache>(&json).unwrap_or_default(),
+                    Ok(json) => {
+                        serde_json::from_slice::<ConversationCache>(&json).unwrap_or_default()
+                    }
                     Err(_) => ConversationCache::default(),
                 };
                 Ok((projects, conversations))
             })
             .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
             let ssh_store = ssh::SshStore::new(config_dir.clone());
-            let initial_minimize_to_tray =
-                tauri::async_runtime::block_on(ssh_store.get_settings())
-                    .map(|s| s.minimize_to_tray)
-                    .unwrap_or(false);
+            let initial_minimize_to_tray = tauri::async_runtime::block_on(ssh_store.get_settings())
+                .map(|s| s.minimize_to_tray)
+                .unwrap_or(false);
             let tray_ready = match setup_system_tray(app) {
                 Ok(ready) => ready,
                 Err(err) => {
@@ -3475,11 +3488,9 @@ fn main() {
                             .collect()
                     };
                     for sess in sessions {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(1200),
-                            sess.remote.close(),
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(1200), sess.remote.close())
+                                .await;
                     }
                 });
             }
@@ -3561,7 +3572,15 @@ mod tests {
             sanitize_btw_cascade_id("abc-123_XYZ").unwrap(),
             "abc-123_XYZ"
         );
-        for bad in ["", "   ", "../secret", "a/b", r"a\b", "..", "id\nwith\nnewline"] {
+        for bad in [
+            "",
+            "   ",
+            "../secret",
+            "a/b",
+            r"a\b",
+            "..",
+            "id\nwith\nnewline",
+        ] {
             assert!(sanitize_btw_cascade_id(bad).is_err(), "{bad:?}");
         }
     }
@@ -3577,10 +3596,7 @@ mod tests {
                 "local".to_owned(),
                 vec!["/home/me/hidden".to_owned(), "/home/me/visible".to_owned()],
             ),
-            (
-                "win".to_owned(),
-                vec![r"d:\code\hidden".to_owned()],
-            ),
+            ("win".to_owned(), vec![r"d:\code\hidden".to_owned()]),
         ]);
         let visible = filter_visible_projects(&projects, &settings);
         assert_eq!(

@@ -161,7 +161,11 @@ impl BtwSideThread {
         }
     }
 
-    pub fn push_message(&mut self, role: impl Into<String>, text: impl Into<String>) -> &BtwMessage {
+    pub fn push_message(
+        &mut self,
+        role: impl Into<String>,
+        text: impl Into<String>,
+    ) -> &BtwMessage {
         let now = crate::logging::now_utc_iso8601();
         self.updated_at = now.clone();
         self.messages.push(BtwMessage {
@@ -252,14 +256,15 @@ pub fn build_fork_request(cascade_id: &str, step_index: Option<usize>) -> Result
 }
 
 pub fn parse_fork_response(response: &Value) -> Result<ForkResult> {
-    let candidate = ["newCascadeId", "cascadeId", "conversationId", "forkedCascadeId"]
-        .into_iter()
-        .find_map(|field| response[field].as_str())
-        .or_else(|| {
-            response
-                .pointer("/conversation/id")
-                .and_then(Value::as_str)
-        });
+    let candidate = [
+        "newCascadeId",
+        "cascadeId",
+        "conversationId",
+        "forkedCascadeId",
+    ]
+    .into_iter()
+    .find_map(|field| response[field].as_str())
+    .or_else(|| response.pointer("/conversation/id").and_then(Value::as_str));
     let raw = candidate.context("语言服务未返回分叉后的新会话 ID。")?;
     let cascade_id = chat::validate_cascade_id(raw)?.to_owned();
     Ok(ForkResult { cascade_id })
@@ -352,8 +357,8 @@ pub fn normalize_project_workspace_uri(project_path: &str) -> Result<String> {
         bail!("项目路径不允许包含上级目录遍历片段（..）。");
     }
     if trimmed.starts_with("file://") {
-        let decoded = chat::workspace_path_from_uri(trimmed)
-            .context("项目工作区 URI 格式无效。")?;
+        let decoded =
+            chat::workspace_path_from_uri(trimmed).context("项目工作区 URI 格式无效。")?;
         if has_traversal_segment(&decoded) {
             bail!("项目路径不允许包含上级目录遍历片段（..）。");
         }
@@ -372,7 +377,8 @@ pub async fn move_conversation_project(
 ) -> Result<String> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
     let uri = normalize_project_workspace_uri(project_path)?;
-    let normalized_path = chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
+    let normalized_path =
+        chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
 
     // Best-effort workspace tracking registration.
     let _ = timeout(
@@ -430,9 +436,7 @@ fn extract_file_refs_from_text(text: &str, out: &mut Vec<String>, seen: &mut Has
     while let Some(idx) = rest.find("file://") {
         let candidate = &rest[idx..];
         let end = candidate
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`')
-            })
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
             .unwrap_or(candidate.len());
         let raw_ref = candidate[..end].trim_end_matches([',', '.', ';']);
         if !raw_ref.is_empty() {
@@ -906,7 +910,9 @@ async fn prepare_edit_target(
                     "RevertToCascadeStep failed for {cascade_id} at step {step_index}: {revert_err:#}; trying ForkConversation fallback"
                 ));
                 // Strategy 2: Fork at step_index - 1 so edited prompt runs on a clean branch.
-                if let Ok(forked) = fork_conversation(remote, cascade_id, Some(step_index - 1)).await {
+                if let Ok(forked) =
+                    fork_conversation(remote, cascade_id, Some(step_index - 1)).await
+                {
                     return Ok(EditResendResult {
                         cascade_id: forked.cascade_id,
                         strategy: "fork".into(),
@@ -1054,7 +1060,11 @@ fn parse_tool_args_json(step: &Value) -> Option<Value> {
             return Some(val);
         }
     }
-    for ptr in ["/generic/arguments", "/generic/args", "/mcpToolCall/arguments"] {
+    for ptr in [
+        "/generic/arguments",
+        "/generic/args",
+        "/mcpToolCall/arguments",
+    ] {
         if let Some(val) = step.pointer(ptr)
             && val.is_object()
         {
@@ -1064,7 +1074,11 @@ fn parse_tool_args_json(step: &Value) -> Option<Value> {
     None
 }
 
-fn friendly_tool_activity(tool: &str, args: Option<&Value>, meta_summary: Option<&str>) -> Option<(String, String, String)> {
+fn friendly_tool_activity(
+    tool: &str,
+    args: Option<&Value>,
+    meta_summary: Option<&str>,
+) -> Option<(String, String, String)> {
     let trimmed = tool.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == "update_steps" {
@@ -1075,7 +1089,11 @@ fn friendly_tool_activity(tool: &str, args: Option<&Value>, meta_summary: Option
             .and_then(|v| v.get("focus").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        return Some(("focus".into(), chat::truncate_activity(focus, 96), String::new()));
+        return Some((
+            "focus".into(),
+            chat::truncate_activity(focus, 96),
+            String::new(),
+        ));
     }
     let arg_summary = args
         .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
@@ -1092,14 +1110,18 @@ fn friendly_tool_activity(tool: &str, args: Option<&Value>, meta_summary: Option
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if lower.contains("read_file") || lower.contains("read_slices") || lower.contains("quick_outline") {
+    if lower.contains("read_file")
+        || lower.contains("read_slices")
+        || lower.contains("quick_outline")
+    {
         let detail = path_arg
             .map(chat::short_path_label)
             .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
             .unwrap_or_default();
         return Some(("read".into(), "读取文件".into(), detail));
     }
-    if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits") {
+    if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits")
+    {
         let detail = path_arg
             .map(chat::short_path_label)
             .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
@@ -1121,9 +1143,7 @@ fn friendly_tool_activity(tool: &str, args: Option<&Value>, meta_summary: Option
         return Some(("command".into(), "运行命令".into(), detail));
     }
 
-    let clean_name = trimmed
-        .strip_prefix("default_api:")
-        .unwrap_or(trimmed);
+    let clean_name = trimmed.strip_prefix("default_api:").unwrap_or(trimmed);
     let label = if let Some(s) = summary {
         chat::truncate_activity(s, 96)
     } else {
@@ -1172,7 +1192,12 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         ("/writeToFile/path", "edit", "写入文件", true),
         ("/codeAction/targetFile", "edit", "编辑文件", true),
         ("/replaceFileContent/targetFile", "edit", "编辑文件", true),
-        ("/multiReplaceFileContent/targetFile", "edit", "编辑文件", true),
+        (
+            "/multiReplaceFileContent/targetFile",
+            "edit",
+            "编辑文件",
+            true,
+        ),
         ("/editFile/path", "edit", "编辑文件", true),
         ("/listDir/directoryPath", "search", "列出目录", true),
         ("/findByName/pattern", "search", "查找文件", false),
@@ -1340,9 +1365,7 @@ pub fn update_live_activities(
 }
 
 pub fn extract_live_activities(update: &Value, offset: usize) -> Vec<LiveActivityEvent> {
-    let trajectory = update
-        .get("mainTrajectoryUpdate")
-        .unwrap_or(update);
+    let trajectory = update.get("mainTrajectoryUpdate").unwrap_or(update);
     let mut map = BTreeMap::new();
     update_live_activities(&mut map, trajectory, offset);
     map.into_values().collect()
@@ -1473,8 +1496,10 @@ pub fn extract_plan_steps_from_step(step: &Value) -> Option<Vec<PlanStepItem>> {
     // 2. Planner tool calls (`update_steps`).
     let mut latest: Option<Vec<PlanStepItem>> = None;
     for calls_source in [
-        step.pointer("/plannerResponse/toolCalls").and_then(Value::as_array),
-        step.pointer("/plannerResponse/tool_calls").and_then(Value::as_array),
+        step.pointer("/plannerResponse/toolCalls")
+            .and_then(Value::as_array),
+        step.pointer("/plannerResponse/tool_calls")
+            .and_then(Value::as_array),
         step.get("toolCalls").and_then(Value::as_array),
         step.get("tool_calls").and_then(Value::as_array),
     ]
@@ -1513,7 +1538,14 @@ pub fn extract_plan_steps_from_step(step: &Value) -> Option<Vec<PlanStepItem>> {
                 .or_else(|| container["name"].as_str())
                 .unwrap_or_default();
             if is_update_steps_tool_name(name) {
-                for args_key in ["argumentsJson", "argsJson", "arguments", "args", "input", "result"] {
+                for args_key in [
+                    "argumentsJson",
+                    "argsJson",
+                    "arguments",
+                    "args",
+                    "input",
+                    "result",
+                ] {
                     if let Some(args) = container.get(args_key) {
                         let parsed = parse_steps_from_args_value(args);
                         if !parsed.is_empty() {
@@ -1538,7 +1570,10 @@ pub fn extract_plan_steps(steps: &[Value]) -> Vec<PlanStepItem> {
     latest
 }
 
-pub fn extract_plan_steps_from_update(trajectory: &Value, offset: usize) -> Option<Vec<PlanStepItem>> {
+pub fn extract_plan_steps_from_update(
+    trajectory: &Value,
+    offset: usize,
+) -> Option<Vec<PlanStepItem>> {
     let mut latest: Option<Vec<PlanStepItem>> = None;
     for (_, step) in chat::update_steps(trajectory).filter(|(index, _)| *index >= offset) {
         if let Some(parsed) = extract_plan_steps_from_step(step) {
@@ -1709,10 +1744,7 @@ fn apply_step_usage_metrics(
         }
     }
 
-    if let Some(explicit_rate) = usage
-        .get("cacheHitRate")
-        .and_then(json_f64_finite)
-    {
+    if let Some(explicit_rate) = usage.get("cacheHitRate").and_then(json_f64_finite) {
         let normalized = if explicit_rate > 1.0 && explicit_rate <= 100.0 {
             round_4((explicit_rate / 100.0).clamp(0.0, 1.0))
         } else {
@@ -1736,7 +1768,10 @@ fn apply_step_usage_metrics(
         }
     } else if (cached_tokens.unwrap_or(0) > 0 || total_input.unwrap_or(0) > 0) && now_epoch_ms > 0 {
         let estimated_expiry = now_epoch_ms.saturating_add(DEFAULT_CACHE_TTL_MS);
-        if acc.cache_expires_at.is_none_or(|prev| estimated_expiry > prev) {
+        if acc
+            .cache_expires_at
+            .is_none_or(|prev| estimated_expiry > prev)
+        {
             acc.cache_expires_at = Some(estimated_expiry);
             changed = true;
         }
@@ -1844,7 +1879,12 @@ pub fn merge_stream_telemetry(
         }
     }
 
-    for ptr in ["/telemetry", "/usage", "/metadata/tokenUsage", "/metadata/usage"] {
+    for ptr in [
+        "/telemetry",
+        "/usage",
+        "/metadata/tokenUsage",
+        "/metadata/usage",
+    ] {
         if let Some(usage) = update.pointer(ptr).filter(|v| v.is_object()) {
             changed |= apply_step_usage_metrics(acc, usage, elapsed_ms, now_epoch_ms);
         }
@@ -1931,7 +1971,8 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         return ErrorDiagnosis {
             category: "quota".into(),
             title: "配额不足或触发请求限流 (429)".into(),
-            suggestion: "请在用量面板查看当前模型剩余配额与重置时间，稍候重试或切换至其他可用模型。".into(),
+            suggestion:
+                "请在用量面板查看当前模型剩余配额与重置时间，稍候重试或切换至其他可用模型。".into(),
             raw,
         };
     }
@@ -1954,12 +1995,17 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
             "country",
             "location is not supported",
         ],
-    ) && (lower.contains("403") || lower.contains("permission") || lower.contains("unsupported") || lower.contains("available"))
+    ) && (lower.contains("403")
+        || lower.contains("permission")
+        || lower.contains("unsupported")
+        || lower.contains("available"))
     {
         return ErrorDiagnosis {
             category: "auth".into(),
             title: "当前网络区域或账号权限受限 (403)".into(),
-            suggestion: "请检查当前出口网络所在地区是否受支持，以及账号是否已开通 Antigravity 使用权限。".into(),
+            suggestion:
+                "请检查当前出口网络所在地区是否受支持，以及账号是否已开通 Antigravity 使用权限。"
+                    .into(),
             raw,
         };
     }
@@ -1991,7 +2037,9 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         return ErrorDiagnosis {
             category: "stream_frame".into(),
             title: "语言服务返回的单帧数据包过大".into(),
-            suggestion: "当前会话包含较多图片或大体积差异数据，建议新建或分叉会话以减小单次同步帧体积。".into(),
+            suggestion:
+                "当前会话包含较多图片或大体积差异数据，建议新建或分叉会话以减小单次同步帧体积。"
+                    .into(),
             raw,
         };
     }
@@ -2054,7 +2102,9 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         return ErrorDiagnosis {
             category: "timeout".into(),
             title: "请求或响应流等待超时".into(),
-            suggestion: "请检查网络连接与远程主机负载，稍后重试；若持续超时，可在诊断面板平滑重启语言服务。".into(),
+            suggestion:
+                "请检查网络连接与远程主机负载，稍后重试；若持续超时，可在诊断面板平滑重启语言服务。"
+                    .into(),
             raw,
         };
     }
@@ -2074,7 +2124,8 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         return ErrorDiagnosis {
             category: "upstream".into(),
             title: "上游模型服务暂时繁忙或不可用".into(),
-            suggestion: "该问题通常为服务端临时波动，请等待片刻后重试，或临时切换至其他模型。".into(),
+            suggestion: "该问题通常为服务端临时波动，请等待片刻后重试，或临时切换至其他模型。"
+                .into(),
             raw,
         };
     }
@@ -2102,7 +2153,9 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
         return ErrorDiagnosis {
             category: "network".into(),
             title: "TLS 握手异常或网络连接中断".into(),
-            suggestion: "请检查本机网络、SSH 隧道状态与防火墙设置，并尝试重新连接主机以刷新语言服务证书。".into(),
+            suggestion:
+                "请检查本机网络、SSH 隧道状态与防火墙设置，并尝试重新连接主机以刷新语言服务证书。"
+                    .into(),
             raw,
         };
     }
@@ -2119,7 +2172,8 @@ pub fn diagnose_error_zh(raw_error: &str) -> ErrorDiagnosis {
     ErrorDiagnosis {
         category: "unknown".into(),
         title: "发生未分类错误".into(),
-        suggestion: "请复制原始错误信息并前往诊断面板查看运行日志，必要时平滑重启语言服务后重试。".into(),
+        suggestion: "请复制原始错误信息并前往诊断面板查看运行日志，必要时平滑重启语言服务后重试。"
+            .into(),
         raw,
     }
 }
@@ -2226,7 +2280,11 @@ mod tests {
         assert!(with_tools.contains("## 助手 (2)"));
         assert!(with_tools.contains("<details>"));
         assert!(with_tools.contains("执行轨迹（2 项活动，1 次工具调用）"));
-        assert!(with_tools.contains("- [工具] 查看文件：file:///code/antigravity-desktop/src-tauri/src/lib.rs"));
+        assert!(
+            with_tools.contains(
+                "- [工具] 查看文件：file:///code/antigravity-desktop/src-tauri/src/lib.rs"
+            )
+        );
         assert!(with_tools.contains("## 参考文件"));
         assert!(with_tools.contains("/code/antigravity-desktop/src-tauri/src/chat.rs#L10-L20"));
         assert!(with_tools.contains("/code/antigravity-desktop/src-tauri/src/lib.rs"));
@@ -2264,12 +2322,28 @@ mod tests {
             ]
         });
         let merged = parse_slash_commands(&remote_resp);
-        assert!(merged.iter().any(|c| c.name == "/swarm" && c.source == "skill"));
+        assert!(
+            merged
+                .iter()
+                .any(|c| c.name == "/swarm" && c.source == "skill")
+        );
         // Server /compact kept once without duplicating built-in /compact
         assert_eq!(merged.iter().filter(|c| c.name == "/compact").count(), 1);
-        assert!(merged.iter().any(|c| c.name == "/goal" && c.source == "builtin"));
-        assert!(merged.iter().any(|c| c.name == "/btw" && c.source == "builtin"));
-        assert!(merged.iter().any(|c| c.name == "/code-review" && c.source == "builtin"));
+        assert!(
+            merged
+                .iter()
+                .any(|c| c.name == "/goal" && c.source == "builtin")
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|c| c.name == "/btw" && c.source == "builtin")
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|c| c.name == "/code-review" && c.source == "builtin")
+        );
 
         // Empty remote response still yields built-in commands safely
         let fallback = parse_slash_commands(&json!({}));
@@ -2280,24 +2354,32 @@ mod tests {
     fn builds_multimodal_image_and_effort_send_payload() {
         let cfg = build_cascade_config("MODEL_CLAUDE_SONNET", Some("high")).unwrap();
         assert_eq!(
-            cfg.pointer("/plannerConfig/requestedModel/model").and_then(Value::as_str),
+            cfg.pointer("/plannerConfig/requestedModel/model")
+                .and_then(Value::as_str),
             Some("MODEL_CLAUDE_SONNET")
         );
         assert_eq!(
-            cfg.pointer("/plannerConfig/reasoningConfig/effort").and_then(Value::as_str),
+            cfg.pointer("/plannerConfig/reasoningConfig/effort")
+                .and_then(Value::as_str),
             Some("high")
         );
         assert_eq!(
-            cfg.pointer("/plannerConfig/reasoningConfig/reasoningEffort").and_then(Value::as_str),
+            cfg.pointer("/plannerConfig/reasoningConfig/reasoningEffort")
+                .and_then(Value::as_str),
             Some("REASONING_EFFORT_HIGH")
         );
         assert_eq!(
-            cfg.pointer("/plannerConfig/reasoningConfig/thinkingBudget").and_then(Value::as_u64),
+            cfg.pointer("/plannerConfig/reasoningConfig/thinkingBudget")
+                .and_then(Value::as_u64),
             Some(16384)
         );
 
         let no_effort_cfg = build_cascade_config("MODEL_CLAUDE_SONNET", None).unwrap();
-        assert!(no_effort_cfg.pointer("/plannerConfig/reasoningConfig").is_none());
+        assert!(
+            no_effort_cfg
+                .pointer("/plannerConfig/reasoningConfig")
+                .is_none()
+        );
 
         assert!(build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid")).is_err());
 
@@ -2316,10 +2398,14 @@ mod tests {
         assert_eq!(payload["media"].as_array().unwrap().len(), 1);
         assert_eq!(payload["media"][0]["mimeType"], "image/png");
         assert_eq!(payload["media"][0]["inlineData"], TINY_PNG_BASE64);
-        assert_eq!(payload["media"][0]["description"], "[Image #1] screenshot.png");
+        assert_eq!(
+            payload["media"][0]["description"],
+            "[Image #1] screenshot.png"
+        );
 
         // Image-only message is allowed and generates [Image #1] placeholder text
-        let img_only = build_send_user_message_payload("conv-1", "   ", cfg.clone(), &opts).unwrap();
+        let img_only =
+            build_send_user_message_payload("conv-1", "   ", cfg.clone(), &opts).unwrap();
         assert_eq!(img_only["items"][0]["text"], "[Image #1]");
 
         // Text-only payload omits `media` field for backwards compatibility
@@ -2568,12 +2654,24 @@ mod tests {
     fn diagnoses_common_errors_in_chinese_without_middle_dot() {
         let cases = [
             ("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded", "quota"),
-            ("HTTP 403 VALIDATION_REQUIRED: Verify your account to continue.", "auth"),
-            ("HTTP 401 unauthorized: missing x-codeium-csrf-token", "auth"),
+            (
+                "HTTP 403 VALIDATION_REQUIRED: Verify your account to continue.",
+                "auth",
+            ),
+            (
+                "HTTP 401 unauthorized: missing x-codeium-csrf-token",
+                "auth",
+            ),
             ("TLS handshake failure: unexpected EOF on stream", "network"),
-            ("prompt is too long: maximum context length exceeded", "context_limit"),
+            (
+                "prompt is too long: maximum context length exceeded",
+                "context_limit",
+            ),
             ("SQLITE_BUSY: database is locked", "sqlite_lock"),
-            ("context deadline exceeded: timed out waiting for agent updates", "timeout"),
+            (
+                "context deadline exceeded: timed out waiting for agent updates",
+                "timeout",
+            ),
             ("HTTP 503 upstream overloaded", "upstream"),
             ("OFFICIAL_LS_CONFLICT:{\"host\":\"local\"}", "conflict"),
             ("request was canceled by user", "canceled"),
@@ -2585,7 +2683,10 @@ mod tests {
             assert_eq!(diag.category, expected_cat, "failed for raw={raw}");
             assert!(!diag.title.is_empty());
             assert!(!diag.suggestion.is_empty());
-            assert!(!diag.title.contains('\u{00B7}'), "middle dot forbidden in title");
+            assert!(
+                !diag.title.contains('\u{00B7}'),
+                "middle dot forbidden in title"
+            );
             assert!(
                 !diag.suggestion.contains('\u{00B7}'),
                 "middle dot forbidden in suggestion"

@@ -50,13 +50,15 @@ pub fn latest_verified_version() -> &'static str {
 pub fn verified_releases() -> Vec<LsReleaseItem> {
     VERIFIED_RELEASES
         .iter()
-        .map(|&(version, execution_id, sha256, recommended)| LsReleaseItem {
-            version: version.to_owned(),
-            execution_id: execution_id.to_owned(),
-            verified: true,
-            sha256: Some(sha256.to_owned()),
-            recommended,
-        })
+        .map(
+            |&(version, execution_id, sha256, recommended)| LsReleaseItem {
+                version: version.to_owned(),
+                execution_id: execution_id.to_owned(),
+                verified: true,
+                sha256: Some(sha256.to_owned()),
+                recommended,
+            },
+        )
         .collect()
 }
 
@@ -736,10 +738,7 @@ impl LsManager {
         });
 
         let active_version = if let Some(custom) = &host_cfg.custom_path {
-            let size_bytes = fs::metadata(custom)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let size_bytes = fs::metadata(custom).await.map(|m| m.len()).unwrap_or(0);
             installed.insert(
                 0,
                 InstalledLsVersion {
@@ -841,7 +840,9 @@ impl LsManager {
                 ),
                 (
                     "Antigravity.app (~/Applications)",
-                    home.join("Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+                    home.join(
+                        "Applications/Antigravity.app/Contents/Resources/bin/language_server",
+                    ),
                 ),
             ];
             for (label, path) in paths {
@@ -877,8 +878,14 @@ impl LsManager {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let roots = [
-                ("Antigravity Hub Server", home.join(".antigravity-hub-server")),
-                ("Antigravity IDE Server", home.join(".antigravity-ide-server")),
+                (
+                    "Antigravity Hub Server",
+                    home.join(".antigravity-hub-server"),
+                ),
+                (
+                    "Antigravity IDE Server",
+                    home.join(".antigravity-ide-server"),
+                ),
                 ("Antigravity Server", home.join(".antigravity-server")),
             ];
             let mut found_paths = Vec::new();
@@ -975,13 +982,8 @@ scan_root "Antigravity IDE Server" "$HOME/.antigravity-ide-server"
 scan_root "Antigravity Server" "$HOME/.antigravity-server"
 "#;
         let custom_arg = host_cfg.custom_path.as_deref().unwrap_or("");
-        let (code, stdout, stderr) = run_remote_shell(
-            target,
-            script,
-            &[custom_arg],
-            Duration::from_secs(30),
-        )
-        .await?;
+        let (code, stdout, stderr) =
+            run_remote_shell(target, script, &[custom_arg], Duration::from_secs(30)).await?;
         if code != 0 && stdout.trim().is_empty() {
             bail!(
                 "Failed to inspect language server status: {}",
@@ -1432,7 +1434,10 @@ trap - EXIT HUP INT TERM
             move |line| {
                 if let Some(rest) = line.strip_prefix("AGD_PROGRESS ") {
                     let mut parts = rest.split_whitespace();
-                    let dl = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let dl = parts
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
                     let total = parts
                         .next()
                         .and_then(|v| v.parse::<u64>().ok())
@@ -1447,7 +1452,9 @@ trap - EXIT HUP INT TERM
                     });
                 } else if let Some(stage_name) = line.strip_prefix("AGD_STAGE ") {
                     let (stage, message) = match stage_name.trim() {
-                        "downloading" => (LsInstallStage::Downloading, "正在目标主机下载语言服务器…"),
+                        "downloading" => {
+                            (LsInstallStage::Downloading, "正在目标主机下载语言服务器…")
+                        }
                         "verifying" => (LsInstallStage::Verifying, "正在校验文件完整性…"),
                         "activating" => (LsInstallStage::Activating, "正在写入版本目录…"),
                         _ => return,
@@ -1481,33 +1488,32 @@ trap - EXIT HUP INT TERM
             None => None,
         };
 
-        let imported_version = match &target.transport {
-            TargetTransport::Local => {
-                Box::pin(
-                    self.import_official_local(
+        let imported_version =
+            match &target.transport {
+                TargetTransport::Local => {
+                    Box::pin(self.import_official_local(
                         Path::new(candidate_path),
                         requested_version.as_deref(),
-                    ),
-                )
-                .await?
-            }
-            TargetTransport::Wsl { distro } => {
-                Box::pin(self.import_official_remote(
-                    RemoteShellTarget::Wsl(distro),
-                    candidate_path,
-                    requested_version.as_deref(),
-                ))
-                .await?
-            }
-            TargetTransport::Ssh(settings) => {
-                Box::pin(self.import_official_remote(
-                    RemoteShellTarget::Ssh(settings),
-                    candidate_path,
-                    requested_version.as_deref(),
-                ))
-                .await?
-            }
-        };
+                    ))
+                    .await?
+                }
+                TargetTransport::Wsl { distro } => {
+                    Box::pin(self.import_official_remote(
+                        RemoteShellTarget::Wsl(distro),
+                        candidate_path,
+                        requested_version.as_deref(),
+                    ))
+                    .await?
+                }
+                TargetTransport::Ssh(settings) => {
+                    Box::pin(self.import_official_remote(
+                        RemoteShellTarget::Ssh(settings),
+                        candidate_path,
+                        requested_version.as_deref(),
+                    ))
+                    .await?
+                }
+            };
 
         self.mark_imported(&target.host.alias, &imported_version)
             .await?;
@@ -1615,7 +1621,14 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                 .lines()
                 .find_map(|l| l.strip_prefix("AGD_ERROR: "))
                 .unwrap_or_else(|| stderr.trim());
-            bail!("{}", if msg.is_empty() { "Failed to import official language server." } else { msg });
+            bail!(
+                "{}",
+                if msg.is_empty() {
+                    "Failed to import official language server."
+                } else {
+                    msg
+                }
+            );
         }
         let imported = stdout
             .lines()
@@ -1635,7 +1648,10 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         match &target.transport {
             TargetTransport::Local => {
                 let base = self.local_base()?;
-                let managed = base.join("versions").join(&version).join(Self::local_bin_name());
+                let managed = base
+                    .join("versions")
+                    .join(&version)
+                    .join(Self::local_bin_name());
                 let legacy = base.join(format!("language_server-{version}"));
                 if fs::metadata(&managed).await.is_ok_and(|m| m.is_file())
                     || fs::metadata(&legacy).await.is_ok_and(|m| m.is_file())
@@ -1665,11 +1681,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         Box::pin(self.status(target)).await
     }
 
-    pub async fn write_active_marker(
-        &self,
-        target: &ResolvedTarget,
-        version: &str,
-    ) -> Result<()> {
+    pub async fn write_active_marker(&self, target: &ResolvedTarget, version: &str) -> Result<()> {
         let version = validate_version(version)?;
         match &target.transport {
             TargetTransport::Local => {
@@ -1703,7 +1715,9 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                     .ok()
                     .map(|s| s.trim().to_owned());
                 if active.as_deref() == Some(version.as_str()) {
-                    bail!("Cannot delete the active language server version ({version}). Switch to another version first.");
+                    bail!(
+                        "Cannot delete the active language server version ({version}). Switch to another version first."
+                    );
                 }
                 let dir = base.join("versions").join(&version);
                 if fs::try_exists(&dir).await.unwrap_or(false) {
@@ -1743,28 +1757,32 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
 
         let base = self.local_base()?;
         let marker_path = base.join("installed-version");
-        let (version, should_record) = match requested_version.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(v) => (validate_version(v)?, false),
-            None => {
-                if let Ok(active) = fs::read_to_string(&marker_path).await {
-                    let active = active.trim();
-                    if !active.is_empty() {
-                        (validate_version(active)?, false)
+        let (version, should_record) =
+            match requested_version.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(v) => (validate_version(v)?, false),
+                None => {
+                    if let Ok(active) = fs::read_to_string(&marker_path).await {
+                        let active = active.trim();
+                        if !active.is_empty() {
+                            (validate_version(active)?, false)
+                        } else {
+                            (latest_verified_version().to_owned(), true)
+                        }
+                    } else if fs::metadata(base.join("language_server-2.40.0"))
+                        .await
+                        .is_ok_and(|m| m.is_file())
+                    {
+                        ("2.40.0".to_owned(), true)
                     } else {
                         (latest_verified_version().to_owned(), true)
                     }
-                } else if fs::metadata(base.join("language_server-2.40.0"))
-                    .await
-                    .is_ok_and(|m| m.is_file())
-                {
-                    ("2.40.0".to_owned(), true)
-                } else {
-                    (latest_verified_version().to_owned(), true)
                 }
-            }
-        };
+            };
 
-        let managed = base.join("versions").join(&version).join(Self::local_bin_name());
+        let managed = base
+            .join("versions")
+            .join(&version)
+            .join(Self::local_bin_name());
         if fs::metadata(&managed).await.is_ok_and(|m| m.is_file()) {
             if should_record {
                 write_local_marker(&base, &version).await?;
@@ -1781,7 +1799,9 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         }
 
         // Auto-install on supported local platforms
-        if let Some(&(_, exec_id, sha, _)) = VERIFIED_RELEASES.iter().find(|&&(v, _, _, _)| v == version) {
+        if let Some(&(_, exec_id, sha, _)) =
+            VERIFIED_RELEASES.iter().find(|&&(v, _, _, _)| v == version)
+        {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             {
                 let _ = sha;
@@ -1924,7 +1944,10 @@ pub fn find_embedded_7z_slice(file: &mut std::fs::File) -> Result<(u64, u64)> {
         let slice = &buf[..read];
         let mut cursor = 0usize;
         while cursor + MAGIC.len() <= slice.len() {
-            let Some(rel) = slice[cursor..].windows(MAGIC.len()).position(|w| w == MAGIC) else {
+            let Some(rel) = slice[cursor..]
+                .windows(MAGIC.len())
+                .position(|w| w == MAGIC)
+            else {
                 break;
             };
             let hit = cursor + rel;
@@ -1947,7 +1970,9 @@ pub fn find_embedded_7z_slice(file: &mut std::fs::File) -> Result<(u64, u64)> {
                         && let Some(total) = 32u64
                             .checked_add(next_off)
                             .and_then(|v| v.checked_add(next_sz))
-                        && abs_off.checked_add(total).is_some_and(|end| end <= file_len)
+                        && abs_off
+                            .checked_add(total)
+                            .is_some_and(|end| end <= file_len)
                     {
                         let mut next_hdr = vec![0u8; next_sz as usize];
                         let next_abs = abs_off + 32 + next_off;
@@ -2022,9 +2047,8 @@ where
             best_match = Some((idx, score));
         }
     }
-    let (target_index, _) = best_match.context(
-        "Embedded 7z archive did not contain resources/bin/language_server.exe.",
-    )?;
+    let (target_index, _) = best_match
+        .context("Embedded 7z archive did not contain resources/bin/language_server.exe.")?;
     let target_entry = &archive.files[target_index];
     let expected_size = target_entry.size;
     let target_ptr = target_entry as *const sevenz_rust2::ArchiveEntry;
@@ -2067,9 +2091,7 @@ where
             }
 
             let mut out = std::fs::File::create(out_path).map_err(|e| {
-                sevenz_rust2::Error::Other(
-                    format!("Creating {}: {e}", out_path.display()).into(),
-                )
+                sevenz_rust2::Error::Other(format!("Creating {}: {e}", out_path.display()).into())
             })?;
             let mut hasher = Sha256::new();
             on_progress(0, Some(expected_size));
@@ -2081,8 +2103,7 @@ where
                 }
                 if header_filled < 2 {
                     let take = (2 - header_filled).min(read);
-                    header_check[header_filled..header_filled + take]
-                        .copy_from_slice(&buf[..take]);
+                    header_check[header_filled..header_filled + take].copy_from_slice(&buf[..take]);
                     header_filled += take;
                 }
                 out.write_all(&buf[..read])?;
@@ -2096,7 +2117,8 @@ where
         })
         .context("Extracting resources/bin/language_server.exe from embedded 7z")?;
 
-    let sha = sha256_hex.context("Target language_server.exe was not reached during extraction.")?;
+    let sha =
+        sha256_hex.context("Target language_server.exe was not reached during extraction.")?;
     if extracted_bytes < 1024 || &header_check[..header_filled] != b"MZ" {
         bail!("Extracted language_server.exe is not a valid Windows PE executable.");
     }
@@ -2197,8 +2219,8 @@ fn parse_remote_probe_output(host: &str, stdout: &str, host_cfg: &HostLsConfig) 
             }
             ["INSTALLED", ver, path, size, src] => {
                 let ver = (*ver).to_owned();
-                let is_imported = *src == "imported"
-                    || host_cfg.imported_versions.iter().any(|v| v == &ver);
+                let is_imported =
+                    *src == "imported" || host_cfg.imported_versions.iter().any(|v| v == &ver);
                 seen_versions.insert(ver.clone());
                 installed.push(InstalledLsVersion {
                     active: false,
@@ -2469,7 +2491,8 @@ base="$HOME/.antigravity-desktop"
 ver="$1"
 [ -f "$base/versions/$ver/language_server" ] || [ -f "$base/language_server-$ver" ]
 "#;
-    let (code, _, _) = run_remote_shell(target, script, &[version], Duration::from_secs(20)).await?;
+    let (code, _, _) =
+        run_remote_shell(target, script, &[version], Duration::from_secs(20)).await?;
     if code != 0 {
         bail!("Language server version {version} is not installed on this target.");
     }
@@ -2595,7 +2618,10 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
     #[test]
     fn detects_official_bundle_version_from_sibling_app_metadata() {
         let root = std::env::temp_dir().join(format!("agd-bundle-ver-{}", Uuid::new_v4()));
-        let bin = root.join("resources").join("bin").join("language_server.exe");
+        let bin = root
+            .join("resources")
+            .join("bin")
+            .join("language_server.exe");
         let app_dir = root.join("resources").join("app");
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&app_dir).unwrap();
@@ -2650,14 +2676,24 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
 
         // Import official binary without modifying original
         let after_import = manager
-            .import_official(&local_target, &official_bin.to_string_lossy(), Some("2.40.1"))
+            .import_official(
+                &local_target,
+                &official_bin.to_string_lossy(),
+                Some("2.40.1"),
+            )
             .await
             .unwrap();
         assert_eq!(after_import.active_version.as_deref(), Some("2.40.1"));
         assert_eq!(after_import.installed.len(), 1);
-        assert_eq!(after_import.installed[0].source, InstalledLsSource::Imported);
+        assert_eq!(
+            after_import.installed[0].source,
+            InstalledLsSource::Imported
+        );
         assert!(after_import.installed[0].active);
-        assert_eq!(std::fs::read(&official_bin).unwrap(), b"fake-official-binary");
+        assert_eq!(
+            std::fs::read(&official_bin).unwrap(),
+            b"fake-official-binary"
+        );
 
         // Refuse uninstalling active version
         assert!(
@@ -2669,7 +2705,11 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
 
         // Import a second version and switch active to it, then uninstall old
         let after_second = manager
-            .import_official(&local_target, &official_bin.to_string_lossy(), Some("2.41.0"))
+            .import_official(
+                &local_target,
+                &official_bin.to_string_lossy(),
+                Some("2.41.0"),
+            )
             .await
             .unwrap();
         assert_eq!(after_second.active_version.as_deref(), Some("2.40.1"));
@@ -2819,10 +2859,11 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         let out = std::env::temp_dir().join(format!("agd-win-ls-extract-{}.exe", Uuid::new_v4()));
         let started = Instant::now();
         let mut progress_calls = 0usize;
-        let (bytes, sha) = extract_windows_ls_from_installer(Path::new(&installer), &out, |_, _| {
-            progress_calls += 1;
-        })
-        .unwrap();
+        let (bytes, sha) =
+            extract_windows_ls_from_installer(Path::new(&installer), &out, |_, _| {
+                progress_calls += 1;
+            })
+            .unwrap();
         let elapsed = started.elapsed();
         eprintln!(
             "EXTRACTED_WIN_LS bytes={bytes} sha256={sha} elapsed_ms={} progress_calls={progress_calls}",

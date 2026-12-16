@@ -116,7 +116,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 fn summarize_line(text: &str, max_chars: usize) -> Option<String> {
     for raw_line in text.lines() {
         let mut line = raw_line.trim();
-        if line.is_empty() || line.starts_with("```") || line.chars().all(|c| c == '-' || c == '=' || c == '*') {
+        if line.is_empty()
+            || line.starts_with("```")
+            || line.chars().all(|c| c == '-' || c == '=' || c == '*')
+        {
             continue;
         }
         line = line.trim_start_matches('#').trim();
@@ -139,7 +142,9 @@ fn strip_mention_prefix<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     match next {
         None => Some(""),
         Some(ch) if ch.is_whitespace() || matches!(ch, ':' | '：' | ',' | '，' | '-') => {
-            Some(rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | '-')))
+            Some(rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | '-')
+            }))
         }
         _ => None,
     }
@@ -156,7 +161,9 @@ fn parse_json_arg(value: &Value) -> Option<Value> {
     if value.is_object() {
         Some(value.clone())
     } else {
-        value.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+        value
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
     }
 }
 
@@ -501,7 +508,8 @@ fn board(cascade: &str, trajectory: &Value) -> Board {
             let result = &step["generic"]["result"];
             result.as_str().or_else(|| result["result"].as_str())
         };
-        let Some(result) = result_str.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
+        let Some(result) = result_str.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
             continue;
         };
 

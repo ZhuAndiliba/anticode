@@ -98,7 +98,11 @@ fn write_crash_report(report: &str) {
         }
         if let Some(dir) = path.parent() {
             let crash_copy = dir.join("crash.log");
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(crash_copy) {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(crash_copy)
+            {
                 let _ = file.write_all(report.as_bytes());
                 let _ = file.flush();
             }

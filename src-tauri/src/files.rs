@@ -434,9 +434,12 @@ pub(crate) async fn run_remote_shell(
             let command = build_sh_command(script, args);
             if let Some(input) = stdin_data {
                 let mut pooled = ssh::open_pooled_session(settings).await?;
-                timeout(limit, exec_ssh_with_stdin(&mut pooled.channel, &command, input))
-                    .await
-                    .context("Timed out running SSH command")?
+                timeout(
+                    limit,
+                    exec_ssh_with_stdin(&mut pooled.channel, &command, input),
+                )
+                .await
+                .context("Timed out running SSH command")?
             } else {
                 ssh::exec_output_pooled(settings, &command, limit).await
             }
@@ -648,9 +651,7 @@ fn byte_offset_to_column(line: &str, byte_offset: usize) -> usize {
 }
 
 fn normalize_match_path(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .trim_start_matches("./")
-        .to_owned()
+    raw.replace('\\', "/").trim_start_matches("./").to_owned()
 }
 
 pub(crate) fn parse_rg_json_output(stdout: &str, max_results: usize) -> Vec<WorkspaceSearchMatch> {
@@ -813,7 +814,10 @@ fn find_literal_byte_ranges(
         return ranges;
     }
 
-    let needle_chars: Vec<String> = needle.chars().map(|c| c.to_lowercase().to_string()).collect();
+    let needle_chars: Vec<String> = needle
+        .chars()
+        .map(|c| c.to_lowercase().to_string())
+        .collect();
     let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
     let n_chars = needle_chars.len();
     if n_chars == 0 || n_chars > hay_chars.len() {
@@ -821,13 +825,8 @@ fn find_literal_byte_ranges(
     }
     let mut i = 0;
     while i + n_chars <= hay_chars.len() {
-        let matched = (0..n_chars).all(|j| {
-            hay_chars[i + j]
-                .1
-                .to_lowercase()
-                .to_string()
-                == needle_chars[j]
-        });
+        let matched =
+            (0..n_chars).all(|j| hay_chars[i + j].1.to_lowercase().to_string() == needle_chars[j]);
         if matched {
             let start = hay_chars[i].0;
             let end = if i + n_chars < hay_chars.len() {
@@ -1063,7 +1062,9 @@ pub async fn search_workspace(
                             bail!("Regex search failed: {}", stderr.trim());
                         }
                     }
-                    bail!("当前环境未安装 ripgrep (rg)，正则搜索需要 rg 支持，请切换为纯文本搜索或安装 rg。")
+                    bail!(
+                        "当前环境未安装 ripgrep (rg)，正则搜索需要 rg 支持，请切换为纯文本搜索或安装 rg。"
+                    )
                 }
                 Ok(Err(err)) => Err(err).context("Running ripgrep search"),
                 Err(_) => bail!("Workspace search timed out."),
@@ -1131,7 +1132,13 @@ exit "$rc"
             if let Some(rest) = stdout.strip_prefix("AGD_FORMAT:rg-json\n") {
                 Ok(parse_rg_json_output(rest, cap))
             } else if let Some(rest) = stdout.strip_prefix("AGD_FORMAT:grep\n") {
-                Ok(parse_grep_output(rest, query, case_sensitive, is_regex, cap))
+                Ok(parse_grep_output(
+                    rest,
+                    query,
+                    case_sensitive,
+                    is_regex,
+                    cap,
+                ))
             } else {
                 Ok(parse_grep_output(
                     &stdout,
@@ -1171,10 +1178,7 @@ fn replace_in_local_files(
         let Ok(canonical_file) = std::fs::canonicalize(&target_path) else {
             continue;
         };
-        ensure!(
-            canonical_file.starts_with(&canonical_root),
-            "invalidPath"
-        );
+        ensure!(canonical_file.starts_with(&canonical_root), "invalidPath");
         let bytes = std::fs::read(&canonical_file)?;
         if bytes.contains(&0) {
             continue;
@@ -1245,9 +1249,15 @@ pub async fn replace_in_workspace(
             validated
         }
         None => {
-            let matches =
-                search_workspace(target, project, query, case_sensitive, false, MAX_SEARCH_LIMIT)
-                    .await?;
+            let matches = search_workspace(
+                target,
+                project,
+                query,
+                case_sensitive,
+                false,
+                MAX_SEARCH_LIMIT,
+            )
+            .await?;
             let mut seen = HashSet::new();
             let mut validated = Vec::new();
             for m in matches {
@@ -1403,8 +1413,8 @@ exit 127
             )
             .await?;
             if code == 0 {
-                let parsed: ReplaceResult = serde_json::from_str(stdout.trim())
-                    .context("Parsing remote replace result")?;
+                let parsed: ReplaceResult =
+                    serde_json::from_str(stdout.trim()).context("Parsing remote replace result")?;
                 return Ok(parsed);
             }
             if code != 127 {
@@ -1453,7 +1463,8 @@ base64 < "$target"
                 if check_text(&content).is_err() {
                     continue;
                 }
-                let (updated, count) = replace_literal(&content, query, replacement, case_sensitive);
+                let (updated, count) =
+                    replace_literal(&content, query, replacement, case_sensitive);
                 if count > 0 && updated != content && updated.len() <= MAX_FILE {
                     let write_script = r#"
 target="$1/$2"
@@ -1535,10 +1546,7 @@ pub(crate) fn validate_local_absolute_path(path: &str) -> Result<String> {
         !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
         "Invalid path."
     );
-    ensure!(
-        !trimmed.starts_with('-'),
-        "Path cannot start with '-'."
-    );
+    ensure!(!trimmed.starts_with('-'), "Path cannot start with '-'.");
     ensure!(
         !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
         "Path cannot contain parent traversal ('..')."
@@ -1636,7 +1644,9 @@ pub async fn reveal_in_explorer(target: &ResolvedTarget, path: &str) -> Result<(
 
     match &target.transport {
         TargetTransport::Ssh(_) => {
-            bail!("远程 SSH 主机上的路径暂不支持在本地文件管理器中显示，请复制路径或在内置文件树中查看。")
+            bail!(
+                "远程 SSH 主机上的路径暂不支持在本地文件管理器中显示，请复制路径或在内置文件树中查看。"
+            )
         }
         TargetTransport::Wsl { distro } => {
             let unc = wsl_path_to_windows_unc(distro, trimmed)?;
@@ -1756,10 +1766,7 @@ fn find_windows_known_editor(kind: EditorKind) -> Option<String> {
             r"Microsoft VS Code\bin\code.cmd",
             r"Microsoft VS Code\Code.exe",
         ],
-        EditorKind::Windsurf => &[
-            r"Windsurf\bin\windsurf.cmd",
-            r"Windsurf\Windsurf.exe",
-        ],
+        EditorKind::Windsurf => &[r"Windsurf\bin\windsurf.cmd", r"Windsurf\Windsurf.exe"],
         EditorKind::Zed => &[r"Zed\Zed.exe"],
     };
     for rel in rels {
@@ -1847,7 +1854,9 @@ fn open_with_system_default(path: &str) -> Result<()> {
     {
         let win_path = normalize_windows_path(path);
         ensure!(
-            !win_path.is_empty() && !win_path.contains('"') && !win_path.chars().any(char::is_control),
+            !win_path.is_empty()
+                && !win_path.contains('"')
+                && !win_path.chars().any(char::is_control),
             "Invalid Windows path."
         );
         hidden_command("explorer.exe")
@@ -1903,8 +1912,7 @@ pub async fn open_in_external_editor(
 
     for kind in preferences {
         if let Some(binary) = resolve_editor_binary(kind) {
-            let plan =
-                build_editor_plan(kind, &binary, wsl_distro, &validated_path, line, column)?;
+            let plan = build_editor_plan(kind, &binary, wsl_distro, &validated_path, line, column)?;
             hidden_command(&plan.program)
                 .args(&plan.args)
                 .stdin(Stdio::null())
@@ -2172,7 +2180,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             vscode_wsl.args,
-            ["--remote", "wsl+Ubuntu-24.04", "--goto", "/home/dev/repo/lib.rs:10"]
+            [
+                "--remote",
+                "wsl+Ubuntu-24.04",
+                "--goto",
+                "/home/dev/repo/lib.rs:10"
+            ]
         );
 
         let windsurf = build_editor_plan(
@@ -2270,13 +2283,19 @@ mod tests {
         std::fs::write(root.join("node_modules/pkg/index.js"), "needle\n").unwrap();
         std::fs::write(root.join("target/debug/out.txt"), "needle\n").unwrap();
         std::fs::write(root.join("README.md"), "# Hello Needle\n").unwrap();
-        std::fs::write(root.join("src/lib.rs"), "let a = \"needle\";\nlet b = \"NEEDLE\";\n")
-            .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "let a = \"needle\";\nlet b = \"NEEDLE\";\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(root.join("src/lib.rs"), std::fs::Permissions::from_mode(0o751))
-                .unwrap();
+            std::fs::set_permissions(
+                root.join("src/lib.rs"),
+                std::fs::Permissions::from_mode(0o751),
+            )
+            .unwrap();
         }
         std::fs::write(root.join("src/bin.dat"), b"needle\0binary").unwrap();
 
@@ -2324,7 +2343,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(root.join("src/lib.rs")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(root.join("src/lib.rs"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o751);
         }
         let res_json = serde_json::to_value(&res).unwrap();
@@ -2371,11 +2393,21 @@ mod tests {
                 expected_host_key: None,
             }),
         };
-        assert!(reveal_in_explorer(&ssh_target, "/home/alice/app").await.is_err());
         assert!(
-            open_in_external_editor(&ssh_target, "/home/alice/app/main.rs", Some(1), None, "auto")
+            reveal_in_explorer(&ssh_target, "/home/alice/app")
                 .await
                 .is_err()
+        );
+        assert!(
+            open_in_external_editor(
+                &ssh_target,
+                "/home/alice/app/main.rs",
+                Some(1),
+                None,
+                "auto"
+            )
+            .await
+            .is_err()
         );
 
         let local_target = ResolvedTarget {

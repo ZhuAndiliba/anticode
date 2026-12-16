@@ -442,7 +442,9 @@ fn checkpointed_file_sig(path: &Path) -> Option<String> {
 
 fn is_sqlite_readonly_wal_err(err: &rusqlite::Error) -> bool {
     let msg = err.to_string().to_lowercase();
-    msg.contains("readonly") || msg.contains("unable to open database file") || msg.contains("cantopen")
+    msg.contains("readonly")
+        || msg.contains("unable to open database file")
+        || msg.contains("cantopen")
 }
 
 fn open_db_readonly(path: &Path) -> Result<(Connection, Option<String>)> {
@@ -466,10 +468,9 @@ fn open_db_readonly(path: &Path) -> Result<(Connection, Option<String>)> {
                             && let Ok(file_url) = url::Url::from_file_path(path)
                         {
                             let uri = format!("{file_url}?mode=ro&immutable=1");
-                            if let Ok(ro) = Connection::open_with_flags(
-                                uri,
-                                flags | OpenFlags::SQLITE_OPEN_URI,
-                            ) {
+                            if let Ok(ro) =
+                                Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+                            {
                                 let _ = ro.execute_batch("PRAGMA query_only=ON;");
                                 return Ok((ro, Some(sig.clone())));
                             }
@@ -506,7 +507,10 @@ struct CheckpointCandidate {
     metadata: Vec<u8>,
 }
 
-fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<UsageRequestEvent>> {
+fn read_local_conversation_db(
+    path: &Path,
+    conversation_id: &str,
+) -> Result<Vec<UsageRequestEvent>> {
     let (conn, immutable_sig) = open_db_readonly(path)?;
 
     let mut generations: Vec<DecodedGeneration> = Vec::new();
@@ -672,9 +676,7 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
     }
 
     let own_min_step_index = forked_after_step.map(|s| s + 1).unwrap_or(0);
-    let known_execution_enum = generations
-        .iter()
-        .find_map(|g| g.execution_model_enum);
+    let known_execution_enum = generations.iter().find_map(|g| g.execution_model_enum);
 
     let mut events = Vec::new();
     for g in &generations {
@@ -724,12 +726,15 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
         };
 
         let duration_ms = match (g.ttft_ms, g.streaming_ms) {
-            (Some(ttft), Some(stream)) if ttft.is_finite() && stream.is_finite() => Some(ttft + stream),
+            (Some(ttft), Some(stream)) if ttft.is_finite() && stream.is_finite() => {
+                Some(ttft + stream)
+            }
             _ => None,
         };
         let stream_decode = g.output_tokens > 0
-            && g.streaming_ms
-                .is_some_and(|s| s >= MIN_STREAM_MS && (g.output_tokens as f64 * 1000.0 / s) <= MAX_DECODE_TPS);
+            && g.streaming_ms.is_some_and(|s| {
+                s >= MIN_STREAM_MS && (g.output_tokens as f64 * 1000.0 / s) <= MAX_DECODE_TPS
+            });
         let effective_gen_ms = if stream_decode {
             g.streaming_ms
         } else {
@@ -762,7 +767,9 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
                 "{}:{}:{}:{}",
                 g.execution_id,
                 g.index,
-                timestamp_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                timestamp_ms
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into()),
                 resolved_model
             )
         };
@@ -795,7 +802,8 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
 
     // CHECKPOINT / compaction requests
     let mut payload_stmt = if has_payload && !checkpoint_candidates.is_empty() {
-        conn.prepare("SELECT step_payload FROM steps WHERE idx = ?").ok()
+        conn.prepare("SELECT step_payload FROM steps WHERE idx = ?")
+            .ok()
     } else {
         None
     };
@@ -844,14 +852,13 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
         }
         let step_payload: Option<Vec<u8>> = payload_stmt
             .as_mut()
-            .and_then(|stmt| stmt.query_row([cp.step_index], |r| r.get::<_, Option<Vec<u8>>>(0)).ok())
+            .and_then(|stmt| {
+                stmt.query_row([cp.step_index], |r| r.get::<_, Option<Vec<u8>>>(0))
+                    .ok()
+            })
             .flatten();
-        let is_compaction = classify_checkpoint(
-            step_payload.as_deref(),
-            cp.status,
-            has_status,
-            has_payload,
-        );
+        let is_compaction =
+            classify_checkpoint(step_payload.as_deref(), cp.status, has_status, has_payload);
         let model_enum = pb_first_i64(&usage, 1).filter(|&v| v != 0);
         let model_name = model_enum
             .and_then(|c| {
@@ -886,7 +893,11 @@ fn read_local_conversation_db(path: &Path, conversation_id: &str) -> Result<Vec<
         } else {
             None
         };
-        let kind = if is_compaction { "compaction" } else { "checkpoint" };
+        let kind = if is_compaction {
+            "compaction"
+        } else {
+            "checkpoint"
+        };
         let id = if !request_id.is_empty() {
             request_id
         } else {
@@ -1046,9 +1057,12 @@ fn collect_local_in_dir(
         Ok(rd) => rd,
         Err(err) => {
             if err.kind() == std::io::ErrorKind::NotFound {
-                let empty = finalize_dashboard(Vec::new(), 0, false, None, data_dir_label.to_string());
+                let empty =
+                    finalize_dashboard(Vec::new(), 0, false, None, data_dir_label.to_string());
                 if let Ok(mut guard) = cache_store().lock() {
-                    guard.by_key_snap.insert(cache_key.to_string(), (now, empty.clone()));
+                    guard
+                        .by_key_snap
+                        .insert(cache_key.to_string(), (now, empty.clone()));
                 }
                 return empty;
             }
@@ -1076,7 +1090,9 @@ fn collect_local_in_dir(
         if path.extension().and_then(|s| s.to_str()) == Some("db")
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && !stem.is_empty()
-            && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             db_files.push((stem.to_string(), path));
         }
@@ -1086,11 +1102,13 @@ fn collect_local_in_dir(
     let cached_snapshot: HashMap<PathBuf, (String, Vec<UsageRequestEvent>)> = cache_store()
         .lock()
         .ok()
-        .and_then(|g| g.by_key_files.get(cache_key).map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), (v.stamp.clone(), v.events.clone())))
-                .collect()
-        }))
+        .and_then(|g| {
+            g.by_key_files.get(cache_key).map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), (v.stamp.clone(), v.events.clone())))
+                    .collect()
+            })
+        })
         .unwrap_or_default();
 
     let active_cutoff = now - ACTIVE_DB_AGE_MS;
@@ -1140,7 +1158,9 @@ fn collect_local_in_dir(
 
     let degraded = failed_files > 0 && all_events.is_empty();
     let degraded_reason = if failed_files > 0 {
-        Some(format!("{failed_files} 个会话库暂时处于锁定状态，已自动沿用缓存或跳过"))
+        Some(format!(
+            "{failed_files} 个会话库暂时处于锁定状态，已自动沿用缓存或跳过"
+        ))
     } else {
         None
     };
@@ -1154,10 +1174,16 @@ fn collect_local_in_dir(
     );
 
     if let Ok(mut guard) = cache_store().lock() {
-        guard.by_key_files.insert(cache_key.to_string(), updated_map);
-        guard.by_key_snap.insert(cache_key.to_string(), (now, data.clone()));
+        guard
+            .by_key_files
+            .insert(cache_key.to_string(), updated_map);
+        guard
+            .by_key_snap
+            .insert(cache_key.to_string(), (now, data.clone()));
         if !degraded || data.total_requests > 0 {
-            guard.by_key_last_good.insert(cache_key.to_string(), data.clone());
+            guard
+                .by_key_last_good
+                .insert(cache_key.to_string(), data.clone());
         }
     }
     data
@@ -1672,7 +1698,10 @@ pub async fn get_usage_dashboard(
                                 payload.degraded,
                                 payload.degraded_reason.or_else(|| {
                                     if payload.failed_files > 0 {
-                                        Some(format!("{} 个远端会话库暂时锁定", payload.failed_files))
+                                        Some(format!(
+                                            "{} 个远端会话库暂时锁定",
+                                            payload.failed_files
+                                        ))
                                     } else {
                                         None
                                     }
@@ -1680,7 +1709,9 @@ pub async fn get_usage_dashboard(
                                 data_dir.to_string(),
                             );
                             if let Ok(mut guard) = cache_store().lock() {
-                                guard.by_key_snap.insert(cache_key.clone(), (now, data.clone()));
+                                guard
+                                    .by_key_snap
+                                    .insert(cache_key.clone(), (now, data.clone()));
                                 if !data.degraded || data.total_requests > 0 {
                                     guard.by_key_last_good.insert(cache_key, data.clone());
                                 }
@@ -1693,7 +1724,8 @@ pub async fn get_usage_dashboard(
                             {
                                 let mut fb = last.clone();
                                 fb.degraded = true;
-                                fb.degraded_reason = Some(format!("远端统计解析失败，沿用缓存：{parse_err}"));
+                                fb.degraded_reason =
+                                    Some(format!("远端统计解析失败，沿用缓存：{parse_err}"));
                                 return Ok(fb);
                             }
                             Ok(finalize_dashboard(
@@ -1827,10 +1859,7 @@ mod tests {
         assert_eq!(decoded.retry_errors, vec!["429 temporary busy"]);
 
         // Test SQLite round-trip with parent_references filtering out step 1
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "agy-usage-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp_dir = std::env::temp_dir().join(format!("agy-usage-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db_path = tmp_dir.join("conv-1.db");
         {
@@ -1841,8 +1870,11 @@ mod tests {
                  CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);",
             )
             .unwrap();
-            conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)", [&gen_buf])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+                [&gen_buf],
+            )
+            .unwrap();
 
             let mut step_meta = Vec::new();
             encode_field_bytes(1, &encode_duration_ms(1_760_000_000_000), &mut step_meta);
@@ -1856,8 +1888,11 @@ mod tests {
             let mut pr = Vec::new();
             encode_field_varint(2, 2, &mut pr);
             encode_field_bytes(6, b"parent-conv", &mut pr);
-            conn.execute("INSERT INTO parent_references (idx, data) VALUES (0, ?1)", [&pr])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO parent_references (idx, data) VALUES (0, ?1)",
+                [&pr],
+            )
+            .unwrap();
         }
 
         let dash = collect_local_in_dir("test-host::antigravity", &tmp_dir, "antigravity", true);

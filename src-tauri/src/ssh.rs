@@ -8,13 +8,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    fs,
-    io::AsyncWriteExt,
-    process::Command,
-    sync::Mutex,
-    time::timeout,
-};
+use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 use uuid::Uuid;
 
 pub const LOCAL_ALIAS: &str = "local";
@@ -241,9 +235,7 @@ fn clean_project_path_for_storage(path: &str) -> String {
     cleaned
 }
 
-fn sanitize_project_list_map(
-    map: BTreeMap<String, Vec<String>>,
-) -> BTreeMap<String, Vec<String>> {
+fn sanitize_project_list_map(map: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (host, paths) in map {
         let host = host.trim();
@@ -644,11 +636,7 @@ pub fn parse_wsl_list_output(bytes: &[u8]) -> Vec<String> {
 
     let mut distros = Vec::new();
     for line in decoded.trim_start_matches('\u{feff}').lines() {
-        let cleaned = line
-            .replace('\0', "")
-            .replace('\r', "")
-            .trim()
-            .to_owned();
+        let cleaned = line.replace('\0', "").replace('\r', "").trim().to_owned();
         if !cleaned.is_empty() && !distros.iter().any(|existing| existing == &cleaned) {
             distros.push(cleaned);
         }
@@ -847,10 +835,7 @@ impl SshStore {
                 return Ok(PathBuf::from(appdata).join(identifier));
             }
             let home = std::env::home_dir().context("Could not find home directory")?;
-            return Ok(home
-                .join("AppData")
-                .join("Roaming")
-                .join(identifier));
+            return Ok(home.join("AppData").join("Roaming").join(identifier));
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -1362,11 +1347,7 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
         .and_then(|record| keys::PublicKey::from_openssh(&record.public_key).ok())
         .map(|key| key.algorithm());
     let preferred = preferred_host_keys(pinned_algorithm);
-    let verifier = VerifyHost::new(
-        host.hostname.clone(),
-        host.port,
-        settings.expected_host_key,
-    );
+    let verifier = VerifyHost::new(host.hostname.clone(), host.port, settings.expected_host_key);
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(25)),
         preferred,
@@ -1411,12 +1392,11 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
                 for _ in 0..3 {
                     match current {
                         client::KeyboardInteractiveAuthResponse::Success => return Ok(ssh),
-                        client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        client::KeyboardInteractiveAuthResponse::InfoRequest {
+                            prompts, ..
+                        } => {
                             let answers = vec![password.clone(); prompts.len()];
-                            match ssh
-                                .authenticate_keyboard_interactive_respond(answers)
-                                .await
-                            {
+                            match ssh.authenticate_keyboard_interactive_respond(answers).await {
                                 Ok(next) => current = next,
                                 Err(_) => break,
                             }
@@ -1460,8 +1440,9 @@ struct PooledConnection {
 
 type PoolSlot = Arc<Mutex<Option<PooledConnection>>>;
 
-static SHELL_POOL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PoolSlot>>> =
-    std::sync::LazyLock::new(Default::default);
+static SHELL_POOL: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PoolSlot>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A session channel on a shared SSH connection. Dropping it frees the slot.
 pub(crate) struct PooledChannel {
@@ -1519,7 +1500,11 @@ pub(crate) async fn open_pooled_session(settings: &SshSettings) -> Result<Pooled
             }
             let conn = guard.as_ref().expect("pooled connection was just set");
             *conn.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
-            (conn.handle.clone(), conn.slots.clone(), conn.last_used.clone())
+            (
+                conn.handle.clone(),
+                conn.slots.clone(),
+                conn.last_used.clone(),
+            )
         };
         let permit = slots.acquire_owned().await?;
         *last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
@@ -1561,8 +1546,13 @@ fn spawn_pool_reaper(key: String, slot: PoolSlot, conn: &PooledConnection) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            let Some(handle) = handle.upgrade() else { return };
-            let idle = last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            let Some(handle) = handle.upgrade() else {
+                return;
+            };
+            let idle = last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed();
             let busy = slots.available_permits() < POOL_MAX_SESSIONS;
             if !handle.is_closed() && (busy || idle < POOL_IDLE) {
                 continue;
@@ -1652,7 +1642,10 @@ mod tests {
         for unit in text.encode_utf16() {
             utf16_bom.extend_from_slice(&unit.to_le_bytes());
         }
-        assert_eq!(parse_wsl_list_output(&utf16_bom), ["Ubuntu-24.04", "Debian"]);
+        assert_eq!(
+            parse_wsl_list_output(&utf16_bom),
+            ["Ubuntu-24.04", "Debian"]
+        );
 
         // UTF-16LE without BOM
         let utf16_no_bom = &utf16_bom[2..];
@@ -2129,14 +2122,12 @@ mod tests {
 
         // Windows WSL UNC paths
         settings.hide_project("local", r"\\wsl.localhost\Ubuntu-24.04\home\dev\app\");
-        assert!(settings.is_project_hidden(
-            "local",
-            "//WSL.LOCALHOST/ubuntu-24.04/home/dev/app///"
-        ));
-        assert!(settings.is_project_hidden(
-            "local",
-            r"\\?\UNC\wsl.localhost\Ubuntu-24.04\home\dev\app"
-        ));
+        assert!(
+            settings.is_project_hidden("local", "//WSL.LOCALHOST/ubuntu-24.04/home/dev/app///")
+        );
+        assert!(
+            settings.is_project_hidden("local", r"\\?\UNC\wsl.localhost\Ubuntu-24.04\home\dev\app")
+        );
 
         // Unhide removes matched entries and cleans up empty host maps
         settings.unhide_project("local", "c:/users/alice/myapp/");
@@ -2160,11 +2151,7 @@ mod tests {
                 hidden_projects: BTreeMap::from([
                     (
                         "local".into(),
-                        vec![
-                            r"C:\Work\App\".into(),
-                            "c:/work/app".into(),
-                            "  ".into(),
-                        ],
+                        vec![r"C:\Work\App\".into(), "c:/work/app".into(), "  ".into()],
                     ),
                     ("  ".into(), vec!["/ignored".into()]),
                 ]),

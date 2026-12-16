@@ -401,7 +401,9 @@ fn collect_workspace_uris(entry: &Value) -> Vec<String> {
     };
     for source in [
         entry["workspaces"].as_array(),
-        entry.pointer("/trajectoryMetadata/workspaces").and_then(Value::as_array),
+        entry
+            .pointer("/trajectoryMetadata/workspaces")
+            .and_then(Value::as_array),
     ]
     .into_iter()
     .flatten()
@@ -662,7 +664,11 @@ fn describe_tool_step(step: &Value) -> Option<String> {
         ("/findByName/pattern", "查找文件"),
         ("/grepSearch/query", "搜索代码"),
     ] {
-        if let Some(target) = step.pointer(ptr).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(target) = step
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             let detail = if verb == "搜索代码" || verb == "查找文件" {
                 truncate_activity(target, 48)
             } else {
@@ -720,9 +726,15 @@ fn describe_tool_step(step: &Value) -> Option<String> {
             .filter(|s| !s.is_empty());
         let verb = if lower.contains("invoke_subagent") {
             "启动子 Agent"
-        } else if lower.contains("read_file") || lower.contains("read_slices") || lower.contains("quick_outline") {
+        } else if lower.contains("read_file")
+            || lower.contains("read_slices")
+            || lower.contains("quick_outline")
+        {
             "读取文件"
-        } else if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits") {
+        } else if lower.contains("edit_file")
+            || lower.contains("write_file")
+            || lower.contains("apply_edits")
+        {
             "编辑文件"
         } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
             "检索代码"
@@ -733,7 +745,11 @@ fn describe_tool_step(step: &Value) -> Option<String> {
         };
         let role_arg = args_val
             .as_ref()
-            .and_then(|v| v.get("Role").or_else(|| v.get("role")).and_then(Value::as_str))
+            .and_then(|v| {
+                v.get("Role")
+                    .or_else(|| v.get("role"))
+                    .and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let detail = role_arg
@@ -805,7 +821,10 @@ struct TaskCompletion {
 enum TurnChunk {
     Text(String),
     Tool(String),
-    Event { label: String, detail: Option<String> },
+    Event {
+        label: String,
+        detail: Option<String>,
+    },
     Task(TaskChunkData),
 }
 
@@ -857,7 +876,11 @@ fn extract_quoted_task_id(text: &str) -> Option<String> {
 fn extract_log_uri_from_text(text: &str) -> Option<String> {
     for prefix in ["Task logs are available at:", "Log:"] {
         if let Some(idx) = text.rfind(prefix) {
-            let line = text[idx + prefix.len()..].lines().next().unwrap_or("").trim();
+            let line = text[idx + prefix.len()..]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
             if !line.is_empty() {
                 return Some(line.to_owned());
             }
@@ -964,7 +987,10 @@ fn extract_background_task_step(
 ) -> Option<TaskChunkData> {
     let output_text = extract_step_output_text(step).unwrap_or_default();
     let bg_marker = "Tool is running as a background task with task id:";
-    let step_status_upper = step["status"].as_str().unwrap_or_default().to_ascii_uppercase();
+    let step_status_upper = step["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     let is_live_run_cmd = step.get("runCommand").is_some()
         && (step_status_upper.contains("RUNNING") || step_status_upper.contains("WAITING"));
 
@@ -1172,7 +1198,10 @@ fn summarize_tool_batch(items: &[String]) -> String {
     if items.is_empty() {
         return "已完成步骤".into();
     }
-    let subagent_count = items.iter().filter(|s| s.starts_with("启动子 Agent")).count();
+    let subagent_count = items
+        .iter()
+        .filter(|s| s.starts_with("启动子 Agent"))
+        .count();
     if subagent_count == items.len() {
         return format!("启动了 {subagent_count} 个子 Agent");
     }
@@ -1243,9 +1272,12 @@ fn flush_assistant_turn(chunks: &mut Vec<TurnChunk>, out: &mut Vec<HistoryMessag
     }
     let taken = std::mem::take(chunks);
     let last_text_idx = taken.iter().rposition(|c| matches!(c, TurnChunk::Text(_)));
-    let has_tool_or_event = taken
-        .iter()
-        .any(|c| matches!(c, TurnChunk::Tool(_) | TurnChunk::Event { .. } | TurnChunk::Task(_)));
+    let has_tool_or_event = taken.iter().any(|c| {
+        matches!(
+            c,
+            TurnChunk::Tool(_) | TurnChunk::Event { .. } | TurnChunk::Task(_)
+        )
+    });
 
     let Some(last_text_idx) = last_text_idx else {
         let segments = build_chronological_segments(&taken);
@@ -1615,9 +1647,7 @@ pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
             }
         }
     }
-    if !had_entries
-        && let Some(arr) = response.as_array()
-    {
+    if !had_entries && let Some(arr) = response.as_array() {
         for item in arr {
             push_project(None, item);
         }
@@ -2100,20 +2130,16 @@ pub async fn load_conversation(remote: &Remote, cascade_id: &str) -> Result<Load
         )
         .await
     {
-        Ok(resp)
-            if resp["steps"]
-                .as_array()
-                .is_some_and(|arr| !arr.is_empty()) =>
-        {
-            resp
-        }
+        Ok(resp) if resp["steps"].as_array().is_some_and(|arr| !arr.is_empty()) => resp,
         first => match load_trajectory(remote, cascade_id).await {
-            Ok(()) => remote
-                .unary(
-                    "GetCascadeTrajectorySteps",
-                    json!({"cascadeId": cascade_id}),
-                )
-                .await?,
+            Ok(()) => {
+                remote
+                    .unary(
+                        "GetCascadeTrajectorySteps",
+                        json!({"cascadeId": cascade_id}),
+                    )
+                    .await?
+            }
             Err(load_err) => {
                 crate::logging::info(&format!(
                     "load_conversation fallback LoadTrajectory failed for {cascade_id}: {load_err:#}"
@@ -2157,7 +2183,9 @@ pub async fn delete_conversation(remote: &Remote, cascade_id: &str) -> Result<()
     Ok(())
 }
 
-pub fn build_annotation_patch(input: &UpdateConversationInput) -> Result<serde_json::Map<String, Value>> {
+pub fn build_annotation_patch(
+    input: &UpdateConversationInput,
+) -> Result<serde_json::Map<String, Value>> {
     let mut annotations = serde_json::Map::new();
     if let Some(ref title) = input.title {
         let trimmed = title.trim();
@@ -2238,7 +2266,10 @@ pub fn parse_search_conversations(response: &Value) -> Vec<ConversationSummary> 
     merge_conversation_summaries(merged, &extra)
 }
 
-pub async fn search_conversations(remote: &Remote, query: &str) -> Result<Vec<ConversationSummary>> {
+pub async fn search_conversations(
+    remote: &Remote,
+    query: &str,
+) -> Result<Vec<ConversationSummary>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -2565,8 +2596,8 @@ fn resolve_model_pool_key(
     if is_claude_or_gpt_text(&orig_lower) {
         return Some("claude");
     }
-    let is_orchestrator = orig_lower.starts_with("orchestrator")
-        || orig_lower.starts_with("gemini-pro-orchestrator");
+    let is_orchestrator =
+        orig_lower.starts_with("orchestrator") || orig_lower.starts_with("gemini-pro-orchestrator");
     let orch_other = orig_lower.contains("neon")
         || orig_lower.contains("argon")
         || orig_lower.contains("hydrogen")
@@ -2578,7 +2609,11 @@ fn resolve_model_pool_key(
     }
     let inner_lower = if is_orchestrator {
         orig.find('(')
-            .and_then(|start| orig[start + 1..].find(')').map(|end| orig[start + 1..start + 1 + end].to_ascii_lowercase()))
+            .and_then(|start| {
+                orig[start + 1..]
+                    .find(')')
+                    .map(|end| orig[start + 1..start + 1 + end].to_ascii_lowercase())
+            })
             .unwrap_or_else(|| orig_lower.clone())
     } else {
         orig_lower.clone()
@@ -2654,7 +2689,11 @@ fn parse_bucket_remaining_fraction(bucket: &Value) -> Option<f64> {
     let raw = bucket
         .get("remainingFraction")
         .and_then(json_f64)
-        .or_else(|| bucket.pointer("/remaining/remainingFraction").and_then(json_f64))
+        .or_else(|| {
+            bucket
+                .pointer("/remaining/remainingFraction")
+                .and_then(json_f64)
+        })
         .or_else(|| {
             let case = bucket
                 .pointer("/remaining/case")
@@ -2679,7 +2718,11 @@ fn parse_quota_bucket(bucket: &Value, now_secs: i64) -> Option<QuotaBucketItem> 
     let raw_window = non_empty_str(&bucket["window"]).unwrap_or_default();
     let win_lower = raw_window.to_ascii_lowercase();
     let id_lower = bucket_id.to_ascii_lowercase();
-    let window = if win_lower == "weekly" || win_lower.contains("week") || id_lower.contains("weekly") || id_lower.contains("week") {
+    let window = if win_lower == "weekly"
+        || win_lower.contains("week")
+        || id_lower.contains("weekly")
+        || id_lower.contains("week")
+    {
         "weekly".to_owned()
     } else {
         "5h".to_owned()
@@ -2687,8 +2730,8 @@ fn parse_quota_bucket(bucket: &Value, now_secs: i64) -> Option<QuotaBucketItem> 
     let remaining_fraction = parse_bucket_remaining_fraction(bucket);
     let (reset_time, reset_secs) =
         parse_reset_timestamp(bucket.get("resetTime"), bucket.get("resetTimeMs"));
-    let is_reset = reset_secs.is_some_and(|ts| now_secs >= ts)
-        && remaining_fraction.is_none_or(|f| f < 1.0);
+    let is_reset =
+        reset_secs.is_some_and(|ts| now_secs >= ts) && remaining_fraction.is_none_or(|f| f < 1.0);
     Some(QuotaBucketItem {
         bucket_id,
         window,
@@ -2724,11 +2767,20 @@ fn parse_description_model_labels(description: &str) -> Vec<String> {
         return Vec::new();
     };
     let rest = &description[idx + marker.len()..];
-    let line = rest.lines().next().unwrap_or("").trim().trim_end_matches('.');
+    let line = rest
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.');
     let mut labels = Vec::new();
     for part in line.split(',') {
         let base = strip_model_effort_suffix(part.trim());
-        if !base.is_empty() && !labels.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&base)) {
+        if !base.is_empty()
+            && !labels
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&base))
+        {
             labels.push(base);
         }
     }
@@ -3387,12 +3439,16 @@ impl ReviewedDiff {
     fn path_in(&self, prefix: &str) -> Result<String> {
         let uri = Url::parse(&self.uri)?;
         ensure!(
-            uri.scheme() == "file" && uri.host_str().is_none()
-                && uri.query().is_none() && uri.fragment().is_none(),
+            uri.scheme() == "file"
+                && uri.host_str().is_none()
+                && uri.query().is_none()
+                && uri.fragment().is_none(),
             "只能撤销工作区文件中的 agent 更改。"
         );
         let path = workspace_path_from_uri(&self.uri).context("无效的文件地址。")?;
-        let relative = path.strip_prefix(prefix).context("文件不在当前工作区内。")?;
+        let relative = path
+            .strip_prefix(prefix)
+            .context("文件不在当前工作区内。")?;
         files::validate_relative_path(relative)
     }
 
@@ -3423,12 +3479,11 @@ pub async fn discard_diff(
         return Ok(());
     }
     let response = remote
-        .unary(
-            "GetTrajectoryFileDiffs",
-            json!({"conversationId": cascade}),
-        )
+        .unary("GetTrajectoryFileDiffs", json!({"conversationId": cascade}))
         .await?;
-    let current = response["diffs"].as_array().context("无法读取当前会话的文件差异。")?;
+    let current = response["diffs"]
+        .as_array()
+        .context("无法读取当前会话的文件差异。")?;
     for (path, diff) in &edits {
         ensure!(
             current.iter().any(|item| diff.matches(item)),
@@ -3443,9 +3498,15 @@ pub async fn discard_diff(
         );
     }
     for (path, diff) in edits {
-        files::write(remote, project, &path, &diff.original_content, &diff.modified_content)
-            .await
-            .with_context(|| format!("无法安全撤销「{path}」，请刷新差异。"))?;
+        files::write(
+            remote,
+            project,
+            &path,
+            &diff.original_content,
+            &diff.modified_content,
+        )
+        .await
+        .with_context(|| format!("无法安全撤销「{path}」，请刷新差异。"))?;
     }
     Ok(())
 }
@@ -3896,11 +3957,10 @@ pub(crate) fn build_turn_delta(
     telemetry: &StreamTelemetry,
     error: Option<String>,
 ) -> ConversationStreamEvent {
-    let tail_indexed: Vec<(usize, &Value)> = steps
-        .range(turn_offset..)
-        .map(|(&i, v)| (i, v))
-        .collect();
-    let mut tail_messages = parse_indexed_steps(&tail_indexed, Some(image_cache), include_turn_images);
+    let tail_indexed: Vec<(usize, &Value)> =
+        steps.range(turn_offset..).map(|(&i, v)| (i, v)).collect();
+    let mut tail_messages =
+        parse_indexed_steps(&tail_indexed, Some(image_cache), include_turn_images);
 
     if running && tail_messages.last().is_some_and(|m| m.role == "you") {
         tail_messages.push(HistoryMessage {
@@ -3956,10 +4016,7 @@ fn count_prefix_messages(
     if turn_offset == 0 {
         return 0;
     }
-    let prefix: Vec<(usize, &Value)> = steps
-        .range(..turn_offset)
-        .map(|(&i, v)| (i, v))
-        .collect();
+    let prefix: Vec<(usize, &Value)> = steps.range(..turn_offset).map(|(&i, v)| (i, v)).collect();
     parse_indexed_steps(&prefix, Some(image_cache), false).len()
 }
 
@@ -4034,20 +4091,16 @@ async fn fetch_trajectory_steps_map(
         )
         .await
     {
-        Ok(resp)
-            if resp["steps"]
-                .as_array()
-                .is_some_and(|arr| !arr.is_empty()) =>
-        {
-            resp
-        }
+        Ok(resp) if resp["steps"].as_array().is_some_and(|arr| !arr.is_empty()) => resp,
         first => match load_trajectory(remote, cascade_id).await {
-            Ok(()) => remote
-                .unary(
-                    "GetCascadeTrajectorySteps",
-                    json!({"cascadeId": cascade_id}),
-                )
-                .await?,
+            Ok(()) => {
+                remote
+                    .unary(
+                        "GetCascadeTrajectorySteps",
+                        json!({"cascadeId": cascade_id}),
+                    )
+                    .await?
+            }
             Err(_) => first?,
         },
     };
@@ -4077,10 +4130,12 @@ impl SubscriptionActiveGuard {
 
     fn set(&mut self, is_running: bool) {
         if is_running && !self.counted {
-            self.counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.counted = true;
         } else if !is_running && self.counted {
-            self.counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.counter
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             self.counted = false;
         }
     }
@@ -4182,7 +4237,10 @@ pub async fn subscribe_conversation(
     let mut cached_prefix_count = count_prefix_messages(&steps, cached_turn_offset, &image_cache);
     let mut sent_images_turn_offset: Option<usize> = Some(cached_turn_offset);
 
-    let init_tail: Vec<Value> = steps.range(cached_turn_offset..).map(|(_, v)| v.clone()).collect();
+    let init_tail: Vec<Value> = steps
+        .range(cached_turn_offset..)
+        .map(|(_, v)| v.clone())
+        .collect();
     let _ = chat_ops::merge_stream_telemetry_from_steps(
         &mut telemetry,
         &init_tail,
@@ -4304,9 +4362,8 @@ pub async fn subscribe_conversation(
                         res = remote.unary("GetCascadeTrajectory", json!({"cascadeId": cascade})) => res,
                     };
                     if let Ok(meta) = check_res {
-                        let meta_running = meta["status"]
-                            .as_str()
-                            .is_some_and(is_active_run_status);
+                        let meta_running =
+                            meta["status"].as_str().is_some_and(is_active_run_status);
                         let meta_steps = meta["numTotalSteps"]
                             .as_u64()
                             .or_else(|| meta["stepCount"].as_u64())
@@ -4412,7 +4469,11 @@ pub async fn subscribe_conversation(
 
                 if let Some(total_len) = step_index(&trajectory["stepsUpdate"]["totalLength"]) {
                     let total = total_len as usize;
-                    if steps.keys().next_back().is_some_and(|&max_i| max_i >= total) {
+                    if steps
+                        .keys()
+                        .next_back()
+                        .is_some_and(|&max_i| max_i >= total)
+                    {
                         steps.retain(|&idx, _| idx < total);
                         image_cache.retain(|&idx, _| idx < total);
                         older_history_mutated = true;
@@ -4428,7 +4489,9 @@ pub async fn subscribe_conversation(
                         if index < cached_turn_offset {
                             older_history_mutated = true;
                         }
-                        if running && first_token_ms.is_none() && answer(&stripped).is_some()
+                        if running
+                            && first_token_ms.is_none()
+                            && answer(&stripped).is_some()
                             && let Some(started) = turn_started
                         {
                             first_token_ms =
@@ -4447,8 +4510,12 @@ pub async fn subscribe_conversation(
                     urgent_emit = true;
                 }
 
-                if update_approvals(&mut approvals, trajectory, &trajectory_id, cached_turn_offset)
-                {
+                if update_approvals(
+                    &mut approvals,
+                    trajectory,
+                    &trajectory_id,
+                    cached_turn_offset,
+                ) {
                     batch_changed = true;
                     urgent_emit = true;
                 }
@@ -4484,8 +4551,8 @@ pub async fn subscribe_conversation(
                     }
                 }
 
-                let elapsed_ms = turn_started
-                    .map(|s| s.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                let elapsed_ms =
+                    turn_started.map(|s| s.elapsed().as_millis().min(u64::MAX as u128) as u64);
                 if chat_ops::merge_stream_telemetry(
                     &mut telemetry,
                     update,
@@ -4940,10 +5007,7 @@ async fn receive_turn(
                     let result = remote
                         .unary("GetCascadeTrajectorySteps", json!({"cascadeId": cascade}))
                         .await?;
-                    let final_steps = result["steps"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
+                    let final_steps = result["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                     let turn_slice = &final_steps[offset.min(final_steps.len())..];
                     if turn_slice.iter().any(cancelled_step) {
                         return Ok(true);
@@ -5363,8 +5427,15 @@ mod tests {
         std::fs::write(&file, baseline).unwrap();
         git(&["add", "fixture.txt"]);
         git(&[
-            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
-            "-c", "commit.gpgsign=false", "commit", "-qm", "baseline",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "baseline",
         ]);
         std::fs::write(&file, user_edit).unwrap();
         std::fs::write(&file, agent_edit).unwrap();
@@ -5416,7 +5487,9 @@ mod tests {
                     }),
                     "WriteFile" => {
                         assert_eq!(payload["uri"], snapshot["uri"]);
-                        let content = STANDARD.decode(payload["content"].as_str().unwrap()).unwrap();
+                        let content = STANDARD
+                            .decode(payload["content"].as_str().unwrap())
+                            .unwrap();
                         std::fs::write(&rpc_file, content).unwrap();
                         json!({})
                     }
@@ -5424,13 +5497,16 @@ mod tests {
                 };
                 let body = reply.to_string();
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
 
-        discard_diff(&remote, "cascade", project, reviewed()).await.unwrap();
+        discard_diff(&remote, "cascade", project, reviewed())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), user_edit);
         let remaining = git(&["diff", "--", "fixture.txt"]);
         assert!(remaining.contains("+user uncommitted"));
@@ -5438,7 +5514,9 @@ mod tests {
         assert!(git(&["diff", "--cached"]).is_empty());
 
         std::fs::write(&file, later_edit).unwrap();
-        let error = discard_diff(&remote, "cascade", project, reviewed()).await.unwrap_err();
+        let error = discard_diff(&remote, "cascade", project, reviewed())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("在 agent 编辑后又有更改"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), later_edit);
         assert!(!server.is_finished());
@@ -5454,7 +5532,9 @@ mod tests {
             original_content: "user original".into(),
             modified_content: "user edit".into(),
         };
-        let error = discard_diff(&remote, "cascade", "/project", vec![preview]).await.unwrap_err();
+        let error = discard_diff(&remote, "cascade", "/project", vec![preview])
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "只能撤销工作区文件中的 agent 更改。");
     }
 
@@ -5541,7 +5621,9 @@ mod tests {
 
         let all = parse_conversations(&response, None);
         assert_eq!(
-            all.iter().map(|c| c.cascade_id.as_str()).collect::<Vec<_>>(),
+            all.iter()
+                .map(|c| c.cascade_id.as_str())
+                .collect::<Vec<_>>(),
             ["newer", "other-project", "older"]
         );
         assert_eq!(all[0].title, "Custom title");
@@ -5644,7 +5726,10 @@ mod tests {
         assert_eq!(parsed_img[0].images.len(), 1);
         assert_eq!(parsed_img[0].images[0].index, 1);
         assert_eq!(parsed_img[0].images[0].name, "shot.png");
-        assert_eq!(parsed_img[0].images[0].data_url, "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(
+            parsed_img[0].images[0].data_url,
+            "data:image/png;base64,iVBORw0KGgo="
+        );
     }
 
     #[test]
@@ -6043,28 +6128,37 @@ mod tests {
         // Verify camelCase serialization matches TypeScript QuotaPoolItem / QuotaBucketItem
         let serialized = serde_json::to_value(&summary).unwrap();
         assert_eq!(serialized["quotaPools"][0]["key"], "gemini");
-        assert_eq!(serialized["quotaPools"][0]["window5h"]["bucketId"], "gemini-5h");
+        assert_eq!(
+            serialized["quotaPools"][0]["window5h"]["bucketId"],
+            "gemini-5h"
+        );
         assert_eq!(
             serialized["quotaPools"][0]["windowWeekly"]["bucketId"],
             "gemini-weekly"
         );
-        assert_eq!(serialized["quotaPools"][0]["windowWeekly"]["isReset"], false);
-        assert_eq!(serialized["quotaPools"][0]["modelLabels"][0], "Gemini 4 Neon");
+        assert_eq!(
+            serialized["quotaPools"][0]["windowWeekly"]["isReset"],
+            false
+        );
+        assert_eq!(
+            serialized["quotaPools"][0]["modelLabels"][0],
+            "Gemini 4 Neon"
+        );
     }
 
     #[test]
     fn iso8601_parser_rejects_non_ascii_without_panicking() {
         assert_eq!(parse_iso8601_to_unix_secs("2026-12-15T12:34:5\u{e9}"), None);
-        assert_eq!(parse_iso8601_to_unix_secs("2026-12-15T12:34:56+\u{e9}\u{e9}00"), None);
+        assert_eq!(
+            parse_iso8601_to_unix_secs("2026-12-15T12:34:56+\u{e9}\u{e9}00"),
+            None
+        );
     }
 
     #[test]
     fn parses_protobuf_timestamp_and_marks_expired_bucket_as_reset() {
         assert_eq!(unix_seconds_to_iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            parse_iso8601_to_unix_secs("1970-01-01T00:00:00Z"),
-            Some(0)
-        );
+        assert_eq!(parse_iso8601_to_unix_secs("1970-01-01T00:00:00Z"), Some(0));
         let sample_secs = parse_iso8601_to_unix_secs("2026-12-15T12:34:56Z").unwrap();
         assert_eq!(unix_seconds_to_iso8601(sample_secs), "2026-12-15T12:34:56Z");
         assert_eq!(
@@ -6094,7 +6188,8 @@ mod tests {
                 ]
             }
         });
-        let summary = parse_user_quota_at(&json!({"userStatus": {}}), Some(&quota_summary), now_secs);
+        let summary =
+            parse_user_quota_at(&json!({"userStatus": {}}), Some(&quota_summary), now_secs);
         assert_eq!(summary.quota_pools.len(), 1);
         let b5h = summary.quota_pools[0].window_5h.as_ref().unwrap();
         assert!(b5h.is_reset);
@@ -6138,15 +6233,30 @@ mod tests {
         let gemini = &summary.quota_pools[0];
         assert_eq!(gemini.key, "gemini");
         assert_eq!(gemini.label, "Gemini");
-        assert_eq!(gemini.window_5h.as_ref().unwrap().remaining_fraction, Some(0.84));
-        assert!(gemini.window_weekly.is_none(), "must never fabricate weekly quota from legacy promptCredits");
-        assert_eq!(gemini.model_labels, vec!["Gemini 4 Neon", "Gemini 4 Carbon"]);
+        assert_eq!(
+            gemini.window_5h.as_ref().unwrap().remaining_fraction,
+            Some(0.84)
+        );
+        assert!(
+            gemini.window_weekly.is_none(),
+            "must never fabricate weekly quota from legacy promptCredits"
+        );
+        assert_eq!(
+            gemini.model_labels,
+            vec!["Gemini 4 Neon", "Gemini 4 Carbon"]
+        );
 
         let claude = &summary.quota_pools[1];
         assert_eq!(claude.key, "claude");
         assert_eq!(claude.label, "Claude / GPT");
-        assert_eq!(claude.window_5h.as_ref().unwrap().remaining_fraction, Some(0.50));
-        assert!(claude.window_weekly.is_none(), "must never fabricate weekly quota from legacy promptCredits");
+        assert_eq!(
+            claude.window_5h.as_ref().unwrap().remaining_fraction,
+            Some(0.50)
+        );
+        assert!(
+            claude.window_weekly.is_none(),
+            "must never fabricate weekly quota from legacy promptCredits"
+        );
         assert_eq!(
             claude.model_labels,
             vec!["Claude Opus 4.6", "Claude Sonnet 4.6", "GPT-5.2"]
@@ -6273,18 +6383,24 @@ mod tests {
         );
         match snap_idle {
             ConversationStreamEvent::Snapshot {
-                running,
-                messages,
-                ..
+                running, messages, ..
             } => {
                 assert!(!running);
                 assert_eq!(messages.len(), 2);
                 assert_eq!(messages[1].text, "All icons ready.");
                 assert_eq!(messages[1].segments.len(), 4);
-                assert!(matches!(&messages[1].segments[0], HistorySegment::Text { text } if text == "Starting 2 designers."));
-                assert!(matches!(&messages[1].segments[1], HistorySegment::Tools { summary, items } if summary == "启动了 2 个子 Agent" && items.len() == 2));
-                assert!(matches!(&messages[1].segments[2], HistorySegment::Event { label, .. } if label.contains("icon-a")));
-                assert!(matches!(&messages[1].segments[3], HistorySegment::Text { text } if text == "All icons ready."));
+                assert!(
+                    matches!(&messages[1].segments[0], HistorySegment::Text { text } if text == "Starting 2 designers.")
+                );
+                assert!(
+                    matches!(&messages[1].segments[1], HistorySegment::Tools { summary, items } if summary == "启动了 2 个子 Agent" && items.len() == 2)
+                );
+                assert!(
+                    matches!(&messages[1].segments[2], HistorySegment::Event { label, .. } if label.contains("icon-a"))
+                );
+                assert!(
+                    matches!(&messages[1].segments[3], HistorySegment::Text { text } if text == "All icons ready.")
+                );
             }
             _ => panic!("expected snapshot"),
         }
