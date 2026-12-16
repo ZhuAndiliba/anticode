@@ -1067,16 +1067,38 @@ fn extract_task_details_obj(step: &Value) -> Option<ExtractedTaskDetails> {
     })
 }
 
-fn is_generic_run_command_step(step: &Value) -> bool {
-    let tool_name = step
-        .pointer("/metadata/toolCall/name")
+fn step_tool_name(step: &Value) -> &str {
+    step.pointer("/metadata/toolCall/name")
         .or_else(|| step.pointer("/generic/toolCall/name"))
         .or_else(|| step.pointer("/generic/toolName"))
         .or_else(|| step.pointer("/generic/name"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or_default();
-    tool_name.eq_ignore_ascii_case("run_command")
+        .unwrap_or_default()
+}
+
+fn is_generic_run_command_step(step: &Value) -> bool {
+    step_tool_name(step).eq_ignore_ascii_case("run_command")
+}
+
+fn is_background_capable_step(step: &Value) -> bool {
+    if step.get("runCommand").is_some() {
+        return true;
+    }
+    let name = step_tool_name(step);
+    name.is_empty()
+        || name.eq_ignore_ascii_case("run_command")
+        || name.eq_ignore_ascii_case("run_workflow")
+        || name.eq_ignore_ascii_case("schedule")
+        || name.eq_ignore_ascii_case("invoke_subagent")
+}
+
+fn is_plausible_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
 }
 
 fn extract_background_task_step(
@@ -1087,6 +1109,9 @@ fn extract_background_task_step(
 ) -> Option<TaskChunkData> {
     let output_text = extract_step_output_text(step).unwrap_or_default();
     let task_details = extract_task_details_obj(step);
+    if task_details.is_none() && !is_background_capable_step(step) {
+        return None;
+    }
     let bg_marker = "Tool is running as a background task with task id:";
     let step_status_upper = step["status"]
         .as_str()
@@ -1100,13 +1125,9 @@ fn extract_background_task_step(
 
     let task_id = if let Some(id) = task_details.as_ref().and_then(|td| td.task_id.clone()) {
         id
-    } else if let Some(idx) = output_text.find(bg_marker) {
-        let id = output_text[idx + bg_marker.len()..]
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim();
-        if id.is_empty() {
+    } else if let Some(rest) = output_text.trim_start().strip_prefix(bg_marker) {
+        let id = rest.lines().next().unwrap_or("").trim();
+        if !is_plausible_task_id(id) {
             return None;
         }
         id.to_owned()
@@ -6694,5 +6715,30 @@ mod tests {
                 ..
             } if task_id == "conv-2/task-2505" && status == "done" && dur == "1m48s"
         ));
+
+        // Case 3: Search/read tool whose output quotes the background marker in source code
+        // must NOT be misclassified as a background task.
+        let search_step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_batch_search",
+                    "argumentsJson": "{\"toolSummary\":\"Inspect sidebar status badges\"}"
+                }
+            },
+            "generic": {
+                "result": {
+                    "output": "src-tauri/src/chat.rs\n  1090: let bg_marker = \"Tool is running as a background task with task id:\";"
+                }
+            }
+        });
+        let search_msgs = parse_history_steps(std::slice::from_ref(&search_step));
+        assert!(
+            !search_msgs[0]
+                .segments
+                .iter()
+                .any(|s| matches!(s, HistorySegment::Task { .. }))
+        );
     }
 }
