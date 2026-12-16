@@ -10,6 +10,8 @@ import {
   Cpu,
   Database,
   Flame,
+  LogIn,
+  LogOut,
   Maximize2,
   Plug,
   RefreshCw,
@@ -97,6 +99,9 @@ export type UsageOverviewProps = {
   onToggleExpand?: () => void;
   onBack?: () => void;
   onConnect: (hostAlias: string) => void;
+  onAccountLogin?: (hostAlias: string) => void;
+  onAccountLogout?: (hostAlias: string) => Promise<void> | void;
+  accountBusyHost?: string | null;
 };
 
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
@@ -949,10 +954,49 @@ export function UsageOverview(props: UsageOverviewProps) {
                   </button>
                 }
               >
-                <span class="ov-live-dot-pill">
-                  <span class="ov-live-dot" />
-                  <span>{zh.span6}</span>
-                </span>
+                <Show
+                  when={Boolean(quota()?.accountName || quota()?.email)}
+                  fallback={
+                    <button
+                      type="button"
+                      class="ov-primary-btn"
+                      disabled={props.accountBusyHost === selectedHost()}
+                      onClick={() => props.onAccountLogin?.(selectedHost())}
+                    >
+                      <LogIn size={14} />
+                      <span>登录 Google 账号</span>
+                    </button>
+                  }
+                >
+                  <span class="ov-live-dot-pill">
+                    <span class="ov-live-dot" />
+                    <span>{zh.span6}</span>
+                  </span>
+                  <Show when={props.onAccountLogin}>
+                    <button
+                      type="button"
+                      class="ov-acct-btn"
+                      disabled={props.accountBusyHost === selectedHost()}
+                      title="切换或重新登录 Google 账号"
+                      onClick={() => props.onAccountLogin?.(selectedHost())}
+                    >
+                      <LogIn size={13} />
+                      <span>切换账号</span>
+                    </button>
+                  </Show>
+                  <Show when={props.onAccountLogout}>
+                    <button
+                      type="button"
+                      class="ov-acct-btn is-danger"
+                      disabled={props.accountBusyHost === selectedHost()}
+                      title="退出当前主机的 Google 登录态"
+                      onClick={() => void props.onAccountLogout?.(selectedHost())}
+                    >
+                      <LogOut size={13} />
+                      <span>登出</span>
+                    </button>
+                  </Show>
+                </Show>
               </Show>
             </div>
           </div>

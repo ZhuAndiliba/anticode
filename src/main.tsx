@@ -33,9 +33,10 @@ import {
   X,
   ChevronLeft,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
+import { AccountAuthModal } from "./components/AccountAuthModal";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
 import {
@@ -701,10 +702,56 @@ function managedBtwThreadsToRust(list: readonly ManagedBtwThread[]): BtwSideThre
 }
 
 function OrbitMark() {
+  const uid = createUniqueId();
+  const idLeft = `ag-leg-l-${uid}`;
+  const idRight = `ag-leg-r-${uid}`;
+  const idInnerL = `ag-in-l-${uid}`;
+  const idInnerR = `ag-in-r-${uid}`;
+  const idFoldTop = `ag-fold-t-${uid}`;
+  const idFoldL = `ag-fold-l-${uid}`;
+  const idFoldR = `ag-fold-r-${uid}`;
   return (
     <svg class="orbit-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(43 16 16)" />
-      <ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(43 16 16) translate(0 -5)" />
+      <defs>
+        <linearGradient id={idLeft} x1="4.4" y1="28.2" x2="18.1" y2="3.6" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#2840e6" />
+          <stop offset="52%" stop-color="#4560f8" />
+          <stop offset="100%" stop-color="#607cff" />
+        </linearGradient>
+        <linearGradient id={idRight} x1="16.5" y1="4.9" x2="28.1" y2="28.2" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#4d6bfa" />
+          <stop offset="52%" stop-color="#3e8ef7" />
+          <stop offset="100%" stop-color="#2ec5f7" />
+        </linearGradient>
+        <linearGradient id={idInnerL} x1="10.0" y1="27.6" x2="16.0" y2="18.1" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#2238d4" />
+          <stop offset="100%" stop-color="#3f5bf2" />
+        </linearGradient>
+        <linearGradient id={idInnerR} x1="16.0" y1="18.1" x2="22.1" y2="27.6" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#5477ff" />
+          <stop offset="100%" stop-color="#379bf6" />
+        </linearGradient>
+        <linearGradient id={idFoldTop} x1="17.3" y1="8.3" x2="20.7" y2="9.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#142278" stop-opacity="0.34" />
+          <stop offset="55%" stop-color="#142278" stop-opacity="0.10" />
+          <stop offset="100%" stop-color="#142278" stop-opacity="0" />
+        </linearGradient>
+        <linearGradient id={idFoldL} x1="10.4" y1="23.4" x2="14.1" y2="24.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#101c66" stop-opacity="0.32" />
+          <stop offset="100%" stop-color="#101c66" stop-opacity="0" />
+        </linearGradient>
+        <linearGradient id={idFoldR} x1="21.6" y1="23.4" x2="17.9" y2="24.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#102d6e" stop-opacity="0.26" />
+          <stop offset="100%" stop-color="#102d6e" stop-opacity="0" />
+        </linearGradient>
+      </defs>
+      <path d="M9.21 28.19 L12.46 20.09 L16 17.77 L16 23.72 Z" fill={`url(#${idInnerL})`} />
+      <path d="M9.21 28.19 L12.46 20.09 L16 17.77 L16 23.72 Z" fill={`url(#${idFoldL})`} />
+      <path d="M16 17.77 L19.54 20.09 L22.79 28.19 L16 23.72 Z" fill={`url(#${idInnerR})`} />
+      <path d="M16 17.77 L19.54 20.09 L22.79 28.19 L16 23.72 Z" fill={`url(#${idFoldR})`} />
+      <path d="M16 11.25 L18.98 3.81 L28.75 28.19 L22.79 28.19 Z" fill={`url(#${idRight})`} />
+      <path d="M16 11.25 L18.98 3.81 L28.75 28.19 L22.79 28.19 Z" fill={`url(#${idFoldTop})`} />
+      <path d="M3.25 28.19 L13.02 3.81 L18.98 3.81 L9.21 28.19 Z" fill={`url(#${idLeft})`} />
     </svg>
   );
 }
@@ -786,6 +833,8 @@ function App() {
   const [chatFindOpen, setChatFindOpen] = createSignal(false);
   const [quickOpenVisible, setQuickOpenVisible] = createSignal(false);
   const [artifactPreviewPath, setArtifactPreviewPath] = createSignal<string | null>(null);
+  const [accountAuthModalHost, setAccountAuthModalHost] = createSignal<string | null>(null);
+  const [accountBusyHost, setAccountBusyHost] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
   const [mentionFilesByProject, setMentionFilesByProject] = createStore<Record<string, string[]>>({});
@@ -1746,6 +1795,7 @@ function App() {
     // Tauri close-guard & conversations:updated events
     let unlistenClose: UnlistenFn | undefined;
     let unlistenConvs: UnlistenFn | undefined;
+    let unlistenAccountAuth: UnlistenFn | undefined;
     let mounted = true;
 
     void listen<{ activeStreams?: number }>("app:close-requested", async (event) => {
@@ -1791,6 +1841,22 @@ function App() {
       })
       .catch(() => {});
 
+    void listen<{ host?: string; signedIn?: boolean }>("app:account-auth-changed", (event) => {
+      const host = event.payload?.host;
+      if (!host) return;
+      if (event.payload?.signedIn) {
+        void handleAccountSignedIn(host, false);
+      } else {
+        setQuotaByHost(hostKey(host), null);
+        setSessions(hostKey(host), "models", []);
+      }
+    })
+      .then((fn) => {
+        if (mounted) unlistenAccountAuth = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     onCleanup(() => {
       mounted = false;
       window.removeEventListener("error", onWindowError);
@@ -1799,6 +1865,7 @@ function App() {
       window.removeEventListener("contextmenu", onContextMenu);
       unlistenClose?.();
       unlistenConvs?.();
+      unlistenAccountAuth?.();
     });
   });
 
@@ -2819,6 +2886,59 @@ function App() {
       }
     } catch (error) {
       if (epochs.get(host) === epoch) setSessions(hostKey(host), "error", String(error));
+    }
+  }
+
+  function openAccountLogin(alias: string) {
+    if (!alias) return;
+    if (sessions[hostKey(alias)]?.phase !== "online") {
+      showToast("请先连接该主机后再登录账号", "info");
+      return;
+    }
+    setAccountAuthModalHost(alias);
+  }
+
+  async function handleAccountSignedIn(alias: string, notify = true) {
+    if (!alias) return;
+    await refreshHostQuota(alias);
+    try {
+      const models = await invoke<Model[]>("model_catalog", { host: alias });
+      if (models.length > 0) {
+        setSessions(hostKey(alias), "models", models);
+      }
+    } catch {
+      // Model list may still be warming up
+    }
+    void loadHistory(alias, epochs.get(alias), true);
+    if (notify) {
+      showToast("Google 账号登录成功", "success");
+    }
+  }
+
+  async function logoutHostAccount(alias: string) {
+    if (!alias || accountBusyHost()) return;
+    const hostLabel = hosts().find((h) => h.alias === alias)?.label ?? alias;
+    const q = quotaByHost[hostKey(alias)];
+    const acctDesc = q?.email || q?.accountName || "当前账号";
+    const confirmed = await askConfirm({
+      title: "确认退出登录",
+      message: `将退出「${hostLabel}」上已登录的 ${acctDesc}。退出后不会删除本地会话记录，可随时重新登录或切换其他账号。`,
+      confirmLabel: "确认登出",
+      cancelLabel: "取消",
+      tone: "warn",
+    });
+    if (!confirmed) return;
+
+    setAccountBusyHost(alias);
+    try {
+      await invoke("logout_account", { host: alias });
+      setQuotaByHost(hostKey(alias), null);
+      setSessions(hostKey(alias), "models", []);
+      showToast("已退出登录，可随时重新登录或切换账号", "success");
+    } catch (err) {
+      showToast(`退出登录失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    } finally {
+      setAccountBusyHost(null);
     }
   }
 
@@ -4387,6 +4507,10 @@ function App() {
                     }
                   }}
                   onUnhideProject={(host, projectPath) => unhideProject(host, projectPath)}
+                  quotaForHost={(alias) => quotaByHost[hostKey(alias)] ?? null}
+                  onAccountLogin={(alias) => openAccountLogin(alias)}
+                  onAccountLogout={(alias) => logoutHostAccount(alias)}
+                  accountBusyHost={accountBusyHost()}
                   runWithHostKeyRetry={runWithHostKeyRetry}
                 />
               }
@@ -4415,6 +4539,9 @@ function App() {
                 onOpenSettings={() => openSettings()}
                 onBack={() => setView("workspace")}
                 onConnect={(alias) => void connect(alias)}
+                onAccountLogin={(alias) => openAccountLogin(alias)}
+                onAccountLogout={(alias) => logoutHostAccount(alias)}
+                accountBusyHost={accountBusyHost()}
               />
             </Show>
           }
@@ -5441,6 +5568,9 @@ function App() {
                     onOpenDiagnostics={() => selectPanel("Diagnostics")}
                     onToggleExpand={() => openOverview({ subTab: "charts" })}
                     onConnect={(alias) => void connect(alias)}
+                    onAccountLogin={(alias) => openAccountLogin(alias)}
+                    onAccountLogout={(alias) => logoutHostAccount(alias)}
+                    accountBusyHost={accountBusyHost()}
                   />
                 </Show>
 
@@ -5620,6 +5750,28 @@ function App() {
             openSearchResult(result);
           }}
           enableShortcut={false}
+        />
+
+        {/* Account Sign-In / Switch Account Modal */}
+        <AccountAuthModal
+          host={accountAuthModalHost()}
+          hostLabel={
+            hosts().find((h) => h.alias === accountAuthModalHost())?.label ??
+            accountAuthModalHost() ??
+            undefined
+          }
+          currentAccountName={
+            accountAuthModalHost()
+              ? (quotaByHost[hostKey(accountAuthModalHost()!)]?.accountName ?? undefined)
+              : undefined
+          }
+          currentEmail={
+            accountAuthModalHost()
+              ? (quotaByHost[hostKey(accountAuthModalHost()!)]?.email ?? undefined)
+              : undefined
+          }
+          onClose={() => setAccountAuthModalHost(null)}
+          onSignedIn={(host) => void handleAccountSignedIn(host, true)}
         />
 
         {/* Read-only Brain Artifact, Image & HTML Preview Modal */}

@@ -467,6 +467,45 @@
   font-weight: 500;
 }
 
+.ov-quota-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ov-acct-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ov-acct-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong, var(--border-default));
+}
+
+.ov-acct-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger-border, var(--danger));
+  color: var(--danger);
+}
+
+.ov-acct-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .ov-live-dot {
   width: 7px;
   height: 7px;

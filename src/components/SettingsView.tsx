@@ -19,6 +19,8 @@ import {
   HardDrive,
   Keyboard,
   KeyRound,
+  LogIn,
+  LogOut,
   MessageSquare,
   Monitor,
   Palette,
@@ -56,6 +58,7 @@ import {
   type LsStatus,
   type OfficialConflict,
   type TargetKind,
+  type UserQuotaSummary,
 } from "../types";
 import { AppUpdater } from "./AppUpdater";
 import type { ComposerModel } from "./ChatComposer";
@@ -225,6 +228,10 @@ export type SettingsViewProps = {
   onSettingsSaved: (settings: ExtendedAppSettings) => void;
   runWithHostKeyRetry: <T>(action: () => Promise<T>) => Promise<T>;
   onUnhideProject?: (host: string, projectPath: string) => Promise<void> | void;
+  quotaForHost?: (alias: string) => UserQuotaSummary | null;
+  onAccountLogin?: (alias: string) => void;
+  onAccountLogout?: (alias: string) => Promise<void> | void;
+  accountBusyHost?: string | null;
 };
 
 export function SettingsView(props: SettingsViewProps) {
@@ -1165,6 +1172,62 @@ export function SettingsView(props: SettingsViewProps) {
                               {activeMode() === "shared" ? zh.clientModePill : zh.clientModePill2}
                             </span>
                           </div>
+
+                          <Show when={phase() === "online"}>
+                            {(() => {
+                              const q = () => props.quotaForHost?.(host.alias) ?? null;
+                              const signedIn = () => Boolean(q()?.accountName || q()?.email);
+                              return (
+                                <div class="client-account-row">
+                                  <span class="client-account-label">账号</span>
+                                  <span
+                                    class="client-account-value"
+                                    classList={{ "is-unsigned": !signedIn() }}
+                                    title={q()?.email || q()?.accountName || "未登录"}
+                                  >
+                                    {signedIn()
+                                      ? q()?.email || q()?.accountName
+                                      : "当前未登录 Google 账号"}
+                                  </span>
+                                  <div class="client-account-actions">
+                                    <Show
+                                      when={signedIn()}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="primary compact"
+                                          disabled={props.accountBusyHost === host.alias}
+                                          onClick={() => props.onAccountLogin?.(host.alias)}
+                                        >
+                                          <LogIn size={12} />
+                                          登录账号
+                                        </button>
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        class="secondary compact"
+                                        disabled={props.accountBusyHost === host.alias}
+                                        onClick={() => props.onAccountLogin?.(host.alias)}
+                                      >
+                                        <LogIn size={12} />
+                                        切换账号
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="secondary compact client-logout-btn"
+                                        disabled={props.accountBusyHost === host.alias}
+                                        onClick={() => void props.onAccountLogout?.(host.alias)}
+                                      >
+                                        <LogOut size={12} />
+                                        登出
+                                      </button>
+                                    </Show>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </Show>
 
                           <div class="client-card-actions">
                             <button

@@ -2683,6 +2683,10 @@ impl Remote {
         }
     }
 
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.transport, RemoteTransport::Ssh { .. })
+    }
+
     pub fn oauth_url(&self) -> Option<String> {
         self.state.lock().unwrap().oauth_url.clone()
     }
@@ -2762,11 +2766,17 @@ impl Remote {
         self.request_service(SERVICE, method).await
     }
 
-    pub async fn unary_service(&self, service: &str, method: &str, body: Value) -> Result<Value> {
+    pub async fn unary_service_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        body: Value,
+        timeout_dur: Duration,
+    ) -> Result<Value> {
         let response = self
             .request_service(service, method)
             .await?
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout_dur)
             .json(&body)
             .send()
             .await?;
@@ -2782,6 +2792,21 @@ impl Remote {
             );
         }
         Ok(data)
+    }
+
+    pub async fn unary_service(&self, service: &str, method: &str, body: Value) -> Result<Value> {
+        self.unary_service_with_timeout(service, method, body, Duration::from_secs(20))
+            .await
+    }
+
+    pub async fn unary_with_timeout(
+        &self,
+        method: &str,
+        body: Value,
+        timeout_dur: Duration,
+    ) -> Result<Value> {
+        self.unary_service_with_timeout(SERVICE, method, body, timeout_dur)
+            .await
     }
 
     pub async fn unary(&self, method: &str, body: Value) -> Result<Value> {

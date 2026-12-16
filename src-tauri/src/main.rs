@@ -117,6 +117,7 @@ struct AppState {
     next_subscription_id: std::sync::atomic::AtomicU64,
     last_restart_ms: Mutex<HashMap<String, u64>>,
     html_previews: Mutex<std::collections::VecDeque<(String, HtmlPreviewSession)>>,
+    account_logins: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
     force_closing: AtomicBool,
@@ -1187,6 +1188,9 @@ async fn require_cascade(
 
 #[tauri::command]
 async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<()> {
+    if let Some(prev) = state.account_logins.lock().await.remove(&host) {
+        prev.abort();
+    }
     disconnect_host_internal(&state, &host, true)
         .await
         .map_err(error)
@@ -1267,6 +1271,409 @@ async fn upgrade_language_server(state: State<'_, AppState>, host: String) -> Co
             .ls
             .activate_marker_only(&target, latest_version())
             .await;
+        Ok(())
+    })
+    .await
+    .map_err(error)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountAuthStatus {
+    signed_in: bool,
+    account_name: String,
+    email: String,
+    login_active: bool,
+    login_url: Option<String>,
+    login_mode: Option<String>,
+    is_ssh: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountLoginSessionInfo {
+    active: bool,
+    auth_url: Option<String>,
+    mode: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitLoginCodeResult {
+    accepted: bool,
+    retry_error: Option<String>,
+    signed_in: bool,
+}
+
+fn normalize_login_mode(raw_mode: &str, auth_url: Option<&str>) -> String {
+    let upper = raw_mode.to_ascii_uppercase();
+    if upper.contains("AUTH_CODE") {
+        return "auth_code".to_owned();
+    }
+    if upper.contains("LOOPBACK") {
+        return "loopback".to_owned();
+    }
+    if auth_url.is_some_and(|u| u.contains("antigravity.google/oauth-callback")) {
+        return "auth_code".to_owned();
+    }
+    "loopback".to_owned()
+}
+
+fn extract_oauth_auth_code(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.chars().any(char::is_control) {
+        bail!("请粘贴有效的 Google 授权码或完整回调链接。");
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed =
+            url::Url::parse(trimmed).context("回调链接格式不正确，请粘贴完整链接或授权码。")?;
+        let code = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.trim().is_empty())
+            .context("回调链接中未包含 code 授权码参数。")?;
+        return Ok(code.trim().to_owned());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        bail!("授权码不应包含空格，请只粘贴授权码或完整回调链接。");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_login_session_value(val: &serde_json::Value) -> AccountLoginSessionInfo {
+    let active = val["active"].as_bool().unwrap_or(false);
+    let auth_url = val["authUrl"]
+        .as_str()
+        .or_else(|| val["auth_url"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_mode = val["mode"].as_str().unwrap_or_default();
+    let mode = normalize_login_mode(raw_mode, auth_url.as_deref());
+    AccountLoginSessionInfo {
+        active,
+        auth_url,
+        mode,
+    }
+}
+
+async fn check_remote_signed_in(remote: &Remote) -> bool {
+    if let Ok(resp) = remote.unary("HasAuthToken", json!({})).await {
+        for key in ["hasAuthToken", "hasToken", "authenticated", "signedIn", "valid"] {
+            if let Some(b) = resp[key].as_bool() {
+                return b;
+            }
+        }
+    }
+    if let Ok(resp) = remote.unary("GetAuthStatus", json!({})).await
+        && (resp
+            .pointer("/authResult/accessToken")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || resp
+                .pointer("/authResult/email")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()))
+    {
+        return true;
+    }
+    if let Ok(status) = remote.unary("GetUserStatus", json!({})).await {
+        let email = status
+            .pointer("/userStatus/email")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let name = status
+            .pointer("/userStatus/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !email.trim().is_empty() || !name.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn account_auth_status(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<AccountAuthStatus> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let mut account_name = String::new();
+        let mut email = String::new();
+        let mut signed_in = check_remote_signed_in(&session.remote).await;
+
+        if let Ok(status) = session.remote.unary("GetUserStatus", json!({})).await {
+            if let Some(n) = status
+                .pointer("/userStatus/name")
+                .and_then(serde_json::Value::as_str)
+            {
+                account_name = n.trim().to_owned();
+            }
+            if let Some(e) = status
+                .pointer("/userStatus/email")
+                .and_then(serde_json::Value::as_str)
+            {
+                email = e.trim().to_owned();
+            }
+            if !account_name.is_empty() || !email.is_empty() {
+                signed_in = true;
+            }
+        }
+
+        let login_sess = session
+            .remote
+            .unary("GetLoginSession", json!({}))
+            .await
+            .ok()
+            .map(|v| parse_login_session_value(&v));
+
+        Ok(AccountAuthStatus {
+            signed_in,
+            account_name,
+            email,
+            login_active: login_sess.as_ref().is_some_and(|s| s.active),
+            login_url: login_sess.as_ref().and_then(|s| s.auth_url.clone()),
+            login_mode: login_sess.as_ref().map(|s| s.mode.clone()),
+            is_ssh: session.remote.is_ssh(),
+        })
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn start_account_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    open_browser: bool,
+    prefer_auth_code: Option<bool>,
+) -> CommandResult<AccountLoginSessionInfo> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+
+        if let Some(prev) = state.account_logins.lock().await.remove(&host) {
+            prev.abort();
+        }
+        let _ = session.remote.unary("CancelLogin", json!({})).await;
+
+        let session_for_task = Arc::clone(&session);
+        let app_for_task = app.clone();
+        let host_for_task = host.clone();
+        let login_task = tokio::spawn(async move {
+            match session_for_task
+                .remote
+                .unary_with_timeout("Login", json!({}), Duration::from_secs(300))
+                .await
+            {
+                Ok(_) => {
+                    logging::info(&format!(
+                        "account Login RPC completed for host={host_for_task}"
+                    ));
+                    let _ = app_for_task.emit(
+                        "app:account-auth-changed",
+                        json!({ "host": host_for_task, "signedIn": true }),
+                    );
+                }
+                Err(err) => {
+                    logging::info(&format!(
+                        "account Login RPC ended for host={host_for_task}: {err:#}"
+                    ));
+                }
+            }
+        });
+        state
+            .account_logins
+            .lock()
+            .await
+            .insert(host.clone(), login_task);
+
+        let mut info = AccountLoginSessionInfo {
+            active: false,
+            auth_url: None,
+            mode: "loopback".to_owned(),
+        };
+        for _ in 0..40 {
+            if let Ok(val) = session.remote.unary("GetLoginSession", json!({})).await {
+                let parsed = parse_login_session_value(&val);
+                if parsed.active && parsed.auth_url.is_some() {
+                    info = parsed;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        if !info.active || info.auth_url.is_none() {
+            bail!("语言服务未返回 Google 登录链接，请确认服务在线后重试。");
+        }
+
+        let want_auth_code = prefer_auth_code.unwrap_or_else(|| session.remote.is_ssh());
+        if want_auth_code
+            && info.mode != "auth_code"
+            && let Ok(switched) = session
+                .remote
+                .unary("SwitchLoginToAuthCode", json!({ "openBrowser": false }))
+                .await
+        {
+            let parsed = parse_login_session_value(&switched);
+            if parsed.auth_url.is_some() {
+                info = parsed;
+            }
+        }
+
+        if open_browser && let Some(ref url) = info.auth_url {
+            let _ = app.opener().open_url(url, None::<&str>);
+        }
+
+        Ok(info)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn switch_account_login_to_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    open_browser: bool,
+) -> CommandResult<AccountLoginSessionInfo> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let resp = session
+            .remote
+            .unary("SwitchLoginToAuthCode", json!({ "openBrowser": false }))
+            .await?;
+        let info = parse_login_session_value(&resp);
+        if open_browser && let Some(ref url) = info.auth_url {
+            let _ = app.opener().open_url(url, None::<&str>);
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn submit_account_login_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    code: String,
+) -> CommandResult<SubmitLoginCodeResult> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let extracted = extract_oauth_auth_code(&code)?;
+        let resp = session
+            .remote
+            .unary("SubmitLoginAuthCode", json!({ "code": extracted }))
+            .await?;
+        let accepted = resp["accepted"].as_bool().unwrap_or(false);
+        let retry_error = resp["retryError"]
+            .as_str()
+            .or_else(|| resp["retry_error"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut signed_in = false;
+        if accepted {
+            for _ in 0..20 {
+                let sess_active = session
+                    .remote
+                    .unary("GetLoginSession", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active"].as_bool())
+                    .unwrap_or(false);
+                if !sess_active && check_remote_signed_in(&session.remote).await {
+                    signed_in = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if signed_in {
+                let _ = app.emit(
+                    "app:account-auth-changed",
+                    json!({ "host": host, "signedIn": true }),
+                );
+            }
+        }
+
+        Ok(SubmitLoginCodeResult {
+            accepted,
+            retry_error,
+            signed_in,
+        })
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn cancel_account_login(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        if let Some(prev) = state.account_logins.lock().await.remove(&host) {
+            prev.abort();
+        }
+        if let Ok(session) = session(&state, &host).await {
+            let _ = session.remote.unary("CancelLogin", json!({})).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn logout_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        if let Some(prev) = state.account_logins.lock().await.remove(&host) {
+            prev.abort();
+        }
+        let session = session(&state, &host).await?;
+        let _ = session.remote.unary("CancelLogin", json!({})).await;
+        session
+            .remote
+            .unary("AuthLogout", json!({}))
+            .await
+            .context("语言服务退出登录失败")?;
+        logging::info(&format!("account logged out for host={host}"));
+        let _ = app.emit(
+            "app:account-auth-changed",
+            json!({ "host": host, "signedIn": false }),
+        );
+        Ok(())
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn open_account_login_browser(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let val = session.remote.unary("GetLoginSession", json!({})).await?;
+        let info = parse_login_session_value(&val);
+        let url = info
+            .auth_url
+            .context("当前没有正在进行的登录会话，请点击重试。")?;
+        app.opener().open_url(url, None::<&str>)?;
         Ok(())
     })
     .await
@@ -3439,6 +3846,7 @@ fn main() {
                 next_subscription_id: std::sync::atomic::AtomicU64::new(0),
                 last_restart_ms: Mutex::new(HashMap::new()),
                 html_previews: Mutex::new(std::collections::VecDeque::new()),
+                account_logins: Mutex::new(HashMap::new()),
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 force_closing: AtomicBool::new(false),
@@ -3526,6 +3934,13 @@ fn main() {
             upgrade_language_server,
             open_login,
             submit_login,
+            account_auth_status,
+            start_account_login,
+            switch_account_login_to_code,
+            submit_account_login_code,
+            cancel_account_login,
+            logout_account,
+            open_account_login_browser,
             model_catalog,
             get_user_quota,
             get_usage_dashboard,
@@ -3742,5 +4157,25 @@ mod tests {
             Some(vec!["/home/me/visible".to_owned()])
         );
         assert!(!visible.contains_key("win"));
+    }
+
+    #[test]
+    fn extracts_oauth_auth_code_from_raw_or_callback_url() {
+        assert_eq!(
+            extract_oauth_auth_code("4/0Ab-example_code").unwrap(),
+            "4/0Ab-example_code"
+        );
+        assert_eq!(
+            extract_oauth_auth_code(
+                "https://antigravity.google/oauth-callback?state=xyz&code=4%2F0Ab_test&scope=email"
+            )
+            .unwrap(),
+            "4/0Ab_test"
+        );
+        assert!(extract_oauth_auth_code("").is_err());
+        assert!(
+            extract_oauth_auth_code("https://antigravity.google/oauth-callback?state=xyz").is_err()
+        );
+        assert!(extract_oauth_auth_code("4/0Ab extra").is_err());
     }
 }

@@ -592,6 +592,51 @@
   color: var(--badge-custom);
 }
 
+.client-account-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle, var(--border-default));
+  font-size: 12px;
+}
+
+.client-account-label {
+  color: var(--text-muted);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.client-account-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.client-account-value.is-unsigned {
+  color: var(--warn, var(--text-muted));
+  font-weight: 400;
+}
+
+.client-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.client-logout-btn:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger-border, var(--danger));
+  background: var(--danger-soft);
+}
+
 .client-card-actions {
   display: flex;
   align-items: center;
