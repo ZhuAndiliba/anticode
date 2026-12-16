@@ -8,6 +8,7 @@ import {
   Loader2,
   MinusCircle,
   Pencil,
+  ShieldAlert,
   Target,
   X,
   XCircle,
@@ -42,6 +43,8 @@ export type GoalAndStepsBarProps = {
   onToggleGoalCompleted?: (completed: boolean) => void;
   onClearGoal?: () => void;
   steps?: readonly PlanStepItem[];
+  /** The agent is blocked on a tool approval; show that instead of a running spinner. */
+  awaitingApproval?: boolean;
   defaultStepsExpanded?: boolean;
   sticky?: boolean;
   class?: string;
@@ -242,7 +245,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
 
         {/* Live update_steps checklist strip */}
         <Show when={steps().length > 0}>
-          <div class="steps-strip" classList={{ "is-expanded": stepsExpanded() }}>
+          <div class="steps-strip" classList={{ "is-expanded": stepsExpanded(), "is-awaiting-approval": Boolean(props.awaitingApproval) }}>
             <button
               type="button"
               class="steps-strip-header"
@@ -251,6 +254,9 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
             >
               <span class="steps-strip-lead">
                 <Switch fallback={<ListChecks size={13} class="steps-icon-neutral" />}>
+                  <Match when={props.awaitingApproval}>
+                    <ShieldAlert size={13} class="steps-icon-warn" />
+                  </Match>
                   <Match when={stepStats().activeStep}>
                     <Loader2 size={13} class="steps-icon-spin" />
                   </Match>
@@ -271,7 +277,9 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                         : zh.stepsStripSummary2
                     }
                   >
-                    {(active) => active().title}
+                    {(active) =>
+                      props.awaitingApproval ? zh.awaitingApprovalStep(active().title) : active().title
+                    }
                   </Show>
                 </span>
               </span>
@@ -310,6 +318,9 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                             <Match when={st() === "done"}>
                               <CheckCircle2 size={13} />
                             </Match>
+                            <Match when={st() === "in_progress" && props.awaitingApproval}>
+                              <ShieldAlert size={13} class="steps-icon-warn" />
+                            </Match>
                             <Match when={st() === "in_progress"}>
                               <Loader2 size={13} class="steps-icon-spin" />
                             </Match>
@@ -322,7 +333,9 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                           </Switch>
                         </span>
                         <span class="steps-item-title">{step.title}</span>
-                        <span class={`steps-item-status is-${st()}`}>{statusLabel(st())}</span>
+                        <span class={`steps-item-status is-${st()}`}>
+                          {st() === "in_progress" && props.awaitingApproval ? zh.awaitingApproval : statusLabel(st())}
+                        </span>
                       </li>
                     );
                   }}

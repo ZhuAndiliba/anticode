@@ -31,6 +31,7 @@ import {
   Unplug,
   Wrench,
   X,
+  ChevronLeft,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
@@ -4055,6 +4056,8 @@ function App() {
     });
   });
 
+  const awaitingApproval = createMemo(() => (chat()?.approvals?.length ?? 0) > 0);
+
   const activeStallHint = createMemo<ComposerStallHint | null>(() => {
     const c = chat();
     if (!c?.pending || (c.approvals?.length ?? 0) > 0) return null;
@@ -4775,6 +4778,7 @@ function App() {
                           <GoalAndStepsBar
                             goal={currentGoal()}
                             steps={chat()?.planSteps ?? []}
+                            awaitingApproval={awaitingApproval()}
                             onUpdateGoal={(text) =>
                               updateCurrentGoal({
                                 text,
@@ -5175,6 +5179,7 @@ function App() {
                                   (composerPastes[chatKey()]?.length ?? 0) > 0)
                               }
                               pending={!!chat()?.pending}
+                              awaitingApproval={awaitingApproval()}
                               stopping={!!chat()?.stopping}
                               models={session().models ?? []}
                               selectedModel={session().model ?? ""}
@@ -5289,6 +5294,16 @@ function App() {
                 </div>
               </Show>
               <aside class="inspector" hidden={!panelOpen()} aria-label={ui("panel")}>
+                <Show when={workspaceMode() === "agent"}>
+                  <button type="button" class="panel-back-chat" onClick={() => setInspector(false)}>
+                    <ChevronLeft size={14} />
+                    <span>
+                      {awaitingApproval()
+                        ? ui("backToChatPending", { count: chat()?.approvals?.length ?? 0 })
+                        : ui("backToChat")}
+                    </span>
+                  </button>
+                </Show>
                 <nav class="panel-tabs" aria-label={ui("workspaceViews")}>
                   <For each={WORKBENCH_TABS}>
                     {(item) => (
@@ -5296,10 +5311,12 @@ function App() {
                         type="button"
                         classList={{ selected: tab() === item.name }}
                         aria-current={tab() === item.name ? "page" : undefined}
+                        title={item.label}
+                        aria-label={item.label}
                         onClick={() => selectPanel(item.name)}
                       >
                         <item.icon size={13} />
-                        <span>{item.label}</span>
+                        <span class="panel-tab-label">{item.label}</span>
                         <Show when={item.name === "Git" && activeGitDirtyCount() > 0}>
                           <span class="count">{activeGitDirtyCount()}</span>
                         </Show>

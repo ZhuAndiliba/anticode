@@ -1680,9 +1680,10 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   padding: 0 6px;
+  container-type: inline-size;
   font-size: var(--text-xs);
   line-height: 1.4;
   color: var(--text-faint);
@@ -1692,8 +1693,12 @@
 .chat-composer-footer-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .chat-composer-mode-pill {
@@ -1742,9 +1747,36 @@
 .chat-composer-status-pills {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex: none;
   gap: 6px;
   margin-left: auto;
+}
+
+.status-pill-label {
+  font-family: var(--font-sans, inherit);
+  color: var(--text-faint);
+}
+
+/* One row always: drop the low-priority pills first, then the text labels. */
+@container (max-width: 760px) {
+  .chat-composer-resumed,
+  .chat-composer-footer-meta .chat-composer-sep,
+  .chat-composer-status-pill.is-secondary:not(.is-mem-high) {
+    display: none;
+  }
+}
+
+@container (max-width: 540px) {
+  .status-pill-label {
+    display: none;
+  }
+}
+
+@container (max-width: 400px) {
+  .chat-composer-footer-meta {
+    display: none;
+  }
 }
 
 .chat-composer-pill-wrap {

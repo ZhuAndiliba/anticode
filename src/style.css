@@ -2076,6 +2076,31 @@ main.chat-pane {
   color: var(--accent);
 }
 
+/* Not enough room for 8 labelled tabs: keep every icon visible, label only the selected one. */
+.inspector {
+  container: inspector / inline-size;
+}
+
+@container inspector (max-width: 620px) {
+  .panel-tabs button:not(.selected) .panel-tab-label {
+    display: none;
+  }
+
+  .panel-tabs button {
+    padding: 0 7px;
+  }
+}
+
+@container inspector (max-width: 380px) {
+  .panel-tabs button.selected .panel-tab-label {
+    display: none;
+  }
+}
+
+.panel-back-chat {
+  display: none;
+}
+
 .panel-tabs .panel-close {
   margin-left: auto;
   width: 28px;
@@ -2225,6 +2250,28 @@ main.chat-pane {
   margin-right: auto;
   color: var(--text-muted);
   font-size: var(--text-xs);
+}
+
+.approval-kbd {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-xs);
+  font: 500 10px/1.5 var(--font-mono);
+  opacity: 0.7;
+  display: none;
+}
+
+.approval-card:focus {
+  outline: none;
+}
+
+.approval-card:focus-within {
+  box-shadow: 0 0 0 2px var(--warn-soft), var(--shadow-xs);
+}
+
+.approval-card:focus-within .approval-kbd {
+  display: inline-block;
 }
 
 .approval-actions button,
@@ -2830,6 +2877,28 @@ main.chat-pane {
 
   .workspace.mode-agent .inspector {
     border-left: 0;
+  }
+
+  .workspace.mode-agent .panel-back-chat {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 0;
+    border-bottom: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-align: left;
+  }
+
+  .workspace.mode-agent .panel-tabs .panel-close {
+    display: none;
   }
 
   .workspace.mode-ide {

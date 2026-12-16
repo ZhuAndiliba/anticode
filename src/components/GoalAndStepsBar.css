@@ -225,6 +225,15 @@
   flex-shrink: 0;
 }
 
+.steps-icon-warn {
+  color: var(--warn);
+  flex-shrink: 0;
+}
+
+.steps-strip.is-awaiting-approval .steps-strip-summary {
+  color: var(--warn);
+}
+
 .steps-icon-danger {
   color: var(--danger);
   flex-shrink: 0;

@@ -278,6 +278,10 @@ export const chatComposer = {
   charactersBetween: " 字符 / ",
   linesEnd: " 行)",
   removePaste: "移除粘贴文本",
+  approvalPlaceholder: "正在等待你审批上方的请求，也可以继续输入并加入待发送队列",
+  quotaLabel: "额度",
+  contextLabel: "上下文",
+  cacheLabel: "缓存",
   queuePlaceholder: "回复生成中，可继续输入并按 Enter 加入待发送队列",
   thumbnailImagePrefix: "图片 ",
   addImageHint: "添加图片附件 (支持粘贴或拖拽图片)",
@@ -553,6 +557,8 @@ export const app = {
   workspace: "工作空间",
   disconnect: "断开连接",
   hideDetails: "收起工作区面板",
+  backToChat: "返回对话",
+  backToChatPending: "返回对话 · {count} 个请求等待审批",
   showDetails: "展开工作区面板",
   workspaceViews: "工作空间视图",
   Conversation: "对话",
@@ -2164,6 +2170,8 @@ export const goalAndStepsBarText = {
   stepsStripSummary: "全部计划步骤已完成",
   stepsStripSummary2: "执行步骤清单",
   stepsCountBadge: " 步骤",
+  awaitingApproval: "等待你审批",
+  awaitingApprovalStep: (title: string) => `等待你审批 · ${title}`,
 };
 
 export const chatFindBarText = {
@@ -2218,4 +2226,17 @@ export const thinkingDotsText = {
   messageCopyBtn2: "复制消息",
   messageCopyBtn3: "已复制",
   messageCopyBtn4: "复制",
+};
+
+export const approvalCardText = {
+  allowOnce: "允许一次",
+  allowOnceTitle: "只批准这一次（焦点在审批卡片上时按 Enter）",
+  scopeButtons: {
+    PERMISSION_SCOPE_CONVERSATION: "本对话都允许",
+    PERMISSION_SCOPE_WORKSPACE: "本工作区都允许",
+  } as Record<string, string>,
+  scopeTitles: {
+    PERMISSION_SCOPE_CONVERSATION: "当前对话里的同类请求不再询问",
+    PERMISSION_SCOPE_WORKSPACE: "当前工作区里的同类请求不再询问",
+  } as Record<string, string>,
 };

@@ -175,6 +175,8 @@ export type ChatComposerProps = {
   disabled: boolean;
   canSend: boolean;
   pending: boolean;
+  /** Pending because the agent waits on a tool approval, not because it is generating. */
+  awaitingApproval?: boolean;
   stopping: boolean;
   models: readonly ComposerModel[];
   selectedModel: string;
@@ -2842,7 +2844,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           aria-label={props.inputAriaLabel}
           data-empty={isEditorEmpty() ? "true" : "false"}
           data-placeholder={
-            props.pending ? copy.queuePlaceholder : props.placeholder
+            props.awaitingApproval
+              ? copy.approvalPlaceholder
+              : props.pending
+                ? copy.queuePlaceholder
+                : props.placeholder
           }
           onCompositionStart={() => {
             isComposing = true;
@@ -3088,7 +3094,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <button
                   type="submit"
                   class="chat-composer-send"
-                  title={props.sendLabel}
+                  title={`${props.sendLabel} · ${props.enterHintLabel}`}
                   aria-label={props.sendLabel}
                   disabled={!effectiveCanSend()}
                 >
@@ -3389,17 +3395,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       {/* Clean footer row below card (existing metadata + optional Phase 2 telemetry pills) */}
       <div class="chat-composer-footer">
         <div class="chat-composer-footer-meta">
-          <span class="chat-composer-mode-pill">{props.connectionModeLabel}</span>
-
-          <Show when={props.hostLabel}>
-            <span class="chat-composer-sep" aria-hidden="true" />
-            <span class="chat-composer-host" title={props.hostLabel}>
-              {props.hostLabel}
-            </span>
-          </Show>
-
-          <span class="chat-composer-sep" aria-hidden="true" />
-          <span class="chat-composer-hint">{props.enterHintLabel}</span>
+          <span
+            class="chat-composer-host"
+            title={[props.connectionModeLabel, props.enterHintLabel].join(" · ")}
+          >
+            {props.hostLabel || props.connectionModeLabel}
+          </span>
 
           <Show when={props.resumedBadge}>
             <span class="chat-composer-sep" aria-hidden="true" />
@@ -3475,6 +3476,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           />
                         </Show>
                       </svg>
+                      <span class="status-pill-label">{copy.quotaLabel}</span>
                       <span>
                         <Show when={hasFive()} fallback={copy.weeklyPercent(Math.round(weekPct()))}>
                           5h {Math.round(fivePct())}%
@@ -3552,6 +3554,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           stroke-dashoffset={`${ringDashOffset(6, pct())}`}
                         />
                       </svg>
+                      <span class="status-pill-label">{copy.contextLabel}</span>
                       <span>
                         {formatCompactTokens(ctx().usedTokens)} /{" "}
                         {formatCompactTokens(ctx().limitTokens)}
@@ -3625,7 +3628,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       : "tone-cold";
                 return (
                   <div class="chat-composer-pill-wrap">
-                    <span class={`chat-composer-status-pill is-cache-${cacheTone()}`}>
+                    <span class={`chat-composer-status-pill is-secondary is-cache-${cacheTone()}`}>
                       <svg class="status-single-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
                         <circle class="ring-track" cx="7" cy="7" r="5" />
                         <Show when={cacheRemainingSec() > 0}>
@@ -3638,6 +3641,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           />
                         </Show>
                       </svg>
+                      <span class="status-pill-label">{copy.cacheLabel}</span>
                       <span>{shortTime()}</span>
                     </span>
 
@@ -3704,7 +3708,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 return (
                   <button
                     type="button"
-                    class="chat-composer-status-pill is-clickable"
+                    class="chat-composer-status-pill is-secondary is-clickable"
                     classList={{ "is-mem-high": isHigh() }}
                     title={[
                       copy.lsMemory(formatMemoryBytes(mem().rssBytes)),
