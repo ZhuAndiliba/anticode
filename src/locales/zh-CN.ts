@@ -438,7 +438,12 @@ export const messages = {
       if (kind === "wsl") return "登录令牌仅保存在该 WSL 环境中。";
       return "登录令牌仅保存在该 SSH 主机上。";
     },
-    hostNotReadyError: "语言服务器未就绪，请检查登录状态、LS 版本管理或重新连接。",
+    hostReadinessIssue: {
+      httpsUnavailable: "无法通过 HTTPS 获取语言服务器状态（GetStatus）。请重连；若仍失败，请查看 app.log。",
+      notSignedIn: "语言服务器尚未登录 Antigravity。若未显示登录入口，请切换到隔离数据目录后重连登录。",
+      modelCatalog: "语言服务器已连接，但模型列表尚未就绪（GetUserStatus）。请稍后重连；若仍失败，请查看 app.log。",
+      sharedDataConflict: "检测到另一个 Antigravity 进程正在使用共享数据目录。请关闭官方客户端后重连，或改用隔离数据目录。",
+    },
   },
   chat: {
     agentEyebrow: "ANTIGRAVITY 智能体",

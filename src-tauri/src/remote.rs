@@ -2911,6 +2911,36 @@ impl Remote {
         self.request_service(SERVICE, method).await
     }
 
+    async fn unary_response(
+        &self,
+        service: &str,
+        method: &str,
+        body: Value,
+        timeout_dur: Duration,
+    ) -> Result<Response> {
+        Ok(self
+            .request_service(service, method)
+            .await?
+            .timeout(timeout_dur)
+            .json(&body)
+            .send()
+            .await?)
+    }
+
+    pub async fn readiness_probe(&self, method: &str) -> Result<Value> {
+        self.unary_response(
+            SERVICE,
+            method,
+            serde_json::json!({}),
+            Duration::from_secs(20),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("Invalid JSON from {method}"))
+    }
+
     pub async fn unary_service_with_timeout(
         &self,
         service: &str,
@@ -2919,11 +2949,7 @@ impl Remote {
         timeout_dur: Duration,
     ) -> Result<Value> {
         let response = self
-            .request_service(service, method)
-            .await?
-            .timeout(timeout_dur)
-            .json(&body)
-            .send()
+            .unary_response(service, method, body, timeout_dur)
             .await?;
         let status = response.status();
         let data: Value = response
@@ -3005,6 +3031,35 @@ fn parse_swarm_members_stream(raw: &str) -> std::collections::HashMap<String, se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_probe_reports_http_status_without_the_rpc_error_body() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let body = r#"{"message":"private response data"}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let error = remote.readiness_probe("GetStatus").await.unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains("503"), "{detail}");
+        assert!(!detail.contains("private response data"));
+        server.await.unwrap();
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]

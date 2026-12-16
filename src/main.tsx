@@ -3117,7 +3117,9 @@ function App() {
       if (epochs.get(host) !== epoch) return;
       setSessions(hostKey(host), status);
       if (phase === "online") {
-        const models = await invoke<Model[]>("model_catalog", { host });
+        const models = await invoke<Model[]>("model_catalog", { host }).catch(() => {
+          throw t.empty.hostReadinessIssue.modelCatalog;
+        });
         if (epochs.get(host) === epoch) {
           const existingModel = sessions[hostKey(host)]?.model;
           const preferredModel = settings().defaultModel?.trim();
@@ -3141,10 +3143,10 @@ function App() {
         }
       } else if (phase !== "signIn" && attempt < 12) {
         timers.set(host, setTimeout(() => void poll(host, epoch, attempt + 1), 1100));
-      } else if (phase !== "signIn") {
+      } else {
         setSessions(hostKey(host), {
           phase: phase === "authorizing" ? "signIn" : phase,
-          error: t.empty.hostNotReadyError,
+          error: status.issue ? t.empty.hostReadinessIssue[status.issue] : undefined,
         });
       }
     } catch (error) {

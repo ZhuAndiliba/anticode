@@ -146,6 +146,15 @@ enum HostStatus {
     Online,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum HostReadinessIssue {
+    HttpsUnavailable,
+    NotSignedIn,
+    ModelCatalog,
+    SharedDataConflict,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostReadiness {
@@ -154,6 +163,7 @@ struct HostReadiness {
     language_server_version: String,
     language_server_update: Option<&'static str>,
     data_dir_mode: ssh::DataDirMode,
+    issue: Option<HostReadinessIssue>,
 }
 
 impl HostReadiness {
@@ -167,6 +177,7 @@ impl HostReadiness {
             data_dir_mode: remote.data_dir_mode(),
             phase,
             files_ready,
+            issue: None,
         }
     }
 }
@@ -177,7 +188,7 @@ fn error(err: anyhow::Error) -> String {
         return raw;
     }
     if let Some(raw) = remote::extract_official_conflict_error(&err) {
-        logging::info("command returned official Antigravity conflict prompt");
+        logging::info("shared data directory is in use by another Antigravity language server");
         return raw;
     }
     let message = format!("{err:#}");
@@ -1217,39 +1228,116 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
                 &session.remote,
             ));
         }
-        if session.remote.waiting_for_callback() {
-            return Ok(HostReadiness::new(
-                HostStatus::SignIn,
+        let remote = &session.remote;
+        let (files_ready, mut issue, detail) = if remote.waiting_for_callback() {
+            (
                 false,
-                &session.remote,
+                HostReadinessIssue::NotSignedIn,
+                "language server is waiting for an authorization code".to_owned(),
+            )
+        } else {
+            match remote.readiness_probe("GetStatus").await {
+                Err(err) => (
+                    false,
+                    HostReadinessIssue::HttpsUnavailable,
+                    format!("GetStatus: {err:#}"),
+                ),
+                Ok(_) => {
+                    let catalog_error = match remote.readiness_probe("GetUserStatus").await {
+                        Ok(status) => match readiness_catalog_error(&status) {
+                            None => {
+                                *authorized = true;
+                                return Ok(HostReadiness::new(HostStatus::Online, true, remote));
+                            }
+                            Some((issue, detail)) => (issue, detail.to_owned()),
+                        },
+                        Err(err) => (
+                            HostReadinessIssue::ModelCatalog,
+                            format!("GetUserStatus: {err:#}"),
+                        ),
+                    };
+                    let (issue, detail) = catalog_error;
+                    if matches!(issue, HostReadinessIssue::NotSignedIn) {
+                        (true, issue, detail)
+                    } else {
+                        match remote.readiness_probe("HasAuthToken").await {
+                            Ok(auth) if auth_token_status(&auth) == Some(false) => (
+                                true,
+                                HostReadinessIssue::NotSignedIn,
+                                format!("HasAuthToken: not signed in; {detail}"),
+                            ),
+                            Ok(_) => (true, issue, detail),
+                            Err(err) => (true, issue, format!("{detail}; HasAuthToken: {err:#}")),
+                        }
+                    }
+                }
+            }
+        };
+        logging::info(&format!("host readiness host={host}: {issue:?}: {detail}"));
+        let waiting_for_callback = remote.waiting_for_callback();
+        if waiting_for_callback && !matches!(issue, HostReadinessIssue::NotSignedIn) {
+            logging::info(&format!(
+                "host readiness host={host}: NotSignedIn: language server requested an authorization code during the probe"
             ));
         }
-        let files_ready = session.remote.unary("GetStatus", json!({})).await.is_ok();
-        if files_ready
-            && let Ok(status) = session.remote.unary("GetUserStatus", json!({})).await
-            && chat::catalog_ready(&status)
+        if waiting_for_callback {
+            issue = HostReadinessIssue::NotSignedIn;
+        }
+        if host == ssh::LOCAL_ALIAS
+            && let Some(conflict) = remote.check_official_conflict(&host).await
         {
-            *authorized = true;
-            return Ok(HostReadiness::new(
-                HostStatus::Online,
-                true,
-                &session.remote,
+            logging::info(&format!(
+                "host readiness host={host}: SharedDataConflict: another Antigravity process is using the shared data directory (pid={:?})",
+                conflict.pid
             ));
+            issue = HostReadinessIssue::SharedDataConflict;
         }
-        if session.remote.closed() {
+        if remote.closed() && !matches!(issue, HostReadinessIssue::SharedDataConflict) {
             bail!("The language server stopped. Reconnect to start it again.");
         }
-        let phase = if session.remote.waiting_for_callback() {
+        let phase = if waiting_for_callback {
             HostStatus::SignIn
-        } else if session.remote.callback_sent() {
+        } else if remote.callback_sent() {
             HostStatus::Authorizing
         } else {
             HostStatus::Starting
         };
-        Ok(HostReadiness::new(phase, files_ready, &session.remote))
+        let mut readiness = HostReadiness::new(phase, files_ready, remote);
+        readiness.issue = Some(issue);
+        Ok(readiness)
     }
     .await
     .map_err(error)
+}
+
+fn readiness_catalog_error(status: &serde_json::Value) -> Option<(HostReadinessIssue, &'static str)> {
+    let config = status.pointer("/userStatus/cascadeModelConfigData");
+    let catalog_error = config
+        .and_then(|config| config["errorMessage"].as_str())
+        .filter(|error| !error.is_empty());
+    if catalog_error == Some("You are not logged into Antigravity.") {
+        Some((
+            HostReadinessIssue::NotSignedIn,
+            "GetUserStatus: not signed in",
+        ))
+    } else if catalog_error.is_some() {
+        Some((
+            HostReadinessIssue::ModelCatalog,
+            "GetUserStatus: model catalog reported an error",
+        ))
+    } else if !chat::catalog_ready(status) {
+        Some((
+            HostReadinessIssue::ModelCatalog,
+            "GetUserStatus: model catalog missing or incomplete",
+        ))
+    } else if chat::models(status).is_empty() {
+        Some((
+            HostReadinessIssue::ModelCatalog,
+            "GetUserStatus: no available chat models",
+        ))
+    } else {
+        None
+    }
 }
 
 #[tauri::command]
@@ -1367,13 +1455,23 @@ fn parse_login_session_value(val: &serde_json::Value) -> AccountLoginSessionInfo
     }
 }
 
+fn auth_token_status(response: &serde_json::Value) -> Option<bool> {
+    [
+        "hasAuthToken",
+        "hasToken",
+        "authenticated",
+        "signedIn",
+        "valid",
+    ]
+    .iter()
+    .find_map(|key| response[*key].as_bool())
+}
+
 async fn check_remote_signed_in(remote: &Remote) -> bool {
-    if let Ok(resp) = remote.unary("HasAuthToken", json!({})).await {
-        for key in ["hasAuthToken", "hasToken", "authenticated", "signedIn", "valid"] {
-            if let Some(b) = resp[key].as_bool() {
-                return b;
-            }
-        }
+    if let Ok(resp) = remote.unary("HasAuthToken", json!({})).await
+        && let Some(signed_in) = auth_token_status(&resp)
+    {
+        return signed_in;
     }
     if let Ok(resp) = remote.unary("GetAuthStatus", json!({})).await
         && (resp
@@ -1725,7 +1823,7 @@ async fn model_catalog(
 ) -> CommandResult<Vec<chat::Model>> {
     async {
         let session = session(&state, &host).await?;
-        let catalog = session.remote.unary("GetUserStatus", json!({})).await?;
+        let catalog = session.remote.readiness_probe("GetUserStatus").await?;
         let models = chat::models(&catalog);
         if models.is_empty() {
             bail!("The language server returned no available chat models.");
@@ -4351,6 +4449,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_distinguishes_login_from_an_unavailable_model_catalog() {
+        let status = |config| json!({"userStatus": {"cascadeModelConfigData": config}});
+        assert!(matches!(
+            readiness_catalog_error(&status(json!({
+                "errorMessage": "You are not logged into Antigravity."
+            }))),
+            Some((HostReadinessIssue::NotSignedIn, _))
+        ));
+        assert!(matches!(
+            readiness_catalog_error(&status(json!({"clientModelConfigs": []}))),
+            Some((
+                HostReadinessIssue::ModelCatalog,
+                "GetUserStatus: no available chat models"
+            ))
+        ));
+        assert!(
+            readiness_catalog_error(&status(json!({"clientModelConfigs": [
+                {"label": "Available", "modelOrAlias": {"model": "MODEL_TEST"}}
+            ]})))
+            .is_none()
+        );
+    }
 
     #[test]
     fn refresh_invalidates_only_changed_or_removed_endpoints() {

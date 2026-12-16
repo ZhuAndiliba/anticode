@@ -306,6 +306,7 @@ export type HostReadiness = {
   languageServerVersion: string;
   languageServerUpdate: string | null;
   dataDirMode?: DataDirMode;
+  issue: "httpsUnavailable" | "notSignedIn" | "modelCatalog" | "sharedDataConflict" | null;
 };
 
 export type HostSessionState = Partial<HostReadiness> & {
