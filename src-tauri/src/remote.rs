@@ -4,12 +4,13 @@ use crate::{
     ssh::{self, DataDirMode, ResolvedTarget, TargetTransport, hidden_command},
 };
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Certificate, Client, Response};
+use reqwest::{Client, Response};
 use russh::{ChannelMsg, ChannelWriteHalf, client};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1614,22 +1615,14 @@ fn oauth_stdin_input<'a>(oauth: &str, callback: &'a str) -> Result<&'a str> {
     Ok(input)
 }
 
-fn parse_pem_certificate(text: &str) -> Result<Certificate> {
-    let start = text
-        .find("-----BEGIN CERTIFICATE-----")
-        .context("Cannot read the language server TLS certificate")?;
-    let end = text[start..]
-        .find("-----END CERTIFICATE-----")
-        .context("Incomplete language server TLS certificate")?;
-    Ok(Certificate::from_pem(
-        &text.as_bytes()[start..start + end + "-----END CERTIFICATE-----".len()],
-    )?)
+fn parse_pem_certificate(bytes: &[u8]) -> Result<CertificateDer<'static>> {
+    CertificateDer::from_pem_slice(bytes).context("Cannot read the language server TLS certificate")
 }
 
 async fn read_certificate_ssh(
     ssh: &client::Handle<ssh::VerifyHost>,
     port: u16,
-) -> Result<Certificate> {
+) -> Result<CertificateDer<'static>> {
     let mut channel = ssh.channel_open_session().await?;
     channel
         .exec(
@@ -1649,7 +1642,77 @@ async fn read_certificate_ssh(
             _ => {}
         }
     }
-    parse_pem_certificate(&String::from_utf8_lossy(&bytes))
+    parse_pem_certificate(&bytes)
+}
+
+#[derive(Debug)]
+struct PinnedLsCertificate {
+    leaf: CertificateDer<'static>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedLsCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() != self.leaf.as_ref() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn ls_http_client(leaf: CertificateDer<'static>) -> Result<Client> {
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let verifier = PinnedLsCertificate {
+        leaf,
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("Configuring language server TLS")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(Client::builder()
+        .use_preconfigured_tls(tls)
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()?)
 }
 
 #[derive(Debug)]
@@ -1697,7 +1760,7 @@ impl ServerCertVerifier for CaptureCertVerifier {
     }
 }
 
-async fn read_certificate_local_tls(port: u16) -> Result<Certificate> {
+async fn read_certificate_local_tls(port: u16) -> Result<CertificateDer<'static>> {
     let captured = Arc::new(Mutex::new(None));
     let verifier = Arc::new(CaptureCertVerifier {
         captured: captured.clone(),
@@ -1721,11 +1784,11 @@ async fn read_certificate_local_tls(port: u16) -> Result<Certificate> {
         .unwrap()
         .take()
         .context("Cannot read the local language server TLS certificate")?;
-    Certificate::from_der(&der).context("Parsing local language server TLS certificate")
+    Ok(CertificateDer::from(der))
 }
 
 #[cfg(unix)]
-async fn read_certificate_local_openssl(port: u16) -> Result<Certificate> {
+async fn read_certificate_local_openssl(port: u16) -> Result<CertificateDer<'static>> {
     let output = hidden_command("sh")
         .args([
             "-c",
@@ -1736,10 +1799,10 @@ async fn read_certificate_local_openssl(port: u16) -> Result<Certificate> {
         .kill_on_drop(true)
         .output()
         .await?;
-    parse_pem_certificate(&String::from_utf8_lossy(&output.stdout))
+    parse_pem_certificate(&output.stdout)
 }
 
-async fn read_certificate_wsl(distro: &str, port: u16) -> Result<Certificate> {
+async fn read_certificate_wsl(distro: &str, port: u16) -> Result<CertificateDer<'static>> {
     if let Ok(output) = hidden_command("wsl.exe")
         .args([
             "-d",
@@ -1754,14 +1817,14 @@ async fn read_certificate_wsl(distro: &str, port: u16) -> Result<Certificate> {
         .kill_on_drop(true)
         .output()
         .await
-        && let Ok(cert) = parse_pem_certificate(&String::from_utf8_lossy(&output.stdout))
+        && let Ok(cert) = parse_pem_certificate(&output.stdout)
     {
         return Ok(cert);
     }
     read_certificate_local_tls(port).await
 }
 
-async fn read_certificate_local(port: u16) -> Result<Certificate> {
+async fn read_certificate_local(port: u16) -> Result<CertificateDer<'static>> {
     #[cfg(unix)]
     {
         if let Ok(cert) = read_certificate_local_openssl(port).await {
@@ -2864,7 +2927,7 @@ impl Remote {
         Ok(())
     }
 
-    async fn read_certificate(&self) -> Result<Certificate> {
+    async fn read_certificate(&self) -> Result<CertificateDer<'static>> {
         match &self.transport {
             RemoteTransport::Local { .. } => read_certificate_local(self.remote_port).await,
             RemoteTransport::Wsl { distro, .. } => {
@@ -2888,16 +2951,7 @@ impl Remote {
                 let cert = timeout(Duration::from_secs(5), self.read_certificate())
                     .await
                     .context("Timed out reading the language server TLS certificate")??;
-                Client::builder()
-                    .tls_built_in_root_certs(false)
-                    .add_root_certificate(cert)
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(5))
-                    .pool_max_idle_per_host(8)
-                    .pool_idle_timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(anyhow::Error::from)
+                ls_http_client(cert)
             })
             .await?;
         Ok(http
@@ -3031,6 +3085,62 @@ fn parse_swarm_members_stream(raw: &str) -> std::collections::HashMap<String, se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ls_tls_accepts_only_the_pinned_leaf_without_server_auth_usage() {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::TlsAcceptor;
+
+        let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.clone().self_signed(&key).unwrap().der().clone();
+        let wrong_cert = params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .clone();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(socket).await.is_err());
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        assert!(
+            ls_http_client(wrong_cert)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .is_err()
+        );
+        let response = ls_http_client(cert).unwrap().get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn readiness_probe_reports_http_status_without_the_rpc_error_body() {
