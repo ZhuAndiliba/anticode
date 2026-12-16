@@ -67,8 +67,26 @@ pub const VERIFIED_WINDOWS_SHA256: &[(&str, &str)] = &[(
     "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb",
 )];
 
+pub const VERIFIED_LINUX_ARM64_SHA256: &[(&str, &str)] = &[
+    (
+        "2.40.0",
+        "e8d412173eb72233a753079c8967026b17f7e555eb9cb4281db0a1ede785fa83",
+    ),
+    (
+        "2.40.1",
+        "dc13c681174fb448e73360110d0ebd3b1d4b814e5ec98331ebc43d91c0315a3c",
+    ),
+];
+
 pub fn windows_verified_sha256(version: &str) -> Option<&'static str> {
     VERIFIED_WINDOWS_SHA256
+        .iter()
+        .find(|&&(v, _)| v == version)
+        .map(|&(_, sha)| sha)
+}
+
+pub fn linux_arm64_verified_sha256(version: &str) -> Option<&'static str> {
+    VERIFIED_LINUX_ARM64_SHA256
         .iter()
         .find(|&&(v, _)| v == version)
         .map(|&(_, sha)| sha)
@@ -77,6 +95,12 @@ pub fn windows_verified_sha256(version: &str) -> Option<&'static str> {
 pub fn linux_download_url(version: &str, execution_id: &str) -> String {
     format!(
         "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/unsigned/language_server-linux-x64"
+    )
+}
+
+pub fn linux_arm64_download_url(version: &str, execution_id: &str) -> String {
+    format!(
+        "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/unsigned/language_server-linux-arm64"
     )
 }
 
@@ -92,6 +116,12 @@ pub fn match_verified_sha256(sha256: &str) -> Option<&'static str> {
         .iter()
         .find(|&&(_, _, expected, _)| expected == normalized)
         .map(|&(version, _, _, _)| version)
+        .or_else(|| {
+            VERIFIED_LINUX_ARM64_SHA256
+                .iter()
+                .find(|&&(_, expected)| expected == normalized)
+                .map(|&(version, _)| version)
+        })
         .or_else(|| {
             VERIFIED_WINDOWS_SHA256
                 .iter()
@@ -299,7 +329,7 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
     };
     let platform = format!("{os}/{arch}");
     match (os, arch) {
-        ("linux", "x86_64") | ("windows", "x86_64") => (platform, true, None),
+        ("linux", "x86_64") | ("linux", "arm64") | ("windows", "x86_64") => (platform, true, None),
         ("windows", _) => (
             platform,
             false,
@@ -320,7 +350,7 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
             platform.clone(),
             false,
             Some(format!(
-                "当前平台 ({platform}) 暂不支持直接下载预编译的 linux/x86_64 语言服务器，可配置自定义 LS 路径。"
+                "当前平台 ({platform}) 暂不支持直接下载预编译的 linux/x86_64 或 linux/arm64 语言服务器，可配置自定义 LS 路径。"
             )),
         ),
     }
@@ -1012,7 +1042,11 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                 .context("An executionId is required to install non-built-in official releases.")?;
             (validate_execution_id(exec)?, None)
         };
-        let url = linux_download_url(&version, &exec_id);
+        let x64_url = linux_download_url(&version, &exec_id);
+        let arm64_url = linux_arm64_download_url(&version, &exec_id);
+        let arm64_sha = expected_sha
+            .as_ref()
+            .and_then(|_| linux_arm64_verified_sha256(&version));
         let on_progress = Arc::new(on_progress);
 
         on_progress(LsInstallProgress {
@@ -1038,11 +1072,24 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                     ))
                     .await?;
                 }
-                #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     Box::pin(self.install_local_from_url(
                         &version,
-                        &url,
+                        &arm64_url,
+                        arm64_sha,
+                        on_progress.clone(),
+                    ))
+                    .await?;
+                }
+                #[cfg(not(any(
+                    all(target_os = "windows", target_arch = "x86_64"),
+                    all(target_os = "linux", target_arch = "aarch64")
+                )))]
+                {
+                    Box::pin(self.install_local_from_url(
+                        &version,
+                        &x64_url,
                         expected_sha.as_deref(),
                         on_progress.clone(),
                     ))
@@ -1053,8 +1100,10 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                 Box::pin(self.install_remote_shell(
                     RemoteShellTarget::Wsl(distro),
                     &version,
-                    &url,
+                    &x64_url,
                     expected_sha.as_deref(),
+                    &arm64_url,
+                    arm64_sha,
                     on_progress.clone(),
                 ))
                 .await?;
@@ -1063,8 +1112,10 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                 Box::pin(self.install_remote_shell(
                     RemoteShellTarget::Ssh(settings),
                     &version,
-                    &url,
+                    &x64_url,
                     expected_sha.as_deref(),
+                    &arm64_url,
+                    arm64_sha,
                     on_progress.clone(),
                 ))
                 .await?;
@@ -1359,24 +1410,41 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         Ok(final_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn install_remote_shell(
         &self,
         target: RemoteShellTarget<'_>,
         version: &str,
-        url: &str,
-        expected_sha256: Option<&str>,
+        x64_url: &str,
+        x64_sha256: Option<&str>,
+        arm64_url: &str,
+        arm64_sha256: Option<&str>,
         on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
     ) -> Result<()> {
         let script = r#"
 set -eu
 umask 077
-[ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || { echo 'AGD_ERROR: 当前目标仅支持 Linux x86_64 语言服务器直连下载。' >&2; exit 1; }
+os=$(uname -s)
+arch=$(uname -m)
+[ "$os" = Linux ] || { echo "AGD_ERROR: 当前目标操作系统 ($os) 暂不支持 Linux 语言服务器直连下载。" >&2; exit 1; }
 for cmd in curl sha256sum awk wc; do
     command -v "$cmd" >/dev/null || { echo "AGD_ERROR: 目标主机缺少命令 $cmd。" >&2; exit 1; }
 done
 version="$1"
-url="$2"
-checksum="$3"
+case "$arch" in
+    x86_64|amd64)
+        url="$2"
+        checksum="$3"
+        ;;
+    aarch64|arm64)
+        url="$4"
+        checksum="$5"
+        ;;
+    *)
+        echo "AGD_ERROR: 当前目标架构 ($arch) 暂不支持语言服务器直连下载。" >&2
+        exit 1
+        ;;
+esac
 base="$HOME/.antigravity-desktop"
 dir="$base/versions/$version"
 bin="$dir/language_server"
@@ -1425,11 +1493,12 @@ rm -rf -- "$work"
 trap - EXIT HUP INT TERM
 "#;
         let version_owned = version.to_owned();
-        let sha_arg = expected_sha256.unwrap_or("");
+        let x64_sha_arg = x64_sha256.unwrap_or("");
+        let arm64_sha_arg = arm64_sha256.unwrap_or("");
         run_remote_shell_streaming(
             target,
             script,
-            &[version, url, sha_arg],
+            &[version, x64_url, x64_sha_arg, arm64_url, arm64_sha_arg],
             Duration::from_secs(660),
             move |line| {
                 if let Some(rest) = line.strip_prefix("AGD_PROGRESS ") {
@@ -1820,7 +1889,26 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                     return Ok((path, version));
                 }
             }
-            #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let _ = sha;
+                let url = linux_arm64_download_url(&version, exec_id);
+                let path = Box::pin(self.install_local_from_url(
+                    &version,
+                    &url,
+                    linux_arm64_verified_sha256(&version),
+                    Arc::new(|_| {}),
+                ))
+                .await?;
+                if should_record {
+                    write_local_marker(&base, &version).await?;
+                }
+                return Ok((path, version));
+            }
+            #[cfg(not(any(
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "aarch64")
+            )))]
             {
                 let url = linux_download_url(&version, exec_id);
                 let path = Box::pin(self.install_local_from_url(
@@ -2845,6 +2933,28 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         assert_eq!(
             match_verified_sha256(
                 "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb"
+            ),
+            Some("2.40.1")
+        );
+
+        let (linux_arm, linux_arm_supported, linux_arm_reason) =
+            normalize_platform("Linux", "aarch64");
+        assert_eq!(linux_arm, "linux/arm64");
+        assert!(linux_arm_supported);
+        assert_eq!(linux_arm_reason, None);
+        assert_eq!(
+            linux_arm64_download_url("2.40.1", "4785096906113024"),
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.1-4785096906113024/unsigned/language_server-linux-arm64"
+        );
+        assert_eq!(
+            match_verified_sha256(
+                "e8d412173eb72233a753079c8967026b17f7e555eb9cb4281db0a1ede785fa83"
+            ),
+            Some("2.40.0")
+        );
+        assert_eq!(
+            match_verified_sha256(
+                "dc13c681174fb448e73360110d0ebd3b1d4b814e5ec98331ebc43d91c0315a3c"
             ),
             Some("2.40.1")
         );

@@ -1407,6 +1407,10 @@ fn setup_args(
             ver.to_owned(),
             ls::linux_download_url(ver, build),
             checksum.to_owned(),
+            ls::linux_arm64_download_url(ver, build),
+            ls::linux_arm64_verified_sha256(ver)
+                .unwrap_or_default()
+                .to_owned(),
         ]);
     }
     command
@@ -2931,7 +2935,11 @@ mod tests {
                     "2.40.0",
                     url.as_str(),
                     sha,
+                    url.as_str(),
+                    sha,
                     "2.40.1",
+                    url.as_str(),
+                    sha,
                     url.as_str(),
                     sha,
                 ])
@@ -2983,7 +2991,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn launches_imported_or_custom_ls_on_linux_arm64_and_blocks_x86_download() {
+    fn downloads_and_launches_arm64_ls_on_linux_arm64_hosts() {
         use std::os::unix::fs::PermissionsExt;
 
         let home = std::env::temp_dir().join(format!("agd-arm64-{}", Uuid::new_v4()));
@@ -2991,6 +2999,11 @@ mod tests {
         let base = home.join(".antigravity-desktop");
         std::fs::create_dir_all(&fake_bin).unwrap();
         std::fs::create_dir_all(&base).unwrap();
+
+        let arm64_artifact = home.join("arm64-artifact");
+        std::fs::write(&arm64_artifact, "abc").unwrap();
+        let arm64_url = Url::from_file_path(&arm64_artifact).unwrap();
+        let arm64_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
         let fake_uname = fake_bin.join("uname");
         std::fs::write(
@@ -3017,8 +3030,10 @@ mod tests {
                     custom_path,
                     "antigravity",
                     "2.40.1",
-                    "https://example.invalid/ls",
-                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "https://example.invalid/x64-should-not-be-used",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    arm64_url.as_str(),
+                    arm64_sha,
                 ])
                 .env("HOME", &home)
                 .env("PATH", &test_path)
@@ -3026,13 +3041,20 @@ mod tests {
                 .unwrap()
         };
 
-        // Without an imported or custom binary, trying to download x86_64 fails with clear guidance
-        let no_bin = run_arm64("");
-        assert!(!no_bin.status.success());
-        let stderr = String::from_utf8_lossy(&no_bin.stderr);
-        assert!(stderr.contains("aarch64"), "unexpected stderr: {stderr}");
+        // 1. Auto-downloads the ARM64 artifact (ignoring the x64 URL), verifies SHA-256, and launches
+        let auto_out = run_arm64("");
+        assert!(
+            auto_out.status.success(),
+            "auto ARM64 download launch failed: {}",
+            String::from_utf8_lossy(&auto_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&auto_out.stdout).contains("AGD_VERSION: 2.40.1"));
+        assert_eq!(
+            std::fs::read(base.join("versions/2.40.1/language_server")).unwrap(),
+            b"abc"
+        );
 
-        // With an imported ARM64 binary marked active, launch succeeds cleanly
+        // 2. With an imported ARM64 binary marked active, launch uses the imported copy directly
         let imported_dir = base.join("versions/imported-e8d41217");
         std::fs::create_dir_all(&imported_dir).unwrap();
         std::fs::write(imported_dir.join("language_server"), "arm64-bin").unwrap();
@@ -3047,7 +3069,7 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&imported_out.stdout).contains("AGD_VERSION: imported-e8d41217"));
 
-        // With a custom executable path, launch also succeeds on ARM64
+        // 3. With a custom executable path, launch also succeeds on ARM64
         let custom = home.join("custom_arm64_ls");
         std::fs::write(&custom, "custom-arm64").unwrap();
         std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o700)).unwrap();

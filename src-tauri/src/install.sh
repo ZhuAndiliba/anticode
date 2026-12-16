@@ -42,15 +42,24 @@ if [ "$action" = launch ] && [ -z "$version" ]; then
         record=1
     fi
 fi
+arch=$(uname -m)
 url=
 checksum=
-while [ "$#" -ge 3 ]; do
+while [ "$#" -ge 5 ]; do
     if [ "$version" = "$1" ]; then
-        url=$2
-        checksum=$3
+        case "$arch" in
+            x86_64|amd64)
+                url=$2
+                checksum=$3
+                ;;
+            aarch64|arm64)
+                url=$4
+                checksum=$5
+                ;;
+        esac
         break
     fi
-    shift 3
+    shift 5
 done
 dir="$base/versions/$version"
 bin="$dir/language_server"
@@ -75,7 +84,6 @@ if [ -n "$url" ] && ! is_imported; then
         if verified "$legacy"; then
             cp -- "$legacy" "$work/language_server"
         else
-            [ "$(uname -m)" = x86_64 ] || { echo "AGD_ERROR: 当前远端架构为 $(uname -m)，暂不支持在线直连下载 x86_64 预编译包；请在「管理客户端与语言服务器」中免下载导入官方版本或配置自定义路径。" >&2; exit 1; }
             command -v curl >/dev/null || { echo 'AGD_ERROR: Install curl on this host.' >&2; exit 1; }
             curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$work/language_server" "$url" ||
                 { echo 'AGD_ERROR: Could not download Antigravity on this host.' >&2; exit 1; }
@@ -94,7 +102,7 @@ else
     elif [ -f "$legacy" ]; then
         launch_bin="$legacy"
     else
-        echo "AGD_ERROR: Language server version $version is not installed on this host." >&2
+        echo "AGD_ERROR: Language server version $version is not installed on this host ($arch)." >&2
         exit 1
     fi
     if [ "$action" = activate ]; then
