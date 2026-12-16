@@ -85,11 +85,12 @@
   --text-xl: 20px;
   --text-2xl: 24px;
 
-  /* Theme Extension Hooks (Reserved for future theme presets & optics) */
+  /* Theme Extension Hooks (Reserved for theme presets & visual plugins) */
   --surface-alpha: 1;
   --backdrop-blur: 0px;
   --user-bubble-bg: var(--bg-subtle);
   --user-bubble-border: var(--border-default);
+  --user-bubble-text: var(--text-primary);
   --ambient-gradient: none;
   --composer-beam: transparent;
   --code-ligatures: normal;
@@ -156,11 +157,12 @@
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.32);
   --shadow-dialog: 0 28px 72px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.04);
 
-  /* Theme Extension Hooks (Reserved for future theme presets & optics) */
+  /* Theme Extension Hooks (Reserved for theme presets & visual plugins) */
   --surface-alpha: 1;
   --backdrop-blur: 0px;
   --user-bubble-bg: var(--bg-subtle);
   --user-bubble-border: var(--border-default);
+  --user-bubble-text: var(--text-primary);
   --ambient-gradient: none;
   --composer-beam: transparent;
   --code-ligatures: normal;
@@ -221,6 +223,7 @@
     --backdrop-blur: 0px;
     --user-bubble-bg: var(--bg-subtle);
     --user-bubble-border: var(--border-default);
+    --user-bubble-text: var(--text-primary);
     --ambient-gradient: none;
     --composer-beam: transparent;
     --code-ligatures: normal;
@@ -368,6 +371,8 @@
   inset: 0;
   pointer-events: none;
   z-index: 0;
+  overflow: hidden;
+  background-image: var(--ambient-gradient, none);
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;

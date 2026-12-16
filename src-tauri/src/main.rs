@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, chat_ops, diagnostics, files, git_ops, logging, ls,
+    chat, chat_ops, diagnostics, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, usage_analytics,
 };
@@ -110,6 +110,7 @@ struct HtmlPreviewResponse {
 struct AppState {
     ssh: ssh::SshStore,
     ls: ls::LsManager,
+    plugins: plugins::PluginHost,
     hosts: Mutex<HashMap<String, Connection>>,
     projects: Mutex<Projects>,
     conversations: Mutex<ConversationCache>,
@@ -1757,13 +1758,23 @@ async fn get_usage_dashboard(
     Box::pin(async {
         let target = state.ssh.resolve_target(&host).await?;
         let data_dir_name = effective_data_dir_name(&state, &host).await?;
-        usage_analytics::get_usage_dashboard(
+        let data = usage_analytics::get_usage_dashboard(
             &target,
             &host,
             data_dir_name,
             force_refresh.unwrap_or(false),
         )
-        .await
+        .await?;
+        let active_streams = state.active_streams.load(Ordering::SeqCst);
+        let connected_host_count = state.hosts.lock().await.len();
+        state
+            .plugins
+            .record_telemetry_summary(plugins::TelemetrySummary::from_dashboard(
+                &data,
+                active_streams,
+                connected_host_count,
+            ));
+        Ok(data)
     })
     .await
     .map_err(error)
@@ -3784,6 +3795,157 @@ async fn serve_agpreview_request(
     }
 }
 
+async fn serve_agplugin_request(
+    app: &AppHandle,
+    uri_host: Option<&str>,
+    uri_path: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return plugins::to_tauri_http_response(plugins::AssetResponse {
+            status: 500,
+            content_type: "text/plain; charset=utf-8",
+            body: b"App state unavailable".to_vec(),
+        });
+    };
+    let asset = plugins::resolve_plugin_asset(&state.plugins, uri_host, uri_path).await;
+    plugins::to_tauri_http_response(asset)
+}
+
+#[tauri::command]
+async fn plugin_list(
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<plugins::InstalledPluginInfo>> {
+    state.plugins.list_plugins().await.map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_install_package(
+    state: State<'_, AppState>,
+    package_path: String,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    state
+        .plugins
+        .install_package(Path::new(package_path.trim()))
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_dev_mount(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    state
+        .plugins
+        .dev_mount(Path::new(dir_path.trim()))
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_dev_unmount(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> CommandResult<()> {
+    state.plugins.dev_unmount(&plugin_id).await.map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_enable(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    state
+        .plugins
+        .enable_plugin(&plugin_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_disable(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    state
+        .plugins
+        .disable_plugin(&plugin_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_uninstall(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> CommandResult<()> {
+    state
+        .plugins
+        .uninstall_plugin(&plugin_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_purge(state: State<'_, AppState>, plugin_id: String) -> CommandResult<()> {
+    state.plugins.purge_plugin(&plugin_id).await.map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_get_settings(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> CommandResult<serde_json::Value> {
+    state.plugins.get_settings(&plugin_id).await.map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_set_settings(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    patch: serde_json::Value,
+) -> CommandResult<serde_json::Value> {
+    state
+        .plugins
+        .set_settings(&plugin_id, patch)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_invoke_capability(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    capability: String,
+    params: Option<serde_json::Value>,
+) -> CommandResult<serde_json::Value> {
+    Box::pin(async {
+        let _auth =
+            plugins::PermissionGuard::verify(&state.plugins, &plugin_id, &capability).await?;
+        let params_val = params.unwrap_or_else(|| json!({}));
+        match capability.as_str() {
+            "storage.plugin" => {
+                plugins::handle_storage_plugin(&state.plugins, &plugin_id, &params_val).await
+            }
+            "hosts.list" => {
+                let hosts = state.ssh.list_targets().await?;
+                Ok(serde_json::to_value(plugins::sanitize_hosts(&hosts))?)
+            }
+            "telemetry.read" => {
+                let active_streams = state.active_streams.load(Ordering::SeqCst);
+                let connected_host_count = state.hosts.lock().await.len();
+                let summary = state
+                    .plugins
+                    .read_telemetry_summary(active_streams, connected_host_count);
+                Ok(serde_json::to_value(summary)?)
+            }
+            other => bail!("Unsupported plugin capability '{other}'."),
+        }
+    })
+    .await
+    .map_err(error)
+}
+
 #[tauri::command]
 async fn read_local_dropped_file(
     state: State<'_, AppState>,
@@ -3930,9 +4092,11 @@ fn main() {
                     false
                 }
             };
+            let plugins_dir = config_dir.join("plugins");
             app.manage(AppState {
                 ssh: ssh_store,
                 ls: ls::LsManager::new(config_dir),
+                plugins: plugins::PluginHost::new(plugins_dir),
                 hosts: Mutex::new(HashMap::new()),
                 projects: Mutex::new(projects),
                 conversations: Mutex::new(conversations),
@@ -4003,6 +4167,16 @@ fn main() {
             let req_path = request.uri().path().to_owned();
             tauri::async_runtime::spawn(async move {
                 let response = serve_agpreview_request(&app_handle, &req_path).await;
+                responder.respond(response);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("agplugin", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let uri_host = request.uri().host().map(str::to_owned);
+            let uri_path = request.uri().path().to_owned();
+            tauri::async_runtime::spawn(async move {
+                let response =
+                    serve_agplugin_request(&app_handle, uri_host.as_deref(), &uri_path).await;
                 responder.respond(response);
             });
         })
@@ -4125,6 +4299,17 @@ fn main() {
             terminal_write,
             terminal_resize,
             terminal_close,
+            plugin_list,
+            plugin_install_package,
+            plugin_dev_mount,
+            plugin_dev_unmount,
+            plugin_enable,
+            plugin_disable,
+            plugin_uninstall,
+            plugin_purge,
+            plugin_get_settings,
+            plugin_set_settings,
+            plugin_invoke_capability,
         ])
         .build(tauri::generate_context!());
     let app = match result {

@@ -1,0 +1,48 @@
+{
+  "apiVersion": 4,
+  "id": "com.antigravity.hello-example",
+  "name": "Hello Example",
+  "version": "0.1.0",
+  "minHostVersion": "0.3.0",
+  "description": "Minimal Plugin API 4 reference and ErrorBoundary fault-injection example plugin.",
+  "category": "developer",
+  "entry": {
+    "frontend": "dist/index.mjs"
+  },
+  "permissions": [
+    "storage.plugin",
+    "hosts.list"
+  ],
+  "contributes": {
+    "slots": [
+      "composer.status"
+    ],
+    "views": [
+      {
+        "id": "hello-view",
+        "title": "Hello Example",
+        "icon": "sparkles"
+      }
+    ],
+    "settingsSchema": {
+      "type": "object",
+      "properties": {
+        "greeting": {
+          "type": "string",
+          "title": "Greeting Message",
+          "description": "Text displayed in the composer status pill and Hello workspace view.",
+          "default": "Hello, Antigravity!"
+        },
+        "simulateCrash": {
+          "type": "boolean",
+          "title": "Simulate Composer Slot Crash",
+          "description": "When enabled, mounting composer.status intentionally throws to verify host ErrorBoundary isolation.",
+          "default": false
+        }
+      }
+    }
+  },
+  "trust": {
+    "publisher": "antigravity-official"
+  }
+}

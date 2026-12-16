@@ -1,0 +1,204 @@
+/* ==========================================================================
+   Plugin SlotHost & Isolated View Shell
+   ========================================================================== */
+
+.ag-slot-host {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ag-slot-host[data-slot-id="wallpaper"] {
+  position: absolute;
+  inset: 0;
+  gap: 0;
+  pointer-events: none;
+}
+
+.ag-plugin-wallpaper-mount {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ag-slot-host[data-slot-id="composer.status"] {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ag-slot-host[data-slot-id="sidebar.section"] {
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ag-plugin-mount {
+  min-width: 0;
+}
+
+/* ErrorBoundary Fallback Card */
+.ag-plugin-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--text-primary);
+  pointer-events: auto;
+}
+
+.ag-plugin-error-card.compact {
+  padding: 8px 10px;
+  gap: 5px;
+  font-size: var(--text-xs);
+}
+
+.ag-plugin-error-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--danger);
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+
+.ag-plugin-error-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+}
+
+.ag-plugin-error-msg {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ag-plugin-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Generic Workspace Plugin View Shell */
+.ag-plugin-view-shell {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.ag-plugin-view-topbar {
+  height: 50px;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-default);
+  flex: none;
+}
+
+.ag-plugin-view-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ag-plugin-view-heading h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-plugin-view-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+}
+
+.ag-plugin-view-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 24px;
+}
+
+.ag-plugin-view-mount {
+  min-height: 100%;
+}
+
+.ag-plugin-view-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 48px 20px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* Generic Sidebar Plugin Views Strip */
+.ag-rail-plugin-views {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ag-rail-plugin-view-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.ag-rail-plugin-view-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ag-rail-plugin-view-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}

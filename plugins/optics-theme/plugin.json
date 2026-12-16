@@ -1,0 +1,92 @@
+{
+  "apiVersion": 4,
+  "id": "com.antigravity.optics",
+  "name": "Optics 主题与壁纸",
+  "version": "0.1.0",
+  "minHostVersion": "0.3.0",
+  "description": "精选明暗双模主题预设、毛玻璃层级、代码连字、动效控制与内置/自定义壁纸引擎。",
+  "category": "appearance",
+  "entry": {
+    "frontend": "dist/index.mjs"
+  },
+  "permissions": [
+    "theme.tokens",
+    "storage.plugin"
+  ],
+  "contributes": {
+    "slots": [
+      "wallpaper",
+      "settings.panel"
+    ],
+    "settingsSchema": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "title": "主题预设",
+          "description": "选择明暗双模自适应主题方案。",
+          "enum": [
+            "default",
+            "aurora-glass",
+            "warm-atelier",
+            "midnight-ocean",
+            "cyber-minimal"
+          ],
+          "default": "default"
+        },
+        "wallpaper": {
+          "type": "string",
+          "title": "背景壁纸",
+          "description": "选择内置环境壁纸或自定义图片壁纸。",
+          "enum": [
+            "none",
+            "aurora-mesh",
+            "orbital-rings",
+            "topographic-grid",
+            "warm-grain",
+            "custom"
+          ],
+          "default": "none"
+        },
+        "wallpaperOpacity": {
+          "type": "number",
+          "title": "壁纸不透明度 (%)",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 55
+        },
+        "backdropBlur": {
+          "type": "number",
+          "title": "毛玻璃模糊强度 (px)",
+          "minimum": 0,
+          "maximum": 24,
+          "default": 0
+        },
+        "surfaceOpacity": {
+          "type": "number",
+          "title": "表面不透明度 (%)",
+          "minimum": 45,
+          "maximum": 100,
+          "default": 100
+        },
+        "codeLigatures": {
+          "type": "boolean",
+          "title": "代码字体连字",
+          "default": true
+        },
+        "motionLevel": {
+          "type": "string",
+          "title": "动效级别",
+          "enum": [
+            "full",
+            "reduced"
+          ],
+          "default": "full"
+        }
+      }
+    }
+  },
+  "trust": {
+    "publisher": "antigravity-official"
+  }
+}

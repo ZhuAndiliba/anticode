@@ -5,6 +5,7 @@ pub mod files;
 pub mod git_ops;
 pub mod logging;
 pub mod ls;
+pub mod plugins;
 pub mod remote;
 pub mod ssh;
 pub mod swarm;

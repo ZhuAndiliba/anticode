@@ -1,5 +1,7 @@
 node_modules/
 dist/
+!examples/*/dist/
+!plugins/*/dist/
 dist-demo/
 src-tauri/target/
 src-tauri/gen/

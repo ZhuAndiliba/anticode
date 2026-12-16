@@ -65,7 +65,9 @@ import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
+import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
+import { pluginHost } from "../plugins/host";
 import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
@@ -75,7 +77,7 @@ import { hostKey } from "../lib/hostKey";
 
 export type ExtendedAppSettings = AppSettings;
 
-type SettingsTab = "clients" | "ssh" | "workflow" | "extensions" | "shortcuts_data";
+type SettingsTab = "clients" | "ssh" | "workflow" | "extensions" | "plugins" | "shortcuts_data";
 type ClientFilter = "all" | TargetKind;
 
 type SettingsSearchItem = {
@@ -96,6 +98,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "workflow-hidden", tab: "workflow", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
   { id: "ext-mcp", tab: "extensions", title: zh.settingsSearchIndexTitle9, keywords: zh.settingsSearchIndexKeywords9 },
   { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: zh.settingsSearchIndexKeywords10 },
+  { id: "desktop-plugins", tab: "plugins", title: zh.settingsSearchIndexTitlePlugins, keywords: zh.settingsSearchIndexKeywordsPlugins },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
 ];
@@ -986,6 +989,19 @@ export function SettingsView(props: SettingsViewProps) {
           >
             <Plug size={15} />
             <span>{zh.span5}</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "plugins" }}
+            aria-current={activeTab() === "plugins" ? "page" : undefined}
+            onClick={() => setActiveTab("plugins")}
+          >
+            <Box size={15} />
+            <span>{zh.spanPlugins}</span>
+            <Show when={pluginHost.plugins().length > 0}>
+              <span class="settings-nav-count">{pluginHost.plugins().length}</span>
+            </Show>
           </button>
           <button
             type="button"
@@ -2772,6 +2788,11 @@ export function SettingsView(props: SettingsViewProps) {
               defaultHost={props.activeHost || props.settings.defaultTarget || "local"}
               searchQuery={settingsSearch()}
             />
+          </Show>
+
+          {/* TAB 5: 桌面插件 */}
+          <Show when={activeTab() === "plugins"}>
+            <SettingsPluginsTab searchQuery={settingsSearch()} />
           </Show>
 
           {/* TAB 5: 快捷键与数据 */}

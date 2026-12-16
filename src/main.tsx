@@ -116,6 +116,9 @@ import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
 import { commonText, closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
 import { type OpenFileRequest } from "./project-files";
+import { pluginEventBus } from "./plugins/events";
+import { pluginHost, setPluginNoticeHandler, setPluginViewOpenHandler } from "./plugins/host";
+import { PluginViewHost, SlotHost } from "./plugins/SlotHost";
 import { initTheme } from "./theme";
 import {
   DEFAULT_APP_SETTINGS,
@@ -771,7 +774,8 @@ function App() {
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
-  const [view, setView] = createSignal<"workspace" | "overview" | "settings">("workspace");
+  const [view, setView] = createSignal<"workspace" | "overview" | "settings" | "plugin">("workspace");
+  const [activePluginViewKey, setActivePluginViewKey] = createSignal<string | null>(null);
   const [settingsLsTarget, setSettingsLsTarget] = createSignal("");
   const [overviewInit, setOverviewInit] = createSignal<{
     subTab?: OverviewSubTab;
@@ -1718,6 +1722,16 @@ function App() {
     window.addEventListener("unhandledrejection", onUnhandledRejection);
 
     void refresh();
+
+    setPluginNoticeHandler((message, level) => {
+      const toastKind = level === "error" || level === "warn" ? "error" : level === "success" ? "success" : "info";
+      showToast(message, toastKind);
+    });
+    setPluginViewOpenHandler((viewKey) => {
+      setActivePluginViewKey(viewKey);
+      setView("plugin");
+    });
+    void pluginHost.init();
 
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
@@ -4716,9 +4730,27 @@ function App() {
     }
   });
 
+  createEffect(() => {
+    pluginEventBus.emit("workspace.changed", {
+      host: selectedHost(),
+      projectPath: selectedPath(),
+    });
+  });
+
+  createEffect(() => {
+    if (view() === "plugin") {
+      const key = activePluginViewKey();
+      if (!key || !pluginHost.getViewEntry(key)) {
+        setView("workspace");
+      }
+    }
+  });
+
   return (
     <div class="app-root">
-      <div class="ag-wallpaper-slot" aria-hidden="true" />
+      <div class="ag-wallpaper-slot" aria-hidden="true">
+        <SlotHost slotId="wallpaper" />
+      </div>
       <div class="shell" style={{ "--rail-width": `${railWidth()}px` }}>
         <aside class="rail">
           <div class="brand">
@@ -4938,6 +4970,28 @@ function App() {
           <Show when={hosts().length > 0 && !visibleHosts().length}>
             <p class="rail-note">{ui("noProjects")}</p>
           </Show>
+          <SlotHost slotId="sidebar.section" />
+          <Show when={pluginHost.views().length > 0}>
+            <div class="ag-rail-plugin-views">
+              <For each={pluginHost.views()}>
+                {(pv) => (
+                  <button
+                    type="button"
+                    class="ag-rail-plugin-view-btn"
+                    classList={{ active: view() === "plugin" && activePluginViewKey() === pv.key }}
+                    aria-current={view() === "plugin" && activePluginViewKey() === pv.key ? "page" : undefined}
+                    onClick={() => {
+                      setActivePluginViewKey(pv.key);
+                      setView("plugin");
+                    }}
+                  >
+                    <LayoutGrid size={13} />
+                    <span>{pv.title}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
           <div class="rail-foot">
             <button
               type="button"
@@ -4972,9 +5026,12 @@ function App() {
           when={view() === "workspace"}
           fallback={
             <Show
-              when={view() === "overview"}
+              when={view() === "plugin"}
               fallback={
-                <SettingsView
+                <Show
+                  when={view() === "overview"}
+                  fallback={
+                    <SettingsView
                   hosts={hosts()}
                   settings={settings()}
                   sessions={sessions}
@@ -5039,6 +5096,13 @@ function App() {
                 onAccountLogin={(alias) => openAccountLogin(alias)}
                 onAccountLogout={(alias) => logoutHostAccount(alias)}
                 accountBusyHost={accountBusyHost()}
+              />
+            </Show>
+              }
+            >
+              <PluginViewHost
+                viewKey={activePluginViewKey()}
+                onBack={() => setView("workspace")}
               />
             </Show>
           }
@@ -5778,6 +5842,7 @@ function App() {
                             />
                           </div>
                           <div class="compose-wrap">
+                            <SlotHost slotId="composer.status" />
                             <ChatComposer
                               value={drafts[chatKey()] ?? ""}
                               onInput={(val) => setDrafts(chatKey(), val)}

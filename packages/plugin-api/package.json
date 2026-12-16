@@ -1,0 +1,17 @@
+{
+  "name": "@antigravity-desktop/plugin-api",
+  "version": "4.0.0",
+  "description": "Canonical Plugin API 4 TypeScript contract for Antigravity Desktop plugins",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    }
+  },
+  "files": [
+    "index.d.ts",
+    "package.json"
+  ]
+}
