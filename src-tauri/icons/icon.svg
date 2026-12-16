@@ -1,5 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-<rect x="16" y="16" width="480" height="480" rx="108" fill="#166b54"/>
-<path d="M106 351 223 138c14-26 52-26 66 0l117 213h-65l-85-155-85 155z" fill="#fff"/>
-<circle cx="256" cy="329" r="30" fill="#9cf1b9"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Outer ceramic bezel & inner porcelain surface -->
+    <linearGradient id="tile-outer" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f6f8fd"/>
+      <stop offset="55%" stop-color="#e5ebf6"/>
+      <stop offset="100%" stop-color="#d2dbed"/>
+    </linearGradient>
+
+    <linearGradient id="tile-inner" x1="256" y1="30" x2="256" y2="482" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="58%" stop-color="#f7f9fe"/>
+      <stop offset="100%" stop-color="#eaeff9"/>
+    </linearGradient>
+
+    <linearGradient id="tile-stroke" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.94"/>
+      <stop offset="48%" stop-color="#cfd8ea" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#b2c0db" stop-opacity="0.90"/>
+    </linearGradient>
+
+    <linearGradient id="inner-rim" x1="256" y1="30" x2="256" y2="482" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#d6dff0" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Folded origami ribbon gradients -->
+    <linearGradient id="leg-left" x1="132" y1="378" x2="278" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2840e6"/>
+      <stop offset="52%" stop-color="#4560f8"/>
+      <stop offset="100%" stop-color="#5f7bff"/>
+    </linearGradient>
+
+    <linearGradient id="leg-right" x1="262" y1="128" x2="386" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4d6bfa"/>
+      <stop offset="52%" stop-color="#3e8ef7"/>
+      <stop offset="100%" stop-color="#2ec5f7"/>
+    </linearGradient>
+
+    <linearGradient id="inner-left" x1="192" y1="372" x2="256" y2="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2238d4"/>
+      <stop offset="100%" stop-color="#3f5bf2"/>
+    </linearGradient>
+
+    <linearGradient id="inner-right" x1="256" y1="270" x2="322" y2="372" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5477ff"/>
+      <stop offset="100%" stop-color="#379bf6"/>
+    </linearGradient>
+
+    <!-- Seamless perpendicular crease shadows (applied across full underlying facet) -->
+    <linearGradient id="fold-top-shadow" x1="270" y1="164" x2="306" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#142278" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#142278" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#142278" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="fold-left-shadow" x1="196" y1="326" x2="236" y2="342" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#101c66" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#101c66" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#101c66" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="fold-right-shadow" x1="316" y1="326" x2="276" y2="342" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#102d6e" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#102d6e" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#102d6e" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Soft ambient elevation shadow beneath floating ribbon -->
+    <filter id="ribbon-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#2842b8" flood-opacity="0.17"/>
+    </filter>
+  </defs>
+
+  <!-- Outer ceramic squircle -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile-outer)" stroke="url(#tile-stroke)" stroke-width="2.5"/>
+
+  <!-- Inner raised porcelain face -->
+  <rect x="30" y="30" width="452" height="452" rx="98" fill="url(#tile-inner)" stroke="url(#inner-rim)" stroke-width="2"/>
+
+  <!-- Sculpted folded origami "A" ribbon (optically balanced, bold at 16px–1024px) -->
+  <g filter="url(#ribbon-shadow)">
+    <!-- Back inner chevron (left facet + seamless cast shadow) -->
+    <path d="M183 378 L218 291 L256 266 L256 330 Z" fill="url(#inner-left)"/>
+    <path d="M183 378 L218 291 L256 266 L256 330 Z" fill="url(#fold-left-shadow)"/>
+
+    <!-- Back inner chevron (right facet + seamless cast shadow) -->
+    <path d="M256 266 L294 291 L329 378 L256 330 Z" fill="url(#inner-right)"/>
+    <path d="M256 266 L294 291 L329 378 L256 330 Z" fill="url(#fold-right-shadow)"/>
+
+    <!-- Center crisp ridge highlight on inner chevron -->
+    <path d="M256 266 L256 330" stroke="#8fb0ff" stroke-opacity="0.45" stroke-width="1.5"/>
+
+    <!-- Right ribbon wing (folds from top-right crease behind left leg + seamless shadow) -->
+    <path d="M256 196 L288 116 L393 378 L329 378 Z" fill="url(#leg-right)"/>
+    <path d="M256 196 L288 116 L393 378 L329 378 Z" fill="url(#fold-top-shadow)"/>
+
+    <!-- Left main ascending ribbon wing (front plane) -->
+    <path d="M119 378 L224 116 L288 116 L183 378 Z" fill="url(#leg-left)"/>
+
+    <!-- Crisp subtle top-edge specular highlight -->
+    <path d="M224 117.5 L287 117.5" stroke="#a0b7ff" stroke-opacity="0.72" stroke-width="2" stroke-linecap="round"/>
+  </g>
 </svg>

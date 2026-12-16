@@ -20,7 +20,20 @@
       }]
     }
   },
-  "bundle": { "active": true, "targets": ["deb", "appimage"], "icon": ["icons/icon.png", "icons/icon.ico"], "createUpdaterArtifacts": true },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "createUpdaterArtifacts": true
+  },
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwMjZENDhBNkZENjc0QjAKUldTd2ROWnZpdFFtc0NVOWRvd2dFbFB1T3UzYXZOcllPWjRZSFZYYjhSd2FBTEtPYVY0OFp0SVEK",
