@@ -5,6 +5,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "demo:swarm": "node scripts/build-swarm-demo.mjs",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "node --conditions browser --test src/lib/*.test.mjs",
@@ -19,7 +20,8 @@
     "dompurify": "3.5.1",
     "lucide-solid": "^0.468.0",
     "monaco-editor": "^0.58.0",
-    "solid-js": "^1.9.0"
+    "solid-js": "^1.9.0",
+    "three": "^0.180.0"
   },
   "overrides": {
     "monaco-editor": {
@@ -28,6 +30,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.0",
+    "@types/three": "^0.180.0",
     "typescript": "^5.9.0",
     "vite": "^7.2.0",
     "vite-plugin-solid": "^2.11.0"

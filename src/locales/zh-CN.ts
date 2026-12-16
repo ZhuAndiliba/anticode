@@ -125,6 +125,23 @@ export const swarm = {
     `使用原生 Swarm 工具在当前团队中仅添加一名成员（如果团队还未建立，请先建立）。成员名称：${name}\n任务：${task}`,
 };
 
+export const swarmScene = {
+  title: "蜂群 · 实时空间",
+  coordinator: "协调员",
+  pause: "暂停动效",
+  resume: "继续飞行",
+  reset: "归位",
+  openSession: "打开成员对话",
+  orbiting: "执行 · 环绕",
+  hovering: "等待 · 悬停",
+  landed: "完成 · 归巢",
+  sinking: "错误 · 下沉",
+  hint: "拖动旋转 · 滚轮缩放 · 点击蜜蜂查看对话",
+  reduced: "已遵循系统的减少动态效果设置，使用下方平面看板。",
+  unavailable: "3D 不可用，已保留下方完整的成员与消息看板。",
+  states: { running: "执行中", waiting: "等待中", done: "已完成", error: "错误", ended: "已结束", unknown: "状态未知" },
+};
+
 export const editorText = {
   explorer: "资源管理器",
   editor: "代码编辑器",

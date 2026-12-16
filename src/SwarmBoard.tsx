@@ -20,6 +20,7 @@ import { For, JSX, Show, createEffect, createMemo, createSignal, onCleanup, onMo
 import { createStore, reconcile } from "solid-js/store";
 import { commonText, swarm as t } from "./locales/zh-CN";
 import "./swarm.css";
+import { SwarmScene } from "./components/SwarmScene";
 
 type Status = "running" | "stopping" | "idle" | "killed" | "unknown";
 type SwarmGoal = { title: string; line: string };
@@ -710,6 +711,7 @@ export function SwarmBoard(props: {
                   {/* TAB 1: Collaboration Overview */}
                   <Show when={viewTab() === "overview"}>
                     <div class="swarm-overview-content">
+                      <SwarmScene members={board.members} messages={board.messages} onSelect={setActive} />
                       <Show
                         when={board.threads.length > 0}
                         fallback={
