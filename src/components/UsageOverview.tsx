@@ -58,7 +58,7 @@ import {
   type WeeklyPoolEstimate,
 } from "../lib/usageOverview";
 import "./UsageOverview.css";
-import { usageOverviewText as zh } from "../locales/zh-CN";
+import { commonText, usageOverviewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 export type ErrorDiagnosis = {
@@ -100,7 +100,7 @@ export type UsageOverviewProps = {
 };
 
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
-  { label: zh.compactPresetsLabel, tokens: 0 },
+  { label: commonText.close, tokens: 0 },
   { label: "80K", tokens: 80_000 },
   { label: "120K", tokens: 120_000 },
   { label: "160K", tokens: 160_000 },
@@ -115,7 +115,7 @@ const RANGE_OPTIONS: readonly { value: DateRangePreset; label: string }[] = [
   { value: "month", label: zh.rangeOptionsLabel6 },
   { value: "30d", label: zh.rangeOptionsLabel7 },
   { value: "all", label: zh.rangeOptionsLabel8 },
-  { value: "custom", label: zh.rangeOptionsLabel9 },
+  { value: "custom", label: commonText.custom },
 ];
 
 function todayDateStr(offsetDays = 0): string {
@@ -809,7 +809,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                 <For each={props.hosts}>
                   {(h) => (
                     <option value={h.alias}>
-                      {h.label} ({h.kind === "local" ? zh.option : h.kind === "wsl" ? "WSL" : "SSH"})
+                      {h.label} ({h.kind === "local" ? commonText.localHost : h.kind === "wsl" ? "WSL" : "SSH"})
                     </option>
                   )}
                 </For>
@@ -868,7 +868,7 @@ export function UsageOverview(props: UsageOverviewProps) {
             >
               <RefreshCw size={14} class={loadingDash() || loadingQuota() ? "ov-spin" : ""} />
               <Show when={!props.embedded}>
-                <span>{zh.span3}</span>
+                <span>{commonText.refresh}</span>
               </Show>
             </button>
           </div>
@@ -1487,7 +1487,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                                   {row.status === "success"
                                     ? zh.span23
                                     : row.status === "error"
-                                      ? zh.span24
+                                      ? commonText.error
                                       : zh.span25}
                                 </span>
                               </span>
@@ -1560,7 +1560,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                                     {copiedId() === row.id ? (
                                       <>
                                         <Check size={12} />
-                                        <span>{zh.span26}</span>
+                                        <span>{commonText.copied}</span>
                                       </>
                                     ) : (
                                       <>

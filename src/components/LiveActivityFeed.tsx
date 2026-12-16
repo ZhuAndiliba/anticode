@@ -11,7 +11,7 @@ import {
 } from "lucide-solid";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import "./LiveActivityFeed.css";
-import { liveActivityFeedText as zh } from "../locales/zh-CN";
+import { commonText, liveActivityFeedText as zh } from "../locales/zh-CN";
 import { basename } from "../lib/paths";
 
 export type ActivityStatus =
@@ -180,7 +180,7 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
     if (doneCount > 0) parts.push(zh.summaryText4(doneCount));
     else if (totalCount > 0) parts.push(zh.summaryText5(totalCount));
     else if (latestFocus()) parts.push(latestFocus());
-    return parts.join("  ") || zh.summaryText6;
+    return parts.join("  ") || commonText.completed;
   });
 
   return (

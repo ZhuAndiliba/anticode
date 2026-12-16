@@ -21,7 +21,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./GlobalSearchModal.css";
-import { globalSearchModalText as zh } from "../locales/zh-CN";
+import { commonText, globalSearchModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { escapeRegExp, pathBasename } from "../lib/paths";
 
@@ -72,7 +72,7 @@ export type GlobalSearchModalProps = {
 };
 
 const DEFAULT_DEBOUNCE_MS = 220;
-const UNTITLED_LABEL = zh.untitledLabel;
+const UNTITLED_LABEL = commonText.untitledConversation;
 const MAX_EMPTY_RECENT = 8;
 
 function renderHighlightedText(text: string, query: string): JSX.Element {
@@ -382,8 +382,8 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 <button
                   type="button"
                   class="ag-gsearch-clear"
-                  title={zh.title}
-                  aria-label={zh.title}
+                  title={commonText.clearInput}
+                  aria-label={commonText.clearInput}
                   onClick={() => {
                     setQuery("");
                     setRemoteResults([]);
@@ -500,7 +500,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                               <Show when={isCopied()} fallback={<Copy size={12} />}>
                                 <Check size={12} />
                               </Show>
-                              <span>{isCopied() ? zh.span6 : zh.span7}</span>
+                              <span>{isCopied() ? commonText.copied : commonText.copy}</span>
                             </button>
                           </Show>
 

@@ -3,7 +3,7 @@ import { RefreshCw, Search, X } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./QuickOpenModal.css";
-import { quickOpenModalText as zh } from "../locales/zh-CN";
+import { commonText, quickOpenModalText as zh } from "../locales/zh-CN";
 
 export type QuickOpenModalProps = {
   open: boolean;
@@ -357,8 +357,8 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
               <button
                 type="button"
                 class="qo-icon-btn"
-                title={zh.title}
-                aria-label={zh.title}
+                title={commonText.clearInput}
+                aria-label={commonText.clearInput}
                 onClick={() => {
                   setQuery("");
                   setActiveIndex(0);
@@ -386,7 +386,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
             <div class="qo-error" role="alert">
               <span>{error()}</span>
               <button type="button" class="qo-retry-btn" onClick={() => void loadFiles(true)}>
-                {zh.qoRetryBtn}
+                {commonText.retry}
               </button>
             </div>
           </Show>

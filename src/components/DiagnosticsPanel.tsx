@@ -38,7 +38,7 @@ import {
 import { formatBytes } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import "./DiagnosticsPanel.css";
-import { diagnosticsPanelText as zh } from "../locales/zh-CN";
+import { commonText, diagnosticsPanelText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 export type DiagnosticsTab = "customizations" | "recovery" | "memory" | "logs";
@@ -354,7 +354,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       });
       showBanner(
         "success",
-        zh.handleToggleMcp4(nextEnabled ? zh.handleToggleMcp : zh.handleToggleMcp2, server.name),
+        zh.handleToggleMcp4(nextEnabled ? commonText.enable : commonText.disable, server.name),
       );
     } catch (err) {
       setCustomError(zh.handleToggleMcp3(server.name, String(err)));
@@ -537,8 +537,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
         zh.sections2(new Date().toISOString()),
         zh.sections8(props.hostLabel || props.host || zh.sections3, props.host || "none"),
         zh.sections9(props.online ? zh.sections4 : zh.sections5),
-        zh.sections10(mem?.version || zh.sections6),
-        zh.sections11(mem ? `${mem.processName} (PID ${mem.pid ?? zh.sections6})` : zh.sections7),
+        zh.sections10(mem?.version || commonText.unknown),
+        zh.sections11(mem ? `${mem.processName} (PID ${mem.pid ?? commonText.unknown})` : zh.sections7),
         zh.sections12(mem ? `${formatBytes(mem.rssBytes)} (${Math.round(mem.rssBytes / (1024 * 1024))} MB)` : zh.sections7),
       ];
 
@@ -655,13 +655,13 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                       <strong>{item.name}</strong>
                       <span class="diag-kind-tag">{item.kind || kindBadge}</span>
                       <span class={`diag-status-pill ${item.enabled ? "ok" : "muted"}`}>
-                        {item.enabled ? zh.span : zh.span2}
+                        {item.enabled ? commonText.enabled : commonText.disabled}
                       </span>
                     </div>
                     <button
                       type="button"
                       class="icon"
-                      title={zh.renderCustomItemSectionTitle}
+                      title={commonText.copyPath}
                       aria-label={zh.renderCustomItemSectionAriaLabel(item.name)}
                       onClick={() => void copyWithFeedback(`path:${item.path}`, item.path)}
                     >
@@ -756,7 +756,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
             <button
               type="button"
               class="icon"
-              aria-label={zh.panelContentAriaLabel2}
+              aria-label={commonText.dismissNotice}
               onClick={() => setNotice(null)}
             >
               <X size={12} />
@@ -783,7 +783,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                     <button
                       type="button"
                       class="icon"
-                      aria-label={zh.panelContentAriaLabel3}
+                      aria-label={commonText.clearSearch}
                       onClick={() => setCustomSearch("")}
                     >
                       <X size={12} />
@@ -795,7 +795,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
               <div class="diag-filter-pills" role="group" aria-label={zh.panelContentAriaLabel4}>
                 {(
                   [
-                    { id: "all", label: zh.panelContentLabel5, count: customCounts().all },
+                    { id: "all", label: commonText.all, count: customCounts().all },
                     { id: "mcp", label: "MCP", count: customCounts().mcp },
                     { id: "skills", label: "Skills", count: customCounts().skills },
                     { id: "rules", label: "Rules", count: customCounts().rules },
@@ -895,7 +895,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                                           <span
                                             class={`diag-status-pill ${srv.enabled ? "ok" : "muted"}`}
                                           >
-                                            {srv.enabled ? zh.span : zh.span2}
+                                            {srv.enabled ? commonText.enabled : commonText.disabled}
                                           </span>
                                           <Show when={srv.statusNote}>
                                             <span class="diag-note-tag">{srv.statusNote}</span>
@@ -1075,8 +1075,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                                 <button
                                   type="button"
                                   class="icon"
-                                  title={zh.panelContentTitle5}
-                                  aria-label={zh.panelContentTitle5}
+                                  title={commonText.copySessionId}
+                                  aria-label={commonText.copySessionId}
                                   onClick={() => void copyWithFeedback(`id:${item.cascadeId}`, item.cascadeId)}
                                 >
                                   <Show
@@ -1222,11 +1222,11 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                         <div class="diag-mem-grid">
                           <div class="diag-mem-stat">
                             <span>{zh.span9}</span>
-                            <code>{info().pid ?? zh.sections6}</code>
+                            <code>{info().pid ?? commonText.unknown}</code>
                           </div>
                           <div class="diag-mem-stat">
                             <span>{zh.span10}</span>
-                            <code>{info().version || zh.sections6}</code>
+                            <code>{info().version || commonText.unknown}</code>
                           </div>
                           <div class="diag-mem-stat">
                             <span>{zh.span11}</span>
@@ -1355,7 +1355,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                 <div class="diag-filter-pills" role="group" aria-label={zh.panelContentAriaLabel7}>
                   {(
                     [
-                      { id: "all", label: zh.panelContentLabel5 },
+                      { id: "all", label: commonText.all },
                       { id: "error", label: "ERROR" },
                       { id: "warn", label: "WARN" },
                       { id: "info", label: "INFO" },

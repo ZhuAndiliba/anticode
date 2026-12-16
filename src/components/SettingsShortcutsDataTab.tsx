@@ -18,7 +18,7 @@ import {
   type StorageStats,
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
-import { settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
+import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
 
 export type ShortcutActionId =
   | "globalSearch"
@@ -50,7 +50,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   },
   {
     id: "newChat",
-    label: zh.shortcutDefinitionsLabel3,
+    label: commonText.newChat,
     description: zh.shortcutDefinitionsDescription3,
     defaultCombo: "Ctrl+N",
   },
@@ -319,7 +319,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
                       disabled={props.savingSettings}
                       onClick={() => setRecordingId(isRec() ? null : def.id)}
                     >
-                      {isRec() ? zh.secondary2 : zh.secondary3}
+                      {isRec() ? commonText.cancel : zh.secondary3}
                     </button>
                     <Show when={isCustom()}>
                       <button

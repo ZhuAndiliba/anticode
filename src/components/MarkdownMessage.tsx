@@ -3,7 +3,7 @@ import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
-import { markdownMessageText as zh } from "../locales/zh-CN";
+import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 export type FileLinkInfo = {
@@ -1782,7 +1782,7 @@ function CodeBlockCard(props: {
               <Show when={isCollapsed()} fallback={<ChevronUp size={13} />}>
                 <ChevronDown size={13} />
               </Show>
-              <span>{isCollapsed() ? zh.span3 : zh.span4}</span>
+              <span>{isCollapsed() ? commonText.expand : commonText.collapse}</span>
             </button>
           </Show>
           <button
@@ -1791,12 +1791,12 @@ function CodeBlockCard(props: {
             classList={{ copied: copied() }}
             onClick={() => void handleCopy()}
             aria-label={copied() ? zh.mdCodeCopy : zh.mdCodeCopy2}
-            title={copied() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
+            title={copied() ? commonText.copied : commonText.copy}
           >
             <Show when={copied()} fallback={<Copy size={13} />}>
               <Check size={13} />
             </Show>
-            <span>{copied() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}</span>
+            <span>{copied() ? commonText.copied : commonText.copy}</span>
           </button>
         </div>
       </div>
@@ -2047,7 +2047,7 @@ function BlockList(props: {
                             <span
                               class="md-task-box"
                               classList={{ checked: Boolean(item().checked) }}
-                              aria-label={item().checked ? zh.mdTaskBox : zh.mdTaskBox2}
+                              aria-label={item().checked ? commonText.completed : zh.mdTaskBox2}
                             >
                               <Show when={item().checked}>
                                 <Check size={10} strokeWidth={2.75} />
@@ -2339,7 +2339,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   onClick={cancelInlineEdit}
                 >
                   <X size={12} />
-                  <span>{zh.span7}</span>
+                  <span>{commonText.cancel}</span>
                 </button>
                 <button
                   type="button"
@@ -2430,7 +2430,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                     <button
                       type="button"
                       class="md-image-lightbox-close"
-                      aria-label={zh.ariaLabel7}
+                      aria-label={commonText.closePreview}
                       onClick={() => setLightboxImg(null)}
                     >
                       <X size={15} />
@@ -2454,8 +2454,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               type="button"
               class="md-action-icon-btn"
               classList={{ "is-copied": copiedMd() }}
-              title={copiedMd() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
-              aria-label={copiedMd() ? zh.mdCodeCopy3 : zh.mdCodeCopy4}
+              title={copiedMd() ? commonText.copied : commonText.copy}
+              aria-label={copiedMd() ? commonText.copied : commonText.copy}
               onClick={() => void handleCopyMarkdown()}
             >
               <Show when={copiedMd()} fallback={<Copy size={13} strokeWidth={1.9} />}>

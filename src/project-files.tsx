@@ -26,7 +26,7 @@ import { askConfirm } from "./components/ConfirmDialog";
 import { FileTypeIcon } from "./components/FileTypeIcon";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { ResizeHandle } from "./components/ResizeHandle";
-import { editorText as t } from "./locales/zh-CN";
+import { commonText, editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
 import "./project-files.css";
 import { projectFilesText as zh } from "./locales/zh-CN";
@@ -198,7 +198,7 @@ const filename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 const inEntry = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
 const isMarkdownPath = (path: string) => /\.(md|mdx|markdown)$/i.test(path);
 const actionTitle = (action: Action) =>
-  action.kind === "rename" ? t.rename : action.kind === "delete" ? t.delete : action.directory ? t.newFolder : t.newFile;
+  action.kind === "rename" ? commonText.rename : action.kind === "delete" ? commonText.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
 
 function parseEmbeddedLineRange(raw: string): { path: string; startLine?: number; endLine?: number } {
@@ -676,7 +676,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       const confirmed = await askConfirm({
         title: t.unsaved,
         message: t.discard(filename(tab.path)),
-        confirmLabel: t.close,
+        confirmLabel: commonText.close,
         tone: "warn",
       });
       if (!confirmed || !alive || busy().has(tab.path) || mutating() || !tabs().includes(tab)) return;
@@ -825,7 +825,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
           <div class="remote-tree-note">
             {directoryAt(rowProps.path)?.error}{" "}
             <button type="button" onClick={() => list(rowProps.path)}>
-              {t.retry}
+              {commonText.retry}
             </button>
           </div>
         </Show>
@@ -907,7 +907,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     <button
                       type="button"
                       class="remote-icon"
-                      title={zh.title2}
+                      title={commonText.moreActions}
                       aria-label={zh.ariaLabel2(entry.name)}
                       onClick={(e) => openRowMenu(e, entry, rowProps.path, path)}
                     >
@@ -1008,8 +1008,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   <button
                     type="button"
                     class="remote-icon remote-tab-close"
-                    title={dirty().has(tab) ? `${t.unsaved} (${t.close})` : t.close}
-                    aria-label={t.close + " " + filename(tab.path)}
+                    title={dirty().has(tab) ? `${t.unsaved} (${commonText.close})` : commonText.close}
+                    aria-label={commonText.close + " " + filename(tab.path)}
                     disabled={busy().has(tab.path) || mutating()}
                     onClick={() => void close(tab)}
                   >
@@ -1077,7 +1077,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   </span>
                 </Show>
                 <Show when={busy().has(tab().path)}>
-                  <span class="remote-saving">{t.saving}</span>
+                  <span class="remote-saving">{commonText.saving}</span>
                 </Show>
                 <button
                   type="button"
@@ -1104,8 +1104,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title={zh.title8}
-                  aria-label={zh.title8}
+                  title={commonText.openInExternalEditor}
+                  aria-label={commonText.openInExternalEditor}
                   onClick={() => void openExternal(tab().path, instance?.getPosition()?.lineNumber)}
                 >
                   <ExternalLink size={13} />
@@ -1113,8 +1113,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <button
                   type="button"
                   class="remote-icon"
-                  title={zh.title9}
-                  aria-label={zh.title9}
+                  title={commonText.revealInFileManager}
+                  aria-label={commonText.revealInFileManager}
                   onClick={() => void revealPath(tab().path)}
                 >
                   <FolderOpen size={13} />
@@ -1126,7 +1126,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         <Show when={error()}>
           <div class="remote-error" role="alert">
             <span>{error()}</span>
-            <button type="button" class="remote-icon" aria-label={t.close} onClick={() => setError("")}>
+            <button type="button" class="remote-icon" aria-label={commonText.close} onClick={() => setError("")}>
               <X size={14} />
             </button>
           </div>
@@ -1226,7 +1226,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <ExternalLink size={13} />
-              <span>{zh.title8}</span>
+              <span>{commonText.openInExternalEditor}</span>
             </button>
             <button
               type="button"
@@ -1239,7 +1239,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <FolderOpen size={13} />
-              <span>{zh.title9}</span>
+              <span>{commonText.revealInFileManager}</span>
             </button>
             <button
               type="button"
@@ -1289,7 +1289,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <Pencil size={13} />
-              <span>{t.rename}</span>
+              <span>{commonText.rename}</span>
             </button>
             <button
               type="button"
@@ -1307,7 +1307,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               }}
             >
               <Trash2 size={13} />
-              <span>{t.delete}</span>
+              <span>{commonText.delete}</span>
             </button>
           </div>
         )}
@@ -1359,14 +1359,14 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               </Show>
               <div class="dialog-buttons">
                 <button type="button" class="secondary" disabled={mutating()} onClick={() => setAction(undefined)}>
-                  {t.cancel}
+                  {commonText.cancel}
                 </button>
                 <button
                   type="submit"
                   class={next().kind === "delete" ? "primary danger-btn" : "primary"}
                   disabled={mutating() || (next().kind !== "delete" && !name().trim())}
                 >
-                  {next().kind === "create" ? t.create : actionTitle(next())}
+                  {next().kind === "create" ? commonText.create : actionTitle(next())}
                 </button>
               </div>
             </form>

@@ -1,7 +1,7 @@
 import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
 import { Show } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
-import { hostKeyModalText as zh } from "../locales/zh-CN";
+import { commonText, hostKeyModalText as zh } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
 
 function extractJsonObject(raw: string): string | null {
@@ -113,8 +113,8 @@ export function HostKeyModal(props: {
               <button
                 type="button"
                 class="icon"
-                title={zh.title}
-                aria-label={zh.title}
+                title={commonText.close}
+                aria-label={commonText.close}
                 disabled={props.busy}
                 onClick={props.onCancel}
               >
@@ -158,7 +158,7 @@ export function HostKeyModal(props: {
 
             <div class="dialog-buttons">
               <button type="button" class="secondary" disabled={props.busy} onClick={props.onCancel}>
-                {zh.secondary}
+                {commonText.cancel}
               </button>
               <button
                 type="button"
@@ -167,7 +167,7 @@ export function HostKeyModal(props: {
                 onClick={() => void props.onConfirm()}
               >
                 {props.busy
-                  ? zh.button
+                  ? commonText.saving
                   : isChanged()
                     ? zh.button2
                     : zh.button3}

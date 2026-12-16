@@ -9,7 +9,7 @@ import {
   type JSX,
 } from "solid-js";
 import "./ChatFindBar.css";
-import { chatFindBarText as zh } from "../locales/zh-CN";
+import { commonText, chatFindBarText as zh } from "../locales/zh-CN";
 
 export type ChatFindHighlightOptions = {
   caseSensitive?: boolean;
@@ -310,8 +310,8 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
           type="button"
           class="ag-chat-find-case"
           classList={{ "is-active": caseSensitive() }}
-          title={zh.title}
-          aria-label={zh.title}
+          title={commonText.caseSensitive}
+          aria-label={commonText.caseSensitive}
           aria-pressed={caseSensitive()}
           onClick={() => setCaseSensitive((v) => !v)}
         >

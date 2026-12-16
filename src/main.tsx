@@ -109,7 +109,7 @@ import {
   type UsageDashboardData,
 } from "./lib/usageOverview";
 import { locale, t as reviewText, ui } from "./i18n";
-import { closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
+import { commonText, closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
 import { type OpenFileRequest } from "./project-files";
 import { initTheme } from "./theme";
 import {
@@ -2448,7 +2448,7 @@ function App() {
         nextArchived ? zh.setConversationArchived : zh.setConversationArchived2,
         "success",
         nextArchived
-          ? { label: zh.undoArchive, run: () => void setConversationArchived(host, conv, false) }
+          ? { label: commonText.undo, run: () => void setConversationArchived(host, conv, false) }
           : undefined,
       );
     } catch (error) {
@@ -2925,14 +2925,14 @@ function App() {
       },
       {
         id: "open-external",
-        label: zh.fileMenuItemsLabel2,
+        label: commonText.openInExternalEditor,
         icon: <ExternalLink size={14} />,
         disabled: !host,
         onSelect: () => void openInExternalEditor(host, fullPath, info.startLine),
       },
       {
         id: "reveal-explorer",
-        label: zh.fileMenuItemsLabel3,
+        label: commonText.revealInFileManager,
         icon: <FolderOpen size={14} />,
         disabled: !host,
         onSelect: () => void revealInExplorer(host, fullPath),
@@ -3477,7 +3477,7 @@ function App() {
       setComposerImages(key, []);
       setComposerQuotes(key, []);
       setComposerPastes(key, []);
-      if (!arg || arg.toLowerCase() === "clear" || arg === zh.handleComposerPayload) {
+      if (!arg || arg.toLowerCase() === "clear" || arg === commonText.clear) {
         updateCurrentGoal(null);
         showToast(zh.handleComposerPayload2, "info");
       } else {

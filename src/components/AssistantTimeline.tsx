@@ -14,7 +14,7 @@ import {
 import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./AssistantTimeline.css";
-import { assistantTimelineText as zh } from "../locales/zh-CN";
+import { commonText, assistantTimelineText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 export type HistorySegment =
@@ -179,7 +179,7 @@ function TaskCardRow(props: {
       case "running":
         return zh.statusText;
       case "done":
-        return zh.statusText2;
+        return commonText.completed;
       case "failed":
         return zh.statusText3;
       case "canceled":
@@ -265,7 +265,7 @@ function TaskCardRow(props: {
                   }}
                 >
                   <RefreshCw size={11} class={loadingLog() ? "ag-tl-spin" : ""} />
-                  <span>{zh.span}</span>
+                  <span>{commonText.refresh}</span>
                 </button>
               </Show>
               <button
@@ -277,7 +277,7 @@ function TaskCardRow(props: {
                 <Show when={copied()} fallback={<Copy size={11} />}>
                   <Check size={11} />
                 </Show>
-                <span>{copied() ? zh.span2 : zh.span3}</span>
+                <span>{copied() ? commonText.copied : commonText.copy}</span>
               </button>
             </div>
           </div>

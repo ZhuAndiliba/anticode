@@ -19,7 +19,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
 import { CustomSelect } from "./CustomSelect";
-import { settingsExtensionsTabText as zh } from "../locales/zh-CN";
+import { commonText, settingsExtensionsTabText as zh } from "../locales/zh-CN";
 
 type McpServerItem = {
   name: string;
@@ -138,7 +138,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         name: server.name,
         enabled,
       });
-      showBriefNotice(zh.handleToggleMcp4(enabled ? zh.handleToggleMcp : zh.handleToggleMcp2, server.name));
+      showBriefNotice(zh.handleToggleMcp4(enabled ? commonText.enable : commonText.disable, server.name));
       await refreshInventory();
     } catch (err) {
       setError(zh.handleToggleMcp3(String(err)));
@@ -310,7 +310,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             onClick={() => void refreshInventory()}
           >
             <RefreshCw size={13} classList={{ spin: loading() }} />
-            {zh.secondary}
+            {commonText.refresh}
           </button>
         </div>
       </div>
@@ -439,7 +439,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 onClick={() => void saveFileEditor()}
               >
                 <Save size={13} />
-                {savingFile() ? zh.primary2 : zh.primary3}
+                {savingFile() ? zh.primary2 : commonText.save}
               </button>
               <button
                 type="button"
@@ -447,7 +447,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 onClick={() => setEditingPath(null)}
               >
                 <X size={13} />
-                {zh.secondary3}
+                {commonText.close}
               </button>
             </div>
           </div>
@@ -489,7 +489,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                   onClick={() => setCreatingKind(null)}
                 >
                   <X size={13} />
-                  {zh.secondary4}
+                  {commonText.cancel}
                 </button>
               </div>
             </div>
@@ -542,7 +542,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                         <div class="ext-row-title">
                           <strong>{srv.name}</strong>
                           <span class="ext-pill" classList={{ ok: srv.enabled, muted: !srv.enabled }}>
-                            {srv.enabled ? zh.extPill : zh.extPill2}
+                            {srv.enabled ? commonText.enabled : commonText.disabled}
                           </span>
                           <Show when={srv.statusNote}>
                             <span class="ext-note">{srv.statusNote}</span>
@@ -626,7 +626,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                         <div class="ext-row-title">
                           <strong>{item.name}</strong>
                           <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
-                            {item.enabled ? zh.extPill3 : zh.extPill2}
+                            {item.enabled ? zh.extPill3 : commonText.disabled}
                           </span>
                         </div>
                         <Show when={item.description}>

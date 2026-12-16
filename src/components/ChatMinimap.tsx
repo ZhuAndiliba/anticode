@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./ChatMinimap.css";
-import { chatMinimapText as zh } from "../locales/zh-CN";
+import { commonText, chatMinimapText as zh } from "../locales/zh-CN";
 
 export type MinimapItem = {
   index: number;
@@ -30,7 +30,7 @@ function roleLabel(role: MinimapItem["role"]): string {
     case "assistant":
       return zh.roleLabel2;
     case "error":
-      return zh.roleLabel3;
+      return commonText.error;
   }
 }
 

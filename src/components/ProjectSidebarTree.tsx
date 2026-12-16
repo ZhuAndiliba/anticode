@@ -32,7 +32,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import "./ProjectSidebarTree.css";
-import { compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
+import { commonText, compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { pathBasename } from "../lib/paths";
 import { formatRelativeTime } from "../lib/time";
@@ -117,7 +117,7 @@ type MenuTarget =
   | { kind: "archived"; conv: ConversationSummary };
 
 const DEFAULT_OVERFLOW_LIMIT = 6;
-const UNTITLED_LABEL = zh.untitledLabel;
+const UNTITLED_LABEL = commonText.untitledConversation;
 
 function normalizePathKey(rawPath: string): string {
   return rawPath.replace(/[\\/]+$/, "");
@@ -403,7 +403,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       return [
         {
           id: "project-new-chat",
-          label: zh.contextMenuItemsLabel,
+          label: commonText.newChat,
           icon: <Plus size={13} />,
           disabled: !props.hostOnline,
           onSelect: () => props.onNewChatInProject?.(project.path),
@@ -423,7 +423,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         { type: "divider", id: "div-project-1" },
         {
           id: "project-copy-path",
-          label: zh.contextMenuItemsLabel3,
+          label: commonText.copyPath,
           icon: <Copy size={13} />,
           onSelect: () => {
             if (props.onCopyProjectPath) {
@@ -441,7 +441,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         },
         {
           id: "project-external-editor",
-          label: zh.contextMenuItemsLabel5,
+          label: commonText.openInExternalEditor,
           icon: <Code2 size={13} />,
           onSelect: () => void props.onOpenProjectInExternalEditor?.(project.path),
         },
@@ -486,7 +486,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         { type: "divider", id: "div-arch-1" },
         {
           id: "arch-copy-id",
-          label: zh.contextMenuItemsLabel10,
+          label: commonText.copySessionId,
           icon: <Copy size={13} />,
           onSelect: () => {
             if (props.onCopySessionId) {
@@ -537,7 +537,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       },
       {
         id: "conv-rename",
-        label: zh.contextMenuItemsLabel13,
+        label: commonText.rename,
         icon: <Pencil size={13} />,
         disabled: !props.hostOnline,
         onSelect: () => startConversationRename(conv),
@@ -566,7 +566,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       { type: "divider", id: "div-conv-2" },
       {
         id: "conv-copy-id",
-        label: zh.contextMenuItemsLabel10,
+        label: commonText.copySessionId,
         icon: <Copy size={13} />,
         onSelect: () => {
           if (props.onCopySessionId) {
@@ -695,9 +695,9 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             }}
             title={
               badge() === "awaitingApproval"
-                ? zh.agTreeStatusDot
+                ? commonText.awaitingApproval
                 : badge() === "running"
-                  ? zh.agTreeStatusDot2
+                  ? commonText.running
                   : badge() === "unread"
                     ? zh.agTreeStatusDot3
                     : zh.agTreeStatusDot4
@@ -746,8 +746,8 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               <button
                 type="button"
                 class="ag-tree-icon-btn"
-                title={zh.renderConversationRowTitle}
-                aria-label={zh.renderConversationRowTitle}
+                title={commonText.moreActions}
+                aria-label={commonText.moreActions}
                 onClick={(e) =>
                   openMenuFromButton(e, { kind: "conversation", projectPath, conv })
                 }
@@ -784,7 +784,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               class="ag-tree-batch-cancel"
               onClick={() => setMultiSelect(false)}
             >
-              {zh.agTreeBatchCancel}
+              {commonText.cancel}
             </button>
           </div>
           <div class="ag-tree-batch-actions">
@@ -978,7 +978,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                             </>
                           }
                         >
-                          <span>{zh.span7}</span>
+                          <span>{commonText.collapse}</span>
                         </Show>
                       </button>
                     </Show>
@@ -1030,7 +1030,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                         class="ag-tree-overflow-toggle"
                         onClick={() => toggleOverflowExpanded(unmappedKey)}
                       >
-                        {showAllUnmapped() ? zh.span7 : zh.agTreeOverflowToggle(hiddenUnmapped())}
+                        {showAllUnmapped() ? commonText.collapse : zh.agTreeOverflowToggle(hiddenUnmapped())}
                       </button>
                     </Show>
                   </div>

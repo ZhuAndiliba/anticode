@@ -14,7 +14,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX 
 import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./WorkspaceSearchPanel.css";
-import { workspaceSearchPanelText as zh } from "../locales/zh-CN";
+import { commonText, workspaceSearchPanelText as zh } from "../locales/zh-CN";
 import { escapeRegExp, splitFilePath } from "../lib/paths";
 
 export type WorkspaceSearchMatch = {
@@ -371,8 +371,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 type="button"
                 class="ws-flag-btn"
                 classList={{ active: caseSensitive() }}
-                title={zh.title3}
-                aria-label={zh.title3}
+                title={commonText.caseSensitive}
+                aria-label={commonText.caseSensitive}
                 aria-pressed={caseSensitive()}
                 onClick={() => setCaseSensitive((prev) => !prev)}
               >
@@ -447,7 +447,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       <Show when={error()}>
         <div class="ws-banner error" role="alert">
           <span>{error()}</span>
-          <button type="button" class="ws-icon-btn" aria-label={zh.ariaLabel4} onClick={() => setError("")}>
+          <button type="button" class="ws-icon-btn" aria-label={commonText.dismissNotice} onClick={() => setError("")}>
             <X size={13} />
           </button>
         </div>
@@ -456,7 +456,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
       <Show when={notice()}>
         <div class="ws-banner success" role="status">
           <span>{notice()}</span>
-          <button type="button" class="ws-icon-btn" aria-label={zh.ariaLabel4} onClick={() => setNotice("")}>
+          <button type="button" class="ws-icon-btn" aria-label={commonText.dismissNotice} onClick={() => setNotice("")}>
             <X size={13} />
           </button>
         </div>

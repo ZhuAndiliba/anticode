@@ -15,7 +15,7 @@ import {
 } from "lucide-solid";
 import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from "solid-js";
 import "./GoalAndStepsBar.css";
-import { goalAndStepsBarText as zh } from "../locales/zh-CN";
+import { commonText, goalAndStepsBarText as zh } from "../locales/zh-CN";
 
 export type PlanStepStatus =
   | "done"
@@ -62,7 +62,7 @@ function normalizeStatus(raw: string): "done" | "in_progress" | "failed" | "skip
 function statusLabel(status: "done" | "in_progress" | "failed" | "skipped" | "pending"): string {
   switch (status) {
     case "done":
-      return zh.statusLabel;
+      return commonText.completed;
     case "in_progress":
       return zh.statusLabel2;
     case "failed":

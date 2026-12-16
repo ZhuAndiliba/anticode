@@ -38,7 +38,7 @@ import {
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
-import { messages as t } from "../locales/zh-CN";
+import { commonText, messages as t } from "../locales/zh-CN";
 import {
   authMethodLabel,
   effectiveDataDirMode,
@@ -117,7 +117,7 @@ const APPROVAL_POLICY_OPTIONS = [
 ] as const;
 
 const PASTE_COLLAPSE_PRESETS = [
-  { label: zh.pasteCollapsePresetsLabel, value: 0 },
+  { label: commonText.close, value: 0 },
   { label: zh.pasteCollapsePresetsLabel2, value: 600 },
   { label: zh.pasteCollapsePresetsLabel3, value: 1200 },
   { label: zh.pasteCollapsePresetsLabel4, value: 2000 },
@@ -136,14 +136,14 @@ const EXTERNAL_EDITOR_OPTIONS = [
 ] as const;
 
 const AUTO_COMPACT_PRESETS = [
-  { label: zh.pasteCollapsePresetsLabel, value: 0 },
+  { label: commonText.close, value: 0 },
   { label: "80K", value: 80_000 },
   { label: "120K", value: 120_000 },
   { label: "160K", value: 160_000 },
 ] as const;
 
 const STALL_HINT_PRESETS = [
-  { label: zh.pasteCollapsePresetsLabel, value: 0 },
+  { label: commonText.close, value: 0 },
   { label: zh.stallHintPresetsLabel, value: 3 },
   { label: zh.stallHintPresetsLabel2, value: 5 },
   { label: zh.stallHintPresetsLabel3, value: 10 },
@@ -184,7 +184,7 @@ const sourceLabel = (source: InstalledLsVersion["source"]): string => {
     case "imported":
       return zh.sourceLabel2;
     case "custom":
-      return zh.sourceLabel3;
+      return commonText.custom;
   }
 };
 
@@ -621,7 +621,7 @@ export function SettingsView(props: SettingsViewProps) {
     const ok = await askConfirm({
       title: zh.okTitle2,
       message: zh.okMessage2(displayVer),
-      confirmLabel: zh.okConfirmLabel2,
+      confirmLabel: commonText.confirmDelete,
       tone: "danger",
     });
     if (!ok) return;
@@ -685,7 +685,7 @@ export function SettingsView(props: SettingsViewProps) {
       setKeyCopied(true);
       setTimeout(() => setKeyCopied(false), 1800);
     } else {
-      setSshTabError(zh.copyAppPublicKey);
+      setSshTabError(commonText.clipboardWriteFailed);
     }
   }
 
@@ -837,7 +837,7 @@ export function SettingsView(props: SettingsViewProps) {
             <button
               type="button"
               class="settings-search-clear"
-              aria-label={zh.ariaLabel2}
+              aria-label={commonText.clearSearch}
               onClick={() => setSettingsSearch("")}
             >
               <X size={12} />
@@ -963,7 +963,7 @@ export function SettingsView(props: SettingsViewProps) {
                 {(item) => (
                   <div class={`settings-banner ${item().kind}`}>
                     <span>{item().text}</span>
-                    <button type="button" class="icon" aria-label={zh.ariaLabel4} onClick={() => setBanner(null)}>
+                    <button type="button" class="icon" aria-label={commonText.dismissNotice} onClick={() => setBanner(null)}>
                       <X size={13} />
                     </button>
                   </div>
@@ -973,8 +973,8 @@ export function SettingsView(props: SettingsViewProps) {
               <div class="filter-bar" role="tablist" aria-label={zh.ariaLabel5}>
                 {(
                   [
-                    { id: "all", label: zh.label, count: hostCounts().all },
-                    { id: "local", label: zh.label2, count: hostCounts().local },
+                    { id: "all", label: commonText.all, count: hostCounts().all },
+                    { id: "local", label: commonText.localHost, count: hostCounts().local },
                     { id: "wsl", label: "WSL", count: hostCounts().wsl },
                     { id: "ssh", label: "SSH", count: hostCounts().ssh },
                   ] as const
@@ -1306,8 +1306,8 @@ export function SettingsView(props: SettingsViewProps) {
                           <button
                             type="button"
                             class="icon"
-                            title={zh.title2}
-                            aria-label={zh.title2}
+                            title={commonText.close}
+                            aria-label={commonText.close}
                             onClick={() => setLsHostAlias("")}
                           >
                             <X size={15} />
@@ -1335,7 +1335,7 @@ export function SettingsView(props: SettingsViewProps) {
                             <div class="ls-overview-grid">
                               <div class="ls-stat-box">
                                 <span class="ls-stat-label">{zh.lsStatLabel}</span>
-                                <code>{st().platform || zh.code}</code>
+                                <code>{st().platform || commonText.unknown}</code>
                               </div>
                               <div class="ls-stat-box">
                                 <span class="ls-stat-label">{zh.lsStatLabel2}</span>
@@ -1516,7 +1516,7 @@ export function SettingsView(props: SettingsViewProps) {
                                             onClick={() => void uninstallLsVersion(alias(), item.version)}
                                           >
                                             <Trash2 size={12} />
-                                            {busy() === `uninstall:${item.version}` ? zh.secondary17 : zh.secondary18}
+                                            {busy() === `uninstall:${item.version}` ? zh.secondary17 : commonText.delete}
                                           </button>
                                         </div>
                                       </div>
@@ -1677,7 +1677,7 @@ export function SettingsView(props: SettingsViewProps) {
                                         void saveCustomLsPath(alias(), customPathDraft().trim() || null)
                                       }
                                     >
-                                      {zh.primary4}
+                                      {commonText.save}
                                     </button>
                                     <button
                                       type="button"
@@ -1685,7 +1685,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       disabled={busy() === "customPath" || !st().customPath}
                                       onClick={() => void saveCustomLsPath(alias(), null)}
                                     >
-                                      {zh.secondary20}
+                                      {commonText.clear}
                                     </button>
                                   </div>
                                 </div>
@@ -1717,7 +1717,7 @@ export function SettingsView(props: SettingsViewProps) {
                   onClick={() => void loadSshSecurityData()}
                 >
                   <RefreshCw size={13} classList={{ spin: keyLoading() || knownLoading() }} />
-                  {zh.secondary21}
+                  {commonText.refresh}
                 </button>
               </div>
 

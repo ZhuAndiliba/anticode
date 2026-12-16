@@ -4,7 +4,7 @@ import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js"
 import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
-import { artifactViewerModalText as zh } from "../locales/zh-CN";
+import { commonText, artifactViewerModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 type ArtifactFileContent = {
@@ -167,13 +167,13 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                     <Show when={copied()} fallback={<Copy size={13} />}>
                       <Check size={13} />
                     </Show>
-                    <span>{copied() ? zh.span : zh.span2}</span>
+                    <span>{copied() ? commonText.copied : zh.span2}</span>
                   </button>
                 </Show>
                 <button
                   type="button"
                   class="artifact-modal-close"
-                  aria-label={zh.ariaLabel2}
+                  aria-label={commonText.closePreview}
                   onClick={props.onClose}
                 >
                   <X size={16} />

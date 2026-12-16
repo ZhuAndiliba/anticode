@@ -20,7 +20,7 @@ import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./DiffReview.css";
-import { diffReviewText as zh } from "../locales/zh-CN";
+import { commonText, diffReviewText as zh } from "../locales/zh-CN";
 
 export type FileDiffItem = {
   uri: string;
@@ -790,7 +790,7 @@ export function DiffReview(props: DiffReviewProps) {
                     onClick={() => void discard([file()])}
                   >
                     <Undo2 size={13} />
-                    <span>{zh.span7}</span>
+                    <span>{commonText.undo}</span>
                   </button>
                 </Show>
               </div>

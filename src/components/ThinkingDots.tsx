@@ -1,7 +1,7 @@
 import { Check, Copy } from "lucide-solid";
 import { Show, createSignal, onCleanup, type JSX } from "solid-js";
 import "./ThinkingDots.css";
-import { thinkingDotsText as zh } from "../locales/zh-CN";
+import { commonText, thinkingDotsText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 
 export function ThinkingDots(props: { label: string }): JSX.Element {
@@ -42,13 +42,13 @@ export function MessageCopyButton(props: { text: string }): JSX.Element {
       disabled={!props.text}
       onClick={() => void handleCopy()}
       aria-label={copied() ? zh.messageCopyBtn : zh.messageCopyBtn2}
-      title={copied() ? zh.messageCopyBtn3 : zh.messageCopyBtn4}
+      title={copied() ? commonText.copied : commonText.copy}
     >
       <Show when={copied()} fallback={<Copy size={13} />}>
         <Check size={13} />
       </Show>
       <Show when={copied()}>
-        <span class="message-copy-feedback">{zh.messageCopyBtn3}</span>
+        <span class="message-copy-feedback">{commonText.copied}</span>
       </Show>
     </button>
   );

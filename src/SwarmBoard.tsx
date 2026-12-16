@@ -18,7 +18,7 @@ import {
 } from "lucide-solid";
 import { For, JSX, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { swarm as t } from "./locales/zh-CN";
+import { commonText, swarm as t } from "./locales/zh-CN";
 import "./swarm.css";
 
 type Status = "running" | "stopping" | "idle" | "killed" | "unknown";
@@ -62,7 +62,7 @@ const memberName = (member: Member) => member.name ?? t.coordinator;
 function statusLabel(status: Status): string {
   switch (status) {
     case "running":
-      return t.running;
+      return commonText.running;
     case "stopping":
       return t.stopping;
     case "idle":
@@ -498,8 +498,8 @@ export function SwarmBoard(props: {
                   <button
                     type="button"
                     class="swarm-icon-btn"
-                    title={t.refresh}
-                    aria-label={t.refresh}
+                    title={commonText.refresh}
+                    aria-label={commonText.refresh}
                     onClick={() => void refresh(true)}
                   >
                     <RefreshCw size={14} classList={{ spin: manualRefreshing() }} />
@@ -541,7 +541,7 @@ export function SwarmBoard(props: {
                     onClick={() => setViewTab("overview")}
                   >
                     <span class="swarm-dot running" aria-hidden="true" />
-                    <span class="swarm-stat-label">{t.running}</span>
+                    <span class="swarm-stat-label">{commonText.running}</span>
                     <strong class="swarm-stat-value">{runningCount()}</strong>
                   </button>
                   <button
@@ -587,8 +587,8 @@ export function SwarmBoard(props: {
                   <button
                     type="button"
                     class="swarm-icon-btn"
-                    title={t.cancel}
-                    aria-label={t.cancel}
+                    title={commonText.cancel}
+                    aria-label={commonText.cancel}
                     onClick={() => setComposerOpen(false)}
                   >
                     <X size={14} />
@@ -623,7 +623,7 @@ export function SwarmBoard(props: {
                     class="swarm-btn-ghost"
                     onClick={() => setComposerOpen(false)}
                   >
-                    {t.cancel}
+                    {commonText.cancel}
                   </button>
                   <button type="submit" class="swarm-btn-primary" disabled={!canLaunch()}>
                     <Plus size={13} />
@@ -919,7 +919,7 @@ export function SwarmBoard(props: {
                                       class="swarm-expand-btn"
                                       onClick={() => toggleExpanded(message.seq)}
                                     >
-                                      {expanded() ? t.collapseMessage : t.expandMessage}
+                                      {expanded() ? commonText.collapse : t.expandMessage}
                                     </button>
                                   </Show>
                                 </article>

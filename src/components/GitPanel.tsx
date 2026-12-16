@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
-import { gitPanel as copy } from "../locales/zh-CN";
+import { commonText, gitPanel as copy } from "../locales/zh-CN";
 import { askConfirm } from "./ConfirmDialog";
 import { unifiedLines } from "./DiffReview";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -388,7 +388,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       message: untracked
         ? copy.confirmDeleteUntracked(entry.path)
         : copy.confirmDiscardFile(entry.path),
-      confirmLabel: untracked ? copy.confirmDelete : copy.discard,
+      confirmLabel: untracked ? commonText.confirmDelete : copy.discard,
       tone: "danger",
     });
     if (!confirmed) return;
@@ -580,7 +580,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     const confirmed = await askConfirm({
       title: zh.confirmedTitle,
       message: zh.confirmedMessage(entry.index, entry.message),
-      confirmLabel: zh.confirmedConfirmLabel,
+      confirmLabel: commonText.confirmDelete,
       tone: "danger",
     });
     if (!confirmed) return;
@@ -828,7 +828,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                   class="git-branch-create-btn"
                   disabled={!newBranchName().trim() || !!busyOp()}
                 >
-                  {copy.create}
+                  {commonText.create}
                 </button>
               </form>
             </div>
@@ -881,7 +881,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       <Show when={notice()}>
         <div class="git-banner success" role="status">
           <span>{notice()}</span>
-          <button type="button" class="git-icon-btn" aria-label={copy.dismissNotice} onClick={() => setNotice("")}>
+          <button type="button" class="git-icon-btn" aria-label={commonText.dismissNotice} onClick={() => setNotice("")}>
             <X size={13} />
           </button>
         </div>
@@ -926,7 +926,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                     onClick={() => setCommitBoxOpen((prev) => !prev)}
                   >
                     <GitCommitHorizontal size={12} />
-                    <span>{commitBoxOpen() ? zh.span : copy.commit}</span>
+                    <span>{commitBoxOpen() ? commonText.collapse : copy.commit}</span>
                   </button>
                 </div>
               </Show>
@@ -1134,7 +1134,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
                                   onClick={() => void dropStash(stash)}
                                 >
                                   <Trash2 size={11} />
-                                  <span>{zh.span8}</span>
+                                  <span>{commonText.delete}</span>
                                 </button>
                               </div>
                             </div>

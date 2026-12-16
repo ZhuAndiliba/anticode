@@ -19,7 +19,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./PriorityBell.css";
-import { relativeTime, priorityBellText as zh } from "../locales/zh-CN";
+import { commonText, relativeTime, priorityBellText as zh } from "../locales/zh-CN";
 import { pathBasename } from "../lib/paths";
 import { formatRelativeTime } from "../lib/time";
 
@@ -58,7 +58,7 @@ type PopoverPos = {
 const POPOVER_WIDTH = 344;
 const VIEWPORT_PAD = 10;
 const POPOVER_GAP = 8;
-const UNTITLED_LABEL = zh.untitledLabel;
+const UNTITLED_LABEL = commonText.untitledConversation;
 
 function statusRank(status: PriorityItemStatus): number {
   switch (status) {
@@ -76,11 +76,11 @@ function statusRank(status: PriorityItemStatus): number {
 function statusLabel(status: PriorityItemStatus): string {
   switch (status) {
     case "awaitingApproval":
-      return zh.statusLabel;
+      return commonText.awaitingApproval;
     case "running":
-      return zh.statusLabel2;
+      return commonText.running;
     case "finishedUnread":
-      return zh.statusLabel3;
+      return commonText.completed;
     case "finishedRead":
       return zh.statusLabel4;
   }

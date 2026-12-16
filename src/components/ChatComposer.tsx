@@ -38,7 +38,7 @@ import {
   type JSX,
 } from "solid-js";
 import { Portal } from "solid-js/web";
-import { chatComposer as copy } from "../locales/zh-CN";
+import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -2465,7 +2465,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <Show when={stallCopied()} fallback={<Copy size={12} />}>
                 <Check size={12} />
               </Show>
-              <span>{stallCopied() ? copy.copied : copy.copyDiagnostic}</span>
+              <span>{stallCopied() ? commonText.copied : copy.copyDiagnostic}</span>
             </button>
           </div>
         )}
@@ -3331,7 +3331,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   <button
                     type="button"
                     class="chat-composer-modal-close"
-                    aria-label={copy.close}
+                    aria-label={commonText.close}
                     onClick={closePasteModal}
                   >
                     <X size={15} />
@@ -3360,7 +3360,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       onClick={() => removePaste(capsule().id)}
                     >
                       <Trash2 size={13} />
-                      <span>{copy.delete}</span>
+                      <span>{commonText.delete}</span>
                     </button>
                   </div>
                   <div class="chat-composer-paste-modal-right">
@@ -3369,7 +3369,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       class="chat-composer-modal-btn is-subtle"
                       onClick={closePasteModal}
                     >
-                      {copy.cancel}
+                      {commonText.cancel}
                     </button>
                     <button
                       type="button"

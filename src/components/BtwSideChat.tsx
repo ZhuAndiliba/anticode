@@ -12,7 +12,7 @@ import {
 import { For, Show, createMemo, createSignal, onMount, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./BtwSideChat.css";
-import { btwSideChatText as zh } from "../locales/zh-CN";
+import { commonText, btwSideChatText as zh } from "../locales/zh-CN";
 
 export type BtwTurn = {
   id: string;
@@ -157,7 +157,7 @@ function BtwThreadCard(props: {
             type="button"
             class="btw-icon-btn"
             aria-label={collapsed() ? zh.btwIconBtn : zh.btwIconBtn2}
-            title={collapsed() ? zh.btwIconBtn3 : zh.btwIconBtn4}
+            title={collapsed() ? commonText.expand : commonText.collapse}
             onClick={() => setCollapsed((prev) => !prev)}
           >
             <Show when={collapsed()} fallback={<ChevronUp size={13} />}>

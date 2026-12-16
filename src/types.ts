@@ -1,4 +1,4 @@
-import { typesText as zh } from "./locales/zh-CN";
+import { commonText, typesText as zh } from "./locales/zh-CN";
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -312,7 +312,7 @@ export type HostSessionState = Partial<HostReadiness> & {
 export function hostKindLabel(kind: TargetKind): string {
   switch (kind) {
     case "local":
-      return zh.hostKindLabel;
+      return commonText.localHost;
     case "wsl":
       return "WSL";
     case "ssh":

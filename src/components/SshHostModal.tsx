@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
-import { sshHostModalText as zh } from "../locales/zh-CN";
+import { commonText, sshHostModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isBackdropClick } from "../lib/dialog";
 
@@ -64,7 +64,7 @@ export function SshHostModal(props: {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } else {
-      setError(zh.copyPublicKey);
+      setError(commonText.clipboardWriteFailed);
     }
   }
 
@@ -149,8 +149,8 @@ export function SshHostModal(props: {
             <button
               type="button"
               class="icon"
-              title={zh.title}
-              aria-label={zh.title}
+              title={commonText.close}
+              aria-label={commonText.close}
               disabled={saving()}
               onClick={props.onClose}
             >
@@ -317,10 +317,10 @@ export function SshHostModal(props: {
 
           <div class="dialog-buttons">
             <button type="button" class="secondary" disabled={saving()} onClick={props.onClose}>
-              {zh.secondary3}
+              {commonText.cancel}
             </button>
             <button type="submit" class="primary" disabled={saving()}>
-              {saving() ? zh.primary : isEdit() ? zh.primary2 : zh.primary3}
+              {saving() ? commonText.saving : isEdit() ? zh.primary2 : zh.primary3}
             </button>
           </div>
         </form>
