@@ -146,3 +146,29 @@ export function reconcileSnapshotMessages<T extends MergeableMessage>(
   }
   return out;
 }
+
+/**
+ * Solid stores shallow-merge objects written at a path, and the backend omits empty fields,
+ * so wire fields that disappeared from `next` must be cleared explicitly or they linger on
+ * screen. Client-only fields such as `cancelled` are left alone.
+ */
+const OMITTED_WHEN_EMPTY = [
+  "images",
+  "preserveImages",
+  "activities",
+  "toolCount",
+  "segments",
+  "stepIndex",
+] as const;
+
+export function replaceMessagePatch<T extends MergeableMessage>(prev: T | undefined, next: T): T {
+  if (!prev) return next;
+  let patch: Record<string, unknown> | null = null;
+  for (const key of OMITTED_WHEN_EMPTY) {
+    if (key in prev && !(key in next)) {
+      patch ??= { ...next };
+      patch[key] = undefined;
+    }
+  }
+  return (patch ?? next) as T;
+}

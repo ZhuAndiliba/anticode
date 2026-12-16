@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
-import { reconcileSnapshotMessages } from "./lib/chatMerge";
+import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
   AlertTriangle,
@@ -2194,12 +2194,16 @@ function App() {
           }
           const prevMsgs = prevChat?.messages ?? [];
           const mergedMsgs = reconcileSnapshotMessages(prevMsgs, event.messages);
+          // The first snapshot is sent before diffs are verified; keep cached diffs until the
+          // "diffs" event lands. Later snapshots are authoritative, including an empty list.
           const nextDiffs =
-            event.diffs.length > 0 || !resolvedProject ? event.diffs : (prevChat?.diffs ?? []);
+            event.diffs.length > 0 || !resolvedProject || hydrated
+              ? event.diffs
+              : (prevChat?.diffs ?? []);
           if (prevChat && prevMsgs.length === mergedMsgs.length) {
             for (let i = 0; i < mergedMsgs.length; i++) {
               if (mergedMsgs[i] !== prevMsgs[i]) {
-                setChats(finalKey, "messages", i, mergedMsgs[i]);
+                setChats(finalKey, "messages", i, replaceMessagePatch(prevMsgs[i], mergedMsgs[i]));
               }
             }
             setChats(finalKey, {
@@ -2269,7 +2273,12 @@ function App() {
             const nextLen = baseIdx + mergedTail.length;
             if (prevMsgs.length === nextLen) {
               for (let i = 0; i < mergedTail.length; i++) {
-                setChats(finalKey, "messages", baseIdx + i, mergedTail[i]);
+                setChats(
+                  finalKey,
+                  "messages",
+                  baseIdx + i,
+                  replaceMessagePatch(prevMsgs[baseIdx + i], mergedTail[i]),
+                );
               }
             } else {
               setChats(finalKey, "messages", [...prevMsgs.slice(0, baseIdx), ...mergedTail]);
@@ -2569,12 +2578,17 @@ function App() {
 
   // Adaptive global sidebar status sync for all online hosts so background conversations
   // update live (running -> background -> unread/finished) even while viewing another chat.
-  createEffect(() => {
-    const onlineHosts = hosts()
-      .map((h) => h.alias)
-      .filter((alias) => sessions[hostKey(alias)]?.phase === "online");
-    if (onlineHosts.length === 0) return;
-
+  // Memoized so streaming deltas (which touch `chats`) do not restart the poll timer.
+  const onlineHostAliases = createMemo(
+    () =>
+      hosts()
+        .map((h) => h.alias)
+        .filter((alias) => sessions[hostKey(alias)]?.phase === "online"),
+    [] as string[],
+    { equals: (a, b) => a.length === b.length && a.every((alias, i) => alias === b[i]) },
+  );
+  const historySyncIntervalMs = createMemo(() => {
+    const onlineHosts = onlineHostAliases();
     const hasAnyActive = onlineHosts.some((alias) => {
       const items = hostHistory(alias).items;
       if (items.some((it) => it.status === "running" || it.status === "background" || it.status === "waiting")) {
@@ -2590,11 +2604,15 @@ function App() {
       }
       return false;
     });
-
+    if (hasAnyActive) return 3500;
     const hasAnyStandby = onlineHosts.some((alias) =>
       hostHistory(alias).items.some((it) => it.status === "standby"),
     );
-    const intervalMs = hasAnyActive ? 3500 : hasAnyStandby ? 6000 : 12_000;
+    return hasAnyStandby ? 6000 : 12_000;
+  });
+  createEffect(() => {
+    const onlineHosts = onlineHostAliases();
+    if (onlineHosts.length === 0) return;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       for (const alias of onlineHosts) {
@@ -2602,7 +2620,7 @@ function App() {
           void loadHistory(alias, epochs.get(alias), false, true);
         }
       }
-    }, intervalMs);
+    }, historySyncIntervalMs());
     onCleanup(() => window.clearInterval(timer));
   });
 

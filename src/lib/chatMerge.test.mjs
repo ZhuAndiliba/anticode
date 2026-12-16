@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileSnapshotMessages } from "./chatMerge.ts";
+import { reconcileSnapshotMessages, replaceMessagePatch } from "./chatMerge.ts";
 
 test("reuses identical historical message references and replaces only changed or appended turns", () => {
   const m0 = { role: "you", text: "Hello", stepIndex: 0 };
@@ -42,4 +42,24 @@ test("reuses identical historical message references and replaces only changed o
   assert.equal(mergedEdited[0], m0);
   assert.notEqual(mergedEdited[1], m1);
   assert.equal(mergedEdited[1].text, "World updated");
+});
+
+test("clears wire fields the backend omitted so a store merge cannot keep stale ones", () => {
+  const prev = {
+    role: "assistant",
+    text: "old",
+    cancelled: true,
+    activities: [{ kind: "tool", text: "ls" }],
+    segments: [{ kind: "text", text: "old" }],
+    toolCount: 2,
+  };
+  const next = { role: "assistant", text: "new", segments: [{ kind: "text", text: "new" }] };
+  const patch = replaceMessagePatch(prev, next);
+  assert.deepEqual(patch, { ...next, activities: undefined, toolCount: undefined });
+  assert.ok("activities" in patch && "toolCount" in patch);
+  assert.ok(!("cancelled" in patch));
+
+  const unchangedShape = { role: "assistant", text: "newer", segments: [] };
+  assert.equal(replaceMessagePatch(next, unchangedShape), unchangedShape);
+  assert.equal(replaceMessagePatch(undefined, next), next);
 });
