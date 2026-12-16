@@ -102,6 +102,7 @@ import {
   type OverviewSubTab,
 } from "./components/UsageOverview";
 import { type ErrorDiagnosis as UiErrorDiagnosis } from "./components/UsagePanel";
+import { createQueueDispatcher } from "./lib/queueDispatch";
 import {
   computeConversationCacheObservation,
   defaultModelCacheWindowMs,
@@ -784,7 +785,10 @@ function App() {
   const [pendingUserEcho, setPendingUserEcho] = createStore<
     Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
   >({});
-  const queueDrainInflight = new Set<string>();
+  const dispatchQueueHead = createQueueDispatcher<QueuedMessage>(
+    (key) => queues[key],
+    (key, update) => setQueues(key, update),
+  );
   const [selectedEffort, setSelectedEffort] = createSignal<ReasoningEffort>("medium");
 
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
@@ -2067,25 +2071,7 @@ function App() {
               event.cascadeId,
               lastMsg?.role === "assistant" ? extractNextButtons(lastMsg.text).body : undefined,
             );
-            const pendingQueue = queues[finalKey];
-            if (pendingQueue && pendingQueue.length > 0 && !queueDrainInflight.has(finalKey)) {
-              queueDrainInflight.add(finalKey);
-              const [nextQueued, ...rest] = pendingQueue;
-              setQueues(finalKey, rest);
-              queueMicrotask(() => {
-                void sendMessageInternal({
-                  host,
-                  project: resolvedProject,
-                  initialCascade: event.cascadeId,
-                  text: nextQueued.text,
-                  images: nextQueued.images ?? [],
-                  effort: selectedEffort(),
-                  clearDraft: false,
-                }).finally(() => {
-                  queueDrainInflight.delete(finalKey);
-                });
-              });
-            }
+            void dispatchQueuedMessage(finalKey, host, resolvedProject, event.cascadeId);
           }
         }
       };
@@ -3628,6 +3614,20 @@ function App() {
     ]);
   }
 
+  function dispatchQueuedMessage(key: string, host: string, project: string, initialCascade: string) {
+    return dispatchQueueHead(key, (item) =>
+      sendMessageInternal({
+        host,
+        project,
+        initialCascade,
+        text: item.text,
+        images: item.images,
+        effort: selectedEffort(),
+        clearDraft: false,
+      }),
+    );
+  }
+
   async function sendMessageInternal(params: {
     host: string;
     project: string;
@@ -4036,39 +4036,20 @@ function App() {
     const project = selectedPath();
     const cid = selectedCascade();
     const c = chat();
-    const q = queues[key];
     if (
       !key ||
       !host ||
       !ready() ||
-      !q ||
-      q.length === 0 ||
       c?.pending ||
       c?.loading ||
       c?.error ||
-      c?.lastErrorDiagnosis ||
-      queueDrainInflight.has(key)
+      c?.lastErrorDiagnosis
     ) {
       return;
     }
     const lastMsg = c?.messages?.[c.messages.length - 1];
     if (lastMsg?.cancelled) return;
-    queueDrainInflight.add(key);
-    const [nextQueued, ...rest] = q;
-    setQueues(key, rest);
-    queueMicrotask(() => {
-      void sendMessageInternal({
-        host,
-        project,
-        initialCascade: cid,
-        text: nextQueued.text,
-        images: nextQueued.images ?? [],
-        effort: selectedEffort(),
-        clearDraft: false,
-      }).finally(() => {
-        queueDrainInflight.delete(key);
-      });
-    });
+    void dispatchQueuedMessage(key, host, project, cid);
   });
 
   const awaitingApproval = createMemo(() => (chat()?.approvals?.length ?? 0) > 0);

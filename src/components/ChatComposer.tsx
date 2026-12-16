@@ -27,6 +27,7 @@ import {
 import {
   For,
   Show,
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -101,6 +102,7 @@ export type QueuedMessage = {
   text: string;
   images?: ComposerImageAttachment[];
   createdAt?: number;
+  dispatchFailed?: boolean;
 };
 
 export type ComposerGitStatus = {
@@ -2369,6 +2371,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     props.onRemoveQueuedMessage?.(id);
   }
 
+  const canRestoreQueueItem = () =>
+    !props.value && !activeImages().length && !activeQuotes().length && !activePastes().length;
+
+  function restoreQueueItem(item: QueuedMessage) {
+    if (!canRestoreQueueItem()) return;
+    batch(() => {
+      props.onInput(item.text);
+      updateImages(item.images ?? []);
+      removeQueueItem(item.id);
+    });
+    setHoveredQueueItem(null);
+    requestAnimationFrame(() => syncEditorHeight());
+  }
+
   function clearAllQueue() {
     setEditingQueueId(null);
     if (props.queuedMessages === undefined) {
@@ -2502,7 +2518,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <ListPlus size={12} />
               <span>{copy.queueTitleStart}{activeQueue().length})</span>
             </span>
-            <span class="chat-composer-queue-hint">{copy.queueHint}</span>
+            <span class="chat-composer-queue-hint">
+              {activeQueue().some((item) => item.dispatchFailed) ? copy.queueFailedHint : copy.queueHint}
+            </span>
             <button
               type="button"
               class="chat-composer-queue-clear"
@@ -2586,6 +2604,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                               {item.images!.length}{copy.imageCountSuffix}
                             </span>
                           </Show>
+                          <Show when={item.dispatchFailed}>
+                            <span class="chat-composer-queue-failed-tag">{copy.queueDispatchFailed}</span>
+                          </Show>
                         </div>
                       }
                     >
@@ -2607,6 +2628,18 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       />
                     </Show>
                     <div class="chat-composer-queue-actions">
+                      <Show when={item.dispatchFailed && !isEditing()}>
+                        <button
+                          type="button"
+                          class="chat-composer-queue-icon-btn"
+                          title={canRestoreQueueItem() ? copy.restoreQueued : copy.restoreQueuedNeedsEmptyDraft}
+                          aria-label={copy.restoreQueued}
+                          disabled={!canRestoreQueueItem()}
+                          onClick={() => restoreQueueItem(item)}
+                        >
+                          <CornerDownRight size={12} />
+                        </button>
+                      </Show>
                       <Show
                         when={isEditing()}
                         fallback={

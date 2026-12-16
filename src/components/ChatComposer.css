@@ -204,6 +204,12 @@
   font-weight: 500;
 }
 
+.chat-composer-queue-failed-tag {
+  flex-shrink: 0;
+  color: var(--danger);
+  font-size: 11px;
+}
+
 .chat-composer-queue-edit-input {
   flex: 1 1 auto;
   min-width: 0;
@@ -241,7 +247,12 @@
     color var(--dur-fast) var(--ease-out);
 }
 
-.chat-composer-queue-icon-btn:hover {
+.chat-composer-queue-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.chat-composer-queue-icon-btn:not(:disabled):hover {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
