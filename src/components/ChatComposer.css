@@ -628,7 +628,7 @@
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
-  overflow-y: hidden;
+  overflow-y: auto;
   box-sizing: border-box;
 }
 

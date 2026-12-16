@@ -254,8 +254,6 @@ export type ChatComposerProps = {
   onCopyStallDiagnostics?: (text: string) => void;
 };
 
-const MIN_TEXTAREA_HEIGHT = 44;
-const MAX_TEXTAREA_HEIGHT = 200;
 const DEFAULT_LONG_PASTE_THRESHOLD = 2000;
 const EFFORT_BY_BASE_MODEL_KEY = "ag.composer.effortByBaseModel.v1";
 const MAX_AUTOCOMPLETE_ITEMS = 12;
@@ -915,15 +913,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return list.map((q) => `${q.id}:${q.index}:${q.text.length}`).join("|");
   }
 
-  function syncEditorHeight() {
-    if (!editorEl) return;
-    editorEl.style.height = "auto";
-    const scrollH = editorEl.scrollHeight;
-    const clamped = Math.max(MIN_TEXTAREA_HEIGHT, Math.min(scrollH, MAX_TEXTAREA_HEIGHT));
-    editorEl.style.height = `${clamped}px`;
-    editorEl.style.overflowY = scrollH > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
-  }
-
   function serializeEditor(root: HTMLElement): {
     text: string;
     presentImgIds: Set<string>;
@@ -1473,7 +1462,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     lastSyncedImgSig = imageListSignature(images);
     lastSyncedQuoteSig = quoteListSignature(quotes);
     setIsEditorEmpty(serialized.length === 0 && images.length === 0 && quotes.length === 0);
-    syncEditorHeight();
   }
 
   function reindexInlineChipsInDom(root: HTMLElement, nextImages: readonly ComposerImageAttachment[]) {
@@ -1514,7 +1502,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function syncFromEditor() {
     if (!editorEl) return;
-    const { presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
+    let { text, presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
     const currentImages = activeImages();
     const survivingImgs = currentImages.filter((img) => presentImgIds.has(img.id));
     let finalImages = currentImages;
@@ -1549,7 +1537,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
 
-    const { text } = serializeEditor(editorEl);
+    if (finalImages !== currentImages || finalQuotes !== currentQuotes) {
+      text = serializeEditor(editorEl).text;
+    }
     if (!editorEl.querySelector("[data-inline-slash-command]")) {
       const typedSlash = parseLeadingSlashCommand(text);
       if (typedSlash && typedSlash.leadingWhitespace.length === 0 && typedSlash.hasTrailingWhitespace) {
@@ -1560,7 +1550,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setCaretPos(currentCaret);
         saveCurrentSelection();
         props.onInput(text);
-        syncEditorHeight();
         return;
       }
     }
@@ -1570,7 +1559,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     setCaretPos(getEditorCaretOffset(editorEl));
     saveCurrentSelection();
     props.onInput(text);
-    syncEditorHeight();
   }
 
   function insertPlainTextAtCaret(text: string) {
@@ -1697,7 +1685,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setIsEditorEmpty(text.length === 0 && nextImages.length === 0);
       setCaretPos(getEditorCaretOffset(editorEl));
       props.onInput(text);
-      syncEditorHeight();
       return;
     }
 
@@ -1937,7 +1924,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       if (editorEl) {
         editorEl.focus();
         setEditorCaretOffset(editorEl, merged.length);
-        syncEditorHeight();
       }
     });
   }
@@ -2133,7 +2119,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       if (editorEl) {
         editorEl.focus();
         setEditorCaretOffset(editorEl, nextCaret);
-        syncEditorHeight();
       }
     });
   }
@@ -2418,7 +2403,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (activeQuotes().length > 0) updateQuotes([]);
     if (activePastes().length > 0) updatePastes([]);
     setAcDismissed(false);
-    requestAnimationFrame(() => syncEditorHeight());
   }
 
   function performSend() {
@@ -2610,7 +2594,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       removeQueueItem(item.id);
     });
     setHoveredQueueItem(null);
-    requestAnimationFrame(() => syncEditorHeight());
   }
 
   function clearAllQueue() {

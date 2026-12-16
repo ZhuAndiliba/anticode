@@ -1,7 +1,8 @@
-import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSelector, createSignal, onCleanup, untrack, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./ChatMinimap.css";
 import { commonText, chatMinimapText as zh } from "../locales/zh-CN";
+import { closestVerticalItem } from "../lib/closestVerticalItem";
 
 export type MinimapItem = {
   index: number;
@@ -63,12 +64,13 @@ export function ChatMinimap(props: {
   onJump: (index: number) => void;
 }): JSX.Element {
   const [activeIndex, setActiveIndex] = createSignal<number>(-1);
+  const isActiveIndex = createSelector(activeIndex);
+  const hasMinimap = createMemo(() => props.items.length >= 3);
   const [hoverPreview, setHoverPreview] = createSignal<HoverPreview | null>(null);
 
   // Sync active message index with scroll position of scrollContainer
   createEffect(() => {
-    const items = props.items;
-    if (items.length < 3) {
+    if (!hasMinimap()) {
       setActiveIndex(-1);
       setHoverPreview(null);
       return;
@@ -76,7 +78,7 @@ export function ChatMinimap(props: {
 
     const container = props.scrollContainer();
     if (!container) {
-      setActiveIndex(items[items.length - 1]?.index ?? -1);
+      setActiveIndex(untrack(() => props.items.at(-1)?.index ?? -1));
       return;
     }
 
@@ -111,24 +113,8 @@ export function ChatMinimap(props: {
       if (nodes.length > 0) {
         const containerRect = container.getBoundingClientRect();
         const focalY = containerRect.top + containerRect.height * 0.35;
-        let bestIdx = currentItems[0].index;
-        let bestDist = Number.POSITIVE_INFINITY;
-
-        for (let i = 0; i < nodes.length; i++) {
-          const el = nodes[i];
-          const rawIdx = Number(el.dataset.msgIndex);
-          if (Number.isNaN(rawIdx)) continue;
-          const rect = el.getBoundingClientRect();
-          // Distance from focalY to element's vertical interval [rect.top, rect.bottom]
-          let dist = 0;
-          if (focalY < rect.top) dist = rect.top - focalY;
-          else if (focalY > rect.bottom) dist = focalY - rect.bottom;
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = rawIdx;
-          }
-        }
-        setActiveIndex(bestIdx);
+        const closest = closestVerticalItem(nodes.length, focalY, (i) => nodes[i].getBoundingClientRect());
+        setActiveIndex(Number(nodes[closest].dataset.msgIndex));
         return;
       }
 
@@ -143,7 +129,7 @@ export function ChatMinimap(props: {
       rafId = requestAnimationFrame(computeActive);
     };
 
-    computeActive();
+    scheduleCompute();
     container.addEventListener("scroll", scheduleCompute, { passive: true });
     window.addEventListener("resize", scheduleCompute, { passive: true });
 
@@ -185,7 +171,7 @@ export function ChatMinimap(props: {
         <div class="chat-minimap-rail" onMouseLeave={clearPreview}>
           <For each={props.items}>
             {(item, idx) => {
-              const isActive = () => activeIndex() === item.index;
+              const isActive = () => isActiveIndex(item.index);
               const withCode = () => hasFencedCode(item);
               const label = () => `${roleLabel(item.role)} #${idx() + 1}: ${formatSnippet(item.text)}`;
               return (

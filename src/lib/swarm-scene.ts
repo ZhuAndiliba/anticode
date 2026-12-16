@@ -23,6 +23,8 @@ export class SwarmScene {
   private frame = 0;
   private clock = 0;
   private lastTime = 0;
+  private idleTimer = 0;
+  private hasRunningBee = false;
   private lastSeq: number | undefined;
   private paused = false;
   private visible = true;
@@ -215,6 +217,7 @@ export class SwarmScene {
 
   setData(members: readonly SwarmMember[], messages: readonly SwarmMessage[]) {
     if (this.disposed) return;
+    this.hasRunningBee = members.some((member) => member.status === "running");
     this.berths = assignBerths(members.filter((member) => member.name !== null).map((member) => member.id), this.berths);
     const existing = new Set(members.map((m) => m.id));
     for (const [id, bee] of this.bees) if (!existing.has(id)) {
@@ -436,20 +439,26 @@ export class SwarmScene {
     if (this.disposed || !this.visible || document.hidden) return;
     // Coalesce pointer changes with the animation frame instead of alternating
     // immediate DOM projections and WebGL renders on separate frame clocks.
+    window.clearTimeout(this.idleTimer);
     if (!this.frame) this.frame = requestAnimationFrame(this.tick);
   };
   private tick = (now: number) => {
     this.frame = 0;
     if (this.disposed || !this.visible || document.hidden) return;
-    // Follow display refresh (normally 60 Hz), without the former 32 ms gate.
-    // The simulation uses elapsed seconds: smoother frames do not speed it up.
+    const wasDelivering = this.flights.length > 0;
     this.camera.updateMatrixWorld();
     this.update(!this.paused && this.lastTime ? Math.min((now - this.lastTime) / 1000, 0.08) : 0);
     this.lastTime = now;
     this.renderer.render(this.scene, this.camera);
-    if (!this.paused) this.frame = requestAnimationFrame(this.tick);
+    if (this.paused) return;
+    if (this.hasRunningBee || wasDelivering || this.flights.length) {
+      this.frame = requestAnimationFrame(this.tick);
+    } else {
+      this.idleTimer = window.setTimeout(this.renderStatic, 32);
+    }
   };
   private schedule = () => {
+    window.clearTimeout(this.idleTimer);
     cancelAnimationFrame(this.frame);
     this.frame = 0;
     this.lastTime = 0;
@@ -469,6 +478,7 @@ export class SwarmScene {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    window.clearTimeout(this.idleTimer);
     cancelAnimationFrame(this.frame);
     this.resize.disconnect();
     this.intersection.disconnect();

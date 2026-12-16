@@ -37,7 +37,7 @@ import {
   X,
   ChevronLeft,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, lazy, onCleanup, onMount, untrack } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSelector, createSignal, createUniqueId, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { AccountAuthModal } from "./components/AccountAuthModal";
@@ -2152,7 +2152,7 @@ function App() {
       }
 
       const channel = new Channel<ConversationStreamEvent>();
-      channel.onmessage = (event) => {
+      channel.onmessage = (event) => batch(() => {
         if (disposed || epochs.get(host) !== epoch) return;
         if (event.type === "reconnecting") {
           setReconnectingCascade(event.cascadeId);
@@ -2406,7 +2406,7 @@ function App() {
             void dispatchQueuedMessage(finalKey, host, resolvedProject, event.cascadeId);
           }
         }
-      };
+      });
 
       void invoke<number>("subscribe_conversation", {
         host,
@@ -2444,13 +2444,15 @@ function App() {
   });
 
   function open(alias: string, path = "", cascadeId = "") {
-    selectHost(alias);
-    selectPath(path);
-    selectCascade(cascadeId);
-    setCallback("");
-    if (alias && cascadeId) {
-      clearUnread(alias, cascadeId);
-    }
+    batch(() => {
+      selectHost(alias);
+      selectPath(path);
+      selectCascade(cascadeId);
+      setCallback("");
+      if (alias && cascadeId) {
+        clearUnread(alias, cascadeId);
+      }
+    });
   }
 
   function openInWorkspace(alias: string, path = "", cascadeId = "") {
@@ -3934,8 +3936,13 @@ function App() {
   }
 
   // Scrolling (Preserve Instant Bottom Snap on Conversation Switch!)
+  let scrollFrame = 0;
+  let forceScroll = false;
+  onCleanup(() => cancelAnimationFrame(scrollFrame));
   function scroll(force = false) {
-    const snap = () => {
+    forceScroll ||= force;
+    if (scrollFrame) return;
+    const snap = (force: boolean) => {
       const el = messageListEl();
       if (!el) return;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -3943,9 +3950,16 @@ function App() {
         el.scrollTop = el.scrollHeight;
       }
     };
-    requestAnimationFrame(() => {
-      snap();
-      if (force) requestAnimationFrame(snap);
+    scrollFrame = requestAnimationFrame(() => {
+      const force = forceScroll;
+      forceScroll = false;
+      scrollFrame = 0;
+      snap(force);
+      if (force) scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        snap(true);
+        forceScroll = false;
+      });
     });
   }
 
@@ -3972,14 +3986,15 @@ function App() {
 
   // Opening a long conversation mounts only its newest messages first; older
   // ones are filled in afterwards in small batches so the switch stays instant.
-  const INITIAL_RENDERED_MESSAGES = 30;
+  const INITIAL_RENDERED_MESSAGES = 16;
+  const LARGE_HISTORY_INCREASE = 30;
   const BACKFILL_BATCH = 20;
   let anchoredLen = 0;
   const renderAnchor = createMemo<{ key: string; floor: number }>(
     (prev) => {
       const key = chatKey();
       const len = chat()?.messages.length ?? 0;
-      const jumped = key !== prev.key || len - anchoredLen > INITIAL_RENDERED_MESSAGES;
+      const jumped = key !== prev.key || len - anchoredLen > LARGE_HISTORY_INCREASE;
       anchoredLen = len;
       if (jumped) return { key, floor: Math.max(0, len - INITIAL_RENDERED_MESSAGES) };
       return prev.floor <= len ? prev : { key, floor: len };
@@ -3992,6 +4007,8 @@ function App() {
     const filled = backfilledFloor();
     return filled && filled.anchor === anchor ? Math.min(filled.floor, anchor.floor) : anchor.floor;
   });
+  const renderedMessages = createMemo(() => chat()?.messages.slice(renderFloor()));
+  const isLastChatMessage = createSelector(() => chat()?.messages.at(-1));
 
   function setRenderFloorKeepingScroll(floor: number) {
     const anchor = untrack(renderAnchor);
@@ -4010,7 +4027,7 @@ function App() {
       setRenderFloorKeepingScroll(next);
       if (next > 0) timer = window.setTimeout(step, 16);
     };
-    timer = window.setTimeout(step, 60);
+    timer = window.setTimeout(step, 160);
     onCleanup(() => window.clearTimeout(timer));
   });
 
@@ -5650,22 +5667,22 @@ function App() {
                                     </div>
                                   }
                                 >
-                                  <For each={chat()?.messages}>
-                                    {(message, index) => {
-                                      const isLastMessage = () => index() === (chat()?.messages.length ?? 0) - 1;
-                                      const isStreamingThis = () => Boolean(chat()?.pending && isLastMessage());
+                                  <For each={renderedMessages()}>
+                                    {(message, renderedIndex) => {
+                                      const index = () => renderFloor() + renderedIndex();
+                                      const isLastMessage = () => isLastChatMessage(message);
+                                      const isStreamingThis = () => Boolean(isLastMessage() && chat()?.pending);
                                       const showLiveFeed = () =>
                                         isLastMessage() && (chat()?.liveActivities?.length ?? 0) > 0;
                                       return (
                                         <Show
                                           when={
-                                            index() >= renderFloor() &&
-                                            (message.text ||
-                                              message.cancelled ||
-                                              (message.segments?.length ?? 0) > 0 ||
-                                              (message.activities?.length ?? 0) > 0 ||
-                                              isStreamingThis() ||
-                                              showLiveFeed())
+                                            message.text ||
+                                            message.cancelled ||
+                                            (message.segments?.length ?? 0) > 0 ||
+                                            (message.activities?.length ?? 0) > 0 ||
+                                            isStreamingThis() ||
+                                            showLiveFeed()
                                           }
                                         >
                                           <Show

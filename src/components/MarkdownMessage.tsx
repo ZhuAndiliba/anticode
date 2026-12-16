@@ -2181,7 +2181,7 @@ export function extractNextButtons(
   raw: string,
   streaming = false,
 ): { body: string; suggestions: string[] } {
-  if (!raw) return { body: "", suggestions: [] };
+  if (!raw || !raw.includes("[next-button:")) return { body: raw, suggestions: [] };
 
   // Check if we are currently inside an unclosed fenced code block
   let inFence = false;

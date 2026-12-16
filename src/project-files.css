@@ -123,6 +123,8 @@
   display: flex;
   align-items: center;
   min-height: 28px;
+  content-visibility: auto;
+  contain-intrinsic-height: auto 28px;
   margin: 1px 6px;
   padding-right: 6px;
   border-radius: var(--radius-sm);

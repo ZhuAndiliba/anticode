@@ -830,7 +830,18 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   function Rows(rowProps: { path: string; depth: number }) {
-    const visible = () => children(rowProps.path).filter((entry) => matches(rowProps.path, entry));
+    const visible = createMemo(() => {
+      const entries = children(rowProps.path);
+      return filter().trim() ? entries.filter((entry) => matches(rowProps.path, entry)) : entries;
+    });
+    const batchSize = 120;
+    const [renderCount, setRenderCount] = createSignal(batchSize);
+    const rendered = createMemo(() => visible().slice(0, renderCount()));
+    createEffect(() => {
+      if (!props.visible || renderCount() >= visible().length) return;
+      const frame = requestAnimationFrame(() => setRenderCount((count) => count + batchSize));
+      onCleanup(() => cancelAnimationFrame(frame));
+    });
     return (
       <>
         <Show when={directoryAt(rowProps.path)?.error}>
@@ -847,7 +858,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         <Show when={directoryAt(rowProps.path)?.entries && !visible().length}>
           <div class="remote-tree-note">{filter().trim() ? t.noResults : t.emptyDirectory}</div>
         </Show>
-        <For each={visible()}>
+        <For each={rendered()}>
           {(entry) => {
             const path = join(rowProps.path, entry.name);
             const isOpen = () =>
