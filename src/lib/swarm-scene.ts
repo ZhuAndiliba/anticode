@@ -159,7 +159,7 @@ export class SwarmScene {
       meadow.box(color, x, -5.9, z, 0.6, 0.5, 1.5);
       meadow.box(0xdde3c1, x, -5.55, z, 0.5, 0.3, 0.5);
     }
-    this.scene.add(meadow.build().group);
+    this.scene.add(meadow.build(true).group);
     const clouds = new VoxelBuilder(0.32);
     for (const [x, y, z, size] of [[-15, 10, -12, 1], [14, 13, -19, 0.8], [-6, 14, -20, 0.6]]) {
       clouds.box(0xfffff5, x, y, z, 6 * size, 1.7 * size, 2 * size);
@@ -167,7 +167,7 @@ export class SwarmScene {
       clouds.box(0xf6f8ef, x + 1.5 * size, y + 0.5 * size, z - 0.4, 3 * size, 1.2 * size, 2 * size);
     }
     clouds.box(0xffdc8f, -18, 16, -20, 3, 3, 1);
-    this.scene.add(clouds.build().group);
+    this.scene.add(clouds.build(true).group);
     const positions = new Float32Array(100 * 3);
     for (let i = 0; i < 100; i++) {
       // Deterministic particles keep screenshots and remounts stable.

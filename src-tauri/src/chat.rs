@@ -2263,14 +2263,15 @@ pub async fn list_conversations_hydrated(
     hydrate_from_disk: bool,
 ) -> Result<Vec<ConversationSummary>> {
     let project_uri = project.map(workspace_uri).transpose()?;
-    let mut response = remote
-        .unary("GetAllCascadeTrajectories", json!({}))
-        .await?;
+    let (mut response, product_items) = tokio::try_join!(
+        remote.unary("GetAllCascadeTrajectories", json!({})),
+        async { Ok(fetch_product_conversations(remote).await) },
+    )?;
     let initial_traj_count = response["trajectorySummaries"]
         .as_object()
         .map_or(0, |m| m.len());
 
-    let product_items = match fetch_product_conversations(remote).await {
+    let product_items = match product_items {
         Ok(items) => items,
         Err(err) => {
             crate::logging::info(&format!(
@@ -4619,7 +4620,7 @@ async fn fetch_trajectory_steps_map(
     cascade_id: &str,
     image_cache: &mut BTreeMap<usize, Vec<HistoryImage>>,
 ) -> Result<BTreeMap<usize, Value>> {
-    let steps_resp = match remote
+    let mut steps_resp = match remote
         .unary(
             "GetCascadeTrajectorySteps",
             json!({"cascadeId": cascade_id}),
@@ -4640,11 +4641,10 @@ async fn fetch_trajectory_steps_map(
         },
     };
     let mut map = BTreeMap::new();
-    if let Some(arr) = steps_resp["steps"].as_array() {
-        for (idx, step) in arr.iter().enumerate() {
-            let mut stripped = step.clone();
-            strip_and_cache_step_images(idx, &mut stripped, image_cache);
-            map.insert(idx, stripped);
+    if let Some(Value::Array(steps)) = steps_resp.get_mut("steps").map(Value::take) {
+        for (idx, mut step) in steps.into_iter().enumerate() {
+            strip_and_cache_step_images(idx, &mut step, image_cache);
+            map.insert(idx, step);
         }
     }
     Ok(map)

@@ -20,15 +20,30 @@ export class VoxelBuilder {
     this.parts.set(color, parts);
     return this;
   }
-  build() {
+  build(batchStaticColors = false, dynamicColor?: number) {
     const group = new THREE.Group();
     const materials = new Map<number, THREE.MeshStandardMaterial>();
+    const staticParts: THREE.BufferGeometry[] = [];
     for (const [color, parts] of this.parts) {
       const material = new THREE.MeshStandardMaterial({ color, roughness: 1, metalness: 0, flatShading: true });
       const geometry = mergeGeometries(parts);
       parts.forEach((part) => part.dispose());
-      if (geometry) group.add(new THREE.Mesh(geometry, material));
-      materials.set(color, material);
+      if (batchStaticColors && color !== dynamicColor && geometry) {
+        const count = geometry.getAttribute("position").count;
+        const colors = new Float32Array(count * 3);
+        for (let i = 0; i < colors.length; i += 3) material.color.toArray(colors, i);
+        geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        staticParts.push(geometry);
+        material.dispose();
+      } else {
+        if (geometry) group.add(new THREE.Mesh(geometry, material));
+        materials.set(color, material);
+      }
+    }
+    if (staticParts.length) {
+      const geometry = mergeGeometries(staticParts);
+      staticParts.forEach((part) => part.dispose());
+      if (geometry) group.add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, flatShading: true })));
     }
     return { group, materials };
   }
@@ -105,7 +120,7 @@ export function pixelPerch(seed: number) {
   flower.box(petals, 0, 0, 0, 10, 1.2, 3.6);
   flower.box(petals, 0, 0, 0, 3.6, 1.2, 10);
   flower.box(0x5963d6, 0, 0.65, 0, 3.8, 1, 3.8);
-  const built = flower.build();
+  const built = flower.build(true, 0x5963d6);
   return { group: built.group, indicator: built.materials.get(0x5963d6)! };
 }
 
@@ -202,7 +217,7 @@ export function pixelBee(seed: number) {
     builder.box(blue, 4.7, 2.5, 0, 3, 0.6, 6.7);
     builder.box(white, 4.3, 3.1, 0, 0.3, 0.8, 0.8);
   }
-  const { group, materials } = builder.build();
+  const { group, materials } = builder.build(true, yellow);
   let scarf: THREE.Group | undefined;
   if (outfit === 1) {
     const cloth = new VoxelBuilder();
@@ -210,7 +225,7 @@ export function pixelBee(seed: number) {
     cloth.box(coral, -5, 0.7, 0, 3, 1.5, 1.8);
     cloth.box(coral, -7, 1.5, 0, 2, 1.5, 1.8);
     cloth.box(0xffc3a4, -8, 1.8, 0, 1, 1.8, 2.2);
-    scarf = cloth.build().group;
+    scarf = cloth.build(true).group;
     scarf.position.set(0.08, 0.08, 0.29);
     group.add(scarf);
   }

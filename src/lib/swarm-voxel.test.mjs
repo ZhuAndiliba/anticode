@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
-import { pixelHive, voxelSurface } from "./swarm-voxel.ts";
+import { pixelHive, voxelSurface, VoxelBuilder } from "./swarm-voxel.ts";
+
+test("static voxel colors share a draw mesh without batching a mutable material", () => {
+  const builder = new VoxelBuilder();
+  builder.box(0x808080, -1, 0, 0);
+  builder.box(0x00ff00, 0, 0, 0);
+  builder.box(0x0000ff, 1, 0, 0);
+  const { group, materials } = builder.build(true, 0x0000ff);
+  assert.equal(group.children.length, 2);
+  assert.deepEqual([...materials.keys()], [0x0000ff]);
+  const staticMesh = group.children.find((mesh) => mesh.material.vertexColors);
+  const colors = staticMesh.geometry.getAttribute("color");
+  const grey = new THREE.Color(0x808080);
+  assert.ok(Math.abs(colors.getX(0) - grey.r) < 1e-6);
+  assert.deepEqual([colors.getX(24), colors.getY(24), colors.getZ(24)], [0, 1, 0]);
+  assert.equal(group.children.find((mesh) => !mesh.material.vertexColors).material, materials.get(0x0000ff));
+  group.traverse((mesh) => { if (mesh.isMesh) { mesh.geometry.dispose(); mesh.material.dispose(); } });
+});
 
 function inspect(group) {
   let area = 0, triangles = 0;
