@@ -31,7 +31,6 @@ import {
   Show,
 } from "solid-js";
 import type { Host, QuotaPoolItem, UserQuotaSummary } from "../types";
-import type { ErrorDiagnosis } from "./UsagePanel";
 import {
   activeRateNumbers,
   annotateCacheAnomalies,
@@ -61,6 +60,14 @@ import {
 import "./UsageOverview.css";
 import { usageOverviewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+
+export type ErrorDiagnosis = {
+  category: string;
+  title: string;
+  suggestion: string;
+  raw?: string | null;
+  occurredAt?: string | null;
+};
 
 export type OverviewSubTab = "charts" | "events" | "models";
 export type OverviewEventFilter = "all" | "error" | "cache-drop";

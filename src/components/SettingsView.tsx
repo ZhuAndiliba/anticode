@@ -69,7 +69,6 @@ import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { hostKey } from "../lib/hostKey";
 
-export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
 export type ExtendedAppSettings = AppSettings;
 

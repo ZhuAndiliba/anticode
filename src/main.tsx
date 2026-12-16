@@ -101,7 +101,7 @@ import {
   type OverviewModelsMode,
   type OverviewSubTab,
 } from "./components/UsageOverview";
-import { type ErrorDiagnosis as UiErrorDiagnosis } from "./components/UsagePanel";
+import { type ErrorDiagnosis as UiErrorDiagnosis } from "./components/UsageOverview";
 import { createQueueDispatcher } from "./lib/queueDispatch";
 import {
   computeConversationCacheObservation,
@@ -2266,9 +2266,7 @@ function App() {
     });
   }
 
-  // ---------------------------------------------------------------------------
   // Sidebar Project & Conversation Management Handlers
-  // ---------------------------------------------------------------------------
   async function toggleProjectCollapse(host: string, projectPath: string) {
     const currentMap = { ...(settings().collapsedProjects ?? {}) };
     const existing = [...(currentMap[host] ?? [])];
@@ -2643,9 +2641,7 @@ function App() {
     showToast(zh.handleLsRestarted, "success");
   }
 
-  // ---------------------------------------------------------------------------
   // Host Connection, Conflict & LS Lifecycle
-  // ---------------------------------------------------------------------------
   async function poll(host: string, epoch: number, attempt = 0) {
     if (epochs.get(host) !== epoch) return;
     try {
@@ -2857,9 +2853,7 @@ function App() {
     }
   }
 
-  // ---------------------------------------------------------------------------
   // File Opening, Citation, Diff Navigation & Context Menu
-  // ---------------------------------------------------------------------------
   function openFileAtLine(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
     const host = selectedHost();
     const project = selectedPath();
@@ -2993,9 +2987,7 @@ function App() {
     return "";
   }
 
-  // ---------------------------------------------------------------------------
   // Goal (/goal) & Side Thread (/btw) Helpers
-  // ---------------------------------------------------------------------------
   const currentGoalStorageKey = createMemo(() =>
     goalStorageKey(selectedHost(), selectedPath(), selectedCascade()),
   );
@@ -3283,9 +3275,7 @@ function App() {
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, next);
   }
 
-  // ---------------------------------------------------------------------------
   // Scrolling (Preserve Instant Bottom Snap on Conversation Switch!)
-  // ---------------------------------------------------------------------------
   function scroll(force = false) {
     const snap = () => {
       const el = messageListEl();
@@ -3372,9 +3362,7 @@ function App() {
     target?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  // ---------------------------------------------------------------------------
   // Error Diagnosis & Notifications
-  // ---------------------------------------------------------------------------
   async function diagnoseAndStoreError(activeKey: string, rawError: string) {
     try {
       const diagnosed = await invoke<ErrorDiagnosis>("diagnose_error_zh", { rawError });
@@ -3452,9 +3440,7 @@ function App() {
     }
   }
 
-  // ---------------------------------------------------------------------------
   // Streaming Event Handling, Send Payload, Queue Auto-Dispatch & Edit-Resend
-  // ---------------------------------------------------------------------------
   function applyTelemetryEvent(activeKey: string, incoming: StreamTelemetry) {
     const prevSpeeds = chats[activeKey]?.speedHistory ?? [];
     const nextSpeeds =
@@ -3873,9 +3859,7 @@ function App() {
     }
   }
 
-  // ---------------------------------------------------------------------------
   // Derived Composer Footer Status & Workbench Props
-  // ---------------------------------------------------------------------------
   const activeProjectScope = createMemo(() => makeProjectScopeKey(selectedHost(), selectedPath()));
 
   const activeMentionFiles = createMemo<readonly string[]>(() => mentionFilesByProject[activeProjectScope()] ?? []);

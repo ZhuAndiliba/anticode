@@ -142,9 +142,7 @@ fn known_model_enum_name(code: i64) -> Option<&'static str> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Minimal wire-level protobuf reader (matching agy-max lib/protobuf.mjs)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum PbVal<'a> {

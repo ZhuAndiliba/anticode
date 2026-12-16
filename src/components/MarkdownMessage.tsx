@@ -128,9 +128,7 @@ function normalizeActionDirectives(raw: string): string {
     .replace(/^([ \t]*)(Open the Swarm UI)[ \t]*$/gm, "$1[$2](swarm://board)");
 }
 
-// ---------------------------------------------------------------------------
 // Safe URL validation (strictly http:, https:, mailto:)
-// ---------------------------------------------------------------------------
 function sanitizeHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -235,9 +233,7 @@ function fileChipBadge(labelOrPath: string): { tag: string; tone: string } {
   return { tag: "FILE", tone: "plain" };
 }
 
-// ---------------------------------------------------------------------------
 // Lightweight Regex Syntax Highlighter (zero-dependency, linear time)
-// ---------------------------------------------------------------------------
 type TokKind = "plain" | "comment" | "string" | "keyword" | "number" | "type" | "fn" | "op";
 type CodeToken = { kind: TokKind; text: string };
 
@@ -545,9 +541,7 @@ function tokenizeCode(code: string, lang: string): CodeToken[] {
   return tokens;
 }
 
-// ---------------------------------------------------------------------------
 // Inline Markdown AST & Parser
-// ---------------------------------------------------------------------------
 type InlineNode =
   | { type: "text"; value: string }
   | { type: "code"; value: string }
@@ -964,9 +958,7 @@ function tryParseLink(
   };
 }
 
-// ---------------------------------------------------------------------------
 // Block Markdown AST & Parser
-// ---------------------------------------------------------------------------
 type TableAlign = "left" | "center" | "right";
 
 type ListItemNode = {
@@ -1325,9 +1317,7 @@ function parseBlocks(lines: string[], depth: number): BlockNode[] {
   return blocks;
 }
 
-// ---------------------------------------------------------------------------
 // JSX Renderers
-// ---------------------------------------------------------------------------
 type FileLinkHandlers = {
   host?: string;
   project?: string;
@@ -2148,9 +2138,7 @@ function BlockList(props: {
   );
 }
 
-// ---------------------------------------------------------------------------
 // Next-button suggestion extraction ([next-button:TEXT])
-// ---------------------------------------------------------------------------
 const NEXT_BUTTON_RE = /\[next-button:([^\]\r\n]+)\]/g;
 const NEXT_BUTTON_LINE_RE = /^(?:\s*\[next-button:[^\]\r\n]+\])+\s*$/;
 const PARTIAL_NEXT_BUTTON_RE = /(?:\s*\[next-button:[^\]\r\n]*)$/;
@@ -2210,9 +2198,7 @@ export function extractNextButtons(
   return { body: raw, suggestions: [] };
 }
 
-// ---------------------------------------------------------------------------
 // Public Component
-// ---------------------------------------------------------------------------
 export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const [copiedMd, setCopiedMd] = createSignal(false);
   const [editing, setEditing] = createSignal(false);

@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -85,13 +85,6 @@ pub fn can_smooth_restart(
         }
     }
     Ok(())
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
 }
 
 fn default_ls_process_name() -> &'static str {
@@ -2295,7 +2288,7 @@ impl Remote {
                 found
             }
         };
-        let sampled_at_ms = now_epoch_ms();
+        let sampled_at_ms = crate::chat_ops::now_epoch_ms();
         match sample {
             Some((pid, rss_bytes, process_name)) => Ok(LsMemoryInfo {
                 pid: Some(pid),

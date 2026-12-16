@@ -27,25 +27,7 @@ import { FileTypeIcon } from "./FileTypeIcon";
 import "./GitPanel.css";
 import { gitPanelText as zh } from "../locales/zh-CN";
 import { splitFilePath } from "../lib/paths";
-
-export type GitFileEntry = {
-  path: string;
-  status: string;
-  additions: number;
-  deletions: number;
-};
-
-export type GitStatusSummary = {
-  isRepo: boolean;
-  branch: string;
-  ahead: number;
-  behind: number;
-  additions: number;
-  deletions: number;
-  staged: GitFileEntry[];
-  unstaged: GitFileEntry[];
-  untracked: GitFileEntry[];
-};
+import type { GitFileEntry, GitStatusSummary } from "../types";
 
 export type GitFileDiff = {
   path: string;

@@ -236,9 +236,7 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
 // Fork conversation
-// ---------------------------------------------------------------------------
 
 pub fn build_fork_request(cascade_id: &str, step_index: Option<usize>) -> Result<Value> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
@@ -309,9 +307,7 @@ fn format_fork_fallback_error(err: &anyhow::Error) -> anyhow::Error {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Move conversation project
-// ---------------------------------------------------------------------------
 
 fn strip_wsl_unc_prefix(path: &str) -> Option<String> {
     let normalized = path.replace('\\', "/");
@@ -427,9 +423,7 @@ pub async fn move_conversation_project(
     Ok(uri)
 }
 
-// ---------------------------------------------------------------------------
 // Export conversation Markdown
-// ---------------------------------------------------------------------------
 
 fn extract_file_refs_from_text(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     let mut rest = text;
@@ -564,9 +558,7 @@ pub fn export_conversation_markdown(
     out
 }
 
-// ---------------------------------------------------------------------------
 // Slash commands
-// ---------------------------------------------------------------------------
 
 pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
     vec![
@@ -716,9 +708,7 @@ pub async fn get_slash_commands(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Multimodal image & reasoning effort payload builders
-// ---------------------------------------------------------------------------
 
 pub fn normalize_effort(raw: &str) -> Result<(&'static str, &'static str, u32)> {
     let clean = raw.trim().to_ascii_lowercase().replace([' ', '_'], "-");
@@ -878,9 +868,7 @@ pub fn is_effort_field_rejected_error(err: &anyhow::Error) -> bool {
         && (lower.contains("reasoning") || lower.contains("effort") || lower.contains("thinking"))
 }
 
-// ---------------------------------------------------------------------------
 // Edit & Resend
-// ---------------------------------------------------------------------------
 
 pub fn build_revert_step_request(cascade_id: &str, step_index: usize) -> Result<Value> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
@@ -1028,9 +1016,7 @@ pub async fn edit_and_resend_streaming(
     Ok(target)
 }
 
-// ---------------------------------------------------------------------------
 // Live activity extraction
-// ---------------------------------------------------------------------------
 
 fn normalize_step_status(step: &Value) -> String {
     match step["status"].as_str().unwrap_or_default() {
@@ -1362,9 +1348,7 @@ pub fn extract_live_activities(update: &Value, offset: usize) -> Vec<LiveActivit
     map.into_values().collect()
 }
 
-// ---------------------------------------------------------------------------
 // Plan steps (`update_steps` / checklist) extraction
-// ---------------------------------------------------------------------------
 
 fn normalize_plan_step_status(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1564,9 +1548,7 @@ pub fn extract_plan_steps_from_update(trajectory: &Value, offset: usize) -> Opti
     latest
 }
 
-// ---------------------------------------------------------------------------
 // Stream telemetry extraction
-// ---------------------------------------------------------------------------
 
 fn json_u64(value: &Value) -> Option<u64> {
     value
@@ -1911,9 +1893,7 @@ pub fn extract_stream_telemetry(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Chinese error diagnosis
-// ---------------------------------------------------------------------------
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))

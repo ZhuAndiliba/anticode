@@ -1423,9 +1423,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   });
 
-  // ---------------------------------------------------------------------------
   // Image attachments (paste, drag-and-drop, file picker) -> inline inside editor
-  // ---------------------------------------------------------------------------
   async function ingestImageFiles(files: readonly File[]) {
     const imageFiles = files.filter((f) => f.type.startsWith("image/"));
     if (imageFiles.length === 0) return;
@@ -1626,9 +1624,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     void ingestImageFiles(files);
   }
 
-  // ---------------------------------------------------------------------------
   // Long-paste capsule modal actions
-  // ---------------------------------------------------------------------------
   const editingPaste = createMemo(() => {
     const id = editingPasteId();
     return id ? activePastes().find((p) => p.id === id) ?? null : null;
@@ -1705,9 +1701,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
-  // ---------------------------------------------------------------------------
   // @ Mention & / Slash Command Autocomplete
-  // ---------------------------------------------------------------------------
   const effectiveSlashCommands = createMemo<readonly SlashCommandItem[]>(() =>
     props.slashCommands && props.slashCommands.length > 0
       ? props.slashCommands
@@ -1891,9 +1885,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     setCaretPos(getEditorCaretOffset(editorEl));
   }
 
-  // ---------------------------------------------------------------------------
   // Grouped Model Dropdown positioning, keyboard navigation & outside-click
-  // ---------------------------------------------------------------------------
   function updateModelMenuPosition(): boolean {
     if (!modelTriggerRef || typeof window === "undefined") return false;
     const rect = modelTriggerRef.getBoundingClientRect();
@@ -2095,9 +2087,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
   });
 
-  // ---------------------------------------------------------------------------
   // PowerSlider Popover positioning & outside click handling
-  // ---------------------------------------------------------------------------
   function updatePowerPosition() {
     if (!powerTriggerRef || typeof window === "undefined") return;
     const rect = powerTriggerRef.getBoundingClientRect();
@@ -2146,9 +2136,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
   });
 
-  // ---------------------------------------------------------------------------
   // Send & Queue actions
-  // ---------------------------------------------------------------------------
   function enqueueCurrentDraft() {
     if (!canQueueNow()) return;
     const finalText = composeFinalText(props.value, activePastes(), activeQuotes()).trim();
@@ -2368,9 +2356,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     props.onClearQueue?.();
   }
 
-  // ---------------------------------------------------------------------------
   // Status Pill derived computations
-  // ---------------------------------------------------------------------------
   const stallInfo = createMemo<ComposerStallHint | null>(() => {
     const raw = props.stallHint;
     if (!raw) return null;
