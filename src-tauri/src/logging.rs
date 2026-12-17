@@ -37,7 +37,7 @@ pub fn init() {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "<unknown>".to_owned());
     info(&format!(
-        "=== Antigravity Desktop v{} starting (os={} arch={} pid={} exe={} log={}) ===",
+        "=== AntiCode v{} starting (os={} arch={} pid={} exe={} log={}) ===",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -63,7 +63,7 @@ fn resolve_log_path() -> PathBuf {
     if let Ok(dir) = ssh::SshStore::default_app_config_dir() {
         return dir.join("app.log");
     }
-    std::env::temp_dir().join("antigravity-desktop.log")
+    std::env::temp_dir().join("anticode.log")
 }
 
 fn rotate_if_needed(path: &Path) {
@@ -111,7 +111,7 @@ fn write_crash_report(report: &str) {
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        let sidecar = exe_dir.join("antigravity-desktop-crash.log");
+        let sidecar = exe_dir.join("anticode-crash.log");
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(sidecar) {
             let _ = file.write_all(report.as_bytes());
             let _ = file.flush();

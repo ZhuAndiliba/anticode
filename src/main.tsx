@@ -5792,7 +5792,7 @@ function App() {
         }}>
           <div class="brand" data-tauri-drag-region={macDragRegion()}>
             <OrbitMark />
-            <strong>Antigravity</strong>
+            <strong>{t.brand.name}</strong>
             <span class="studio-badge">{ui("studio")}</span>
           </div>
           <div class="rail-tools">

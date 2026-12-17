@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use antigravity_desktop::{
+use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, updater, usage_analytics,
@@ -4422,14 +4422,14 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
     let quit_item = MenuItem::with_id(
         app,
         "tray_quit",
-        "退出 Antigravity Desktop",
+        "退出 AntiCode",
         true,
         None::<&str>,
     )?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Antigravity Desktop")
+        .tooltip("AntiCode")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -4467,6 +4467,23 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
+            let migration = ssh::SshStore::migrate_legacy_config_dir(&config_dir);
+            if migration.legacy_found && !migration.already_migrated {
+                if migration.errors.is_empty() {
+                    logging::info(&format!(
+                        "migrated legacy config dir: copied_files={} skipped_existing={} skipped_symlinks={}",
+                        migration.copied_files, migration.skipped_existing, migration.skipped_symlinks
+                    ));
+                } else {
+                    logging::error(&format!(
+                        "legacy config dir migration finished with {} error(s) (copied={} skipped={}): {}",
+                        migration.errors.len(),
+                        migration.copied_files,
+                        migration.skipped_existing,
+                        migration.errors.join("; ")
+                    ));
+                }
+            }
             logging::info(&format!("setup config_dir={}", config_dir.display()));
             let (projects, conversations) = tauri::async_runtime::block_on(async {
                 fs::create_dir_all(&config_dir).await?;
@@ -4719,7 +4736,7 @@ fn main() {
         Ok(app) => app,
         Err(err) => {
             logging::error(&format!("fatal tauri build error: {err:#}"));
-            panic!("Could not build Antigravity Desktop: {err}");
+            panic!("Could not build AntiCode: {err}");
         }
     };
     app.run(|app_handle, event| {

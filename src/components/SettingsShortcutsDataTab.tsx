@@ -187,7 +187,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `antigravity-desktop-settings-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `anticode-settings-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showNotice(zh.exportSettingsJson);

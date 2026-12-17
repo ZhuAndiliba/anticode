@@ -180,6 +180,9 @@ pub fn sanitize_release_url(raw: Option<&str>) -> String {
     if parsed.scheme() != "https" {
         return GITHUB_RELEASES_URL.to_owned();
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return GITHUB_RELEASES_URL.to_owned();
+    }
     let host_ok = matches!(
         parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
         Some("github.com") | Some("www.github.com")
@@ -258,7 +261,7 @@ pub fn parse_github_release_response(
 }
 
 pub async fn check_github_latest_release() -> Result<FallbackUpdateCheck> {
-    let user_agent = format!("antigravity-desktop/{CURRENT_APP_VERSION}");
+    let user_agent = format!("anticode/{CURRENT_APP_VERSION}");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(user_agent)
@@ -404,6 +407,24 @@ mod tests {
         );
         assert_eq!(
             sanitize_release_url(Some("https://github.com/other/repo/releases")),
+            GITHUB_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_release_url(Some(
+                "https://user:pass@github.com/ZhuAndiliba/antigravity-desktop/releases"
+            )),
+            GITHUB_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_release_url(Some(
+                "https://user@github.com/ZhuAndiliba/antigravity-desktop/releases"
+            )),
+            GITHUB_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_release_url(Some(
+                "https://github.com:8443/ZhuAndiliba/antigravity-desktop/releases"
+            )),
             GITHUB_RELEASES_URL
         );
         assert_eq!(

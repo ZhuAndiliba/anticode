@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Antigravity Desktop",
+  "productName": "AntiCode",
   "version": "0.3.4",
-  "identifier": "com.zhuandiliba.antigravitydesktop",
+  "identifier": "com.zhuandiliba.anticode",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{
-      "title": "Antigravity Desktop",
+      "title": "AntiCode",
       "width": 1150,
       "height": 750,
       "minWidth": 710,

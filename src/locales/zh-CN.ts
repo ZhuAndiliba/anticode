@@ -382,7 +382,7 @@ export const chatComposer = {
 
 export const messages = {
   brand: {
-    name: "Antigravity",
+    name: "AntiCode",
     subtitle: "桌面端",
     version: `v${version}`,
   },
@@ -551,7 +551,7 @@ export const messages = {
 } as const;
 
 export const app = {
-  appTitle: "Antigravity 工作室",
+  appTitle: "AntiCode",
   studio: "工作室",
   openProject: "打开项目",
   Files: "文件",
@@ -770,10 +770,10 @@ export const mainViewText = {
   askBtwQuestionError: "已取消旁路提问",
   diagnoseAndStoreErrorTitle: "发送或流式输出时发生异常",
   diagnoseAndStoreErrorSuggestion: "请稍后重试，或在右侧「诊断」面板查看最近运行日志。",
-  notifyIfNeeded: "Antigravity 等待审批",
+  notifyIfNeeded: "AntiCode 等待审批",
   notifyIfNeeded2: (title: unknown) => `${title} 有操作等待你的确认`,
   preview: "已完成回复",
-  notifyIfNeeded3: "Antigravity 回复完成",
+  notifyIfNeeded3: "AntiCode 回复完成",
   handleComposerPayload2: "已清除当前对话目标",
   handleComposerPayload3: "已置顶当前对话目标",
   handleComposerPayloadTitle: "临时旁路提问",
@@ -1007,7 +1007,7 @@ export const sshHostModalText = {
   validate10: "请输入私钥文件绝对路径。",
   h2: "编辑 SSH 主机",
   h22: "添加 SSH 主机",
-  sshModalSubtitle: "主机配置与凭据由 Antigravity 独立保管，完全不依赖本机 ",
+  sshModalSubtitle: "主机配置与凭据由 AntiCode 独立保管，完全不依赖本机 ",
   label: "别名",
   placeholder: "例如：dev-server",
   label2: "主机地址",
@@ -1048,7 +1048,7 @@ export const artifactViewerModalText = {
 };
 
 export const appUpdaterText = {
-  strong: "Antigravity 桌面端 ",
+  strong: "AntiCode ",
   updaterPanelSub: "检查并安装最新桌面客户端版本。",
 };
 
@@ -1177,7 +1177,7 @@ export const diagnosticsPanelText = {
   handleSmoothRestart2: (msg: unknown) => `平滑重启未执行：${msg}`,
   loadLogs: (stringValue: unknown) => `读取运行日志失败：${stringValue}`,
   copyFullDiagnosticReport: "(未能读取到日志文件)",
-  sections: "=== Antigravity Desktop 综合诊断报告 ===",
+  sections: "=== AntiCode 综合诊断报告 ===",
   sections2: (toISOString: unknown) => `生成时间：${toISOString}`,
   sections3: "未选择",
   sections4: "在线",
@@ -1536,7 +1536,7 @@ export const settingsViewText = {
   pillInstalled3: "已配置",
   p7: "指定该客户端上的 ",
   p8: " 可执行文件绝对路径。留空或点击清除后恢复使用软件托管版本。",
-  p9: "Antigravity 独立保管软件专属 Ed25519 密钥与已知主机指纹，完全不读取或修改本机 ~/.ssh。",
+  p9: "AntiCode 独立保管软件专属 Ed25519 密钥与已知主机指纹，完全不读取或修改本机 ~/.ssh。",
   h32: "软件专属 Ed25519 公钥",
   p10: "将此公钥添加到远端主机的 ",
   p11: " 即可使用“软件专属密钥”认证。",
@@ -1620,7 +1620,7 @@ export const settingsViewText = {
   secondary27: "恢复该主机全部",
   secondary28: "恢复显示",
   h38: "应用版本与更新",
-  p40: "检查 Antigravity 桌面端的新版本发布。",
+  p40: "检查 AntiCode 的新版本发布。",
   hostDataDirModeOptionsLabel3: (value: unknown) => `跟随全局（当前：${value}）`,
 };
 

@@ -452,12 +452,12 @@ code {
   padding: 34px 14px 10px;
 }
 
-:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar) {
+:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar, .ov-header) {
   user-select: none;
   -webkit-user-select: none;
 }
 
-:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar) input {
+:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar, .ov-header) input {
   user-select: text;
   -webkit-user-select: text;
 }
