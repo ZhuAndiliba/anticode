@@ -40,6 +40,7 @@ import {
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
+import { Portal } from "solid-js/web";
 import { commonText, messages as t } from "../locales/zh-CN";
 import {
   authMethodLabel,
@@ -1463,7 +1464,7 @@ export function SettingsView(props: SettingsViewProps) {
                   });
 
                   return (
-                    <>
+                    <Portal>
                     <div class="ls-drawer-backdrop" onClick={() => setLsHostAlias("")} />
                     <div
                       class="ls-detail-panel"
@@ -2109,7 +2110,7 @@ export function SettingsView(props: SettingsViewProps) {
                         )}
                       </Show>
                     </div>
-                    </>
+                    </Portal>
                   );
                 }}
               </Show>

@@ -1,9 +1,5 @@
 .settings-shell {
   container-type: inline-size;
-  --badge-custom: #6d48c7;
-  --badge-custom-soft: color-mix(in srgb, #6d48c7 11%, transparent);
-  --badge-custom-border: color-mix(in srgb, #6d48c7 26%, transparent);
-
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -13,14 +9,21 @@
   color: var(--text-primary);
 }
 
-[data-theme="dark"] .settings-shell {
+.settings-shell,
+.ls-detail-panel {
+  --badge-custom: #6d48c7;
+  --badge-custom-soft: color-mix(in srgb, #6d48c7 11%, transparent);
+  --badge-custom-border: color-mix(in srgb, #6d48c7 26%, transparent);
+}
+
+[data-theme="dark"] :is(.settings-shell, .ls-detail-panel) {
   --badge-custom: #b79cff;
   --badge-custom-soft: color-mix(in srgb, #b79cff 15%, transparent);
   --badge-custom-border: color-mix(in srgb, #b79cff 32%, transparent);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .settings-shell {
+  :root:not([data-theme]) :is(.settings-shell, .ls-detail-panel) {
     --badge-custom: #b79cff;
     --badge-custom-soft: color-mix(in srgb, #b79cff 15%, transparent);
     --badge-custom-border: color-mix(in srgb, #b79cff 32%, transparent);
@@ -647,8 +650,7 @@
   border-top: 1px solid var(--border-subtle);
 }
 
-.settings-shell .primary.compact,
-.settings-shell .secondary.compact {
+:is(.settings-shell, .ls-detail-panel) :is(.primary, .secondary).compact {
   padding: 5px 10px;
   font-size: var(--text-sm);
   border-radius: var(--radius-sm);
@@ -698,6 +700,7 @@
   width: min(720px, 94vw);
   overflow-y: auto;
   background: var(--bg-surface);
+  color: var(--text-primary);
   border-left: 1px solid var(--border-default);
   padding: 18px 20px;
   display: flex;

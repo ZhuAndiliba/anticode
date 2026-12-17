@@ -3116,7 +3116,7 @@ main.chat-pane {
   .compact-rail-scrim {
     display: block;
     position: absolute;
-    inset: 46px 0 0;
+    inset: 0;
     z-index: 50;
     background: var(--bg-overlay);
   }
@@ -3199,6 +3199,7 @@ main.chat-pane {
     max-width: 8ch;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .workspace.mode-ide {

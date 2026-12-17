@@ -19,7 +19,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
-import { restoreOverlayFocus } from "./lib/overlayFocus";
+import { restoreOverlayFocus, trapOverlayTab } from "./lib/overlayFocus";
 import { createDraftRestoreGate, createDraftSaveReporter, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
@@ -854,6 +854,12 @@ function App() {
   const [compactRailOpen, setCompactRailOpen] = createSignal(false);
   let compactRailToggle: HTMLButtonElement | undefined;
   let workspaceRail: HTMLElement | undefined;
+  const compactRailQuery = window.matchMedia("(max-width: 960px)");
+  function handleCompactRailResize(event: MediaQueryListEvent) {
+    if (!event.matches) setCompactRailOpen(false);
+  }
+  onMount(() => compactRailQuery.addEventListener("change", handleCompactRailResize));
+  onCleanup(() => compactRailQuery.removeEventListener("change", handleCompactRailResize));
   createEffect(() => {
     view();
     setCompactRailOpen(false);
@@ -992,16 +998,21 @@ function App() {
   );
 
   const chatKey = () => makeChatKey(selectedHost(), selectedPath(), selectedCascade());
-  createEffect(on(chatKey, () => {
+  createEffect(on(chatKey, closeCompactRail, { defer: true }));
+
+  function closeCompactRail() {
     if (!compactRailOpen()) return;
-    if (workspaceRail?.contains(document.activeElement)) restoreOverlayFocus(compactRailToggle);
     setCompactRailOpen(false);
-  }, { defer: true }));
+    queueMicrotask(() => restoreOverlayFocus(compactRailToggle));
+  }
 
   function toggleCompactRail() {
-    const open = !compactRailOpen();
-    setCompactRailOpen(open);
-    if (open) restoreOverlayFocus(workspaceRail);
+    if (compactRailOpen()) {
+      closeCompactRail();
+    } else {
+      setCompactRailOpen(true);
+      restoreOverlayFocus(workspaceRail);
+    }
   }
   const chat = () => chats[chatKey()];
   const isConfiguredProject = createMemo(() => {
@@ -5377,10 +5388,13 @@ function App() {
         "compact-rail-open": compactRailOpen(),
       }} style={{ "--rail-width": `${railWidth()}px` }}>
         <aside ref={workspaceRail} class="rail" id="workspace-rail" tabIndex={-1} onKeyDown={(event) => {
-          if (event.key !== "Escape" || !compactRailOpen()) return;
-          event.stopPropagation();
-          setCompactRailOpen(false);
-          restoreOverlayFocus(compactRailToggle);
+          if (!compactRailOpen() || !event.currentTarget.contains(event.target) || isCompositionKey(event)) return;
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            closeCompactRail();
+          } else {
+            trapOverlayTab(event, event.currentTarget);
+          }
         }}>
           <div class="brand">
             <OrbitMark />
@@ -5540,9 +5554,10 @@ function App() {
                                 void batchArchiveConversations(host.alias, ids, true)
                               }
                               onHideProject={(path) => void hideProject(host.alias, path)}
-                              onSelectConversation={(projectPath, conv) =>
-                                void resumeConversation(host.alias, projectPath, conv)
-                              }
+                              onSelectConversation={(projectPath, conv) => {
+                                closeCompactRail();
+                                void resumeConversation(host.alias, projectPath, conv);
+                              }}
                               onTogglePinConversation={(conv, nextPinned) =>
                                 void setConversationPinned(host.alias, conv, nextPinned)
                               }
@@ -5643,10 +5658,7 @@ function App() {
           </div>
         </aside>
         <Show when={view() === "workspace" && compactRailOpen()}>
-          <div class="compact-rail-scrim" onClick={() => {
-            setCompactRailOpen(false);
-            restoreOverlayFocus(compactRailToggle);
-          }} />
+          <div class="compact-rail-scrim" onClick={closeCompactRail} />
         </Show>
         <div class="rail-handle">
           <ResizeHandle
@@ -5743,7 +5755,7 @@ function App() {
             </Show>
           }
         >
-          <div class="workspace-shell">
+          <div class="workspace-shell" inert={compactRailOpen()}>
             <header class="topbar">
               <div class="breadcrumbs">
                 <button
