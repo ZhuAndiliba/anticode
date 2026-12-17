@@ -1286,6 +1286,7 @@
 
 .ls-custom-row input {
   flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   font-size: var(--text-sm);
   font-family: var(--font-mono);

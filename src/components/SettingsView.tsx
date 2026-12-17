@@ -16,6 +16,7 @@ import {
   EyeOff,
   Flame,
   FolderInput,
+  FolderOpen,
   HardDrive,
   Keyboard,
   KeyRound,
@@ -75,6 +76,7 @@ import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import {
   captureOverlayTrigger,
   isTopmostModal,
@@ -350,12 +352,22 @@ export function SettingsView(props: SettingsViewProps) {
   const [installProgress, setInstallProgress] = createStore<Record<string, LsInstallProgress | undefined>>({});
   const [customPathOpen, setCustomPathOpen] = createSignal(false);
   const [customPathDraft, setCustomPathDraft] = createSignal("");
+  const [browsingLsPath, setBrowsingLsPath] = createSignal(false);
+  const nativeDialogAvailable = isNativeDialogAvailable();
+  let lsBrowseToken = 0;
+  let customLsInputRef: HTMLInputElement | undefined;
+  let customLsBrowseBtnRef: HTMLButtonElement | undefined;
   const [moreReleasesOpen, setMoreReleasesOpen] = createSignal(false);
   const [showAllOtherReleases, setShowAllOtherReleases] = createSignal(false);
   const [officialImportOpen, setOfficialImportOpen] = createSignal(false);
   let lsPanelRef: HTMLDivElement | undefined;
   let lsTrigger: FocusTarget | null = null;
   const lsOpen = createMemo(() => Boolean(lsHostAlias()));
+  createEffect(() => {
+    lsHostAlias();
+    lsBrowseToken++;
+    setBrowsingLsPath(false);
+  });
   createEffect(() => {
     if (!lsOpen()) return;
     lsTrigger = captureOverlayTrigger(lsTrigger, lsPanelRef);
@@ -753,7 +765,42 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
+  async function handleBrowseCustomLsPath(targetAlias: string) {
+    const key = hostKey(targetAlias);
+    if (!nativeDialogAvailable || browsingLsPath() || lsActionBusy[key] === "customPath") return;
+    const token = ++lsBrowseToken;
+    setBrowsingLsPath(true);
+    let didPick = false;
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browseCustomLsTitle,
+        defaultPath: customPathDraft().trim() || undefined,
+      });
+      if (token !== lsBrowseToken || lsHostAlias() !== targetAlias) return;
+      if (picked) {
+        didPick = true;
+        setCustomPathDraft(picked);
+      }
+    } finally {
+      if (token === lsBrowseToken) {
+        setBrowsingLsPath(false);
+        queueMicrotask(() => {
+          if (token !== lsBrowseToken || lsHostAlias() !== targetAlias) return;
+          const target = didPick
+            ? (customLsInputRef?.isConnected ? customLsInputRef : lsPanelRef)
+            : (customLsBrowseBtnRef?.isConnected && !customLsBrowseBtnRef.disabled
+                ? customLsBrowseBtnRef
+                : customLsInputRef?.isConnected
+                  ? customLsInputRef
+                  : lsPanelRef);
+          target?.focus();
+        });
+      }
+    }
+  }
+
   async function saveCustomLsPath(alias: string, pathValue: string | null) {
+    if (browsingLsPath()) return;
     const key = hostKey(alias);
     setLsError(key, undefined);
     setLsActionBusy(key, "customPath");
@@ -1497,7 +1544,7 @@ export function SettingsView(props: SettingsViewProps) {
 
                   return (
                     <Portal>
-                    <div class="ls-drawer-backdrop" onClick={() => setLsHostAlias("")} />
+                    <div class="ls-drawer-backdrop" onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }} />
                     <div
                       class="ls-detail-panel"
                       ref={lsPanelRef}
@@ -1510,7 +1557,7 @@ export function SettingsView(props: SettingsViewProps) {
                         if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
-                          setLsHostAlias("");
+                          if (!browsingLsPath()) setLsHostAlias("");
                         } else {
                           trapOverlayTab(e, e.currentTarget);
                         }
@@ -1537,7 +1584,7 @@ export function SettingsView(props: SettingsViewProps) {
                           <button
                             type="button"
                             class="secondary compact"
-                            disabled={loading()}
+                            disabled={loading() || browsingLsPath()}
                             onClick={() => void loadLsStatus(alias())}
                           >
                             <RefreshCw size={12} classList={{ spin: loading() }} />
@@ -1548,7 +1595,8 @@ export function SettingsView(props: SettingsViewProps) {
                             class="icon"
                             title={commonText.close}
                             aria-label={commonText.close}
-                            onClick={() => setLsHostAlias("")}
+                            disabled={browsingLsPath()}
+                            onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }}
                           >
                             <X size={15} />
                           </button>
@@ -2099,7 +2147,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 type="button"
                                 class="ls-custom-toggle"
                                 aria-expanded={customPathOpen()}
-                                onClick={() => setCustomPathOpen(!customPathOpen())}
+                                disabled={browsingLsPath()}
+                                onClick={() => { if (!browsingLsPath()) setCustomPathOpen(!customPathOpen()); }}
                               >
                                 <Show when={customPathOpen()} fallback={<ChevronRight size={14} />}>
                                   <ChevronDown size={14} />
@@ -2116,14 +2165,28 @@ export function SettingsView(props: SettingsViewProps) {
                                   </p>
                                   <div class="ls-custom-row">
                                     <input
+                                      ref={(el) => { customLsInputRef = el; }}
                                       placeholder="/path/to/language_server"
                                       value={customPathDraft()}
                                       onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
                                     />
+                                    <Show when={host().kind === "local"}>
+                                      <button
+                                        ref={(el) => { customLsBrowseBtnRef = el; }}
+                                        type="button"
+                                        class="secondary compact"
+                                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                                        disabled={!nativeDialogAvailable || busy() === "customPath" || browsingLsPath()}
+                                        onClick={() => void handleBrowseCustomLsPath(alias())}
+                                      >
+                                        <FolderOpen size={13} />
+                                        {commonText.browse}
+                                      </button>
+                                    </Show>
                                     <button
                                       type="button"
                                       class="primary compact"
-                                      disabled={busy() === "customPath"}
+                                      disabled={busy() === "customPath" || browsingLsPath()}
                                       onClick={() =>
                                         void saveCustomLsPath(alias(), customPathDraft().trim() || null)
                                       }
@@ -2133,7 +2196,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     <button
                                       type="button"
                                       class="secondary compact"
-                                      disabled={busy() === "customPath" || !st().customPath}
+                                      disabled={busy() === "customPath" || browsingLsPath() || !st().customPath}
                                       onClick={() => void saveCustomLsPath(alias(), null)}
                                     >
                                       {commonText.clear}
