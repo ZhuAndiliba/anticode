@@ -26,6 +26,7 @@ import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporte
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
+import { pickLocalDirectory } from "./lib/nativeDialog";
 import {
   AlertTriangle,
   ArrowRight,
@@ -829,6 +830,7 @@ function App() {
   const [newPath, setNewPath] = createSignal("");
   const [projectError, setProjectError] = createSignal("");
   const [addingBusy, setAddingBusy] = createSignal(false);
+  const [browsingProjectDir, setBrowsingProjectDir] = createSignal(false);
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
@@ -3598,6 +3600,24 @@ function App() {
     const trigger = dialogTrigger;
     setAdding("");
     queueMicrotask(() => (trigger?.isConnected ? trigger : openProjectButton)?.focus());
+  }
+
+  async function browseLocalProjectDir() {
+    if (browsingProjectDir() || addingBusy()) return;
+    const targetHost = adding();
+    setBrowsingProjectDir(true);
+    try {
+      const picked = await pickLocalDirectory({
+        title: t.dialog.browseProjectTitle,
+        defaultPath: newPath().trim() || undefined,
+      });
+      if (picked && adding() === targetHost) {
+        setNewPath(picked);
+        setProjectError("");
+      }
+    } finally {
+      setBrowsingProjectDir(false);
+    }
   }
 
   async function addProject(event: SubmitEvent) {
@@ -7460,10 +7480,10 @@ function App() {
             onClose={closeAdd}
             onCancel={(event) => {
               event.preventDefault();
-              closeAdd();
+              if (!addingBusy() && !browsingProjectDir()) closeAdd();
             }}
             onClick={(event) => {
-              if (!addingBusy() && isDialogBackdropClick(event)) {
+              if (!addingBusy() && !browsingProjectDir() && isDialogBackdropClick(event)) {
                 closeAdd();
               }
             }}
@@ -7486,13 +7506,26 @@ function App() {
               <h2 id="add-title">{t.dialog.addProjectTitle}</h2>
               <p>{t.dialog.addProjectDesc(addingHost()?.label ?? adding(), addingHost()?.kind)}</p>
               <label for="project-path">{t.dialog.projectPathLabel}</label>
-              <input
-                id="project-path"
-                autofocus
-                placeholder={t.dialog.projectPathPlaceholder(addingHost()?.kind)}
-                value={newPath()}
-                onInput={(event) => setNewPath(event.currentTarget.value)}
-              />
+              <div class="input-with-browse">
+                <input
+                  id="project-path"
+                  autofocus
+                  placeholder={t.dialog.projectPathPlaceholder(addingHost()?.kind)}
+                  value={newPath()}
+                  onInput={(event) => setNewPath(event.currentTarget.value)}
+                />
+                <Show when={addingHost()?.kind === "local" || adding() === "local"}>
+                  <button
+                    type="button"
+                    class="secondary compact"
+                    disabled={addingBusy() || browsingProjectDir()}
+                    onClick={() => void browseLocalProjectDir()}
+                  >
+                    <FolderOpen size={13} />
+                    {commonText.browse}
+                  </button>
+                </Show>
+              </div>
               <Show when={projectError()}>
                 <div class="notice error">{projectError()}</div>
               </Show>

@@ -4447,6 +4447,7 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

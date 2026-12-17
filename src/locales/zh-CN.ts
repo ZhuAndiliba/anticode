@@ -24,6 +24,7 @@ export const commonText = {
   create: "创建",
   retry: "重试",
   clear: "清除",
+  browse: "浏览…",
   undo: "撤销",
   enable: "启用",
   disable: "停用",
@@ -528,11 +529,12 @@ export const messages = {
     close: "关闭",
     addProjectTitle: "添加项目目录",
     addProjectDesc: (label: string, kind?: TargetKind) => {
-      if (kind === "local") return `输入本机上的项目绝对路径。`;
+      if (kind === "local") return `选择或输入本机上的项目绝对路径。`;
       if (kind === "wsl") return `输入 ${label} 中的项目绝对路径。`;
       return `输入客户端 ${label} 上的项目绝对路径。`;
     },
     projectPathLabel: "项目绝对路径",
+    browseProjectTitle: "选择本机项目目录",
     projectPathPlaceholder: (kind?: TargetKind) => {
       if (kind === "local") {
         const isWin = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
@@ -1026,6 +1028,7 @@ export const sshHostModalText = {
   input2: "输入 SSH 登录密码",
   label7: "私钥文件路径",
   placeholder4: "例如：/path/to/id_ed25519",
+  browsePrivateKeyTitle: "选择 SSH 私钥文件",
   label8: "私钥密码短语（可选）",
   input3: "留空则保留已保存密码短语",
   input4: "如果私钥未设置密码可留空",
@@ -1529,6 +1532,7 @@ export const settingsViewText = {
   pillExperimental: "实验版",
   span11: "高级：自定义 LS 路径",
   pillInstalled3: "已配置",
+  browseCustomLsTitle: "选择语言服务器可执行文件",
   p7: "指定该客户端上的 ",
   p8: " 可执行文件绝对路径。留空或点击清除后恢复使用软件托管版本。",
   p9: "Antigravity 独立保管软件专属 Ed25519 密钥与已知主机指纹，完全不读取或修改本机 ~/.ssh。",
@@ -2012,9 +2016,12 @@ export const settingsPluginsTabText = {
   devMountLabel: "本地开发目录挂载",
   devMountPlaceholder: "输入包含 plugin.json 的插件目录绝对路径…",
   devMountBtn: "挂载开发目录",
+  browseDevDirTitle: "选择本地插件开发目录",
   installPackageLabel: "安装插件包（.agplugin / .zip）",
   installPackagePlaceholder: "输入 .agplugin 或 .zip 插件包绝对路径…",
   installPackageBtn: "安装插件包",
+  browsePackageTitle: "选择桌面插件包",
+  packageFilterName: "桌面插件包",
   emptyTitle: "尚未安装或挂载任何桌面插件",
   emptyDesc: "可在上方挂载本地开发插件目录，或安装打包好的 .agplugin 插件包。",
   noMatch: "没有匹配当前搜索条件的桌面插件。",

@@ -17,6 +17,7 @@ import {
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { commonText, settingsPluginsTabText as zh } from "../locales/zh-CN";
+import { pickLocalDirectory, pickLocalFile } from "../lib/nativeDialog";
 import { pluginEventBus } from "../plugins/events";
 import { pluginHost } from "../plugins/host";
 import { SlotHost } from "../plugins/SlotHost";
@@ -31,6 +32,8 @@ export type SettingsPluginsTabProps = {
 export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element {
   const [devDirInput, setDevDirInput] = createSignal("");
   const [packagePathInput, setPackagePathInput] = createSignal("");
+  const [browsingDevDir, setBrowsingDevDir] = createSignal(false);
+  const [browsingPackage, setBrowsingPackage] = createSignal(false);
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [busyAction, setBusyAction] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<{ text: string; tone: "success" | "info" } | null>(null);
@@ -137,6 +140,35 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
       setError(zh.errorAction(actionLabel, err));
     } finally {
       setBusyAction(null);
+    }
+  }
+
+  async function handleBrowseDevDir() {
+    if (browsingDevDir() || busyAction() !== null) return;
+    setBrowsingDevDir(true);
+    try {
+      const picked = await pickLocalDirectory({
+        title: zh.browseDevDirTitle,
+        defaultPath: devDirInput().trim() || undefined,
+      });
+      if (picked) setDevDirInput(picked);
+    } finally {
+      setBrowsingDevDir(false);
+    }
+  }
+
+  async function handleBrowsePackage() {
+    if (browsingPackage() || busyAction() !== null) return;
+    setBrowsingPackage(true);
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browsePackageTitle,
+        defaultPath: packagePathInput().trim() || undefined,
+        filters: [{ name: zh.packageFilterName, extensions: ["agplugin", "zip"] }],
+      });
+      if (picked) setPackagePathInput(picked);
+    } finally {
+      setBrowsingPackage(false);
     }
   }
 
@@ -400,6 +432,15 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
               onInput={(ev) => setDevDirInput(ev.currentTarget.value)}
             />
             <button
+              type="button"
+              class="secondary compact"
+              disabled={busyAction() !== null || browsingDevDir()}
+              onClick={() => void handleBrowseDevDir()}
+            >
+              <FolderOpen size={13} />
+              <span>{commonText.browse}</span>
+            </button>
+            <button
               type="submit"
               class="secondary"
               disabled={!devDirInput().trim() || busyAction() !== null}
@@ -422,6 +463,15 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
               value={packagePathInput()}
               onInput={(ev) => setPackagePathInput(ev.currentTarget.value)}
             />
+            <button
+              type="button"
+              class="secondary compact"
+              disabled={busyAction() !== null || browsingPackage()}
+              onClick={() => void handleBrowsePackage()}
+            >
+              <FolderOpen size={13} />
+              <span>{commonText.browse}</span>
+            </button>
             <button
               type="submit"
               class="primary"

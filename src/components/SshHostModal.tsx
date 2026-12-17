@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
+import { Check, Copy, FolderOpen, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 import { commonText, sshHostModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isBackdropClick } from "../lib/dialog";
+import { pickLocalFile } from "../lib/nativeDialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export function SshHostModal(props: {
@@ -26,6 +27,7 @@ export function SshHostModal(props: {
   const [loadingKey, setLoadingKey] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const [browsingKey, setBrowsingKey] = createSignal(false);
   const [error, setError] = createSignal("");
 
   const isEdit = () => !!props.editingHost;
@@ -76,6 +78,20 @@ export function SshHostModal(props: {
       setTimeout(() => setCopied(false), 1800);
     } else {
       setError(commonText.clipboardWriteFailed);
+    }
+  }
+
+  async function handleBrowsePrivateKey() {
+    if (browsingKey() || saving()) return;
+    setBrowsingKey(true);
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browsePrivateKeyTitle,
+        defaultPath: privateKeyPath().trim() || "~/.ssh",
+      });
+      if (picked && props.open) setPrivateKeyPath(picked);
+    } finally {
+      setBrowsingKey(false);
     }
   }
 
@@ -145,11 +161,11 @@ export function SshHostModal(props: {
         ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
         aria-labelledby="ssh-host-modal-title"
         onClick={(e) => {
-          if (!saving() && isBackdropClick(e)) props.onClose();
+          if (!saving() && !browsingKey() && isBackdropClick(e)) props.onClose();
         }}
         onCancel={(event) => {
           event.preventDefault();
-          if (!saving()) props.onClose();
+          if (!saving() && !browsingKey()) props.onClose();
         }}
       >
         <form onSubmit={(e) => void handleSubmit(e)}>
@@ -297,12 +313,23 @@ export function SshHostModal(props: {
             <Show when={authMethod() === "privateKey"}>
               <div class="form-field">
                 <label for="ssh-key-path">{zh.label7}</label>
-                <input
-                  id="ssh-key-path"
-                  placeholder={zh.placeholder4}
-                  value={privateKeyPath()}
-                  onInput={(e) => setPrivateKeyPath(e.currentTarget.value)}
-                />
+                <div class="input-with-browse">
+                  <input
+                    id="ssh-key-path"
+                    placeholder={zh.placeholder4}
+                    value={privateKeyPath()}
+                    onInput={(e) => setPrivateKeyPath(e.currentTarget.value)}
+                  />
+                  <button
+                    type="button"
+                    class="secondary compact"
+                    disabled={saving() || browsingKey()}
+                    onClick={() => void handleBrowsePrivateKey()}
+                  >
+                    <FolderOpen size={13} />
+                    {commonText.browse}
+                  </button>
+                </div>
               </div>
               <div class="form-field">
                 <label for="ssh-passphrase">{zh.label8}</label>

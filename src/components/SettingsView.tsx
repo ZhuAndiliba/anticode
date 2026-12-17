@@ -16,6 +16,7 @@ import {
   EyeOff,
   Flame,
   FolderInput,
+  FolderOpen,
   HardDrive,
   Keyboard,
   KeyRound,
@@ -75,6 +76,7 @@ import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import { pickLocalFile } from "../lib/nativeDialog";
 import {
   captureOverlayTrigger,
   isTopmostModal,
@@ -350,6 +352,7 @@ export function SettingsView(props: SettingsViewProps) {
   const [installProgress, setInstallProgress] = createStore<Record<string, LsInstallProgress | undefined>>({});
   const [customPathOpen, setCustomPathOpen] = createSignal(false);
   const [customPathDraft, setCustomPathDraft] = createSignal("");
+  const [browsingLsPath, setBrowsingLsPath] = createSignal(false);
   const [moreReleasesOpen, setMoreReleasesOpen] = createSignal(false);
   const [showAllOtherReleases, setShowAllOtherReleases] = createSignal(false);
   const [officialImportOpen, setOfficialImportOpen] = createSignal(false);
@@ -750,6 +753,22 @@ export function SettingsView(props: SettingsViewProps) {
       setLsError(key, zh.uninstallLsVersion2(String(err)));
     } finally {
       setLsActionBusy(key, undefined);
+    }
+  }
+
+  async function handleBrowseCustomLsPath(targetAlias: string) {
+    if (browsingLsPath()) return;
+    setBrowsingLsPath(true);
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browseCustomLsTitle,
+        defaultPath: customPathDraft().trim() || undefined,
+      });
+      if (picked && lsHostAlias() === targetAlias) {
+        setCustomPathDraft(picked);
+      }
+    } finally {
+      setBrowsingLsPath(false);
     }
   }
 
@@ -2120,6 +2139,17 @@ export function SettingsView(props: SettingsViewProps) {
                                       value={customPathDraft()}
                                       onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
                                     />
+                                    <Show when={host().kind === "local"}>
+                                      <button
+                                        type="button"
+                                        class="secondary compact"
+                                        disabled={busy() === "customPath" || browsingLsPath()}
+                                        onClick={() => void handleBrowseCustomLsPath(alias())}
+                                      >
+                                        <FolderOpen size={13} />
+                                        {commonText.browse}
+                                      </button>
+                                    </Show>
                                     <button
                                       type="button"
                                       class="primary compact"

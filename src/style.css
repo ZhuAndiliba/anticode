@@ -2792,6 +2792,30 @@ main.chat-pane {
   margin-top: 6px;
 }
 
+.input-with-browse {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.dialog .input-with-browse {
+  margin-top: 6px;
+}
+
+.ssh-host-dialog .form-field .input-with-browse {
+  margin-top: 0;
+}
+
+.input-with-browse input {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.input-with-browse button {
+  flex: none;
+}
+
 .dialog-buttons {
   display: flex;
   justify-content: flex-end;
