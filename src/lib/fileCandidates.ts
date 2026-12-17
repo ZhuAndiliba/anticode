@@ -92,8 +92,13 @@ export function createFileCandidateService(fetch: FetchCandidates) {
 
 export type FileCandidateService = ReturnType<typeof createFileCandidateService>;
 
-type LookupState = { items: CandidateList; loading: boolean; error?: string };
+type LookupState = { items: CandidateList; loading: boolean; retained?: boolean; error?: string };
 const INACTIVE: LookupState = { items: EMPTY, loading: false };
+
+function pendingLookup(service: FileCandidateService, request: FileCandidateRequest, previous: CandidateList): LookupState {
+  const cached = service.cached(request);
+  return { items: cached ?? previous, loading: true, retained: cached === undefined && previous.length > 0 };
+}
 
 export function scheduleFileCandidateRequest(
   service: FileCandidateService,
@@ -103,10 +108,9 @@ export function scheduleFileCandidateRequest(
   previous: CandidateList = EMPTY,
 ): () => void {
   const revision = service.revision(request);
-  const items = service.cached(request) ?? previous;
   let cancelled = false;
   const current = () => !cancelled && revision === service.revision(request);
-  publish({ items, loading: true });
+  publish(pendingLookup(service, request, previous));
   const timer = setTimeout(() => {
     if (!current()) return;
     void service.load(request).then(
@@ -156,7 +160,7 @@ export function createFileCandidateLookup(
     const result = snapshot();
     return result?.target === target
       ? result.state
-      : { items: target.service.cached(target.request) ?? retained(target, result), loading: true };
+      : pendingLookup(target.service, target.request, retained(target, result));
   };
 }
 

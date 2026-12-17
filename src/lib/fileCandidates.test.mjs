@@ -116,14 +116,16 @@ test("a new query retains the previous results until its own results arrive, pre
   const done = deferred();
   scheduleFileCandidateRequest(service, request, (state) => {
     published.push(state.items);
+    assert.equal(Boolean(state.retained), state.loading);
     if (!state.loading) done.resolve();
   }, 0, initial);
   assert.deepEqual(published, [initial]);
   result.resolve(fresh);
   await done.promise;
   assert.deepEqual(published, [initial, fresh]);
-  const cancel = scheduleFileCandidateRequest(service, request, ({ items }) => {
+  const cancel = scheduleFileCandidateRequest(service, request, ({ items, retained }) => {
     assert.deepEqual(items, fresh);
+    assert.equal(retained, false);
   }, 0, initial);
   cancel();
 });

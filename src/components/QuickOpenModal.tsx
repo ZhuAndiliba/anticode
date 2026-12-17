@@ -160,7 +160,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
 
   function selectAt(index: number) {
     const item = results()[index];
-    if (!item) return;
+    if (!item || (!item.recent && lookup().retained)) return;
     if (item.directory) {
       setQuery(`${item.path}/`);
       setActiveIndex(0);

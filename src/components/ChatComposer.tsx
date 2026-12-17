@@ -2125,6 +2125,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function applyAutocompleteOption(option: AutocompleteOption, enterDirectory = false) {
     const state = autocompleteState();
     if (!state) return;
+    if (option.kind === "mention" && fileLookup().retained) return;
 
     if (enterDirectory && option.kind === "mention" && option.isDir) {
       replaceAutocompleteToken(state, fileMentionFolder(option.path), false);
@@ -2511,10 +2512,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         return;
       }
       if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault();
         const chosen = opts[acIndex()];
-        if (chosen) applyAutocompleteOption(chosen, event.key === "Tab");
-        return;
+        if (chosen && (chosen.kind !== "mention" || !fileLookup().retained)) {
+          event.preventDefault();
+          applyAutocompleteOption(chosen, event.key === "Tab");
+          return;
+        }
       }
     }
 
