@@ -26,7 +26,7 @@ import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporte
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
-import { pickLocalDirectory } from "./lib/nativeDialog";
+import { isNativeDialogAvailable, pickLocalDirectory } from "./lib/nativeDialog";
 import {
   AlertTriangle,
   ArrowRight,
@@ -831,6 +831,10 @@ function App() {
   const [projectError, setProjectError] = createSignal("");
   const [addingBusy, setAddingBusy] = createSignal(false);
   const [browsingProjectDir, setBrowsingProjectDir] = createSignal(false);
+  const nativeDialogAvailable = isNativeDialogAvailable();
+  let projectBrowseToken = 0;
+  let projectPathInputRef: HTMLInputElement | undefined;
+  let projectBrowseBtnRef: HTMLButtonElement | undefined;
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
@@ -3591,6 +3595,8 @@ function App() {
 
   function showAdd(host: string, initialPath = "") {
     dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    projectBrowseToken++;
+    setBrowsingProjectDir(false);
     setAdding(host);
     setNewPath(initialPath);
     setProjectError("");
@@ -3598,30 +3604,48 @@ function App() {
 
   function closeAdd() {
     const trigger = dialogTrigger;
+    projectBrowseToken++;
+    setBrowsingProjectDir(false);
     setAdding("");
     queueMicrotask(() => (trigger?.isConnected ? trigger : openProjectButton)?.focus());
   }
 
   async function browseLocalProjectDir() {
-    if (browsingProjectDir() || addingBusy()) return;
+    if (!nativeDialogAvailable || browsingProjectDir() || addingBusy()) return;
     const targetHost = adding();
+    const token = ++projectBrowseToken;
     setBrowsingProjectDir(true);
+    let didPick = false;
     try {
       const picked = await pickLocalDirectory({
         title: t.dialog.browseProjectTitle,
         defaultPath: newPath().trim() || undefined,
       });
-      if (picked && adding() === targetHost) {
+      if (token !== projectBrowseToken || adding() !== targetHost) return;
+      if (picked) {
+        didPick = true;
         setNewPath(picked);
         setProjectError("");
       }
     } finally {
-      setBrowsingProjectDir(false);
+      if (token === projectBrowseToken) {
+        setBrowsingProjectDir(false);
+        queueMicrotask(() => {
+          if (token !== projectBrowseToken || adding() !== targetHost) return;
+          const el = didPick
+            ? projectPathInputRef
+            : (projectBrowseBtnRef?.isConnected && !projectBrowseBtnRef.disabled
+                ? projectBrowseBtnRef
+                : projectPathInputRef);
+          if (el?.isConnected && !el.disabled) el.focus();
+        });
+      }
     }
   }
 
   async function addProject(event: SubmitEvent) {
     event.preventDefault();
+    if (addingBusy() || browsingProjectDir()) return;
     const host = adding();
     const path = newPath().trim();
     setAddingBusy(true);
@@ -7498,7 +7522,8 @@ function App() {
                   type="button"
                   title={t.dialog.close}
                   aria-label={t.dialog.close}
-                  onClick={closeAdd}
+                  disabled={addingBusy() || browsingProjectDir()}
+                  onClick={() => { if (!addingBusy() && !browsingProjectDir()) closeAdd(); }}
                 >
                   <X size={18} />
                 </button>
@@ -7508,6 +7533,7 @@ function App() {
               <label for="project-path">{t.dialog.projectPathLabel}</label>
               <div class="input-with-browse">
                 <input
+                  ref={(el) => { projectPathInputRef = el; }}
                   id="project-path"
                   autofocus
                   placeholder={t.dialog.projectPathPlaceholder(addingHost()?.kind)}
@@ -7516,9 +7542,11 @@ function App() {
                 />
                 <Show when={addingHost()?.kind === "local" || adding() === "local"}>
                   <button
+                    ref={(el) => { projectBrowseBtnRef = el; }}
                     type="button"
                     class="secondary compact"
-                    disabled={addingBusy() || browsingProjectDir()}
+                    title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                    disabled={!nativeDialogAvailable || addingBusy() || browsingProjectDir()}
                     onClick={() => void browseLocalProjectDir()}
                   >
                     <FolderOpen size={13} />
@@ -7530,10 +7558,15 @@ function App() {
                 <div class="notice error">{projectError()}</div>
               </Show>
               <div class="dialog-buttons">
-                <button type="button" class="secondary" onClick={closeAdd}>
+                <button
+                  type="button"
+                  class="secondary"
+                  disabled={addingBusy() || browsingProjectDir()}
+                  onClick={() => { if (!addingBusy() && !browsingProjectDir()) closeAdd(); }}
+                >
                   {t.dialog.cancel}
                 </button>
-                <button class="primary" disabled={addingBusy() || !newPath().trim()}>
+                <button class="primary" disabled={addingBusy() || browsingProjectDir() || !newPath().trim()}>
                   {t.dialog.addFolder}
                 </button>
               </div>

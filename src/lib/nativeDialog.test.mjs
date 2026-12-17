@@ -98,11 +98,21 @@ test("pickLocalFile normalizes filters, expands tilde defaultPath, and supports 
   });
 });
 
-test("expandTildePath preserves Windows and POSIX separators and handles home lookup failures", async () => {
+test("expandTildePath handles root homes, Windows/POSIX separators, non-tilde paths, and home lookup failures", async () => {
   assert.equal(expandTildePath("~", "/Users/dev/"), "/Users/dev");
   assert.equal(expandTildePath("~/.ssh", "/Users/dev/"), "/Users/dev/.ssh");
   assert.equal(expandTildePath("~/.ssh/id_rsa", "C:\\Users\\Alice\\"), "C:\\Users\\Alice\\.ssh\\id_rsa");
   assert.equal(expandTildePath("~\\.ssh", "C:\\Users\\Alice"), "C:\\Users\\Alice\\.ssh");
+  assert.equal(expandTildePath("~", "/"), "/");
+  assert.equal(expandTildePath("~/.ssh", "/"), "/.ssh");
+  assert.equal(expandTildePath("~/", "/"), "/");
+  assert.equal(expandTildePath("~", "C:\\"), "C:\\");
+  assert.equal(expandTildePath("~/.ssh", "C:\\"), "C:\\.ssh");
+  assert.equal(expandTildePath("~\\.ssh\\id_ed25519", "C:\\"), "C:\\.ssh\\id_ed25519");
+  assert.equal(expandTildePath("/etc/ssh", "/home/alice"), "/etc/ssh");
+  assert.equal(expandTildePath("~bob/.ssh", "/home/alice"), "~bob/.ssh");
+  assert.equal(expandTildePath("relative/path", "/home/alice"), "relative/path");
+  assert.equal(expandTildePath("~/.ssh", "   "), "");
 
   const calls = [];
   const dialog = createNativeDialog({

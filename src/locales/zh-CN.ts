@@ -25,6 +25,7 @@ export const commonText = {
   retry: "重试",
   clear: "清除",
   browse: "浏览…",
+  browseDesktopOnly: "仅桌面客户端支持系统文件选择，请手动输入路径",
   undo: "撤销",
   enable: "启用",
   disable: "停用",

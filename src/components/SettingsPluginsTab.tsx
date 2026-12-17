@@ -17,7 +17,7 @@ import {
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { commonText, settingsPluginsTabText as zh } from "../locales/zh-CN";
-import { pickLocalDirectory, pickLocalFile } from "../lib/nativeDialog";
+import { isNativeDialogAvailable, pickLocalDirectory, pickLocalFile } from "../lib/nativeDialog";
 import { pluginEventBus } from "../plugins/events";
 import { pluginHost } from "../plugins/host";
 import { SlotHost } from "../plugins/SlotHost";
@@ -32,8 +32,17 @@ export type SettingsPluginsTabProps = {
 export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element {
   const [devDirInput, setDevDirInput] = createSignal("");
   const [packagePathInput, setPackagePathInput] = createSignal("");
-  const [browsingDevDir, setBrowsingDevDir] = createSignal(false);
-  const [browsingPackage, setBrowsingPackage] = createSignal(false);
+  const [browsingKind, setBrowsingKind] = createSignal<"devDir" | "package" | null>(null);
+  const isBrowsing = () => browsingKind() !== null;
+  const nativeDialogAvailable = isNativeDialogAvailable();
+  let alive = true;
+  let devDirInputRef: HTMLInputElement | undefined;
+  let devDirBrowseBtnRef: HTMLButtonElement | undefined;
+  let packagePathInputRef: HTMLInputElement | undefined;
+  let packageBrowseBtnRef: HTMLButtonElement | undefined;
+  onCleanup(() => {
+    alive = false;
+  });
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [busyAction, setBusyAction] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<{ text: string; tone: "success" | "info" } | null>(null);
@@ -144,36 +153,69 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
   }
 
   async function handleBrowseDevDir() {
-    if (browsingDevDir() || busyAction() !== null) return;
-    setBrowsingDevDir(true);
+    if (!nativeDialogAvailable || isBrowsing() || busyAction() !== null) return;
+    setBrowsingKind("devDir");
+    let didPick = false;
     try {
       const picked = await pickLocalDirectory({
         title: zh.browseDevDirTitle,
         defaultPath: devDirInput().trim() || undefined,
       });
-      if (picked) setDevDirInput(picked);
+      if (!alive) return;
+      if (picked) {
+        didPick = true;
+        setDevDirInput(picked);
+      }
     } finally {
-      setBrowsingDevDir(false);
+      if (alive) {
+        setBrowsingKind(null);
+        queueMicrotask(() => {
+          if (!alive) return;
+          const el = didPick
+            ? devDirInputRef
+            : (devDirBrowseBtnRef?.isConnected && !devDirBrowseBtnRef.disabled
+                ? devDirBrowseBtnRef
+                : devDirInputRef);
+          if (el?.isConnected && !el.disabled) el.focus();
+        });
+      }
     }
   }
 
   async function handleBrowsePackage() {
-    if (browsingPackage() || busyAction() !== null) return;
-    setBrowsingPackage(true);
+    if (!nativeDialogAvailable || isBrowsing() || busyAction() !== null) return;
+    setBrowsingKind("package");
+    let didPick = false;
     try {
       const picked = await pickLocalFile({
         title: zh.browsePackageTitle,
         defaultPath: packagePathInput().trim() || undefined,
         filters: [{ name: zh.packageFilterName, extensions: ["agplugin", "zip"] }],
       });
-      if (picked) setPackagePathInput(picked);
+      if (!alive) return;
+      if (picked) {
+        didPick = true;
+        setPackagePathInput(picked);
+      }
     } finally {
-      setBrowsingPackage(false);
+      if (alive) {
+        setBrowsingKind(null);
+        queueMicrotask(() => {
+          if (!alive) return;
+          const el = didPick
+            ? packagePathInputRef
+            : (packageBrowseBtnRef?.isConnected && !packageBrowseBtnRef.disabled
+                ? packageBrowseBtnRef
+                : packagePathInputRef);
+          if (el?.isConnected && !el.disabled) el.focus();
+        });
+      }
     }
   }
 
   async function handleDevMount(ev: Event) {
     ev.preventDefault();
+    if (isBrowsing() || busyAction() !== null) return;
     const dir = devDirInput().trim();
     if (!dir) return;
     await runAction("dev-mount", zh.devMountBtn, async () => {
@@ -186,6 +228,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
 
   async function handleInstallPackage(ev: Event) {
     ev.preventDefault();
+    if (isBrowsing() || busyAction() !== null) return;
     const pkg = packagePathInput().trim();
     if (!pkg) return;
     await runAction("install-pkg", zh.installPackageBtn, async () => {
@@ -425,6 +468,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
           </label>
           <div class="plugin-path-row">
             <input
+              ref={(el) => { devDirInputRef = el; }}
               id="plugin-dev-mount-input"
               type="text"
               placeholder={zh.devMountPlaceholder}
@@ -432,9 +476,11 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
               onInput={(ev) => setDevDirInput(ev.currentTarget.value)}
             />
             <button
+              ref={(el) => { devDirBrowseBtnRef = el; }}
               type="button"
               class="secondary compact"
-              disabled={busyAction() !== null || browsingDevDir()}
+              title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+              disabled={!nativeDialogAvailable || busyAction() !== null || isBrowsing()}
               onClick={() => void handleBrowseDevDir()}
             >
               <FolderOpen size={13} />
@@ -443,7 +489,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
             <button
               type="submit"
               class="secondary"
-              disabled={!devDirInput().trim() || busyAction() !== null}
+              disabled={!devDirInput().trim() || busyAction() !== null || isBrowsing()}
             >
               {zh.devMountBtn}
             </button>
@@ -457,6 +503,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
           </label>
           <div class="plugin-path-row">
             <input
+              ref={(el) => { packagePathInputRef = el; }}
               id="plugin-install-pkg-input"
               type="text"
               placeholder={zh.installPackagePlaceholder}
@@ -464,9 +511,11 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
               onInput={(ev) => setPackagePathInput(ev.currentTarget.value)}
             />
             <button
+              ref={(el) => { packageBrowseBtnRef = el; }}
               type="button"
               class="secondary compact"
-              disabled={busyAction() !== null || browsingPackage()}
+              title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+              disabled={!nativeDialogAvailable || busyAction() !== null || isBrowsing()}
               onClick={() => void handleBrowsePackage()}
             >
               <FolderOpen size={13} />
@@ -475,7 +524,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
             <button
               type="submit"
               class="primary"
-              disabled={!packagePathInput().trim() || busyAction() !== null}
+              disabled={!packagePathInput().trim() || busyAction() !== null || isBrowsing()}
             >
               {zh.installPackageBtn}
             </button>

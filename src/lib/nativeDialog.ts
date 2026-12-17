@@ -61,15 +61,32 @@ export function normalizeDialogFilters(
   return out.length > 0 ? out : undefined;
 }
 
+function isTildePath(rawPath: string): boolean {
+  return rawPath === "~" || rawPath.startsWith("~/") || rawPath.startsWith("~\\");
+}
+
 export function expandTildePath(rawPath: string, home: string): string {
-  const trimmedHome = home.trim().replace(/[\\/]+$/, "");
+  if (!isTildePath(rawPath)) return rawPath;
+  const trimmedHome = home.trim();
   if (!trimmedHome) return "";
-  if (rawPath === "~") return trimmedHome;
-  const rest = rawPath.slice(2);
-  if (!rest) return trimmedHome;
-  const sep = trimmedHome.includes("\\") ? "\\" : "/";
-  const normalizedRest = rest.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
-  return normalizedRest ? `${trimmedHome}${sep}${normalizedRest}` : trimmedHome;
+
+  const isPosixRoot = /^\/+$/.test(trimmedHome);
+  const isWindowsDriveRoot = /^[a-zA-Z]:[\\/]+$/.test(trimmedHome);
+  const sep = trimmedHome.includes("\\") || /^[a-zA-Z]:/.test(trimmedHome) ? "\\" : "/";
+
+  const baseHome = isPosixRoot
+    ? "/"
+    : isWindowsDriveRoot
+      ? `${trimmedHome.slice(0, 2)}${sep}`
+      : trimmedHome.replace(/[\\/]+$/, "");
+
+  if (rawPath === "~") return baseHome;
+  const rest = rawPath.slice(2).replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+  if (!rest) return baseHome;
+  if (isPosixRoot || isWindowsDriveRoot) {
+    return `${baseHome}${rest}`;
+  }
+  return `${baseHome}${sep}${rest}`;
 }
 
 async function resolveDefaultPath(
@@ -78,7 +95,7 @@ async function resolveDefaultPath(
 ): Promise<string | undefined> {
   const trimmed = rawPath?.trim() ?? "";
   if (!trimmed) return undefined;
-  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+  if (isTildePath(trimmed)) {
     try {
       const home = await getHomeDir();
       const expanded = expandTildePath(trimmed, home);
