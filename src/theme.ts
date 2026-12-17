@@ -96,6 +96,8 @@ export const ALLOWED_THEME_TOKENS: ReadonlySet<string> = new Set([
   "--dur-slow",
   "--font-sans",
   "--font-mono",
+  "--code-font-size",
+  "--code-line-height",
 
   // Reserved Theme Extension Hooks
   "--surface-alpha",
@@ -256,6 +258,7 @@ export function setMotionLevel(next: MotionLevel): void {
 
 const tokenOwnerOrder: string[] = [];
 const tokenOwnerMap = new Map<string, Record<string, string>>();
+const hostTokenOverrides = new Map<string, string>();
 const appliedInlineTokenKeys = new Set<string>();
 
 function computeEffectiveCustomTokens(): Record<string, string> {
@@ -266,6 +269,9 @@ function computeEffectiveCustomTokens(): Record<string, string> {
     for (const [key, val] of Object.entries(owned)) {
       merged[key] = val;
     }
+  }
+  for (const [key, val] of hostTokenOverrides.entries()) {
+    merged[key] = val;
   }
   return merged;
 }
@@ -351,9 +357,46 @@ export function getAppliedCustomThemeTokens(): Record<string, string> {
   return computeEffectiveCustomTokens();
 }
 
+/**
+ * Applies host user preference CSS tokens (e.g. code typography) layered cleanly
+ * alongside plugin theme tokens so theme plugins stay composable without being
+ * clobbered or wiping out user font settings when activated/deactivated.
+ * Pass `null` (or empty string) for a key to clear that host override and fall back
+ * to the active theme plugin or `tokens.css`.
+ */
+export function applyHostThemeTokens(
+  tokens: Record<string, string | null | undefined>,
+): string[] {
+  const applied: string[] = [];
+  if (tokens && typeof tokens === "object") {
+    for (const [rawKey, rawVal] of Object.entries(tokens)) {
+      if (!isAllowedThemeToken(rawKey)) continue;
+      if (rawVal === null || rawVal === undefined || rawVal === "") {
+        hostTokenOverrides.delete(rawKey);
+        continue;
+      }
+      const safeVal = sanitizeTokenValue(rawVal);
+      if (safeVal === null) {
+        hostTokenOverrides.delete(rawKey);
+        continue;
+      }
+      hostTokenOverrides.set(rawKey, safeVal);
+      applied.push(rawKey);
+    }
+  }
+  syncCustomTokensToDom();
+  return applied;
+}
+
+export function clearHostThemeTokens(): void {
+  hostTokenOverrides.clear();
+  syncCustomTokensToDom();
+}
+
 export function clearAllCustomThemeTokensForTest(): void {
   tokenOwnerOrder.length = 0;
   tokenOwnerMap.clear();
+  hostTokenOverrides.clear();
   syncCustomTokensToDom();
 }
 

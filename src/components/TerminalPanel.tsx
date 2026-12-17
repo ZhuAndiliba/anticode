@@ -16,6 +16,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack }
 import { createStore } from "solid-js/store";
 import { terminal as terminalText } from "../locales/zh-CN";
 import { terminalFileLocations } from "../lib/paths";
+import { buildXTermOptions, type EditorTerminalSettingsInput } from "../lib/editorTerminalSettings";
 import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
@@ -61,6 +62,7 @@ type Props = {
   onCountChange?: (count: number) => void;
   onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
   onOpenLocation?: (host: string, project: string, location: { path: string; startLine?: number; endLine?: number; column?: number }) => void;
+  terminalSettings?: EditorTerminalSettingsInput;
 };
 
 const XTERM_THEME_DARK: ITheme = {
@@ -141,6 +143,7 @@ export function TerminalPanel(props: Props) {
   let nextIndex = 1;
 
   const activeTab = createMemo(() => tabs.find((tab) => tab.localId === activeId()));
+  const xtermOptions = createMemo(() => buildXTermOptions(props.terminalSettings));
   const currentKind = (): TargetKind => props.hostKind ?? "ssh";
   const currentLabel = () => props.hostLabel || props.host;
 
@@ -155,6 +158,22 @@ export function TerminalPanel(props: Props) {
     const nextTheme = getXtermTheme(resolvedTheme());
     for (const entry of mounted.values()) {
       entry.term.options.theme = nextTheme;
+    }
+  });
+
+  // Keep every mounted xterm instance synchronized with live terminal configuration
+  createEffect(() => {
+    const opts = xtermOptions();
+    for (const [localId, entry] of mounted.entries()) {
+      entry.term.options.fontFamily = opts.fontFamily;
+      entry.term.options.fontSize = opts.fontSize;
+      entry.term.options.lineHeight = opts.lineHeight;
+      entry.term.options.cursorStyle = opts.cursorStyle;
+      entry.term.options.cursorBlink = opts.cursorBlink;
+      entry.term.options.scrollback = opts.scrollback;
+      if (untrack(() => props.visible && activeId() === localId)) {
+        requestAnimationFrame(() => fitAndFocus(localId, false));
+      }
     }
   });
 
@@ -299,13 +318,14 @@ export function TerminalPanel(props: Props) {
     const localId = tab.localId;
     const host = tab.host;
     const cwd = tab.cwd;
+    const opts = untrack(xtermOptions);
     const term = new XTerm({
-      cursorBlink: true,
-      fontSize: 12.5,
-      lineHeight: 1.38,
-      fontFamily:
-        'ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, monospace',
-      scrollback: 5000,
+      cursorBlink: opts.cursorBlink,
+      cursorStyle: opts.cursorStyle,
+      fontSize: opts.fontSize,
+      lineHeight: opts.lineHeight,
+      fontFamily: opts.fontFamily,
+      scrollback: opts.scrollback,
       theme: getXtermTheme(untrack(resolvedTheme)),
     });
     const fit = new FitAddon();
