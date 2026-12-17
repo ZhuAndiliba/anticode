@@ -39,6 +39,14 @@ import { formatBytes } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import "./DiagnosticsPanel.css";
 import { commonText, diagnosticsPanelText as zh } from "../locales/zh-CN";
+import { isCompositionKey } from "../lib/composerKeyboard";
+import {
+  captureOverlayTrigger,
+  isTopmostModal,
+  restoreOverlayFocus,
+  trapOverlayTab,
+  type FocusTarget,
+} from "../lib/overlayFocus";
 import { copyText } from "../lib/clipboard";
 
 export type DiagnosticsTab = "customizations" | "recovery" | "memory" | "logs";
@@ -219,19 +227,6 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     if (props.initialTab) {
       setActiveTab(props.initialTab);
     }
-  });
-
-  // Close modal on Escape
-  createEffect(() => {
-    if (!isVisible() || !isModal() || !props.onClose) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose?.();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
   });
 
   // Reset per-host caches when host changes
@@ -1442,6 +1437,40 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     </div>
   );
 
+  let modalFrameRef: HTMLDivElement | undefined;
+  let savedTrigger: FocusTarget | null = null;
+  const modalOpen = createMemo(() => isVisible() && isModal());
+  createEffect(() => {
+    if (!modalOpen()) return;
+    savedTrigger = captureOverlayTrigger(savedTrigger, modalFrameRef);
+    queueMicrotask(() => {
+      if (modalOpen() && modalFrameRef && isTopmostModal(modalFrameRef)) {
+        restoreOverlayFocus(modalFrameRef);
+      }
+    });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(modalFrameRef)) return;
+      if (e.key === "Escape") {
+        if (!props.onClose) return;
+        e.preventDefault();
+        props.onClose();
+      } else if (modalFrameRef) {
+        trapOverlayTab(e, modalFrameRef);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKey, true);
+      queueMicrotask(() => {
+        if (!modalOpen()) {
+          const trigger = savedTrigger;
+          savedTrigger = null;
+          restoreOverlayFocus(trigger);
+        }
+      });
+    });
+  });
+
   return (
     <Show when={isVisible()}>
       <Show
@@ -1457,7 +1486,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
             if (e.target === e.currentTarget) props.onClose?.();
           }}
         >
-          <div class="diag-modal-frame">{panelContent()}</div>
+          <div class="diag-modal-frame" ref={modalFrameRef} tabindex={-1}>{panelContent()}</div>
         </div>
       </Show>
     </Show>

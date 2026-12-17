@@ -10,9 +10,17 @@ import {
   RefreshCw,
   X,
 } from "lucide-solid";
-import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { copyText } from "../lib/clipboard";
+import { isCompositionKey } from "../lib/composerKeyboard";
+import {
+  captureOverlayTrigger,
+  isTopmostModal,
+  restoreOverlayFocus,
+  trapOverlayTab,
+  type FocusTarget,
+} from "../lib/overlayFocus";
 import "./AccountAuthModal.css";
 
 type AccountLoginSessionInfo = {
@@ -58,6 +66,9 @@ export function AccountAuthModal(props: AccountAuthModalProps): JSX.Element {
 
   let completed = false;
   let activeHost: string | null = null;
+  let cardRef: HTMLDivElement | undefined;
+  let savedTrigger: FocusTarget | null = null;
+  const isOpen = createMemo(() => Boolean(props.host));
 
   async function startFlow(host: string, preferAuthCode: boolean | null = null) {
     setStarting(true);
@@ -183,22 +194,45 @@ export function AccountAuthModal(props: AccountAuthModalProps): JSX.Element {
         .catch(() => {});
     }, 1800);
 
+    onCleanup(() => {
+      alive = false;
+      window.clearInterval(pollTimer);
+      unlisten?.();
+      if (!completed && activeHost === host) {
+        void invoke("cancel_account_login", { host }).catch(() => {});
+      }
+    });
+  });
+
+  createEffect(() => {
+    if (!isOpen()) return;
+    savedTrigger = captureOverlayTrigger(savedTrigger, cardRef);
+    queueMicrotask(() => {
+      if (isOpen() && cardRef && isTopmostModal(cardRef)) {
+        restoreOverlayFocus(cardRef);
+      }
+    });
+
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(cardRef)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         handleCancelClose();
+      } else if (cardRef) {
+        trapOverlayTab(e, cardRef);
       }
     };
     window.addEventListener("keydown", onKey, true);
 
     onCleanup(() => {
-      alive = false;
-      window.clearInterval(pollTimer);
       window.removeEventListener("keydown", onKey, true);
-      unlisten?.();
-      if (!completed && activeHost === host) {
-        void invoke("cancel_account_login", { host }).catch(() => {});
-      }
+      queueMicrotask(() => {
+        if (!isOpen()) {
+          const trigger = savedTrigger;
+          savedTrigger = null;
+          restoreOverlayFocus(trigger);
+        }
+      });
     });
   });
 
@@ -225,7 +259,7 @@ export function AccountAuthModal(props: AccountAuthModalProps): JSX.Element {
               if (e.target === e.currentTarget) handleCancelClose();
             }}
           >
-            <div class="acct-auth-card">
+            <div class="acct-auth-card" ref={cardRef} tabindex={-1}>
               <header class="acct-auth-head">
                 <div class="acct-auth-title-wrap">
                   <span class="acct-auth-icon">

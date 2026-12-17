@@ -6,8 +6,16 @@ import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { isCompositionKey } from "../lib/composerKeyboard";
+import {
+  captureOverlayTrigger,
+  isTopmostModal,
+  restoreOverlayFocus,
+  trapOverlayTab,
+  type FocusTarget,
+} from "../lib/overlayFocus";
 import { ChatComposer, type ChatComposerProps, type ComposerSendPayload } from "./ChatComposer";
-import { composerDraftFromMessageEdit } from "../lib/composerDraft";
+import { composerDraftFromMessageEdit, type ComposerDraft } from "../lib/composerDraft";
 import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
@@ -53,7 +61,7 @@ export type MarkdownMessageProps = {
   onAskBtw?: (text: string) => void;
   onForkHere?: () => void;
   onEditResend?: (payload: ComposerSendPayload) => void;
-  editComposerContext?: Pick<ChatComposerProps, "slashCommands" | "fileCandidates" | "mentionScope" | "mentionConversationKey" | "mentionConversations" | "longPasteThreshold">;
+  editComposerContext?: Pick<ChatComposerProps, "slashCommands" | "fileCandidates" | "mentionScope" | "mentionConversationKey" | "mentionConversations" | "longPasteThreshold" | "onOpenFileCitation">;
 };
 
 const DEFAULT_CODE_COLLAPSE_LINES = 25;
@@ -1135,10 +1143,59 @@ function reuseUnchangedBlocks(prev: BlockNode[] | undefined, next: BlockNode[]):
           item.children = reuseUnchangedBlocks(oldItem.children, item.children);
           return item;
         });
+      } else if (block.type === "table" && old.type === "table") {
+        if (structurallyEqual(old.headers, block.headers)) block.headers = old.headers;
+        if (structurallyEqual(old.aligns, block.aligns)) block.aligns = old.aligns;
+        block.rows = block.rows.map((row, j) => {
+          const oldRow = old.rows[j];
+          return oldRow && structurallyEqual(oldRow, row) ? oldRow : row;
+        });
       }
     }
     allSame = false;
     return block;
+  });
+  return allSame ? prev : out;
+}
+
+function splitTokensIntoLines(tokens: readonly CodeToken[]): CodeToken[][] {
+  const lines: CodeToken[][] = [];
+  let current: CodeToken[] = [];
+  for (const tok of tokens) {
+    if (!tok.text.includes("\n")) {
+      current.push(tok);
+      continue;
+    }
+    const parts = tok.text.split("\n");
+    for (let i = 0; i < parts.length - 1; i++) {
+      current.push({ kind: tok.kind, text: `${parts[i]}\n` });
+      lines.push(current);
+      current = [];
+    }
+    const tail = parts[parts.length - 1];
+    if (tail) current.push({ kind: tok.kind, text: tail });
+  }
+  if (current.length > 0 || lines.length === 0) lines.push(current);
+  return lines;
+}
+
+function sameCodeLine(a: readonly CodeToken[], b: readonly CodeToken[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].kind !== b[i].kind || a[i].text !== b[i].text) return false;
+  }
+  return true;
+}
+
+function reuseUnchangedCodeLines(prev: CodeToken[][] | undefined, next: CodeToken[][]): CodeToken[][] {
+  if (!prev || prev.length === 0) return next;
+  let allSame = prev.length === next.length;
+  const out = next.map((line, i) => {
+    const old = prev[i];
+    if (old && sameCodeLine(old, line)) return old;
+    allSame = false;
+    return line;
   });
   return allSame ? prev : out;
 }
@@ -1792,7 +1849,9 @@ function CodeBlockCard(props: {
     if (timer !== undefined) clearTimeout(timer);
   });
 
-  const tokens = createMemo(() => tokenizeCode(props.code, props.lang));
+  const codeLines = createMemo<CodeToken[][]>((prev) =>
+    reuseUnchangedCodeLines(prev, splitTokensIntoLines(tokenizeCode(props.code, props.lang))),
+  );
   const lineCount = createMemo(() => (props.code ? props.code.split("\n").length : 0));
   const isCollapsible = createMemo(
     () => !props.streamingCursor && lineCount() > props.collapseThreshold,
@@ -1849,15 +1908,19 @@ function CodeBlockCard(props: {
       <div class="md-code-body" classList={{ "is-collapsed": isCollapsed() }}>
         <pre class="md-code-pre">
           <code class="md-code-content">
-            <For each={tokens()}>
-              {(tok) =>
-                tok.kind === "plain" ? (
-                  <>{tok.text}</>
-                ) : (
-                  <span class={`tok-${tok.kind}`}>{tok.text}</span>
-                )
-              }
-            </For>
+            <Index each={codeLines()}>
+              {(line) => (
+                <For each={line()}>
+                  {(tok) =>
+                    tok.kind === "plain" ? (
+                      <>{tok.text}</>
+                    ) : (
+                      <span class={`tok-${tok.kind}`}>{tok.text}</span>
+                    )
+                  }
+                </For>
+              )}
+            </Index>
             <Show when={props.streamingCursor}>
               <StreamCursor />
             </Show>
@@ -2000,7 +2063,8 @@ function BlockList(props: {
           <Switch>
             <Match when={asBlock(block(), "heading")}>
               {(b) => {
-                const inline = () => renderInlineNodes(parseInline(b().content), props.handlers);
+                const content = createMemo(() => b().content);
+                const inline = () => renderInlineNodes(parseInline(content()), props.handlers);
                 return (
                   <Switch>
                     <Match when={b().level === 1}>
@@ -2033,12 +2097,15 @@ function BlockList(props: {
             </Match>
 
             <Match when={asBlock(block(), "paragraph")}>
-              {(b) => (
-                <p class="md-p">
-                  {renderInlineNodes(parseInline(b().content), props.handlers)}
-                  <Show when={isLast()}><StreamCursor /></Show>
-                </p>
-              )}
+              {(b) => {
+                const content = createMemo(() => b().content);
+                return (
+                  <p class="md-p">
+                    {renderInlineNodes(parseInline(content()), props.handlers)}
+                    <Show when={isLast()}><StreamCursor /></Show>
+                  </p>
+                );
+              }}
             </Match>
 
             <Match when={asBlock(block(), "code")}>
@@ -2093,6 +2160,7 @@ function BlockList(props: {
                     {(item, itemIdx) => {
                       const isLastItem = () => isLast() && itemIdx === b().items.length - 1;
                       const hasChildren = () => item().children.length > 0;
+                      const content = createMemo(() => item().content);
                       return (
                         <li class="md-li" classList={{ "is-task": item().checked !== null }}>
                           <Show when={item().checked !== null}>
@@ -2108,7 +2176,7 @@ function BlockList(props: {
                           </Show>
                           <div class="md-li-body">
                             <span class="md-li-text" classList={{ "is-done": item().checked === true }}>
-                              {renderInlineNodes(parseInline(item().content), props.handlers)}
+                              {renderInlineNodes(parseInline(content()), props.handlers)}
                               <Show when={isLastItem() && !hasChildren()}><StreamCursor /></Show>
                             </span>
                             <Show when={hasChildren()}>
@@ -2255,10 +2323,44 @@ export function extractNextButtons(
 export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const [copiedMd, setCopiedMd] = createSignal(false);
   const [editing, setEditing] = createSignal(false);
-  const [editDraft, setEditDraft] = createSignal("");
-  const [editImages, setEditImages] = createSignal<ReturnType<typeof composerDraftFromMessageEdit>["images"]>([]);
+  const emptyEdit = (): ComposerDraft => ({ rawText: "", images: [], quotes: [], pastedBlocks: [] });
+  const [editDraft, setEditDraft] = createSignal<ComposerDraft>(emptyEdit());
   const [lightboxImg, setLightboxImg] = createSignal<MessageImage | null>(null);
+  let lightboxDialogRef: HTMLDivElement | undefined;
+  let lightboxCloseRef: HTMLButtonElement | undefined;
+  let lightboxTrigger: FocusTarget | null = null;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  const lightboxOpen = createMemo(() => Boolean(lightboxImg()));
+
+  createEffect(() => {
+    if (!lightboxOpen()) return;
+    lightboxTrigger = captureOverlayTrigger(lightboxTrigger, lightboxDialogRef);
+    queueMicrotask(() => {
+      if (!lightboxOpen() || !isTopmostModal(lightboxDialogRef)) return;
+      restoreOverlayFocus(lightboxCloseRef ?? lightboxDialogRef);
+    });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(lightboxDialogRef)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxImg(null);
+      } else if (lightboxDialogRef) {
+        trapOverlayTab(e, lightboxDialogRef);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKey, true);
+      queueMicrotask(() => {
+        if (!lightboxOpen()) {
+          const trigger = lightboxTrigger;
+          lightboxTrigger = null;
+          restoreOverlayFocus(trigger);
+        }
+      });
+    });
+  });
 
   onCleanup(() => {
     if (copyTimer !== undefined) clearTimeout(copyTimer);
@@ -2286,17 +2388,18 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
-  const fileHandlers = createMemo<FileLinkHandlers>(() => ({
-    host: props.host,
-    project: props.project,
-    onOpenFile: props.onOpenFile,
-    onOpenFileAtLine: props.onOpenFileAtLine,
-    onFileLinkContextMenu: props.onFileLinkContextMenu,
-    onOpenSwarm: props.onOpenSwarm,
-    onOpenConversation: props.onOpenConversation,
-    images: props.images,
+  // Stable proxy object so BlockList never re-renders untouched inline blocks when props update during streaming.
+  const fileHandlers: FileLinkHandlers = {
+    get host() { return props.host; },
+    get project() { return props.project; },
+    get onOpenFile() { return props.onOpenFile; },
+    get onOpenFileAtLine() { return props.onOpenFileAtLine; },
+    get onFileLinkContextMenu() { return props.onFileLinkContextMenu; },
+    get onOpenSwarm() { return props.onOpenSwarm; },
+    get onOpenConversation() { return props.onOpenConversation; },
+    get images() { return props.images; },
     onPreviewImage: (img) => setLightboxImg(img),
-  }));
+  };
 
   // Only show compact inline chips below text for attached images not already referenced inline as [Image #N].
   const unreferencedImages = createMemo<readonly MessageImage[]>(() => {
@@ -2344,15 +2447,13 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   function startInlineEdit() {
     let nextId = 0;
     const draft = composerDraftFromMessageEdit(skillExtract().plainCopy, props.images ?? [], () => `history-image-${++nextId}`);
-    setEditDraft(draft.rawText);
-    setEditImages(draft.images);
+    setEditDraft(draft);
     setEditing(true);
   }
 
   function cancelInlineEdit() {
     setEditing(false);
-    setEditDraft("");
-    setEditImages([]);
+    setEditDraft(emptyEdit());
   }
 
   function submitInlineEdit(payload: ComposerSendPayload) {
@@ -2378,16 +2479,22 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           <div class="md-inline-editor">
             <p class="md-inline-editor-hint">{zh.editResendImpact}</p>
             <ChatComposer
-              value={editDraft()}
-              onInput={setEditDraft}
-              images={editImages()}
-              onImagesChange={setEditImages}
+              value={editDraft().rawText}
+              onInput={(rawText) => setEditDraft((prev) => ({ ...prev, rawText }))}
+              ordered={editDraft().ordered}
+              onOrderedChange={(ordered) => setEditDraft((prev) => ({ ...prev, ordered }))}
+              images={editDraft().images}
+              onImagesChange={(images) => setEditDraft((prev) => ({ ...prev, images }))}
+              quotes={editDraft().quotes}
+              onQuotesChange={(quotes) => setEditDraft((prev) => ({ ...prev, quotes }))}
+              pastedBlocks={editDraft().pastedBlocks}
+              onPastedBlocksChange={(pastedBlocks) => setEditDraft((prev) => ({ ...prev, pastedBlocks }))}
               onSend={() => {}}
               onSendPayload={submitInlineEdit}
               onCancelEdit={cancelInlineEdit}
               onStop={() => {}}
               disabled={!props.onEditResend}
-              canSend={Boolean(editDraft().trim() || editImages().length)}
+              canSend={Boolean(editDraft().rawText.trim() || editDraft().images.length || editDraft().pastedBlocks.length || editDraft().quotes.length)}
               pending={false}
               stopping={false}
               models={[]}
@@ -2399,6 +2506,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               mentionConversationKey={props.editComposerContext?.mentionConversationKey}
               mentionConversations={props.editComposerContext?.mentionConversations}
               longPasteThreshold={props.editComposerContext?.longPasteThreshold}
+              onOpenFileCitation={props.editComposerContext?.onOpenFileCitation}
               sendShortcut="ctrl_enter"
               placeholder={zh.span8}
               inputAriaLabel={zh.span8}
@@ -2458,7 +2566,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               blocks={blocks()}
               readingFolds={props.readingFolds}
               showTrailingCursor={Boolean(props.streaming)}
-              handlers={fileHandlers()}
+              handlers={fileHandlers}
               codeCollapseThreshold={collapseThreshold()}
             />
           </Show>
@@ -2466,7 +2574,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           <Show when={unreferencedImages().length > 0}>
             <div class="md-image-gallery" aria-label={zh.ariaLabel5}>
               <For each={unreferencedImages()}>
-                {(img) => <InlineImageChip index={img.index} handlers={fileHandlers()} />}
+                {(img) => <InlineImageChip index={img.index} handlers={fileHandlers} />}
               </For>
             </div>
           </Show>
@@ -2492,10 +2600,12 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           {(img) => (
             <Portal>
               <div
+                ref={lightboxDialogRef}
                 class="md-image-lightbox"
                 role="dialog"
                 aria-modal="true"
                 aria-label={img().name}
+                tabindex={-1}
                 onClick={(e) => {
                   if (e.target === e.currentTarget) setLightboxImg(null);
                 }}
@@ -2504,6 +2614,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
                   <div class="md-image-lightbox-head">
                     <span>{img().index > 0 ? zh.span9(img().index, img().name) : img().name}</span>
                     <button
+                      ref={lightboxCloseRef}
                       type="button"
                       class="md-image-lightbox-close"
                       aria-label={commonText.closePreview}

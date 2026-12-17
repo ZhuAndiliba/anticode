@@ -1,11 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Code2, Copy, Eye, FileCode, FileText, Globe, Image as ImageIcon, Loader2, X } from "lucide-solid";
-import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./ArtifactViewerModal.css";
 import { commonText, artifactViewerModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { isCompositionKey } from "../lib/composerKeyboard";
+import {
+  captureOverlayTrigger,
+  isTopmostModal,
+  restoreOverlayFocus,
+  trapOverlayTab,
+  type FocusTarget,
+} from "../lib/overlayFocus";
 
 type ArtifactFileContent = {
   path: string;
@@ -98,6 +106,11 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
     setImage(null);
     setHtmlPreview(null);
     setHtmlViewMode("preview");
+    queueMicrotask(() => {
+      if (!cancelled && props.path && cardRef && !cardRef.contains(document.activeElement) && isTopmostModal(cardRef)) {
+        restoreOverlayFocus(closeBtnRef ?? cardRef);
+      }
+    });
 
     if (isImageFilePath(path)) {
       void invoke<InlineImageData>("read_inline_image", {
@@ -147,16 +160,40 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
     });
   });
 
+  let cardRef: HTMLDivElement | undefined;
+  let closeBtnRef: HTMLButtonElement | undefined;
+  let savedTrigger: FocusTarget | null = null;
+  const isOpen = createMemo(() => Boolean(props.path));
+
   createEffect(() => {
-    if (!props.path) return;
+    if (!isOpen()) return;
+    savedTrigger = captureOverlayTrigger(savedTrigger, cardRef);
+    queueMicrotask(() => {
+      if (!isOpen() || !isTopmostModal(cardRef)) return;
+      restoreOverlayFocus(closeBtnRef ?? cardRef);
+    });
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(cardRef)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         props.onClose();
+      } else if (cardRef) {
+        trapOverlayTab(e, cardRef);
       }
     };
     window.addEventListener("keydown", onKey, true);
-    onCleanup(() => window.removeEventListener("keydown", onKey, true));
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKey, true);
+      queueMicrotask(() => {
+        if (!isOpen()) {
+          const trigger = savedTrigger;
+          savedTrigger = null;
+          if (document.activeElement === document.body || !document.activeElement?.isConnected) {
+            restoreOverlayFocus(trigger);
+          }
+        }
+      });
+    });
   });
 
   const handleCopy = async () => {
@@ -181,7 +218,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
             if (e.target === e.currentTarget) props.onClose();
           }}
         >
-          <div class="artifact-modal-card" classList={{ "is-html-preview": isHtml() }}>
+          <div class="artifact-modal-card" ref={cardRef} tabindex={-1} classList={{ "is-html-preview": isHtml() }}>
             <header class="artifact-modal-head">
               <div class="artifact-modal-title-group">
                 <span class="artifact-modal-icon">
@@ -247,6 +284,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
                   </button>
                 </Show>
                 <button
+                  ref={closeBtnRef}
                   type="button"
                   class="artifact-modal-close"
                   aria-label={commonText.closePreview}

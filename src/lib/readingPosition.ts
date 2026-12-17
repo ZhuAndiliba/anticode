@@ -54,6 +54,21 @@ export function readingScrollPlan(
 
 export type ConversationLocation = { host: string; project: string; cascade: string };
 
+export const NEW_CHAT_KEY = "__new__";
+export const TEMP_CHAT_PREFIX = "__new__:";
+
+export function isTemporaryCascadeId(cascadeId: string | null | undefined): boolean {
+  return !cascadeId || cascadeId === NEW_CHAT_KEY || cascadeId.startsWith(TEMP_CHAT_PREFIX);
+}
+
+export function persistedCascadeId(cascadeId: string | null | undefined): string {
+  return isTemporaryCascadeId(cascadeId) ? "" : cascadeId!;
+}
+
+export function createTemporaryCascadeId(makeId: () => string): string {
+  return `${TEMP_CHAT_PREFIX}${makeId()}`;
+}
+
 export function sameConversation(a: ConversationLocation, b: ConversationLocation) {
   return a.host === b.host && a.project === b.project && a.cascade === b.cascade;
 }
@@ -69,15 +84,44 @@ export function visitConversation(
   return { locations: stack, index: stack.length - 1 };
 }
 
+export function migrateConversationNavigation(
+  locations: readonly ConversationLocation[],
+  index: number,
+  host: string,
+  project: string,
+  fromCascade: string,
+  toCascade: string,
+) {
+  if (!toCascade || fromCascade === toCascade) return { locations: [...locations], index };
+  const matches = (item: ConversationLocation) =>
+    item.host === host && item.project === project && item.cascade === fromCascade;
+  const next: ConversationLocation[] = [];
+  let nextIndex = index;
+  locations.forEach((item, i) => {
+    const mapped = matches(item) ? { ...item, cascade: toCascade } : item;
+    const prev = next.at(-1);
+    if (prev && sameConversation(prev, mapped)) {
+      if (i <= index) nextIndex -= 1;
+      return;
+    }
+    next.push(mapped);
+  });
+  return {
+    locations: next,
+    index: next.length ? Math.max(0, Math.min(nextIndex, next.length - 1)) : -1,
+  };
+}
+
 export function pruneConversationNavigation(
   locations: readonly ConversationLocation[],
   index: number,
   current: ConversationLocation,
   host: string,
   deleted: ReadonlySet<string>,
+  replacementCascade = "",
 ) {
   const keep = (item: ConversationLocation) => item.host !== host || !deleted.has(item.cascade);
-  const replacement = keep(current) ? current : { ...current, cascade: "" };
+  const replacement = keep(current) ? current : { ...current, cascade: replacementCascade };
   const next: ConversationLocation[] = [];
   function push(item: ConversationLocation) {
     const previous = next.at(-1);

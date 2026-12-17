@@ -42,3 +42,51 @@ export function terminalFileLocations(line: string) {
 export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+export function extractCitationDisplayPath(citation: string): string {
+    const raw = citation.startsWith("@") ? citation.slice(1) : citation;
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+      return raw.slice(1, -1);
+    }
+    return raw;
+  }
+
+export function toProjectRelativePath(project: string, rawPath: string): string | null {
+  let clean = rawPath;
+  if (!clean) return null;
+
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      const parsed = new URL(clean);
+      clean = decodeURIComponent(parsed.pathname);
+      if (/^\/[a-zA-Z]:\//.test(clean)) clean = clean.slice(1);
+    } catch {
+      return null;
+    }
+  }
+
+  clean = clean.replace(/\\/g, "/");
+  const normProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
+
+  const isAbsolute = clean.startsWith("/") || /^[a-zA-Z]:\//.test(clean);
+  let relative = clean;
+
+  if (isAbsolute) {
+    if (!normProject) return null;
+    const winStyle = /^[a-zA-Z]:\//.test(normProject) || /^[a-zA-Z]:\//.test(clean);
+    const comparePath = winStyle ? clean.toLowerCase() : clean;
+    const compareRoot = winStyle ? normProject.toLowerCase() : normProject;
+    if (comparePath === compareRoot) return null;
+    if (comparePath.startsWith(compareRoot + "/")) {
+      relative = clean.slice(normProject.length + 1);
+    } else {
+      return null;
+    }
+  }
+
+  relative = relative.replace(/^\.\/+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!relative) return null;
+  const parts = relative.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  return parts.join("/");
+}

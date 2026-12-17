@@ -24,6 +24,7 @@ import type { editor } from "monaco-editor";
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { askConfirm } from "./components/ConfirmDialog";
+import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./components/ContextMenu";
 import { FileTypeIcon } from "./components/FileTypeIcon";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { ResizeHandle } from "./components/ResizeHandle";
@@ -34,6 +35,8 @@ import { projectFilesText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
 import { formatFileCitation } from "./lib/droppedFiles";
 import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
+import { workspaceSearchColumns } from "./lib/workspaceSearch";
+import { toProjectRelativePath } from "./lib/paths";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -46,23 +49,39 @@ type Tab = {
 };
 type Action = { directory: boolean; path: string } & ({ kind: "create" } | { kind: "delete" | "rename"; name: string });
 type MdViewMode = "code" | "split" | "preview";
-type RowMenuState = {
-  x: number;
-  y: number;
+type RowMenuState = ContextMenuAnchor & {
   path: string;
   parent: string;
   name: string;
   directory: boolean;
 };
 
-export type OpenFileRequest = {
-  host?: string;
-  project?: string;
+type FileLocation = {
+  /** The path, separate from any line or column information. */
   path: string;
   startLine?: number;
   endLine?: number;
   column?: number;
+  /** Search results use the exact project-relative backend path and a 1-based Unicode scalar column. */
+  searchMatch?: { literal?: string };
+};
+
+export type OpenFileRequest = FileLocation & {
+  host?: string;
+  project?: string;
+  /** Reveal an already checked project-relative directory instead of reading it as a file. */
+  directory?: boolean;
   nonce: number;
+};
+
+export type ProjectCodeSelection = {
+  path: string;
+  startLine: number;
+  endLine: number;
+  startColumn: number;
+  endColumn: number;
+  text: string;
+  unsaved: boolean;
 };
 
 export type ProjectFilesProps = {
@@ -71,8 +90,8 @@ export type ProjectFilesProps = {
   visible: boolean;
   connected: boolean;
   openFileRequest?: OpenFileRequest | null;
-  onCiteSelection?: (citation: string) => void;
-  onCiteSelectedCode?: (snippets: { path: string; startLine: number; endLine: number; text: string; unsaved: boolean }[]) => void;
+  onCiteSelections?: (citations: string[]) => void;
+  onCiteSelectedCode?: (snippets: ProjectCodeSelection[]) => void;
   onRevealInExplorer?: (path: string) => void;
   onOpenInExternalEditor?: (path: string, line?: number) => void;
   onPreviewHtml?: (path: string) => void;
@@ -208,56 +227,6 @@ const actionTitle = (action: Action) =>
   action.kind === "rename" ? commonText.rename : action.kind === "delete" ? commonText.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
 
-function parseEmbeddedLineRange(raw: string): { path: string; startLine?: number; endLine?: number } {
-  const match = raw.match(/^(.*)#L(\d+)(?:-L?(\d+))?$/i);
-  if (!match) return { path: raw };
-  const startLine = Number(match[2]);
-  const endLine = match[3] ? Number(match[3]) : undefined;
-  return {
-    path: match[1],
-    startLine: Number.isFinite(startLine) && startLine > 0 ? startLine : undefined,
-    endLine: endLine && Number.isFinite(endLine) && endLine > 0 ? endLine : undefined,
-  };
-}
-
-export function toProjectRelativePath(project: string, rawPath: string): string | null {
-  let clean = rawPath.trim();
-  if (!clean) return null;
-
-  if (/^file:\/\//i.test(clean)) {
-    try {
-      const parsed = new URL(clean);
-      clean = decodeURIComponent(parsed.pathname);
-      if (/^\/[a-zA-Z]:\//.test(clean)) clean = clean.slice(1);
-    } catch {
-      return null;
-    }
-  }
-
-  clean = clean.replace(/\\/g, "/");
-  const normProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
-
-  const isAbsolute = clean.startsWith("/") || /^[a-zA-Z]:\//.test(clean);
-  let relative = clean;
-
-  if (isAbsolute && normProject) {
-    const winStyle = /^[a-zA-Z]:\//.test(normProject) || /^[a-zA-Z]:\//.test(clean);
-    const comparePath = winStyle ? clean.toLowerCase() : clean;
-    const compareRoot = winStyle ? normProject.toLowerCase() : normProject;
-    if (comparePath === compareRoot) return null;
-    if (comparePath.startsWith(compareRoot + "/")) {
-      relative = clean.slice(normProject.length + 1);
-    } else {
-      return null;
-    }
-  }
-
-  relative = relative.replace(/^\.\/+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!relative) return null;
-  const parts = relative.split("/");
-  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return null;
-  return parts.join("/");
-}
 
 export default function ProjectFiles(props: ProjectFilesProps) {
   const [dirs, setDirs] = createStore<Record<string, Directory | undefined>>({});
@@ -282,8 +251,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const [mdMode, setMdMode] = createSignal<MdViewMode>("code");
   const [mdContent, setMdContent] = createSignal("");
   const [rowMenu, setRowMenu] = createSignal<RowMenuState | null>(null);
+  const [directoryRevealPath, setDirectoryRevealPath] = createSignal<string>();
 
   const requests = new Map<string, symbol>();
+  const reads = new Map<string, Promise<Tab | undefined>>();
+  let tree!: HTMLDivElement;
   let container!: HTMLDivElement;
   let instance: editor.IStandaloneCodeEditor | undefined;
   let loadedMonaco: MonacoApi | undefined;
@@ -293,9 +265,20 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   let current: Tab | undefined;
   let alive = true;
   let connection = 0;
-  let selectedOpen: string | undefined;
-  let focusEditor = false;
-  let lastHandledNonce = -1;
+  let openIntent = 0;
+  let lastHandledNonce: number | undefined;
+
+  function captureConnection() {
+    const generation = connection;
+    const { host, project } = props;
+    return () => alive && props.connected && connection === generation && props.host === host && props.project === project;
+  }
+
+  function startOpenIntent(request?: OpenFileRequest) {
+    const intent = ++openIntent;
+    const sameConnection = captureConnection();
+    return () => sameConnection() && intent === openIntent && (!request || props.openFileRequest?.nonce === request.nonce);
+  }
 
   const activeIsMarkdown = createMemo(() => {
     const tab = active();
@@ -359,6 +342,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     else {
       connection++;
       requests.clear();
+      for (const path of reads.keys()) awaiting(path, false);
+      reads.clear();
       setExpanded(new Set([""]));
       setTreeSelection([]);
       treeAnchor = undefined;
@@ -379,8 +364,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   function emitCitation(citation: string) {
-    if (props.onCiteSelection) {
-      props.onCiteSelection(citation);
+    if (props.onCiteSelections) {
+      props.onCiteSelections([citation]);
       flashHint(zh.emitCitation(citation));
     } else {
       void copyText(citation).then((ok) => {
@@ -423,6 +408,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       startLine: selection.startLineNumber,
       endLine: selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber
         ? selection.endLineNumber - 1 : selection.endLineNumber,
+      startColumn: selection.startColumn,
+      endColumn: selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber
+        ? model.getLineMaxColumn(selection.endLineNumber - 1) : selection.endColumn,
       text: model.getValueInRange(selection),
       unsaved: dirty().has(tab),
     })));
@@ -524,10 +512,6 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     } else {
       setMdContent("");
     }
-    if (focusEditor && props.visible && effectiveMdMode() !== "preview") {
-      focusEditor = false;
-      instance.focus();
-    }
   });
 
   // Relayout Monaco when toggling Markdown preview modes or becoming visible
@@ -540,13 +524,18 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   });
 
-  function activate(tab: Tab) {
-    if (active() === tab && props.visible && effectiveMdMode() !== "preview") {
-      instance?.focus();
-    } else {
-      focusEditor = true;
-      setActive(tab);
-    }
+  function activate(tab: Tab, stillCurrent: () => boolean, location?: FileLocation) {
+    if (!stillCurrent() || !tabs().includes(tab)) return;
+    const focus = props.visible;
+    setActive(tab);
+    if (!focus && location?.startLine === undefined) return;
+
+    requestAnimationFrame(() => {
+      // The active-tab effect owns model changes and view-state restoration.
+      if (!stillCurrent() || active() !== tab || !instance || instance.getModel() !== tab.model) return;
+      if (location) revealAndHighlight(instance, tab, location);
+      if (focus && props.visible && effectiveMdMode() !== "preview") instance.focus();
+    });
   }
 
   function updateDirty(tab: Tab) {
@@ -587,93 +576,120 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     return tab;
   }
 
-  async function open(path: string): Promise<Tab | undefined> {
-    selectedOpen = path;
+  function loadTab(path: string): Promise<Tab | undefined> {
     const existing = tabs().find((tab) => tab.path === path);
-    if (existing) {
-      activate(existing);
-      return existing;
-    }
-    if (busy().has(path)) return undefined;
+    if (existing) return Promise.resolve(existing);
+    const inFlight = reads.get(path);
+    if (inFlight) return inFlight;
+
+    // Share only the read/model creation, not the caller's navigation intent.
+    const sameConnection = captureConnection();
     awaiting(path, true);
-    setError("");
-    const generation = connection;
-    try {
-      const content = await call<string>("read_project_file", { path });
-      if (!alive || connection !== generation) return undefined;
+    const read = call<string>("read_project_file", { path }).then(async (content) => {
+      if (!sameConnection()) return;
       const monaco = await startEditor();
-      if (!alive || connection !== generation) return undefined;
+      if (!sameConnection()) return;
       const already = tabs().find((tab) => tab.path === path);
-      if (already) {
-        activate(already);
-        return already;
-      }
+      if (already) return already;
       const tab = makeTab(monaco, path, content);
       setTabs((old) => [...old, tab]);
-      if (selectedOpen === path) activate(tab);
       return tab;
-    } catch (err) {
-      if (alive && connection === generation) setError(describeError(t.openError, err));
-      return undefined;
-    } finally {
-      awaiting(path, false);
-    }
-  }
-
-  function revealAndHighlight(tab: Tab, startLine?: number, endLine?: number, column?: number) {
-    if (!instance || !loadedMonaco || !startLine) return;
-    if (instance.getModel() !== tab.model) {
-      instance.setModel(tab.model);
-      current = tab;
-    }
-    const maxLine = Math.max(1, tab.model.getLineCount());
-    const from = Math.max(1, Math.min(startLine, maxLine));
-    const to = endLine ? Math.max(from, Math.min(endLine, maxLine)) : from;
-    const col = Math.max(1, column ?? 1);
-
-    if (effectiveMdMode() === "preview") {
-      setMdMode("split");
-    }
-
-    requestAnimationFrame(() => {
-      if (!alive || !instance || !loadedMonaco || instance.getModel() !== tab.model) return;
-      instance.layout();
-      instance.revealLineInCenter(from);
-      instance.setPosition({ lineNumber: from, column: col });
-      if (props.visible) instance.focus();
-
-      highlightDecorations?.clear();
-      highlightDecorations = instance.createDecorationsCollection([
-        {
-          range: new loadedMonaco.Range(from, 1, to, 1),
-          options: {
-            isWholeLine: true,
-            className: "ag-line-flash-highlight",
-            linesDecorationsClassName: "ag-line-flash-gutter",
-          },
-        },
-      ]);
-      if (highlightTimer) clearTimeout(highlightTimer);
-      highlightTimer = setTimeout(() => {
-        highlightDecorations?.clear();
-      }, 2400);
+    }).finally(() => {
+      if (reads.get(path) !== read) return;
+      reads.delete(path);
+      if (alive) awaiting(path, false);
     });
+    reads.set(path, read);
+    return read;
   }
 
-  async function openByRawPath(rawPath: string, startLine?: number, endLine?: number, column?: number) {
-    const parsed = parseEmbeddedLineRange(rawPath);
-    const relPath = toProjectRelativePath(props.project, parsed.path);
-    if (!relPath) {
-      setError(zh.openByRawPath(rawPath));
+  async function open(location: FileLocation, stillCurrent: () => boolean) {
+    if (!stillCurrent()) return;
+    setError("");
+    let tab: Tab | undefined;
+    try {
+      tab = await loadTab(location.path);
+    } catch (err) {
+      if (stillCurrent()) setError(describeError(t.openError, err));
       return;
     }
-    const targetStart = startLine ?? parsed.startLine;
-    const targetEnd = endLine ?? parsed.endLine;
-    const tab = await open(relPath);
-    if (!tab || !alive) return;
-    if (targetStart) {
-      revealAndHighlight(tab, targetStart, targetEnd, column);
+    if (tab) activate(tab, stillCurrent, location);
+  }
+
+  function revealAndHighlight(editor: editor.IStandaloneCodeEditor, tab: Tab, location: FileLocation) {
+    const { startLine, endLine, column, searchMatch } = location;
+    if (!loadedMonaco || startLine === undefined) return;
+    const maxLine = tab.model.getLineCount();
+    const from = Number.isSafeInteger(startLine) ? Math.max(1, Math.min(startLine, maxLine)) : 1;
+    const to = endLine !== undefined && Number.isSafeInteger(endLine)
+      ? Math.max(from, Math.min(endLine, maxLine)) : from;
+    let col = 1;
+    let endColumn: number | undefined;
+    if (from === startLine) {
+      if (searchMatch) {
+        // Only select a literal if it still matches at the reported location.
+        const line = tab.model.getLineContent(from);
+        ({ column: col, endColumn } = workspaceSearchColumns(
+          line, column, column === undefined ? undefined : searchMatch.literal,
+        ));
+      } else if (column !== undefined && Number.isSafeInteger(column)) {
+        col = Math.max(1, Math.min(column, tab.model.getLineMaxColumn(from)));
+      }
     }
+
+    if (effectiveMdMode() === "preview") setMdMode("split");
+    editor.layout();
+    if (endColumn !== undefined) {
+      const range = new loadedMonaco.Range(from, col, from, endColumn);
+      editor.setSelection(range);
+      editor.revealRangeInCenter(range);
+    } else {
+      editor.setPosition({ lineNumber: from, column: col });
+      editor.revealLineInCenter(from);
+    }
+
+    highlightDecorations?.clear();
+    highlightDecorations = editor.createDecorationsCollection([
+      {
+        range: new loadedMonaco.Range(from, 1, to, 1),
+        options: {
+          isWholeLine: true,
+          className: "ag-line-flash-highlight",
+          linesDecorationsClassName: "ag-line-flash-gutter",
+        },
+      },
+    ]);
+    if (highlightTimer) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => highlightDecorations?.clear(), 2400);
+  }
+
+  function openLocation(location: FileLocation, stillCurrent = startOpenIntent()) {
+    // Search paths are already project-relative; do not trim or reinterpret their filenames.
+    const path = location.searchMatch ? location.path : toProjectRelativePath(props.project, location.path);
+    if (!path) {
+      if (stillCurrent()) setError(zh.openByRawPath(location.path));
+      return;
+    }
+    void open({ ...location, path }, stillCurrent);
+  }
+
+  async function revealDirectory(relPath: string, stillCurrent: () => boolean) {
+    const segments = relPath.split("/").filter(Boolean);
+    const ancestors: string[] = [];
+    let acc = "";
+    for (const segment of segments) {
+      acc = join(acc, segment);
+      ancestors.push(acc);
+    }
+    setFilter("");
+    setExpanded((old) => new Set([...old, ...ancestors]));
+    for (const path of ["", ...ancestors]) {
+      if (!directoryAt(path)?.entries && !directoryAt(path)?.loading) await list(path);
+      if (!stillCurrent()) return;
+    }
+    setTreeSelection([{ path: relPath, directory: true }]);
+    treeAnchor = relPath;
+    setDirectoryRevealPath(relPath);
   }
 
   // Handle external openFileRequest (e.g. from chat file chips, QuickOpen, WorkspaceSearch)
@@ -685,7 +701,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     if (req.project && req.project !== props.project) return;
     lastHandledNonce = req.nonce;
     untrack(() => {
-      void openByRawPath(req.path, req.startLine, req.endLine, req.column);
+      const stillCurrent = startOpenIntent(req);
+      if (req.directory) void revealDirectory(req.path, stillCurrent);
+      else openLocation(req, stillCurrent);
     });
   });
 
@@ -719,6 +737,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   async function close(tab: Tab) {
     if (busy().has(tab.path) || mutating()) return;
+    startOpenIntent();
     if (dirty().has(tab)) {
       const confirmed = await askConfirm({
         title: t.unsaved,
@@ -795,6 +814,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       )
     )
       return;
+    const openCreatedFile = next.kind === "create" && !next.directory ? startOpenIntent() : undefined;
     setMutating(true);
     setActionError("");
     try {
@@ -814,7 +834,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       } else {
         await call("create_project_entry", { path: next.path, name: entryName, directory: next.directory });
         setExpanded((old) => new Set([...old, next.path]));
-        if (!next.directory) await open(target);
+        if (openCreatedFile) await open({ path: target }, openCreatedFile);
       }
       setAction(undefined);
       void list(next.path);
@@ -825,39 +845,38 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
-  function openRowMenu(event: MouseEvent, entry: Entry, parent: string, path: string) {
+  function openRowMenu(event: MouseEvent | KeyboardEvent, entry: Entry, parent: string, path: string) {
     event.preventDefault();
     event.stopPropagation();
-    const menuWidth = 216;
-    const menuHeight = entry.directory ? 300 : 244;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-    const x = Math.max(8, Math.min(event.clientX, vw - menuWidth - 8));
-    const y = Math.max(8, Math.min(event.clientY, vh - menuHeight - 8));
-    setRowMenu({ x, y, path, parent, name: entry.name, directory: entry.directory });
+    const element = event.currentTarget as HTMLElement;
+    const trigger = element.matches("button") ? element : element.querySelector<HTMLElement>(".remote-entry") ?? element;
+    const bounds = trigger.getBoundingClientRect();
+    const pointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0);
+    setRowMenu({ x: pointer ? event.clientX : bounds.left, y: pointer ? event.clientY : bounds.bottom,
+      trigger, path, parent, name: entry.name, directory: entry.directory });
   }
 
-  // Close row context menu on outside click / Escape
-  createEffect(() => {
-    if (!rowMenu()) return;
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest(".remote-context-menu")) return;
-      setRowMenu(null);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setRowMenu(null);
-    };
-    const onScroll = () => setRowMenu(null);
-    window.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", onScroll, true);
-    onCleanup(() => {
-      window.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", onScroll, true);
-    });
+  const rowMenuItems = createMemo<ContextMenuEntry[]>(() => {
+    const target = rowMenu();
+    if (!target) return [];
+    const actionTarget = { path: target.parent, directory: target.directory, name: target.name };
+    const entries: ContextMenuEntry[] = target.directory ? [
+      { id: "new-file", label: t.newFile, icon: <FilePlus size={13} />, onSelect: () => showAction({ kind: "create", path: target.path, directory: false }) },
+      { id: "new-folder", label: t.newFolder, icon: <FolderPlus size={13} />, onSelect: () => showAction({ kind: "create", path: target.path, directory: true }) },
+      { type: "divider" },
+    ] : [];
+    return [...entries,
+      { id: "cite", label: zh.span4, icon: <AtSign size={13} />, onSelect: () => emitCitations(citationItems(target)) },
+      { id: "external", label: commonText.openInExternalEditor, icon: <ExternalLink size={13} />, onSelect: () => void openExternal(target.path) },
+      { id: "reveal", label: commonText.revealInFileManager, icon: <FolderOpen size={13} />, onSelect: () => void revealPath(target.path) },
+      { id: "copy", label: zh.title7, icon: <Copy size={13} />, onSelect: () => void copyText(target.path).then((ok) => { if (ok) flashHint(zh.text); }) },
+      { id: "copy-full", label: zh.span5, icon: <Copy size={13} />, onSelect: () => void copyText(toFullProjectPath(props.project, target.path)).then((ok) => { if (ok) flashHint(zh.text2); }) },
+      { type: "divider" },
+      { id: "rename", label: commonText.rename, icon: <Pencil size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "rename" }) },
+      { id: "delete", label: commonText.delete, tone: "danger", icon: <Trash2 size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "delete" }) },
+    ];
   });
+  createEffect(() => { if (!props.visible || !props.connected) setRowMenu(null); });
 
   function matches(parent: string, entry: Entry): boolean {
     const query = filter().trim().toLowerCase();
@@ -881,6 +900,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   function citationItems(target: TreeItem) {
     const selected = treeSelection();
     return uncoveredTreeItems(selected.some((item) => item.path === target.path) ? selected : [target]);
+  }
+
+  function emitCitations(items: readonly TreeItem[]) {
+    const citations = items.map((item) => formatFileCitation(item.directory ? `${item.path}/` : item.path));
+    if (props.onCiteSelections) {
+      props.onCiteSelections(citations);
+      flashHint(zh.emitCitation(citations.join(" ")));
+    } else {
+      emitCitation(citations.join(" "));
+    }
   }
 
   function Rows(rowProps: { path: string; depth: number }) {
@@ -921,22 +950,39 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             return (
               <>
                 <div
+                  ref={(row) => createEffect(() => {
+                    if (!props.visible || directoryRevealPath() !== path) return;
+                    const frame = requestAnimationFrame(() => {
+                      if (row.isConnected && props.visible && directoryRevealPath() === path) {
+                        const viewport = tree?.getBoundingClientRect();
+                        if (viewport) tree.scrollTop += row.getBoundingClientRect().top - viewport.top - tree.clientHeight / 2;
+                      }
+                    });
+                    onCleanup(() => cancelAnimationFrame(frame));
+                  })}
                   class="remote-tree-row"
                   classList={{
                     selected: treeSelection().some((item) => item.path === path) || active()?.path === path,
                     "menu-open": rowMenu()?.path === path,
+                    "is-reveal-target": directoryRevealPath() === path,
                   }}
+                  data-tree-path={path}
                   style={{ "padding-left": `${8 + rowProps.depth * 14}px` }}
                   draggable={true}
                   onDragStart={(e) => {
                     if (!e.dataTransfer) return;
                     e.dataTransfer.effectAllowed = "copy";
                     const items = citationItems({ path, directory: entry.directory });
+                    const paths = items.map((item) => (item.directory ? `${item.path}/` : item.path));
                     e.dataTransfer.setData(
                       "application/x-antigravity-file",
-                      JSON.stringify({ host: props.host, project: props.project, paths: items.map((item) => item.path) }),
+                      JSON.stringify({
+                        host: props.host,
+                        project: props.project,
+                        paths,
+                      }),
                     );
-                    e.dataTransfer.setData("text/plain", items.map((item) => formatFileCitation(item.path)).join(" "));
+                    e.dataTransfer.setData("text/plain", paths.map(formatFileCitation).join(" "));
                   }}
                   onContextMenu={(e) => openRowMenu(e, entry, rowProps.path, path)}
                 >
@@ -945,6 +991,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     class="remote-entry"
                     title={path}
                     aria-expanded={entry.directory ? isOpen() : undefined}
+                    onKeyDown={(event) => {
+                      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                        openRowMenu(event, entry, rowProps.path, path);
+                      }
+                    }}
                     onClick={(event) => {
                       const additive = event.ctrlKey || event.metaKey;
                       const range = event.shiftKey;
@@ -953,7 +1004,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         treeAnchor, range, additive,
                       ));
                       if (!range) treeAnchor = path;
-                      if (!range && !additive) entry.directory ? toggle(path, isOpen()) : void open(path);
+                      const stillCurrent = startOpenIntent();
+                      setDirectoryRevealPath(undefined);
+                      if (range || additive) return;
+                      if (entry.directory) toggle(path, isOpen());
+                      else void open({ path }, stillCurrent);
                     }}
                     disabled={!entry.directory && mutating()}
                   >
@@ -997,7 +1052,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       class="remote-icon"
                       title={zh.title}
                       aria-label={zh.ariaLabel(entry.name)}
-                      onClick={() => emitCitation(formatFileCitation(path))}
+                      onClick={() => emitCitations([{ path, directory: entry.directory }])}
                     >
                       <AtSign size={13} />
                     </button>
@@ -1076,7 +1131,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             onInput={(e) => setFilter(e.currentTarget.value)}
           />
         </div>
-        <div class="remote-tree">
+        <div class="remote-tree" ref={tree}>
           <Rows path="" depth={0} />
         </div>
       </aside>
@@ -1134,7 +1189,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       draggedTab = undefined;
                       setTabDrop(undefined);
                     }}
-                    onClick={() => activate(tab)}
+                    onClick={() => activate(tab, startOpenIntent())}
                   >
                     <FileTypeIcon name={filename(tab.path)} size={14} />
                     <span class="remote-name">{filename(tab.path)}</span>
@@ -1308,7 +1363,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               <div class="remote-md-preview-inner">
                 <MarkdownMessage
                   text={mdContent()}
-                  onOpenFile={(raw) => void openByRawPath(raw)}
+                  onOpenFileAtLine={(location) => openLocation(location)}
                 />
               </div>
             </div>
@@ -1316,152 +1371,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         </div>
       </section>
 
-      <Show when={rowMenu()}>
-        {(menu) => (
-          <div
-            class="remote-context-menu"
-            role="menu"
-            style={{ left: `${menu().x}px`, top: `${menu().y}px` }}
-          >
-            <Show when={menu().directory}>
-              <button
-                type="button"
-                role="menuitem"
-                class="remote-ctx-item"
-                onClick={() => {
-                  const target = menu();
-                  setRowMenu(null);
-                  showAction({ kind: "create", path: target.path, directory: false });
-                }}
-              >
-                <FilePlus size={13} />
-                <span>{t.newFile}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="remote-ctx-item"
-                onClick={() => {
-                  const target = menu();
-                  setRowMenu(null);
-                  showAction({ kind: "create", path: target.path, directory: true });
-                }}
-              >
-                <FolderPlus size={13} />
-                <span>{t.newFolder}</span>
-              </button>
-              <div class="remote-ctx-sep" role="separator" />
-            </Show>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                emitCitation(citationItems(target).map((item) => formatFileCitation(item.path)).join(" "));
-              }}
-            >
-              <AtSign size={13} />
-              <span>{zh.span4}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                void openExternal(target.path);
-              }}
-            >
-              <ExternalLink size={13} />
-              <span>{commonText.openInExternalEditor}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                void revealPath(target.path);
-              }}
-            >
-              <FolderOpen size={13} />
-              <span>{commonText.revealInFileManager}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                void copyText(target.path).then((ok) => {
-                  if (ok) flashHint(zh.text);
-                });
-              }}
-            >
-              <Copy size={13} />
-              <span>{zh.title7}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                const full = toFullProjectPath(props.project, target.path);
-                void copyText(full).then((ok) => {
-                  if (ok) flashHint(zh.text2);
-                });
-              }}
-            >
-              <Copy size={13} />
-              <span>{zh.span5}</span>
-            </button>
-            <div class="remote-ctx-sep" role="separator" />
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                showAction({
-                  kind: "rename",
-                  path: target.parent,
-                  directory: target.directory,
-                  name: target.name,
-                });
-              }}
-            >
-              <Pencil size={13} />
-              <span>{commonText.rename}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="remote-ctx-item danger"
-              onClick={() => {
-                const target = menu();
-                setRowMenu(null);
-                showAction({
-                  kind: "delete",
-                  path: target.parent,
-                  directory: target.directory,
-                  name: target.name,
-                });
-              }}
-            >
-              <Trash2 size={13} />
-              <span>{commonText.delete}</span>
-            </button>
-          </div>
-        )}
-      </Show>
+      <ContextMenu open={Boolean(rowMenu())} anchor={rowMenu()} items={rowMenuItems()}
+        onClose={() => setRowMenu(null)} minWidth={216} ariaLabel={commonText.moreActions} />
 
       <Show when={props.visible && props.connected && action()}>
         {(next) => (

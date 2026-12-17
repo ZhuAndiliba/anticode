@@ -109,9 +109,8 @@
   color: var(--text-primary);
 }
 
-/* Highlight marks inserted inside chat container */
+/* Paint highlights without adding width or reflowing wrapped transcript text. */
 .ag-chat-find-mark {
-  padding: 0 1px;
   border-radius: 3px;
   background: var(--warn-soft);
   color: inherit;

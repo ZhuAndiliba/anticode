@@ -15,7 +15,7 @@ import {
 import type { editor } from "monaco-editor";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { t } from "../i18n";
-import { diffQuestion, type DiffLineChange } from "../lib/diffQuestion";
+import { BINARY_DIFF_PLACEHOLDER, diffQuestion, isBinaryDiff, type DiffLineChange } from "../lib/diffQuestion";
 import { ensureMonacoThemes, type MonacoApi } from "../project-files";
 import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
@@ -298,9 +298,13 @@ export function DiffReview(props: DiffReviewProps) {
   });
 
   const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
+  const binaryDiff = createMemo(() => {
+    const file = current();
+    return !!file && isBinaryDiff(file.originalContent, file.modifiedContent);
+  });
   const questions = createMemo(() => {
     const file = current();
-    if (!file) return [];
+    if (!file || binaryDiff()) return [];
     const changes = monacoFailed() ? unifiedChanges(file.originalContent, file.modifiedContent) : hunks();
     return changes.flatMap((hunk) => {
       const text = diffQuestion(displayPath(file.path, props.project), file.originalContent, file.modifiedContent, hunk);
@@ -842,7 +846,10 @@ export function DiffReview(props: DiffReviewProps) {
             <Show when={props.onAskAboutChange}>
               <details class="diff-questions">
                 <summary>{zh.askAboutChange}</summary>
-                <Show when={questions().length > 0} fallback={<p>{zh.askAboutChangeUnavailable}</p>}>
+                <Show
+                  when={questions().length > 0}
+                  fallback={<p>{binaryDiff() ? BINARY_DIFF_PLACEHOLDER : zh.askAboutChangeUnavailable}</p>}
+                >
                   <For each={questions()}>
                     {(question) => (
                       <button type="button" class="secondary compact" onClick={() => props.onAskAboutChange?.(question.text)}>

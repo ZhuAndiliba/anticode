@@ -5,7 +5,8 @@ import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFile
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
-  appendDraftPart,
+  appendDraftParts,
+  composerDraftFromMessageEdit,
   hasComposerDraftContent,
   orderedDraftText,
   type DraftPart,
@@ -14,15 +15,16 @@ import {
   snapshotComposerDraft,
   takeFailedComposerDraft,
   updateDraftText,
+  updateQueuedDraft,
   withComposerDraftRecovery,
   type ComposerDraft,
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
 import { restoreOverlayFocus, trapOverlayTab } from "./lib/overlayFocus";
-import { createDraftRestoreGate, createDraftSaveReporter, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
+import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporter, captureDraftRemoval, draftArchive, draftContents, findRestoredTemporaryCascadeId, unpackDraftArchive, type DraftMutation, type DraftSnapshot } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
-import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
+import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
   AlertTriangle,
@@ -94,7 +96,7 @@ import {
 } from "./components/ChatComposer";
 import { ChatFindBar, clearChatFindHighlights, focusChatFindMatch, highlightChatMatches } from "./components/ChatFindBar";
 import { ChatMinimap, type MinimapItem } from "./components/ChatMinimap";
-import { ConfirmDialogHost, askConfirm } from "./components/ConfirmDialog";
+import { ConfirmDialogHost, askConfirm, askConfirmChoice } from "./components/ConfirmDialog";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./components/ContextMenu";
 import { type FileDiffItem } from "./components/DiffReview";
 import { type GitFileDiff } from "./components/GitPanel";
@@ -142,7 +144,8 @@ import {
 import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
 import { commonText, closeGuard, diffReviewText, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
-import { type OpenFileRequest } from "./project-files";
+import { extractCitationDisplayPath, parseFileLocation, splitFilePath, toProjectRelativePath } from "./lib/paths";
+import type { OpenFileRequest, ProjectCodeSelection } from "./project-files";
 import { pluginEventBus } from "./plugins/events";
 import { pluginHost, setPluginNoticeHandler, setPluginViewOpenHandler } from "./plugins/host";
 import { PluginViewHost, SlotHost } from "./plugins/SlotHost";
@@ -310,7 +313,6 @@ type ToastMessage = {
   action?: ToastAction;
 };
 
-const NEW_CHAT_KEY = "__new__";
 const STORAGE_WORKSPACE_MODE = "ag-workspace-mode";
 const STORAGE_RAIL_WIDTH = "ag-rail-width";
 const STORAGE_INSPECTOR_WIDTH = "ag-inspector-width";
@@ -836,16 +838,44 @@ function App() {
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
   const [failedComposerDrafts, setFailedComposerDrafts] = createStore<Record<string, FailedComposerDraft[] | undefined>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
+  const [queuedEdit, setQueuedEdit] = createSignal<{ key: string; id: string; token: symbol }>();
+  const [resendingKeys, setResendingKeys] = createSignal<ReadonlySet<string>>(new Set());
+  const isResending = (key: string) => resendingKeys().has(key);
+  const activeResends = new Map<
+    string,
+    {
+      targetStarted: boolean;
+      prevYouCount: number;
+      sawLiveRunning: boolean;
+    }
+  >();
+  const hasResendingCascade = (host: string, cascadeId: string) => {
+    if (!host || !cascadeId) return false;
+    for (const key of resendingKeys()) {
+      try {
+        const [itemHost, , itemCascade] = JSON.parse(key) as [string, string, string];
+        if (itemHost === host && itemCascade === cascadeId) return true;
+      } catch {
+        // Ignore malformed keys
+      }
+    }
+    return false;
+  };
+  const canSendQueuedMessageNow = (key: string, initialCascade: string) =>
+    !isResending(key) && !(isTemporaryCascadeId(initialCascade) && Boolean(chats[key]?.pending));
   const heldRestoredQueue = new Set<string>();
   const [draftStorageReady, setDraftStorageReady] = createSignal(false);
   let draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let draftSaveChain = Promise.resolve();
+  let persistedDraftRevision: string | undefined;
+  let persistedDraftContents = "{}";
   const [pendingUserEcho, setPendingUserEcho] = createStore<
     Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
   >({});
   const dispatchQueueHead = createQueueDispatcher<QueuedMessage>(
     (key) => queues[key],
     (key, update) => setQueues(key, update),
+    (key, item) => !heldRestoredQueue.has(item.id) && !isQueuedItemEditing(key, item.id),
   );
   const [selectedEffort, setSelectedEffort] = createSignal<ReasoningEffort>("medium");
 
@@ -997,8 +1027,36 @@ function App() {
     ),
   );
 
+  const activeTempByProject = new Map<string, string>();
+  const activePersistedCascade = () => persistedCascadeId(selectedCascade());
   const chatKey = () => makeChatKey(selectedHost(), selectedPath(), selectedCascade());
   createEffect(on(chatKey, closeCompactRail, { defer: true }));
+
+  function isTempChatEmpty(host: string, project: string, tempId: string): boolean {
+    const key = makeChatKey(host, project, tempId);
+    const c = chats[key];
+    return !c?.pending && !c?.messages?.length && !pendingUserEcho[key] &&
+      !hasComposerDraftContent(readComposerDraft(key)) &&
+      !(queues[key]?.length) &&
+      !(failedComposerDrafts[key]?.length);
+  }
+
+  function ensureTempCascade(host: string, project: string, forceFresh = false): string {
+    if (!host || !project) return "";
+    const scope = makeProjectScopeKey(host, project);
+    if (!forceFresh) {
+      const existing = activeTempByProject.get(scope);
+      if (existing) return existing;
+      const restored = findRestoredTemporaryCascadeId(Object.keys(storedDraftScopes()), host, project);
+      if (restored) {
+        activeTempByProject.set(scope, restored);
+        return restored;
+      }
+    }
+    const created = createTemporaryCascadeId(() => makeUid("temp"));
+    activeTempByProject.set(scope, created);
+    return created;
+  }
 
   function closeCompactRail() {
     if (!compactRailOpen()) return;
@@ -1015,22 +1073,27 @@ function App() {
     }
   }
   const chat = () => chats[chatKey()];
+  const sentComposerPrompts = createMemo(() => (chat()?.messages ?? [])
+    .filter((message) => message.role === "you")
+    .map((message) => message.images?.length
+      ? composerDraftFromMessageEdit(message.text, message.images, () => makeUid("recalled-image"))
+      : message.text));
   const isConfiguredProject = createMemo(() => {
     const host = selectedHost();
     const path = selectedPath();
     return !!path && projectPaths(host).includes(path);
   });
   const activeConversation = createMemo(() => {
-    const id = selectedCascade();
+    const id = activePersistedCascade();
     if (!id) return undefined;
     return hostHistory(selectedHost()).items.find((item) => item.cascadeId === id);
   });
   const activeTitle = createMemo(() => {
     const conv = activeConversation();
     if (conv) return conv.title || t.sidebar.untitledConversation;
-    return selectedCascade() ? t.sidebar.untitledConversation : t.chat.newConversationTitle;
+    return activePersistedCascade() ? t.sidebar.untitledConversation : t.chat.newConversationTitle;
   });
-  const canChat = () => isConfiguredProject() || Boolean(selectedCascade());
+  const canChat = () => isConfiguredProject() || Boolean(activePersistedCascade());
   const ready = () => session().phase === "online" && !!session().model && canChat();
   const canBrowse = () => isConfiguredProject() && (session().phase === "online" || !!session().filesReady);
 
@@ -1040,6 +1103,14 @@ function App() {
       if (chats[key]?.pending) count += 1;
     }
     return count;
+  });
+
+  const searchableProjectKey = createMemo(() => isConfiguredProject() ? JSON.stringify([selectedHost(), selectedPath()]) : "");
+  const [mountedSearchScope, setMountedSearchScope] = createSignal("");
+  createEffect(() => {
+    const key = searchableProjectKey();
+    if (key && panelOpen() && tab() === "Search") setMountedSearchScope(key);
+    else setMountedSearchScope((scope) => scope === key ? scope : "");
   });
 
   // Track workbenches whenever Files tab is opened on a configured project
@@ -1172,7 +1243,7 @@ function App() {
   createEffect(() => {
     const host = selectedHost();
     const project = selectedPath();
-    const cascadeId = selectedCascade();
+    const cascadeId = activePersistedCascade();
     if (!host || !cascadeId) return;
     const key = makeChatKey(host, project, cascadeId);
     const seq = ++btwLoadSeq;
@@ -1432,7 +1503,7 @@ function App() {
     }
 
     const activeHost = selectedHost();
-    const activeCid = selectedCascade();
+    const activeCid = activePersistedCascade();
 
     for (const key of Object.keys(chats)) {
       let parsed: [string, string, string];
@@ -1443,7 +1514,7 @@ function App() {
       }
       if (parsed[0] !== host) continue;
       const c = chats[key];
-      const cid = c?.cascadeId || (parsed[2] !== NEW_CHAT_KEY ? parsed[2] : "");
+      const cid = c?.cascadeId || persistedCascadeId(parsed[2]);
       if (!cid || !c || c.loading) continue;
       const isSubscribedActive = host === activeHost && cid === activeCid;
       const hasRunningBgTask = (c.messages ?? []).some((m) =>
@@ -1511,7 +1582,7 @@ function App() {
       }
       if (parsed[0] !== host) continue;
       const c = chats[key];
-      const cid = c?.cascadeId || (parsed[2] !== NEW_CHAT_KEY ? parsed[2] : "");
+      const cid = c?.cascadeId || persistedCascadeId(parsed[2]);
       if (cid && (c?.approvals?.length ?? 0) > 0) {
         result.add(cid);
       }
@@ -1587,7 +1658,7 @@ function App() {
       const [host, projectPath, rawCid] = parsed;
       const c = chats[key];
       if (!c) continue;
-      const cid = c.cascadeId || (rawCid !== NEW_CHAT_KEY ? rawCid : "");
+      const cid = c.cascadeId || persistedCascadeId(rawCid);
       if (!cid) continue;
       const conv = hostHistory(host).items.find((it) => it.cascadeId === cid);
       const title = conv?.title || t.sidebar.untitledConversation;
@@ -1946,36 +2017,64 @@ function App() {
     let unlistenDragDrop: UnlistenFn | undefined;
     let mounted = true;
 
-    void listen<{ activeStreams?: number }>("app:close-requested", async (event) => {
-      if (closeGuardBusy) return;
+    let checkCloseAgain = false;
+    async function handlePendingClose() {
+      if (closeGuardBusy) {
+        checkCloseAgain = true;
+        return;
+      }
       closeGuardBusy = true;
-      const reportedCount =
-        typeof event.payload?.activeStreams === "number" ? event.payload.activeStreams : activeStreamCount();
+      let claimed: { requestToken: string; claimToken: string } | undefined;
       try {
-        if (reportedCount <= 0 && activeStreamCount() <= 0) {
-          await flushStoredDrafts();
-          await invoke("confirm_force_close").catch(() => {});
-          return;
-        }
-        const count = Math.max(reportedCount, activeStreamCount(), 1);
-        const confirmed = await askConfirm({
+        const request = await invoke<{ requestToken: string; claimToken: string; activeStreamCount: number } | null>("claim_close_request");
+        if (!request || !mounted) return;
+        const { requestToken, claimToken } = request;
+        claimed = { requestToken, claimToken };
+        const count = Math.max(request.activeStreamCount, activeStreamCount());
+        if (count > 0 && !await askConfirm({
           title: closeGuard.title,
           message: closeGuard.message(count),
           confirmLabel: closeGuard.confirm,
           cancelLabel: closeGuard.cancel,
-          tone: "warn",
-        });
-        if (confirmed) {
-          await flushStoredDrafts();
-          await invoke("confirm_force_close").catch(() => {});
-        }
+          tone: "danger",
+        })) return;
+        await allowExitAfterDraftSave(
+          async () => {
+            if (hasOpenDraftEditor()) return "failed";
+            const outcome = await queuedDraftSave(true);
+            return hasOpenDraftEditor() ? "failed" : outcome;
+          },
+          async () => {
+            const choice = await askConfirmChoice({
+              title: closeGuard.draftFailureTitle,
+              message: hasOpenDraftEditor() ? closeGuard.draftEditorOpen : closeGuard.draftFailureMessage,
+              confirmLabel: closeGuard.retryDraftSave,
+              cancelLabel: closeGuard.returnToEditor,
+              alternativeLabel: closeGuard.discardAndExit,
+            });
+            return choice === "confirm" ? "retry" : choice === "alternative" ? "discard" : "cancel";
+          },
+          async () => {
+            if (mounted) await invoke("confirm_force_close", claimed);
+          },
+        );
+      } catch {
+        if (mounted) showToast(closeGuard.exitFailed, "error");
       } finally {
+        if (claimed && mounted) await invoke("finish_close_request", claimed).catch(() => {});
         closeGuardBusy = false;
+        if (checkCloseAgain && mounted) {
+          checkCloseAgain = false;
+          void handlePendingClose();
+        }
       }
-    })
+    }
+    void listen("app:close-requested", () => void handlePendingClose())
       .then((fn) => {
-        if (mounted) unlistenClose = fn;
-        else fn();
+        if (mounted) {
+          unlistenClose = fn;
+          void handlePendingClose();
+        } else fn();
       })
       .catch(() => {});
 
@@ -2020,9 +2119,19 @@ function App() {
       truncated: boolean;
     };
 
+    const overUnsupportedComposer = ({ x, y }: { x: number; y: number }) => {
+      const card = document.elementFromPoint(x, y)?.closest(".chat-composer-card");
+      return Boolean(card && !card.hasAttribute("data-native-drop-target"));
+    };
+
     const handleNativeDroppedFiles = async (paths: readonly string[], point: { x: number; y: number }) => {
+      if (paths.length === 0) return;
+      if (overUnsupportedComposer(point)) {
+        showToast(zh.nativeDropUnsupportedEditor, "info");
+        return;
+      }
       const editor = nativeComposerDrop;
-      if (!editor || view() !== "workspace" || !canChat() || paths.length === 0) return;
+      if (!editor || view() !== "workspace" || !canChat()) return;
       const hostObj = current();
       const hostKind = hostObj?.kind ?? "local";
       const wslDistro =
@@ -2131,10 +2240,11 @@ function App() {
         .onDragDropEvent((event) => {
           const payload = event.payload;
           if (payload.type === "enter" || payload.type === "over") {
-            setNativeDropPoint(view() === "workspace" && canChat() ? {
+            const point = {
               x: payload.position.x / window.devicePixelRatio,
               y: payload.position.y / window.devicePixelRatio,
-            } : undefined);
+            };
+            setNativeDropPoint(view() === "workspace" && canChat() && !overUnsupportedComposer(point) ? point : undefined);
           } else if (payload.type === "leave") {
             setNativeDropPoint(undefined);
           } else if (payload.type === "drop") {
@@ -2157,7 +2267,7 @@ function App() {
     const onWindowFocusOrVisible = () => {
       if (document.hidden || view() !== "workspace") return;
       const h = selectedHost();
-      const cid = selectedCascade();
+      const cid = activePersistedCascade();
       if (h && cid) clearUnread(h, cid);
       for (const hostObj of hosts()) {
         if (sessions[hostKey(hostObj.alias)]?.phase === "online") {
@@ -2192,9 +2302,11 @@ function App() {
 
   // Official Antigravity architecture: persistent StreamAgentStateUpdates subscription
   // as the single source of truth for the active open conversation.
+  const [conversationRefresh, setConversationRefresh] = createSignal(0);
   createEffect(() => {
+    conversationRefresh();
     const host = selectedHost();
-    const cascadeId = selectedCascade();
+    const cascadeId = activePersistedCascade();
     const phase = session().phase;
     setReconnectingCascade("");
     if (!host || !cascadeId || phase !== "online") {
@@ -2243,6 +2355,8 @@ function App() {
         }
         if (event.type === "diffs") {
           const diffKey = makeChatKey(host, activeProject, event.cascadeId);
+          const diffGuard = activeResends.get(diffKey);
+          if (diffGuard && !diffGuard.sawLiveRunning) return;
           if (chats[diffKey]) {
             setChats(diffKey, "diffs", event.diffs);
           }
@@ -2266,6 +2380,28 @@ function App() {
         const prevChat = chats[finalKey];
         const prevApprovalsCount = prevChat?.approvals?.length ?? 0;
         const prevError = prevChat?.error;
+        const resendGuard = activeResends.get(finalKey);
+        if (resendGuard) {
+          if (!resendGuard.targetStarted) return;
+          const incomingYouCount =
+            event.type === "snapshot"
+              ? event.messages.filter((m) => m.role === "you").length
+              : (() => {
+                  const prevMsgs = prevChat?.messages ?? [];
+                  const baseIdx = Math.min(event.baseIndex, prevMsgs.length);
+                  return (
+                    prevMsgs.slice(0, baseIdx).filter((m) => m.role === "you").length +
+                    event.tailMessages.filter((m) => m.role === "you").length
+                  );
+                })();
+          const hasNewTurn = incomingYouCount > resendGuard.prevYouCount;
+          if (event.running && hasNewTurn) {
+            resendGuard.sawLiveRunning = true;
+          } else if (!resendGuard.sawLiveRunning || !hasNewTurn) {
+            return;
+          }
+        }
+        const effectiveRunning = event.running || Boolean(resendGuard);
 
         if (event.type === "snapshot") {
           const echo = pendingUserEcho[finalKey];
@@ -2292,8 +2428,8 @@ function App() {
             setChats(finalKey, {
               cascadeId: event.cascadeId,
               loading: false,
-              pending: event.running,
-              stopping: event.running ? (prevChat.stopping ?? false) : false,
+              pending: effectiveRunning,
+              stopping: effectiveRunning ? (prevChat.stopping ?? false) : false,
               approvals: event.approvals,
               diffs: nextDiffs,
               liveActivities: event.liveActivities,
@@ -2307,8 +2443,8 @@ function App() {
               cascadeId: event.cascadeId,
               messages: mergedMsgs,
               loading: false,
-              pending: event.running,
-              stopping: event.running ? (prevChat?.stopping ?? false) : false,
+              pending: effectiveRunning,
+              stopping: effectiveRunning ? (prevChat?.stopping ?? false) : false,
               approvals: event.approvals,
               diffs: nextDiffs,
               liveActivities: event.liveActivities,
@@ -2340,7 +2476,7 @@ function App() {
               cascadeId: event.cascadeId,
               messages: mergedTail,
               loading: false,
-              pending: event.running,
+              pending: effectiveRunning,
               stopping: false,
               approvals: event.approvals,
               diffs: event.diffs ?? [],
@@ -2369,8 +2505,8 @@ function App() {
             setChats(finalKey, {
               cascadeId: event.cascadeId,
               loading: false,
-              pending: event.running,
-              stopping: event.running ? (prevChat.stopping ?? false) : false,
+              pending: effectiveRunning,
+              stopping: effectiveRunning ? (prevChat.stopping ?? false) : false,
               approvals: event.approvals,
               ...(event.diffs !== undefined && event.diffs !== null ? { diffs: event.diffs } : {}),
               liveActivities: event.liveActivities,
@@ -2439,7 +2575,7 @@ function App() {
         hydrated = true;
         if (chatKey() === finalKey) scroll();
 
-        const transitionedToIdle = wasRunning && !event.running;
+        const transitionedToIdle = !resendGuard && wasRunning && !event.running;
         wasRunning = event.running;
 
         // Keep sidebar history status synced immediately with live stream truth (no stale running dots)
@@ -2448,10 +2584,10 @@ function App() {
         if (histItems?.length) {
           const idx = histItems.findIndex((it) => it.cascadeId === event.cascadeId);
           if (idx >= 0) {
-            const desiredStatus = event.running ? "running" : "idle";
+            const desiredStatus = effectiveRunning ? "running" : "idle";
             if (
-              (event.running && histItems[idx].status !== "running") ||
-              (!event.running && histItems[idx].status === "running")
+              (effectiveRunning && histItems[idx].status !== "running") ||
+              (!effectiveRunning && histItems[idx].status === "running")
             ) {
               setHistory(hKey, "items", idx, "status", desiredStatus);
             }
@@ -2498,7 +2634,7 @@ function App() {
           }
         })
         .catch((err) => {
-          if (disposed || epochs.get(host) !== epoch) return;
+          if (disposed || epochs.get(host) !== epoch || activeResends.has(initialKey)) return;
           setChats(initialKey, {
             cascadeId,
             messages: chats[initialKey]?.messages ?? [],
@@ -2520,20 +2656,23 @@ function App() {
   });
 
   function open(alias: string, path = "", cascadeId = "") {
+    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
+    const persisted = persistedCascadeId(resolvedCascade);
     batch(() => {
       selectHost(alias);
       selectPath(path);
-      selectCascade(cascadeId);
+      selectCascade(resolvedCascade);
       setCallback("");
-      if (alias && cascadeId) {
-        clearUnread(alias, cascadeId);
+      if (alias && persisted) {
+        clearUnread(alias, persisted);
       }
     });
   }
 
   function openInWorkspace(alias: string, path = "", cascadeId = "") {
+    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
     const current = currentConversationLocation();
-    const next = { host: alias, project: path, cascade: cascadeId };
+    const next = { host: alias, project: path, cascade: resolvedCascade };
     if (!sameConversation(current, next)) {
       const history = conversationNavigation();
       setConversationNavigation(visitConversation(history.locations, history.index, current, next));
@@ -2551,8 +2690,16 @@ function App() {
 
   function startNewChat(host = selectedHost(), path = selectedPath()) {
     if (!host || !path) return;
-    openInWorkspace(host, path, "");
-    const key = makeChatKey(host, path, "");
+    const current = selectedCascade();
+    const reuseExisting =
+      selectedHost() === host &&
+      selectedPath() === path &&
+      isTemporaryCascadeId(current) &&
+      Boolean(current) &&
+      isTempChatEmpty(host, path, current);
+    const tempId = reuseExisting ? current : ensureTempCascade(host, path, true);
+    openInWorkspace(host, path, tempId);
+    const key = makeChatKey(host, path, tempId);
     setChats(key, {
       messages: [],
       loading: false,
@@ -2647,7 +2794,7 @@ function App() {
     setLsMemoryByHost(hostKey(host), null);
     setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: undefined });
     if (selectedHost() === host) {
-      selectCascade("");
+      selectCascade(ensureTempCascade(host, selectedPath(), false));
     }
     for (const key of Object.keys(chats)) {
       if (key.startsWith(`["${host}",`)) {
@@ -3049,10 +3196,13 @@ function App() {
         hostHistory(host).items.filter((item) => item.cascadeId !== conv.cascadeId),
       );
       clearUnread(host, conv.cascadeId);
+      const fallback = selectedHost() === host && selectedCascade() === conv.cascadeId
+        ? ensureTempCascade(host, selectedPath(), false)
+        : "";
       clearDeletedConversationDrafts(host, new Set([conv.cascadeId]));
-      clearDeletedReadingState(host, new Set([conv.cascadeId]));
+      clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
-        selectCascade("");
+        selectCascade(fallback);
       }
       showToast(zh.deleteConversationDirect, "success");
     } catch (error) {
@@ -3084,22 +3234,25 @@ function App() {
     }
     if (epochs.get(host) !== epoch) return;
     if (deleted.size > 0) {
+      const fallback = selectedHost() === host && deleted.has(selectedCascade())
+        ? ensureTempCascade(host, selectedPath(), false)
+        : "";
       clearDeletedConversationDrafts(host, deleted);
-      clearDeletedReadingState(host, deleted);
+      clearDeletedReadingState(host, deleted, fallback);
       setHistory(
         hostKey(host),
         "items",
         hostHistory(host).items.filter((item) => !deleted.has(item.cascadeId)),
       );
       if (selectedHost() === host && deleted.has(selectedCascade())) {
-        selectCascade("");
+        selectCascade(fallback);
       }
       showToast(zh.batchDeleteConversations(deleted.size), "success");
     }
   }
 
   async function forkConversation(host: string, cascadeId: string, stepIndex?: number, fallbackProject?: string) {
-    if (!host || !cascadeId) return;
+    if (!host || !cascadeId || hasResendingCascade(host, cascadeId)) return;
     try {
       const result = await invoke<ForkResult>("fork_conversation", {
         host,
@@ -3339,7 +3492,7 @@ function App() {
       await runWithHostKeyRetry(() => invoke("upgrade_language_server", { host }));
       if (epochs.get(host) !== epoch) return;
       resetHostChats(host);
-      if (selectedHost() === host) selectCascade("");
+      if (selectedHost() === host) selectCascade(ensureTempCascade(host, selectedPath(), false));
       await poll(host, epoch);
     } catch (error) {
       if (epochs.get(host) !== epoch) return;
@@ -3457,7 +3610,7 @@ function App() {
       await invoke("add_project", { host, path });
       await refresh();
       setCollapsed(hostKey(host), false);
-      openInWorkspace(host, path, host === selectedHost() ? selectedCascade() : "");
+      openInWorkspace(host, path, host === selectedHost() && path === selectedPath() ? selectedCascade() : "");
       closeAdd();
     } catch (error) {
       setProjectError(String(error));
@@ -3467,7 +3620,14 @@ function App() {
   }
 
   // File Opening, Citation, Diff Navigation & Context Menu
-  function openFileInEditor(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
+  function openFileInEditor(info: {
+    path: string;
+    startLine?: number;
+    endLine?: number;
+    column?: number;
+    directory?: boolean;
+    searchMatch?: { literal?: string };
+  }) {
     const host = selectedHost();
     const project = selectedPath();
     if (!host || !project || !isConfiguredProject()) {
@@ -3488,8 +3648,11 @@ function App() {
       startLine: info.startLine,
       endLine: info.endLine,
       column: info.column,
+      directory: info.directory,
+      searchMatch: info.searchMatch,
       nonce: ++openFileNonce,
     });
+    if (info.directory) return;
     const scopeKey = makeProjectScopeKey(host, project);
     setRecentFilesByProject(scopeKey, (prev) => {
       const next = [info.path, ...(prev ?? []).filter((p) => p !== info.path)];
@@ -3497,7 +3660,13 @@ function App() {
     });
   }
 
-  function openFileAtLine(info: { path: string; startLine?: number; endLine?: number; column?: number }) {
+  function openFileAtLine(info: {
+    path: string;
+    startLine?: number;
+    endLine?: number;
+    column?: number;
+    searchMatch?: { literal?: string };
+  }) {
     const host = selectedHost();
     const project = selectedPath();
     if (
@@ -3512,17 +3681,82 @@ function App() {
     openFileInEditor(info);
   }
 
-  function appendCitationToDraft(citation: string) {
-    appendComposerPart(chatKey(), { kind: "file", id: makeUid("file-tag"), text: citation });
-    queueMicrotask(() => composerInputRef?.focus());
+  let citationOpenIntent = 0;
+  async function openComposerFileCitation(citation: string, isEditorCurrent: () => boolean) {
+    const host = selectedHost();
+    const project = selectedPath();
+    const scope = chatKey();
+    const fileIntent = openFileNonce;
+    const intent = ++citationOpenIntent;
+    const isCurrent = () => intent === citationOpenIntent && fileIntent === openFileNonce &&
+      chatKey() === scope && isEditorCurrent();
+    const unusable = () => {
+      if (isCurrent()) showToast(zh.composerReferenceUnavailable(citation), "error");
+    };
+    if (!host || !project || !canBrowse()) {
+      unusable();
+      return;
+    }
+    const raw = extractCitationDisplayPath(citation);
+    const location = parseFileLocation(raw);
+    const direct = toProjectRelativePath(project, raw);
+    const relative = toProjectRelativePath(project, location.path);
+    if (!relative || raw.startsWith("//") || raw.includes("://")) {
+      unusable();
+      return;
+    }
+    const { dir, name } = splitFilePath(relative);
+    try {
+      const entries = await invoke<{ name: string; directory: boolean }[]>("list_project_dir", { host, project, path: dir });
+      if (!isCurrent() || !canBrowse()) return;
+      // A real filename ending in #L12 takes priority over citation syntax.
+      const exact = direct && direct !== relative ? entries.find((item) => item.name === splitFilePath(direct).name) : undefined;
+      const entry = exact || entries.find((item) => item.name === name);
+      if (!entry) {
+        unusable();
+        return;
+      }
+      openFileInEditor({
+        path: exact && direct ? direct : relative,
+        directory: entry.directory,
+        ...(!exact && !entry.directory ? { startLine: location.startLine, endLine: location.endLine, column: location.column } : {}),
+      });
+    } catch {
+      unusable();
+    }
   }
 
-  function appendComposerPart(key: string, part: DraftPart) {
-    const next = appendDraftPart(orderedDrafts[key], drafts[key] ?? "", part);
-    batch(() => {
-      setDrafts(key, orderedDraftText(next));
-      setOrderedDrafts(key, next);
+  function appendCitationToDraft(citation: string) {
+    appendComposerParts([{ kind: "file", id: makeUid("file-tag"), text: citation }]);
+  }
+
+  function appendComposerParts(parts: readonly DraftPart[], quotes: readonly ComposerQuoteAttachment[] = [], pastes: readonly PastedTextCapsule[] = []) {
+    if (!parts.length) return;
+    const key = chatKey();
+    const result = nativeComposerDrop?.append(key, parts, quotes, pastes);
+    if (result === "applied") return;
+    if (result === "busy") {
+      showToast(zh.composerFinishEditingBeforeInsert, "info");
+      return;
+    }
+    const draft = readComposerDraft(key);
+    const ordered = appendDraftParts(draft.ordered, draft.rawText, parts);
+    writeComposerDraft(key, {
+      ...draft, ordered, rawText: orderedDraftText(ordered),
+      quotes: [...draft.quotes, ...quotes], pastedBlocks: [...draft.pastedBlocks, ...pastes],
     });
+    queueMicrotask(() => { if (chatKey() === key) composerInputRef?.focus(); });
+  }
+
+  function appendCodeSelections(snippets: readonly ProjectCodeSelection[]) {
+    const before = composerPastes[chatKey()]?.length ?? 0;
+    const pastes = snippets.map((snippet, offset): PastedTextCapsule => ({
+      id: makeUid("code-selection"), index: before + offset + 1,
+      label: `${snippet.path}:${snippet.startLine}:${snippet.startColumn}–${snippet.endLine}:${snippet.endColumn}${snippet.unsaved ? zh.unsavedCodeCitation : ""}`,
+      text: snippet.text, code: true,
+      charCount: snippet.text.length, lineCount: snippet.text.split(/\r?\n/).length,
+    }));
+    appendComposerParts(pastes.map((paste) => ({ kind: "paste", id: paste.id, text: paste.label! })), [], pastes);
   }
 
   function openFileLinkMenu(info: FileLinkInfo, event: MouseEvent) {
@@ -3656,6 +3890,10 @@ function App() {
     }
     const queued = queues[fromChatKey];
     if (queued?.length) {
+      const edit = queuedEdit();
+      if (edit?.key === fromChatKey && queued.some((item) => item.id === edit.id)) {
+        setQueuedEdit({ ...edit, key: toChatKey });
+      }
       setQueues(toChatKey, [...(queues[toChatKey] ?? []), ...queued]);
       setQueues(fromChatKey, []);
     }
@@ -3707,16 +3945,12 @@ function App() {
       index: nextIndex,
       text: cleaned,
     };
-    batch(() => {
-      setComposerQuotes(key, [...existingQuotes, newQuote]);
-      appendComposerPart(key, { kind: "quote", id: newQuote.id, text: `[Quote #${nextIndex}]` });
-    });
-    queueMicrotask(() => composerInputRef?.focus());
+    appendComposerParts([{ kind: "quote", id: newQuote.id, text: `[Quote #${nextIndex}]` }], [newQuote]);
   }
 
   function openBtwCard(quotedContext?: string) {
     const key = chatKey();
-    const parentCascadeId = selectedCascade();
+    const parentCascadeId = activePersistedCascade();
     const trimmedQuote = quotedContext ? extractNextButtons(quotedContext).body.trim() : "";
     const currentList = [...(btwThreads[key] ?? [])];
 
@@ -3759,8 +3993,9 @@ function App() {
     if (!trimmed) return false;
     const host = selectedHost();
     const project = selectedPath();
-    const parentCascadeId = selectedCascade();
-    const key = makeChatKey(host, project, parentCascadeId);
+    const scopeCascadeId = selectedCascade();
+    const parentCascadeId = persistedCascadeId(scopeCascadeId);
+    const key = makeChatKey(host, project, scopeCascadeId);
     const model = session().model;
     const epoch = epochs.get(host);
 
@@ -3972,7 +4207,7 @@ function App() {
       }
     }
 
-    const parentCascadeId = selectedCascade();
+    const parentCascadeId = activePersistedCascade();
     if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
   }
 
@@ -4004,7 +4239,7 @@ function App() {
   function deleteBtwThread(threadId?: string) {
     const key = chatKey();
     const host = selectedHost();
-    const parentCascadeId = selectedCascade();
+    const parentCascadeId = activePersistedCascade();
     const prevList = btwThreads[key] ?? [];
     const removed = threadId ? prevList.filter((th) => th.id === threadId) : prevList;
     const removedSideIds = removed
@@ -4023,7 +4258,7 @@ function App() {
   function deleteBtwTurn(turnId: string, threadId?: string) {
     const key = chatKey();
     const host = selectedHost();
-    const parentCascadeId = selectedCascade();
+    const parentCascadeId = activePersistedCascade();
     const prevList = btwThreads[key] ?? [];
     const updated = prevList.map((th) => {
       if (threadId && th.id !== threadId) return th;
@@ -4078,7 +4313,7 @@ function App() {
   let highlightedGlobalRow: HTMLElement | undefined;
   const readingIds = createMemo(() => messageReadingIds(chat()?.messages ?? []));
   const readingKeyFor = (host: string, project: string, cascade: string) =>
-    makeChatKey(host, cascade ? "" : project, cascade);
+    makeChatKey(host, persistedCascadeId(cascade) ? "" : project, cascade);
   const readingKey = () => readingKeyFor(selectedHost(), selectedPath(), selectedCascade());
   let activeReadingKey = "";
   let scrollFrame = 0;
@@ -4092,7 +4327,7 @@ function App() {
     if (selectedHost() === host) setNewReadingActivity(false);
   }
 
-  function clearDeletedReadingState(host: string, deleted: ReadonlySet<string>) {
+  function clearDeletedReadingState(host: string, deleted: ReadonlySet<string>, replacementCascade = "") {
     for (const cascade of deleted) {
       const key = readingKeyFor(host, "", cascade);
       readingPositions.delete(key);
@@ -4100,7 +4335,7 @@ function App() {
       setReadingFolds(key, undefined);
     }
     setConversationNavigation(({ locations, index }) =>
-      pruneConversationNavigation(locations, index, currentConversationLocation(), host, deleted));
+      pruneConversationNavigation(locations, index, currentConversationLocation(), host, deleted, replacementCascade));
   }
 
   function readStorage(key: string) {
@@ -4396,15 +4631,19 @@ function App() {
     const frame = requestAnimationFrame(() => {
       if (untrack(pendingGlobalHit) !== pending || readingKey() !== pending.key) return;
       const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(hit.messageId)}"]`);
-      const marks = highlightChatMatches(row, hit.query).marks;
-      if (row && marks.length) {
-        highlightedGlobalRow = row;
-        focusChatFindMatch(marks, 0, jumpToChatFindMatch);
-        setPendingGlobalHit(undefined);
-      } else {
+      if (!row) {
         clearGlobalSearchHit();
         showToast(zh.globalBodyHitUnavailable, "error");
+        return;
       }
+      const marks = highlightChatMatches(row, hit.query).marks;
+      if (marks.length) {
+        highlightedGlobalRow = row;
+        focusChatFindMatch(marks, 0, jumpToChatFindMatch);
+      } else {
+        jumpToChatFindMatch(row);
+      }
+      setPendingGlobalHit(undefined);
     });
     onCleanup(() => cancelAnimationFrame(frame));
   });
@@ -4509,24 +4748,52 @@ function App() {
     }));
   }
 
+  const hasOpenDraftEditor = () => Boolean(document.querySelector(".chat-composer-queue-editor, .md-inline-editor, .chat-composer-paste-modal"));
+
   const ensureDraftsRestored = createDraftRestoreGate(async () => {
-    if (!settings().persistComposerDrafts) return;
-    const archive = await invoke<ReturnType<typeof draftArchive> | null>("load_composer_drafts");
-    if (archive && settings().persistComposerDrafts) batch(() => {
-      for (const [key, entry] of Object.entries(unpackDraftArchive(archive))) {
+    if (persistedDraftRevision !== undefined) return true;
+    const snapshot = await invoke<DraftSnapshot | false>("load_composer_drafts");
+    if (snapshot === false) return false;
+    const stored = snapshot.store ? unpackDraftArchive(snapshot.store) : {};
+    const baseline = draftContents(stored);
+    batch(() => {
+      for (const [key, entry] of Object.entries(stored)) {
         if (!hasComposerDraftContent(readComposerDraft(key))) writeComposerDraft(key, entry.draft);
+        else if (hasComposerDraftContent(entry.draft)) {
+          retainFailedComposerDraft(key, snapshotComposerDraft(makeUid("restored-draft"), entry.draft));
+        }
         if (entry.failed?.length) setFailedComposerDrafts(key, [...(failedComposerDrafts[key] ?? []), ...entry.failed]);
         if (entry.queue?.length) {
           for (const item of entry.queue) heldRestoredQueue.add(item.id);
           setQueues(key, [...(queues[key] ?? []), ...entry.queue]);
         }
       }
+      const host = selectedHost();
+      const project = selectedPath();
+      const current = selectedCascade();
+      if (host && project && isTemporaryCascadeId(current) && isTempChatEmpty(host, project, current)) {
+        const restoredTemp = findRestoredTemporaryCascadeId(Object.keys(stored), host, project);
+        if (restoredTemp && restoredTemp !== current) {
+          activeTempByProject.set(makeProjectScopeKey(host, project), restoredTemp);
+          selectCascade(restoredTemp);
+          setConversationNavigation(({ locations, index }) =>
+            migrateConversationNavigation(locations, index, host, project, current, restoredTemp));
+        }
+      }
     });
+    persistedDraftContents = baseline;
+    persistedDraftRevision = snapshot.revision;
   });
+
+  function serializeDraftOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = draftSaveChain.then(operation);
+    draftSaveChain = result.then(() => {}, () => {});
+    return result;
+  }
 
   async function restoreStoredDrafts() {
     try {
-      await ensureDraftsRestored();
+      await serializeDraftOperation(ensureDraftsRestored);
     } catch {
       showToast(zh.draftRestoreFailed, "error");
     } finally {
@@ -4536,17 +4803,35 @@ function App() {
 
   const reportDraftSave = createDraftSaveReporter(() => showToast(zh.draftSaveFailed, "error"));
 
-  function flushStoredDrafts() {
+  function queuedDraftSave(forExit: boolean) {
     clearTimeout(draftSaveTimer);
-    if (!settings().persistComposerDrafts || !draftStorageReady()) return draftSaveChain;
-    draftSaveChain = draftSaveChain.then(() => reportDraftSave(async () => {
-      if (!settings().persistComposerDrafts) return false;
-      await ensureDraftsRestored();
-      if (!settings().persistComposerDrafts) return false;
-      await invoke("save_composer_drafts", { store: draftArchive(storedDraftScopes()) });
-      return true;
-    }));
-    return draftSaveChain;
+    return serializeDraftOperation(() => reportDraftSave(async () => {
+      if (forExit) {
+        const savedSettings = await invoke<AppSettings>("get_app_settings");
+        if (!savedSettings.persistComposerDrafts) return false;
+      } else if (!settings().persistComposerDrafts) return false;
+      if (!await ensureDraftsRestored()) return false;
+      for (;;) {
+        const scopes = storedDraftScopes();
+        const contents = draftContents(scopes);
+        if (contents === persistedDraftContents) return true;
+        const result = await invoke<DraftMutation | null>("save_composer_drafts", {
+          expectedRevision: persistedDraftRevision, store: draftArchive(scopes),
+        });
+        if (!result) return false;
+        if (result.status === "conflict") {
+          if (forExit) showToast(zh.draftWriteConflict, "error");
+          throw new Error(zh.draftWriteConflict);
+        }
+        persistedDraftRevision = result.revision;
+        persistedDraftContents = contents;
+        if (!forExit) return true;
+      }
+    }, !forExit));
+  }
+
+  function flushStoredDrafts() {
+    if (draftStorageReady() && settings().persistComposerDrafts) void queuedDraftSave(false);
   }
 
   createEffect(() => {
@@ -4560,19 +4845,42 @@ function App() {
   onCleanup(() => clearTimeout(draftSaveTimer));
 
   async function clearSavedComposerDrafts() {
-    clearTimeout(draftSaveTimer);
-    await draftSaveChain;
     try {
-      await invoke("clear_composer_drafts");
-      batch(() => {
-        for (const key of Object.keys(storedDraftScopes())) {
-          writeComposerDraft(key, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
-          setQueues(key, []);
-          setFailedComposerDrafts(key, undefined);
-        }
+      const expected = await serializeDraftOperation(async () => {
+        if (persistedDraftRevision !== undefined) return persistedDraftRevision;
+        if (await ensureDraftsRestored() && persistedDraftRevision !== undefined) return persistedDraftRevision;
+        return invoke<string>("composer_draft_revision");
       });
-      heldRestoredQueue.clear();
-      setDraftStorageReady(true);
+      const confirmed = await askConfirm({
+        title: zh.clearDraftStorageTitle, message: zh.clearDraftStorageWarning, tone: "danger",
+      });
+      if (!confirmed) return;
+      const removal = captureDraftRemoval(storedDraftScopes());
+      clearTimeout(draftSaveTimer);
+      const cleared = await serializeDraftOperation(async () => {
+        const result = await invoke<DraftMutation>("clear_composer_drafts", { expectedRevision: persistedDraftRevision ?? expected });
+        if (result.status === "conflict") {
+          showToast(zh.draftWriteConflict, "error");
+          return false;
+        }
+        persistedDraftRevision = result.revision;
+        persistedDraftContents = "{}";
+        batch(() => {
+          for (const [key, scope] of Object.entries(storedDraftScopes())) {
+            const remaining = removal(key, scope);
+            if (remaining.draft !== scope.draft) writeComposerDraft(key, remaining.draft);
+            if (remaining.failed !== scope.failed) setFailedComposerDrafts(key, remaining.failed);
+            if (remaining.queue !== scope.queue) {
+              const surviving = new Set(remaining.queue?.map((item) => item.id));
+              for (const item of scope.queue ?? []) if (!surviving.has(item.id)) heldRestoredQueue.delete(item.id);
+              setQueues(key, remaining.queue ?? []);
+            }
+          }
+        });
+        setDraftStorageReady(true);
+        return true;
+      });
+      if (cleared) flushStoredDrafts();
     } catch {
       showToast(zh.draftSaveFailed, "error");
     }
@@ -4649,6 +4957,7 @@ function App() {
 
   async function handleComposerPayload(payload: ComposerSendPayload): Promise<boolean> {
     const key = chatKey();
+    if (isResending(key)) return false;
     const trimmed = payload.text.trim();
 
     // Local /goal handling
@@ -4674,7 +4983,7 @@ function App() {
         // Open an empty side card ready for input
         const host = selectedHost();
         const project = selectedPath();
-        const parentCascadeId = selectedCascade();
+        const parentCascadeId = activePersistedCascade();
         const nowIso = new Date().toISOString();
         const list = [...(btwThreads[key] ?? [])];
         list.push({
@@ -4750,8 +5059,36 @@ function App() {
     ]);
   }
 
+  function isQueuedItemEditing(key: string, id: string) {
+    const edit = queuedEdit();
+    return edit?.key === key && edit.id === id;
+  }
+
+  function beginQueueEdit(id: string): ReturnType<NonNullable<ChatComposerProps["onBeginQueueEdit"]>> {
+    const key = chatKey();
+    if (queuedEdit() || !queues[key]?.some((item) => item.id === id)) return;
+    const token = Symbol();
+    setQueuedEdit({ key, id, token });
+    const scope = () => {
+      const edit = queuedEdit();
+      return edit?.token === token ? edit.key : undefined;
+    };
+    return {
+      scope,
+      save(payload) {
+        const destination = scope();
+        if (!destination || chatKey() !== destination) return;
+        const index = queues[destination]?.findIndex((item) => item.id === id) ?? -1;
+        if (index >= 0) setQueues(destination, index, (item) => updateQueuedDraft(item, payload));
+      },
+      close() {
+        if (scope() !== undefined) setQueuedEdit(undefined);
+      },
+    };
+  }
+
   function dispatchQueuedMessage(key: string, host: string, project: string, initialCascade: string, revealPrompt = false) {
-    if (heldRestoredQueue.has(queues[key]?.[0]?.id ?? "")) return;
+    if (isResending(key)) return;
     return dispatchQueueHead(key, (item) =>
       sendMessageInternal({
         host,
@@ -4770,10 +5107,17 @@ function App() {
     host: string,
     project: string,
     initialCascade: string,
-    item: QueuedMessage,
+    id: string,
   ) {
-    if (!host || !initialCascade) return;
-    setQueues(key, (prev) => (prev ?? []).filter((q) => q.id !== item.id));
+    if (
+      !host ||
+      (!persistedCascadeId(initialCascade) && !project) ||
+      !canSendQueuedMessageNow(key, initialCascade) ||
+      isQueuedItemEditing(key, id)
+    ) return;
+    const item = queues[key]?.find((item) => item.id === id);
+    if (!item) return;
+    setQueues(key, (prev) => (prev ?? []).filter((q) => q.id !== id));
     const ok = await sendMessageInternal({
       host,
       project,
@@ -4781,7 +5125,7 @@ function App() {
       text: item.text,
       images: item.images,
       effort: selectedEffort(),
-      allowWhilePending: true,
+      allowWhilePending: !isTemporaryCascadeId(initialCascade),
     });
     if (!ok) {
       setQueues(key, (prev) => [{ ...item, dispatchFailed: true }, ...(prev ?? [])]);
@@ -4803,17 +5147,20 @@ function App() {
     revealPrompt?: boolean;
   }): Promise<boolean> {
     const { host, project, initialCascade } = params;
+    const backendCascadeId = persistedCascadeId(initialCascade);
     const activeKey = makeChatKey(host, project, initialCascade);
     const text = params.text.trim();
     const imageList = params.images ?? [];
     const model = sessions[hostKey(host)]?.model;
     const hostOnline = sessions[hostKey(host)]?.phase === "online";
-    const canSendToTarget = hostOnline && Boolean(model) && (projectPaths(host).includes(project) || Boolean(initialCascade));
+    const canSendToTarget = hostOnline && Boolean(model) && (projectPaths(host).includes(project) || Boolean(backendCascadeId));
+    const wasPending = Boolean(chats[activeKey]?.pending);
     if (
       (!text && imageList.length === 0) ||
       !model ||
       !canSendToTarget ||
-      (!params.allowWhilePending && chats[activeKey]?.pending)
+      isResending(activeKey) ||
+      ((!params.allowWhilePending || !backendCascadeId) && wasPending)
     ) {
       return false;
     }
@@ -4845,14 +5192,14 @@ function App() {
     // Mark sending immediately; messages themselves come strictly from the persistent
     // StreamAgentStateUpdates subscription so UI state can never diverge from LS.
     setChats(activeKey, {
-      cascadeId: initialCascade || undefined,
+      cascadeId: backendCascadeId || undefined,
       messages: existingMsgs,
       loading: false,
       error: undefined,
       lastErrorDiagnosis: null,
       pending: true,
       stopping: false,
-      approvals: params.allowWhilePending ? (chats[activeKey]?.approvals ?? []) : [],
+      approvals: wasPending ? (chats[activeKey]?.approvals ?? []) : [],
       diffs: chats[activeKey]?.diffs ?? [],
       liveActivities: chats[activeKey]?.liveActivities ?? [],
       planSteps: chats[activeKey]?.planSteps ?? [],
@@ -4864,7 +5211,7 @@ function App() {
     if (failedDraft) {
       writeComposerDraft(activeKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
     }
-    if (initialCascade) clearUnread(host, initialCascade);
+    if (backendCascadeId) clearUnread(host, backendCascadeId);
     if (params.revealPrompt !== false) startPromptFollow(activeKey);
     if (chatKey() === activeKey) scroll();
 
@@ -4874,46 +5221,54 @@ function App() {
         project,
         model,
         text: text || displayText,
-        cascadeId: initialCascade || null,
+        cascadeId: backendCascadeId || null,
         images: wireImages.length > 0 ? wireImages : null,
         effort: params.effort ?? (selectedEffort() || null),
       });
       if (epochs.get(host) !== epoch) return false;
-      if (returnedCascadeId && returnedCascadeId !== initialCascade) {
-        const echoToMove = pendingUserEcho[activeKey];
-        setPendingUserEcho(activeKey, null);
-        if (echoToMove) {
-          const nextKey = makeChatKey(host, project, returnedCascadeId);
-          setPendingUserEcho(nextKey, echoToMove);
-        }
-        migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
-        if (!initialCascade) {
-          const draftKey = readingKeyFor(host, project, initialCascade);
-          const nextKey = readingKeyFor(host, project, returnedCascadeId);
-          const position = readingPositions.get(draftKey);
-          if (position) readingPositions.set(nextKey, position);
-          readingPositions.delete(draftKey);
-          const folds = readingFolds[draftKey];
-          if (folds) {
-            setReadingFolds(nextKey, { ...folds, ...readingFolds[nextKey] });
-            setReadingFolds(draftKey, undefined);
+      if (returnedCascadeId && returnedCascadeId !== backendCascadeId) {
+        batch(() => {
+          const echoToMove = pendingUserEcho[activeKey];
+          setPendingUserEcho(activeKey, null);
+          if (echoToMove) {
+            const nextKey = makeChatKey(host, project, returnedCascadeId);
+            setPendingUserEcho(nextKey, echoToMove);
           }
-          readingTail.delete(draftKey);
-        }
-        setChats(activeKey, {
-          messages: [],
-          loading: false,
-          pending: false,
-          stopping: false,
-          approvals: [],
-          diffs: [],
-          liveActivities: [],
-          planSteps: [],
-          error: undefined,
+          migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
+          if (isTemporaryCascadeId(initialCascade)) {
+            const draftKey = readingKeyFor(host, project, initialCascade);
+            const nextKey = readingKeyFor(host, project, returnedCascadeId);
+            const position = readingPositions.get(draftKey);
+            if (position) readingPositions.set(nextKey, position);
+            readingPositions.delete(draftKey);
+            const folds = readingFolds[draftKey];
+            if (folds) {
+              setReadingFolds(nextKey, { ...folds, ...readingFolds[nextKey] });
+              setReadingFolds(draftKey, undefined);
+            }
+            readingTail.delete(draftKey);
+            const projectScope = makeProjectScopeKey(host, project);
+            if (activeTempByProject.get(projectScope) === initialCascade) {
+              activeTempByProject.delete(projectScope);
+            }
+            setConversationNavigation(({ locations, index }) =>
+              migrateConversationNavigation(locations, index, host, project, initialCascade, returnedCascadeId));
+          }
+          setChats(activeKey, {
+            messages: [],
+            loading: false,
+            pending: false,
+            stopping: false,
+            approvals: [],
+            diffs: [],
+            liveActivities: [],
+            planSteps: [],
+            error: undefined,
+          });
+          if (selectedHost() === host && selectedPath() === project && selectedCascade() === initialCascade) {
+            selectCascade(returnedCascadeId);
+          }
         });
-        if (selectedHost() === host && selectedPath() === project && selectedCascade() === initialCascade) {
-          selectCascade(returnedCascadeId);
-        }
       }
       void loadHistory(host, epoch);
       return true;
@@ -4926,7 +5281,7 @@ function App() {
       const key = readingKeyFor(host, project, initialCascade);
       if (readingPositions.get(key)?.kind === "prompt") readingPositions.set(key, { kind: "bottom" });
       if (epochs.get(host) === epoch) {
-        if (!params.allowWhilePending) {
+        if (!wasPending) {
           setChats(activeKey, { pending: false, stopping: false, error: errStr });
           void diagnoseAndStoreError(activeKey, errStr);
         }
@@ -4942,10 +5297,11 @@ function App() {
   ) {
     const host = selectedHost();
     const project = selectedPath();
-    const cascadeId = selectedCascade();
+    const cascadeId = activePersistedCascade();
     const model = session().model;
-    let activeKey = makeChatKey(host, project, cascadeId);
-    const prevMessages = chats[activeKey]?.messages ?? [];
+    const sourceKey = makeChatKey(host, project, cascadeId);
+    let activeKey = sourceKey;
+    const prevMessages = chats[sourceKey]?.messages ?? [];
     const keptImages = payload.images.map((img) => ({
       index: img.index, name: img.name, mimeType: img.mimeType, dataUrl: img.previewUrl,
     }));
@@ -4954,7 +5310,7 @@ function App() {
       (keptImages.length > 0 ? keptImages.map((img) => `[Image #${img.index}]`).join(" ") : "");
     if (!host || !cascadeId || (!trimmed && keptImages.length === 0)) return;
     const failedEdit = snapshotComposerDraft(makeUid("failed-draft"), payload);
-    if (!model || stepIndex == null || chats[activeKey]?.pending) {
+    if (!model || stepIndex == null || isResending(sourceKey) || chats[activeKey]?.pending) {
       retainFailedComposerDraft(activeKey, failedEdit);
       return;
     }
@@ -4964,51 +5320,72 @@ function App() {
       .map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }));
 
     const epoch = epochs.get(host);
-    const truncated: Message[] = [
-      ...prevMessages.slice(0, msgIndex),
-      {
-        role: "you",
-        stepIndex,
-        text: trimmed,
-        images: keptImages.length > 0 ? keptImages : undefined,
-      },
-      { role: "assistant", text: "" },
-    ];
-    setChats(activeKey, {
-      cascadeId,
-      messages: truncated,
-      loading: false,
-      pending: true,
-      stopping: false,
-      error: undefined,
-      lastErrorDiagnosis: null,
-      approvals: [],
-      liveActivities: [],
-      lastActivityAt: Date.now(),
+    // The subscription may report idle before the edit command has sent its prompt.
+    activeResends.set(sourceKey, {
+      targetStarted: false,
+      prevYouCount: prevMessages.filter((m) => m.role === "you").length,
+      sawLiveRunning: false,
     });
-    startPromptFollow(activeKey);
-    if (chatKey() === activeKey) scroll();
-
+    setResendingKeys((keys) => new Set([...keys, sourceKey]));
+    // Keep the source transcript intact until the server confirms where the edit runs.
+    setChats(sourceKey, { pending: true, stopping: false, error: undefined, lastErrorDiagnosis: null });
+    let targetStarted = false;
     let finalCascadeId = cascadeId;
     let wasCancelled = false;
     let lastReplyText = "";
+    let succeeded = false;
+    let refreshAfterResend = false;
+
+    function startEditTarget(id: string) {
+      if (targetStarted) return;
+      targetStarted = true;
+      finalCascadeId = id;
+      const nextKey = makeChatKey(host, project, id);
+      const showTarget = chatKey() === sourceKey;
+      const fresh = stepIndex === 0 && id !== cascadeId;
+      const prefix = fresh ? [] : prevMessages.slice(0, msgIndex);
+      const messages: Message[] = [
+        ...prefix,
+        { role: "you", stepIndex: fresh ? 0 : stepIndex, text: trimmed, images: keptImages.length ? keptImages : undefined },
+        { role: "assistant", text: "" },
+      ];
+      const prevYouCount = prefix.filter((m) => m.role === "you").length;
+      if (nextKey !== sourceKey) activeResends.delete(sourceKey);
+      activeResends.set(nextKey, {
+        targetStarted: true,
+        prevYouCount,
+        sawLiveRunning: false,
+      });
+      batch(() => {
+        if (nextKey !== sourceKey) setResendingKeys((keys) => new Set([...keys, nextKey]));
+        if (nextKey !== sourceKey) setChats(sourceKey, { pending: false, stopping: false });
+        activeKey = nextKey;
+        setChats(activeKey, {
+          cascadeId: id,
+          messages,
+          loading: false,
+          pending: true,
+          stopping: false,
+          error: undefined,
+          lastErrorDiagnosis: null,
+          approvals: [],
+          liveActivities: [],
+          lastActivityAt: Date.now(),
+        });
+        startPromptFollow(activeKey);
+        if (showTarget && id !== cascadeId) selectCascade(id);
+      });
+      if (chatKey() === activeKey) scroll();
+    }
 
     const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
       if (epochs.get(host) !== epoch) return;
-      if (event.type === "started" && event.cascadeId) {
-        finalCascadeId = event.cascadeId;
-        const nextKey = makeChatKey(host, project, event.cascadeId);
-        if (nextKey !== activeKey) {
-          const snapshot = chats[activeKey];
-          setChats(nextKey, { ...snapshot, cascadeId: event.cascadeId, pending: true });
-          activeKey = nextKey;
-          if (selectedHost() === host && selectedCascade() === cascadeId) {
-            selectCascade(event.cascadeId);
-          }
-        }
+      if (event.type === "started") {
+        startEditTarget(event.cascadeId);
         return;
       }
+      if (!targetStarted) return;
       setChats(activeKey, "lastActivityAt", Date.now());
       switch (event.type) {
         case "reply":
@@ -5056,31 +5433,47 @@ function App() {
         channel,
       });
       if (epochs.get(host) === epoch && result.cascadeId) {
-        finalCascadeId = result.cascadeId;
-        const nextKey = makeChatKey(host, project, result.cascadeId);
-        if (nextKey !== activeKey) {
-          const snapshot = chats[activeKey];
-          setChats(nextKey, { ...snapshot, cascadeId: result.cascadeId, pending: false, stopping: false });
-          activeKey = nextKey;
-          if (selectedHost() === host && selectedCascade() === cascadeId) {
-            selectCascade(result.cascadeId);
-          }
-        }
+        succeeded = true;
+        startEditTarget(result.cascadeId);
         void loadHistory(host, epoch, true);
+        if (result.strategy === "recreate" && !wasCancelled) showToast(zh.editResentInNewConversation, "success");
         if (!wasCancelled) {
           notifyIfNeeded("finished", host, project, finalCascadeId, extractNextButtons(lastReplyText).body);
         }
       }
     } catch (error) {
       const errStr = String(error);
-      retainFailedComposerDraft(activeKey, failedEdit);
+      retainFailedComposerDraft(sourceKey, failedEdit);
       if (epochs.get(host) === epoch) {
         setChats(activeKey, "error", errStr);
         void diagnoseAndStoreError(activeKey, errStr);
+        if (targetStarted && activeKey === sourceKey && chatKey() === sourceKey) {
+          refreshAfterResend = true;
+        } else if (activeKey !== sourceKey) {
+          void loadHistory(host, epoch, true);
+          showToast(zh.editResendFailedInNewConversation, "error", {
+            label: zh.returnToOriginalConversation,
+            run: () => openInWorkspace(host, project, cascadeId),
+          });
+        }
       }
     } finally {
+      const finishedGuard = activeResends.get(activeKey);
+      activeResends.delete(sourceKey);
+      activeResends.delete(activeKey);
+      batch(() => {
+        if (epochs.get(host) === epoch) setChats(activeKey, { pending: false, stopping: false, approvals: [] });
+        setResendingKeys((keys) => {
+          const next = new Set(keys);
+          next.delete(sourceKey);
+          next.delete(activeKey);
+          return next;
+        });
+      });
       if (epochs.get(host) === epoch) {
-        setChats(activeKey, { pending: false, stopping: false, approvals: [] });
+        if ((refreshAfterResend || (succeeded && finishedGuard && !finishedGuard.sawLiveRunning)) && chatKey() === activeKey) {
+          setConversationRefresh((revision) => revision + 1);
+        }
         if (project) {
           void refreshGitStatus(host, project);
           if ((chats[activeKey]?.diffs?.length ?? 0) > 0) {
@@ -5103,7 +5496,7 @@ function App() {
     const messageCount = currentChat.messages.length;
     setChats(key, { stopping: true, error: undefined });
     try {
-      await invoke("cancel_chat", { host, project, cascadeId: selectedCascade() || null });
+      await invoke("cancel_chat", { host, project, cascadeId: activePersistedCascade() || null });
     } catch (error) {
       if (epochs.get(host) === epoch && chats[key]?.messages.length === messageCount && chats[key].pending) {
         setChats(key, { stopping: false, error: `${reviewText.chat.stopError}：${String(error)}` });
@@ -5128,7 +5521,7 @@ function App() {
   const activeFileCandidateScope = createMemo(() => fileCandidateScope(selectedHost(), selectedPath()));
   const activeMentionConversations = createMemo<readonly MentionConversationItem[]>(() => {
     const host = selectedHost();
-    const currentId = selectedCascade();
+    const currentId = activePersistedCascade();
     return hostHistory(host)
       .items.filter((item) => !item.archived && item.cascadeId !== currentId)
       .map((item) => {
@@ -5147,7 +5540,7 @@ function App() {
   });
   const activeRecentFiles = createMemo<readonly string[]>(() => recentFilesByProject[activeProjectScope()] ?? []);
   const activeConversationSummary = createMemo(() => {
-    const cid = selectedCascade();
+    const cid = activePersistedCascade();
     if (!cid) return undefined;
     return hostHistory(selectedHost()).items.find((item) => item.cascadeId === cid);
   });
@@ -5204,7 +5597,7 @@ function App() {
     const defaultWinMs = defaultModelCacheWindowMs(activeModel);
     const dbObs = computeConversationCacheObservation(
       usageDashboardByHost[hostKey(selectedHost())]?.requests,
-      selectedCascade(),
+      activePersistedCascade(),
       activeModel,
     );
     const telExp = tel?.cacheExpiresAt ?? null;
@@ -5302,7 +5695,7 @@ function App() {
     const diagnosticsText = [
       `Host: ${selectedHost()} (${current()?.label ?? ""})`,
       `Project: ${selectedPath()}`,
-      `CascadeId: ${selectedCascade() || "(new)"}`,
+      `CascadeId: ${activePersistedCascade() || "(new)"}`,
       `Model: ${session().model ?? ""}`,
       `LS Version: ${session().languageServerVersion ?? "unknown"}`,
       `LS Memory: ${mem ? formatBytes(mem.rssBytes) : "unknown"}`,
@@ -5350,7 +5743,7 @@ function App() {
     const hasDiffs = effectiveDiffItems().length > 0;
     const emptyNewChat = c
       ? !c.loading && c.messages.length === 0 && !c.pending
-      : isConfiguredProject() && !selectedCascade();
+      : isConfiguredProject() && !activePersistedCascade();
     if (!hasDiffs && emptyNewChat) {
       if (untrack(inspector)) {
         setInspector(false);
@@ -5532,7 +5925,7 @@ function App() {
                                 view() === "workspace" && selectedHost() === host.alias ? selectedPath() : null
                               }
                               selectedCascadeId={
-                                view() === "workspace" && selectedHost() === host.alias ? selectedCascade() : null
+                                view() === "workspace" && selectedHost() === host.alias ? activePersistedCascade() : null
                               }
                               collapsedProjects={collapsedProjectSetForHost(host.alias)}
                               conversationStatuses={conversationStatusesForHost(host.alias)}
@@ -5725,7 +6118,7 @@ function App() {
                 dashboardForHost={(alias) => usageDashboardByHost[hostKey(alias)] ?? null}
                 onRefreshHostDashboard={(alias, force) => refreshHostUsageDashboard(alias, force)}
                 onRefreshHostQuota={(alias) => refreshHostQuota(alias)}
-                activeConversationId={selectedCascade() || null}
+                activeConversationId={activePersistedCascade() || null}
                 initialSubTab={overviewInit().subTab}
                 initialEventFilter={overviewInit().eventFilter}
                 initialModelsMode={overviewInit().modelsMode}
@@ -5959,7 +6352,7 @@ function App() {
                     }
                   >
                     <Show
-                      when={session().phase === "online" && (selectedPath() || selectedCascade())}
+                      when={session().phase === "online" && (selectedPath() || activePersistedCascade())}
                       fallback={
                         <Show
                           when={!(filesVisible() && canBrowse())}
@@ -6154,7 +6547,7 @@ function App() {
                               </button>
                             </div>
                           </div>
-                          <Show when={selectedCascade() && selectedPath() && !isConfiguredProject()}>
+                          <Show when={activePersistedCascade() && selectedPath() && !isConfiguredProject()}>
                             <div class="unmapped-banner">
                               <span>{t.chat.readOnlyHint}</span>
                               <button
@@ -6297,17 +6690,17 @@ function App() {
                                                         onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                         onForkHere={
-                                                          selectedCascade() && !chat()?.pending
+                                                          activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
                                                             ? () =>
                                                                 void forkConversation(
                                                                   selectedHost(),
-                                                                  selectedCascade(),
+                                                                  activePersistedCascade(),
                                                                   message.stepIndex,
                                                                 )
                                                             : undefined
                                                         }
                                                         onEditResend={
-                                                          selectedCascade() && !chat()?.pending && ready() && message.stepIndex != null
+                                                          activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending && ready() && message.stepIndex != null
                                                             ? (payload) =>
                                                                 void editAndResendMessage(
                                                                   index(),
@@ -6323,6 +6716,7 @@ function App() {
                                                           mentionConversationKey: chatKey(),
                                                           mentionConversations: activeMentionConversations(),
                                                           longPasteThreshold: settings().pasteCollapseThreshold ?? 600,
+                                                          onOpenFileCitation: (citation, isCurrent) => void openComposerFileCitation(citation, isCurrent),
                                                         }}
                                                         onQuote={(txt) => quoteTextToComposer(txt)}
                                                         onAskBtw={(txt) => openBtwCard(txt)}
@@ -6394,11 +6788,11 @@ function App() {
                                                             onOpenSwarm={() => selectPanel("Swarm")}
                                                             onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
                                                             onForkHere={
-                                                              selectedCascade() && !chat()?.pending
+                                                              activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
                                                                 ? () =>
                                                                     void forkConversation(
                                                                       selectedHost(),
-                                                                      selectedCascade(),
+                                                                      activePersistedCascade(),
                                                                       message.stepIndex,
                                                                     )
                                                                 : undefined
@@ -6422,11 +6816,11 @@ function App() {
                                                       onOpenSwarm={() => selectPanel("Swarm")}
                                                       onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
                                                       onForkHere={
-                                                        selectedCascade() && !chat()?.pending
+                                                        activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
                                                           ? () =>
                                                               void forkConversation(
                                                                 selectedHost(),
-                                                                selectedCascade(),
+                                                                activePersistedCascade(),
                                                                 message.stepIndex,
                                                               )
                                                           : undefined
@@ -6492,7 +6886,7 @@ function App() {
                                         approval={approval()}
                                         host={selectedHost()}
                                         project={selectedPath()}
-                                        cascadeId={selectedCascade() || undefined}
+                                        cascadeId={activePersistedCascade() || undefined}
                                       />
                                     )}
                                   </Show>
@@ -6541,7 +6935,7 @@ function App() {
                               <Show
                                 when={
                                   reconnectingCascade() &&
-                                  reconnectingCascade() === selectedCascade()
+                                  reconnectingCascade() === activePersistedCascade()
                                 }
                               >
                                 <div class="chat-bg-wakeup-bar" role="status">
@@ -6661,6 +7055,7 @@ function App() {
                                   (composerPastes[chatKey()]?.length ?? 0) > 0)
                               }
                               pending={!!chat()?.pending}
+                              submissionBlocked={isResending(chatKey())}
                               awaitingApproval={awaitingApproval()}
                               stopping={!!chat()?.stopping}
                               models={session().models ?? []}
@@ -6681,8 +7076,9 @@ function App() {
                               fileCandidates={fileCandidates}
                               mentionScope={canBrowse() ? activeFileCandidateScope() : undefined}
                               mentionConversationKey={chatKey()}
-                              sentPrompts={(chat()?.messages ?? []).filter((message) => message.role === "you").map((message) => message.text)}
+                              sentPrompts={sentComposerPrompts()}
                               mentionConversations={activeMentionConversations()}
+                              onOpenFileCitation={(citation, isCurrent) => void openComposerFileCitation(citation, isCurrent)}
                               onOpenBtw={() => openBtwCard()}
                               btwActiveCount={activeBtwThreads().length}
                               slashCommands={activeSlashCommands()}
@@ -6691,21 +7087,18 @@ function App() {
                                 setQueues(chatKey(), (prev) => [...(prev ?? []), item])
                               }
                               onReorderQueue={(next) => setQueues(chatKey(), next)}
-                              onUpdateQueuedMessage={(id, nextText) =>
-                                setQueues(chatKey(), (prev) =>
-                                  (prev ?? []).map((item) => (item.id === id ? { ...item, text: nextText, draft: undefined } : item)),
-                                )
-                              }
+                              onBeginQueueEdit={beginQueueEdit}
                               onRemoveQueuedMessage={(id) =>
                                 setQueues(chatKey(), (prev) => (prev ?? []).filter((item) => item.id !== id))
                               }
-                              onSendQueuedNow={(item) =>
+                              canSendQueuedNow={canSendQueuedMessageNow(chatKey(), selectedCascade())}
+                              onSendQueuedNow={(id) =>
                                 void sendQueuedMessageNow(
                                   chatKey(),
                                   selectedHost(),
                                   selectedPath(),
                                   selectedCascade(),
-                                  item,
+                                  id,
                                 )
                               }
                               onClearQueue={() => setQueues(chatKey(), [])}
@@ -6726,7 +7119,7 @@ function App() {
                               replySuggestions={(() => {
                                 if (settings().showReplySuggestions === false) return [];
                                 const c = chat();
-                                if (!c || c.pending || !c.messages.length) return [];
+                                if (!c || c.pending || isResending(chatKey()) || !c.messages.length) return [];
                                 const lastIdx = c.messages.length - 1;
                                 const lastMsg = c.messages[lastIdx];
                                 if (!lastMsg || lastMsg.role !== "assistant" || !lastMsg.text) return [];
@@ -6755,7 +7148,7 @@ function App() {
                                   ? zh.composeWrap
                                   : t.chat.enterToSend
                               }
-                              resumedBadge={selectedCascade() ? t.chat.resumedBadge : undefined}
+                              resumedBadge={activePersistedCascade() ? t.chat.resumedBadge : undefined}
                               inputRef={(el) => {
                                 composerInputRef = el;
                               }}
@@ -6840,20 +7233,13 @@ function App() {
                           ? openFileRequest()
                           : null
                       }
-                      onCiteSelection={(citation) => {
-                        if (selectedHost() === item.host && selectedPath() === item.project) appendCitationToDraft(citation);
-                      }}
-                      onCiteSelectedCode={(snippets) => batch(() => {
+                      onCiteSelections={(citations) => {
                         if (selectedHost() !== item.host || selectedPath() !== item.project) return;
-                        for (const snippet of snippets) {
-                          const lines = snippet.startLine === snippet.endLine
-                            ? `#L${snippet.startLine}` : `#L${snippet.startLine}-L${snippet.endLine}`;
-                          quoteTextToComposer(
-                            `${snippet.path}${lines}${snippet.unsaved ? zh.unsavedCodeCitation : ""}\n${snippet.text}`,
-                            true,
-                          );
-                        }
-                      })}
+                        appendComposerParts(citations.map((text) => ({ kind: "file", id: makeUid("file-tag"), text })));
+                      }}
+                      onCiteSelectedCode={(snippets) => {
+                        if (selectedHost() === item.host && selectedPath() === item.project) appendCodeSelections(snippets);
+                      }}
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
@@ -6861,14 +7247,20 @@ function App() {
                   )}
                 </For>
 
-                {/* Workspace Search Panel */}
-                <Show when={panelOpen() && tab() === "Search" && isConfiguredProject()}>
+                {/* Workspace Search Panel — stays mounted per scope so results survive tab switches */}
+                <Show when={searchableProjectKey() === mountedSearchScope() && mountedSearchScope()} keyed>
                   <WorkspaceSearchPanel
                     host={selectedHost()}
                     project={selectedPath()}
                     visible={panelOpen() && tab() === "Search"}
                     connected={canBrowse()}
-                    onOpenMatch={(path, line, column) => openFileAtLine({ path, startLine: line, column })}
+                    onOpenMatch={(path, line, column, literal) =>
+                      openFileInEditor({
+                        path,
+                        startLine: line,
+                        column,
+                        searchMatch: { literal },
+                      })}
                     onClose={() => setInspector(false)}
                   />
                 </Show>
@@ -6957,7 +7349,7 @@ function App() {
                     dashboardForHost={(alias) => usageDashboardByHost[hostKey(alias)] ?? null}
                     onRefreshHostDashboard={(alias, force) => refreshHostUsageDashboard(alias, force)}
                     onRefreshHostQuota={(alias) => refreshHostQuota(alias)}
-                    activeConversationId={selectedCascade() || null}
+                    activeConversationId={activePersistedCascade() || null}
                     cacheKeepaliveEnabled={Boolean(settings().cacheKeepaliveEnabled)}
                     autoCompactTokens={settings().autoCompactTokens ?? 0}
                     onToggleCacheKeepalive={(enabled) => void patchAppSettings({ cacheKeepaliveEnabled: enabled })}
@@ -7002,7 +7394,7 @@ function App() {
                   <SwarmBoard
                     host={selectedHost()}
                     project={selectedPath()}
-                    cascadeId={selectedCascade()}
+                    cascadeId={activePersistedCascade()}
                     ready={ready()}
                     busy={!!chat()?.pending}
                     embedded={true}

@@ -378,7 +378,11 @@ pub async fn fork_conversation(
             }
         }
     };
-    parse_fork_response(&resp)
+    let forked = parse_fork_response(&resp)?;
+    if forked.cascade_id == cascade_id {
+        bail!("语言服务返回了原会话 ID，无法分叉。");
+    }
+    Ok(forked)
 }
 
 fn format_fork_fallback_error(err: &anyhow::Error) -> anyhow::Error {
@@ -1031,73 +1035,51 @@ async fn prepare_edit_target(
     // Best-effort cancel any in-flight generation before rewinding.
     let _ = chat::cancel(remote, cascade_id).await;
 
-    // Strategy 1: Native RevertToCascadeStep when reverting to an earlier step.
-    if step_index > 0 {
-        let revert_body = build_revert_step_request(cascade_id, step_index)?;
-        match remote.unary("RevertToCascadeStep", revert_body).await {
-            Ok(_) => {
-                return Ok(EditResendResult {
-                    cascade_id: cascade_id.to_owned(),
-                    strategy: "revert".into(),
-                    reverted_to_step: Some(step_index - 1),
-                });
-            }
-            Err(revert_err) => {
-                crate::logging::info(&format!(
-                    "RevertToCascadeStep failed for {cascade_id} at step {step_index}: {revert_err:#}; trying ForkConversation fallback"
-                ));
-                // Strategy 2: Fork at step_index - 1 so edited prompt runs on a clean branch.
-                if let Ok(forked) =
-                    fork_conversation(remote, cascade_id, Some(step_index - 1)).await
-                {
-                    return Ok(EditResendResult {
-                        cascade_id: forked.cascade_id,
-                        strategy: "fork".into(),
-                        reverted_to_step: Some(step_index - 1),
-                    });
-                }
-                return Err(anyhow::anyhow!(
-                    "无法回退到步骤 {step_index} 并重发消息（RevertToCascadeStep 与分叉回退均不可用）：{revert_err:#}"
-                ));
-            }
+    let reverted_to_step = Some(step_index.saturating_sub(1));
+    let revert_body = build_revert_step_request(cascade_id, step_index)?;
+    let revert_err = match remote.unary("RevertToCascadeStep", revert_body).await {
+        Ok(_) => {
+            return Ok(EditResendResult {
+                cascade_id: cascade_id.to_owned(),
+                strategy: "revert".into(),
+                reverted_to_step,
+            });
         }
-    }
-
-    // step_index == 0: try RevertToCascadeStep(0) first, else recreate via workspace URI + DeleteCascadeTrajectory.
-    if remote
-        .unary(
-            "RevertToCascadeStep",
-            json!({
-                "cascadeId": cascade_id,
-                "stepIndex": 0,
-                "conversationOnly": true,
-            }),
-        )
-        .await
-        .is_ok()
-    {
-        return Ok(EditResendResult {
-            cascade_id: cascade_id.to_owned(),
-            strategy: "revert".into(),
-            reverted_to_step: Some(0),
-        });
-    }
-
-    let workspace_path = match chat::load_conversation(remote, cascade_id).await {
-        Ok(loaded) => loaded.workspace_paths.into_iter().next(),
-        Err(_) => None,
+        Err(err) => err,
     };
-    if let Some(project_path) = workspace_path {
-        let fresh_id = chat::start(remote, &project_path).await?;
-        let _ = chat::delete_conversation(remote, cascade_id).await;
+
+    if step_index > 0 {
+        crate::logging::info(&format!(
+            "RevertToCascadeStep failed for {cascade_id} at step {step_index}: {revert_err:#}; trying ForkConversation fallback"
+        ));
+        let forked = fork_conversation(remote, cascade_id, reverted_to_step)
+            .await
+            .with_context(|| format!(
+                "无法回退到步骤 {step_index} 并重发消息（RevertToCascadeStep 与分叉回退均不可用）：{revert_err:#}"
+            ))?;
         return Ok(EditResendResult {
-            cascade_id: fresh_id,
-            strategy: "recreate".into(),
-            reverted_to_step: Some(0),
+            cascade_id: forked.cascade_id,
+            strategy: "fork".into(),
+            reverted_to_step,
         });
     }
 
-    bail!("无法从首条消息回退重发：语言服务不支持回退且未解析到会话工作区路径。");
+    // A failed first-step revert falls back to a new conversation without deleting the source.
+    let project_path = chat::load_conversation(remote, cascade_id)
+        .await
+        .ok()
+        .and_then(|loaded| loaded.workspace_paths.into_iter().next())
+        .context("无法从首条消息回退重发：语言服务不支持回退且未解析到会话工作区路径。")?;
+    let fresh_id = chat::start(remote, &project_path).await?;
+    let fresh_id = chat::validate_cascade_id(&fresh_id)?;
+    if fresh_id == cascade_id {
+        bail!("语言服务返回了原会话 ID，无法在新会话中重发。");
+    }
+    Ok(EditResendResult {
+        cascade_id: fresh_id.to_owned(),
+        strategy: "recreate".into(),
+        reverted_to_step,
+    })
 }
 
 pub async fn edit_and_resend(
@@ -1146,6 +1128,9 @@ pub async fn edit_and_resend_streaming(
     let _ = build_send_user_message_payload(cascade_id, text, config, &opts)?;
 
     let target = prepare_edit_target(remote, cascade_id, step_index).await?;
+    stream.send(chat::ChatEvent::Started {
+        cascade_id: target.cascade_id.clone(),
+    })?;
     chat::send_message(
         remote,
         &target.cascade_id,
@@ -2586,6 +2571,102 @@ mod tests {
 
         let zero_req = build_revert_step_request("conv-9", 0).unwrap();
         assert_eq!(zero_req["stepIndex"], 0);
+    }
+
+    #[tokio::test]
+    async fn first_step_resend_never_deletes_source_or_sends_to_reused_id() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        for (created, rejects_send, expected_error) in [
+            (Some("fresh"), false, None),
+            (Some("fresh"), true, Some("fixture send rejected")),
+            (Some(" source "), false, Some("原会话 ID")),
+            (None, false, Some("fixture create rejected")),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let method = line.split_whitespace().nth(1).unwrap()
+                        .rsplit('/').next().unwrap().to_owned();
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let (name, value) = line.split_once(':').unwrap();
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    let (status, reply) = match method.as_str() {
+                        "CancelCascadeInvocation" => ("200 OK", json!({})),
+                        "RevertToCascadeStep" => {
+                            assert_eq!(payload, json!({"cascadeId": "source", "stepIndex": 0, "conversationOnly": true}));
+                            ("400 Bad Request", json!({"message": "fixture revert rejected"}))
+                        }
+                        "GetCascadeTrajectorySteps" => {
+                            assert_eq!(payload["cascadeId"], "source");
+                            ("200 OK", json!({"steps": [{}]}))
+                        }
+                        "GetCascadeTrajectory" => {
+                            assert_eq!(payload["cascadeId"], "source");
+                            ("200 OK", json!({"trajectoryMetadata": {"workspaceUris": ["file:///fixture"]}}))
+                        }
+                        "StartCascade" => {
+                            assert_eq!(payload["workspaceUris"], json!(["file:///fixture"]));
+                            match created {
+                                Some(id) => ("200 OK", json!({"cascadeId": id})),
+                                None => ("400 Bad Request", json!({"message": "fixture create rejected"})),
+                            }
+                        }
+                        "SendUserCascadeMessage" => {
+                            assert_eq!(payload["cascadeId"], "fresh");
+                            assert_eq!(payload["items"][0]["text"], "edited");
+                            if rejects_send {
+                                ("400 Bad Request", json!({"message": "fixture send rejected"}))
+                            } else {
+                                ("200 OK", json!({}))
+                            }
+                        }
+                        unexpected => panic!("unexpected RPC: {unexpected}"),
+                    };
+                    let body = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+
+            let result = timeout(Duration::from_secs(5), edit_and_resend(
+                &remote, "source", 0, "edited", "MODEL_TEST", SendOptions::default(),
+            )).await.unwrap();
+            assert!(!server.is_finished(), "unexpected RPC or malformed payload");
+            server.abort();
+            match expected_error {
+                Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
+                None => {
+                    let result = result.unwrap();
+                    assert_eq!(result.cascade_id, "fresh");
+                    assert_eq!(result.strategy, "recreate");
+                    assert_eq!(result.reverted_to_step, Some(0));
+                }
+            }
+        }
     }
 
     #[test]

@@ -12,11 +12,14 @@ export type ConfirmOptions = {
   tone?: "default" | "danger" | "warn";
 };
 
+type ConfirmChoice = "confirm" | "cancel" | "alternative";
+type ChoiceOptions = ConfirmOptions & { alternativeLabel: string };
+
 type PendingConfirm = {
   id: number;
-  options: ConfirmOptions;
+  options: ConfirmOptions & { alternativeLabel?: string };
   trigger: HTMLElement | null;
-  resolve: (confirmed: boolean) => void;
+  resolve: (choice: ConfirmChoice) => void;
 };
 
 let nextConfirmId = 1;
@@ -31,8 +34,16 @@ function pumpQueue(): void {
   }
 }
 
-export function askConfirm(options: ConfirmOptions): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
+export async function askConfirm(options: ConfirmOptions): Promise<boolean> {
+  return await enqueueConfirm(options) === "confirm";
+}
+
+export function askConfirmChoice(options: ChoiceOptions): Promise<ConfirmChoice> {
+  return enqueueConfirm(options);
+}
+
+function enqueueConfirm(options: PendingConfirm["options"]): Promise<ConfirmChoice> {
+  return new Promise<ConfirmChoice>((resolve) => {
     queue.push({
       id: nextConfirmId++,
       options,
@@ -48,13 +59,13 @@ export function ConfirmDialogHost(): JSX.Element {
   let confirmBtnRef: HTMLButtonElement | undefined;
   let dialogRef: HTMLDialogElement | undefined;
 
-  function settle(confirmed: boolean): void {
+  function settle(choice: ConfirmChoice): void {
     const current = activeConfirm();
     if (!current) return;
     dialogRef?.close();
     setActiveConfirm(null);
     restoreOverlayFocus(current.trigger);
-    current.resolve(confirmed);
+    current.resolve(choice);
     queueMicrotask(pumpQueue);
   }
 
@@ -62,10 +73,10 @@ export function ConfirmDialogHost(): JSX.Element {
     const current = activeConfirm();
     if (current) {
       setActiveConfirm(null);
-      current.resolve(false);
+      current.resolve("cancel");
     }
     while (queue.length > 0) {
-      queue.shift()?.resolve(false);
+      queue.shift()?.resolve("cancel");
     }
   });
 
@@ -93,17 +104,17 @@ export function ConfirmDialogHost(): JSX.Element {
                 if (!el.isConnected) return;
                 if (!el.open) el.showModal();
                 // Focus cancel on destructive prompts to prevent accidental Enter confirmation.
-                const target = tone === "danger" ? cancelBtnRef : confirmBtnRef;
+                const target = tone === "danger" || item.options.alternativeLabel ? cancelBtnRef : confirmBtnRef;
                 target?.focus();
               });
             }}
             onCancel={(event) => {
               event.preventDefault();
-              settle(false);
+              settle("cancel");
             }}
             onClick={(event) => {
               if (event.target === event.currentTarget) {
-                settle(false);
+                settle("cancel");
               }
             }}
           >
@@ -133,7 +144,7 @@ export function ConfirmDialogHost(): JSX.Element {
                   class="ag-confirm-close"
                   title={commonText.close}
                   aria-label={commonText.close}
-                  onClick={() => settle(false)}
+                  onClick={() => settle("cancel")}
                 >
                   <X size={16} />
                 </button>
@@ -146,14 +157,19 @@ export function ConfirmDialogHost(): JSX.Element {
                 {item.options.message}
               </p>
 
-              <div class="ag-confirm-actions">
+              <div class="ag-confirm-actions" classList={{ "has-alternative": !!item.options.alternativeLabel }}>
+                <Show when={item.options.alternativeLabel}>
+                  <button type="button" class="ag-confirm-btn ag-confirm-submit tone-danger" onClick={() => settle("alternative")}>
+                    {item.options.alternativeLabel}
+                  </button>
+                </Show>
                 <button
                   ref={(el) => {
                     cancelBtnRef = el;
                   }}
                   type="button"
                   class="ag-confirm-btn ag-confirm-cancel"
-                  onClick={() => settle(false)}
+                  onClick={() => settle("cancel")}
                 >
                   {cancelLabel}
                 </button>
@@ -168,7 +184,7 @@ export function ConfirmDialogHost(): JSX.Element {
                     "tone-warn": tone === "warn",
                     "tone-danger": tone === "danger",
                   }}
-                  onClick={() => settle(true)}
+                  onClick={() => settle("confirm")}
                 >
                   {confirmLabel}
                 </button>

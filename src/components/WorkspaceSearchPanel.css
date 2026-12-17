@@ -354,6 +354,12 @@
   color: var(--text-primary);
 }
 
+.ws-match-row[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
 .ws-match-row:active:not(:disabled) {
   transform: none;
 }

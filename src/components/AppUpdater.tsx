@@ -5,9 +5,11 @@ import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, messages } from "../locales/zh-CN";
 import { appUpdaterText as zh } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;
+  let dialogTrigger: HTMLElement | null = null;
   const [update, setUpdate] = createSignal<Update>();
   const [stage, setStage] = createSignal<"checking" | "downloading" | "installing">();
   const [message, setMessage] = createSignal("");
@@ -16,7 +18,10 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
   const isPanel = () => props.variant === "panel";
 
   function open() {
-    if (!isPanel() && dialog && !dialog.open) dialog.showModal();
+    if (!isPanel() && dialog && !dialog.open) {
+      dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      dialog.showModal();
+    }
   }
 
   async function checkForUpdate(manual: boolean) {
@@ -156,6 +161,11 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
         <dialog
           class="dialog"
           ref={dialog}
+          onClose={() => {
+            const trigger = dialogTrigger;
+            dialogTrigger = null;
+            restoreOverlayFocus(trigger);
+          }}
           onClick={(e) => {
             if (!installing() && isBackdropClick(e)) dialog.close();
           }}

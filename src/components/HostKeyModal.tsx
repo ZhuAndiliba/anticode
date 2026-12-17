@@ -1,8 +1,9 @@
 import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
-import { Show } from "solid-js";
+import { Show, createEffect, createMemo, onCleanup } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
 import { commonText, hostKeyModalText as zh } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
+import { captureOverlayTrigger, restoreOverlayFocus, type FocusTarget } from "../lib/overlayFocus";
 
 function extractJsonObject(raw: string): string | null {
   const start = raw.indexOf("{");
@@ -85,6 +86,23 @@ export function HostKeyModal(props: {
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
 }) {
+  let dialogRef: HTMLDialogElement | undefined;
+  let savedTrigger: FocusTarget | null = null;
+  const isOpen = createMemo(() => Boolean(props.state));
+  createEffect(() => {
+    if (!isOpen()) return;
+    savedTrigger = captureOverlayTrigger(savedTrigger, dialogRef);
+    onCleanup(() => {
+      queueMicrotask(() => {
+        if (!isOpen()) {
+          const trigger = savedTrigger;
+          savedTrigger = null;
+          restoreOverlayFocus(trigger);
+        }
+      });
+    });
+  });
+
   return (
     <Show when={props.state}>
       {(current) => {
@@ -94,7 +112,10 @@ export function HostKeyModal(props: {
           <dialog
             class="dialog host-key-dialog"
             classList={{ danger: isChanged() }}
-            ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
+            ref={(el) => {
+              dialogRef = el;
+              queueMicrotask(() => { if (el.isConnected && !el.open) el.showModal(); });
+            }}
             aria-labelledby="host-key-title"
             onClick={(e) => {
               if (!props.busy && isBackdropClick(e)) props.onCancel();

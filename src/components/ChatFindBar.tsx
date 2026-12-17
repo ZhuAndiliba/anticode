@@ -2,6 +2,7 @@ import { ChevronDown, ChevronUp, Search, X } from "lucide-solid";
 import {
   createEffect,
   createSignal,
+  on,
   onCleanup,
   onMount,
   Show,
@@ -9,6 +10,14 @@ import {
   type JSX,
 } from "solid-js";
 import "./ChatFindBar.css";
+import {
+  chatFindActiveIndex,
+  chatFindLineSlices,
+  chatFindLiteral,
+  chatFindMatchSlices,
+  type ChatFindHitAnchor,
+  type ChatFindTextSlice,
+} from "../lib/chatFindText";
 import { commonText, chatFindBarText as zh } from "../locales/zh-CN";
 
 export type ChatFindHighlightOptions = {
@@ -34,28 +43,87 @@ export type ChatFindBarProps = {
 };
 
 const MARK_ATTR = "data-ag-find-mark";
-const IGNORE_ATTR = "data-ag-find-ignore";
+const MARK_SELECTOR = `mark[${MARK_ATTR}="true"]`;
 const DEFAULT_MAX_MATCHES = 500;
-const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT", "SELECT"]);
+const SKIP_SELECTOR = [
+  '[data-ag-find-ignore="true"]', '[hidden]', '[aria-hidden="true"]',
+  'button', 'script', 'style', 'noscript', 'textarea', 'input', 'select',
+  'br', 'hr', 'img', 'svg', '.md-inline-editor',
+].join(",");
+const BLOCK_SELECTOR = "[data-reading-id], article, .md-message, p, pre, li, blockquote, td, th, h1, h2, h3, h4, h5, h6";
+const CODE_PREVIEW_SELECTOR = ".md-code-body.is-collapsed";
+const FOLD_CLASSES = ["is-collapsed", "is-expanded", "is-open"];
+const enum FindElementState { Inline = 0, Boundary = 1, Preview = 2, Skip = 4 }
+
+type HitAnchor = ChatFindHitAnchor<Element, Text>;
+type TextPart = ChatFindTextSlice & { node: Text };
+type HighlightSlice = ChatFindTextSlice & { mark: HTMLElement };
+const matchFragments = new WeakMap<HTMLElement, HTMLElement[]>();
+const restoreTextNode = new WeakMap<HTMLElement, () => void>();
 
 export function clearChatFindHighlights(
   container: HTMLElement | null | undefined,
 ): void {
   if (!container) return;
-  const marks = container.querySelectorAll<HTMLElement>(`mark[${MARK_ATTR}="true"]`);
-  if (marks.length === 0) return;
+  const restores = new Set<() => void>();
+  for (const mark of container.querySelectorAll<HTMLElement>(MARK_SELECTOR)) {
+    const restore = restoreTextNode.get(mark);
+    if (restore) restores.add(restore);
+  }
+  for (const restore of restores) restore();
+}
 
-  const dirtyParents = new Set<Node>();
-  for (const mark of marks) {
-    const parent = mark.parentNode;
-    if (!parent) continue;
-    const textNode = document.createTextNode(mark.textContent ?? "");
-    parent.replaceChild(textNode, mark);
-    dirtyParents.add(parent);
+function isHidden(style: CSSStyleDeclaration): boolean {
+  return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" ||
+    style.opacity === "0" || style.contentVisibility === "hidden";
+}
+
+function findElementState(el: Element): FindElementState {
+  if (el.matches(SKIP_SELECTOR)) return FindElementState.Skip;
+  const style = getComputedStyle(el);
+  if (isHidden(style)) return FindElementState.Skip;
+  const boundary = el.matches(BLOCK_SELECTOR) || (style.display !== "inline" && style.display !== "contents");
+  return (boundary ? FindElementState.Boundary : FindElementState.Inline) |
+    (el.matches(CODE_PREVIEW_SELECTOR) ? FindElementState.Preview : 0);
+}
+
+function affectsChatFind(record: MutationRecord, container: HTMLElement, states: WeakMap<Element, FindElementState>): boolean {
+  const { target, type, attributeName, oldValue } = record;
+  const el = target.nodeType === Node.ELEMENT_NODE ? target as Element : target.parentElement;
+  if (!el || !container.contains(el) || el.closest(MARK_SELECTOR)) return false;
+
+  if (type !== "attributes") {
+    if (el.closest(SKIP_SELECTOR)) return false;
+    if (type === "characterData") return target.nodeType === Node.TEXT_NODE && Boolean(target.textContent || oldValue);
+    // Even a text-free element (e.g. <br>) can split an inline match.
+    return [record.addedNodes, record.removedNodes].some((nodes) => Array.from(nodes).some((node) =>
+      node.nodeType === Node.ELEMENT_NODE || node.nodeType === Node.TEXT_NODE));
   }
-  for (const parent of dirtyParents) {
-    parent.normalize();
+
+  // A change to an ignore/visibility attribute matters on the boundary itself,
+  // not on descendants of an already ignored subtree (buttons, SVG, etc.).
+  if (!attributeName || el.parentElement?.closest(SKIP_SELECTOR) || el.getAttribute(attributeName) === oldValue) return false;
+  const before = states.get(el);
+  const after = findElementState(el);
+  if (before === undefined) return after !== FindElementState.Skip;
+  if (before !== after) return true;
+  if (after === FindElementState.Skip) return false;
+  if (attributeName === "open" || attributeName === "data-reading-id") return true;
+  if (attributeName === "class") {
+    const oldClasses = (oldValue ?? "").split(/\s+/);
+    return FOLD_CLASSES.some((name) => oldClasses.includes(name) !== el.classList.contains(name));
   }
+  // Inline layout changes can affect which lines fit in a clipped code preview.
+  return attributeName === "style" && Boolean(el.closest(CODE_PREVIEW_SELECTOR) || el.querySelector(CODE_PREVIEW_SELECTOR));
+}
+
+function hasChatSelection(container: HTMLElement): boolean {
+  const selection = container.ownerDocument.getSelection();
+  if (!selection || selection.isCollapsed) return false;
+  for (let i = 0; i < selection.rangeCount; i += 1) {
+    if (selection.getRangeAt(i).intersectsNode(container)) return true;
+  }
+  return false;
 }
 
 export function highlightChatMatches(
@@ -63,72 +131,145 @@ export function highlightChatMatches(
   query: string,
   options?: ChatFindHighlightOptions,
 ): ChatFindHighlightResult {
+  const { count, marks } = scanChatFindMatches(container, query, options);
+  return { count, marks };
+}
+
+function scanChatFindMatches(
+  container: HTMLElement | null | undefined,
+  query: string,
+  options?: ChatFindHighlightOptions,
+  states?: WeakMap<Element, FindElementState>,
+): ChatFindHighlightResult & { anchors: HitAnchor[] } {
   clearChatFindHighlights(container);
-  if (!container || !query) {
-    return { count: 0, marks: [] };
-  }
-
-  const caseSensitive = Boolean(options?.caseSensitive);
-  const maxMatches = Math.max(1, options?.maxMatches ?? DEFAULT_MAX_MATCHES);
-  const needle = caseSensitive ? query : query.toLowerCase();
-  const needleLen = query.length;
-  if (needleLen === 0) {
-    return { count: 0, marks: [] };
-  }
-
-  const textNodes: Text[] = [];
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const text = node.nodeValue;
-      if (!text || text.length === 0) return NodeFilter.FILTER_REJECT;
-      const parent = node.parentElement;
-      if (!parent) return NodeFilter.FILTER_REJECT;
-      if (SKIP_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
-      if (parent.closest(`[${IGNORE_ATTR}="true"], button, [hidden], [aria-hidden="true"]`)) return NodeFilter.FILTER_REJECT;
-      if (parent.closest(`mark[${MARK_ATTR}="true"]`)) return NodeFilter.FILTER_REJECT;
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-
-  let current = walker.nextNode();
-  while (current) {
-    textNodes.push(current as Text);
-    current = walker.nextNode();
-  }
-
   const marks: HTMLElement[] = [];
-
-  for (const node of textNodes) {
-    if (marks.length >= maxMatches) break;
-    const rawText = node.nodeValue ?? "";
-    const haystack = caseSensitive ? rawText : rawText.toLowerCase();
-    let searchFrom = 0;
-    let firstHit = haystack.indexOf(needle, searchFrom);
-    if (firstHit < 0) continue;
-
-    const frag = document.createDocumentFragment();
-    while (firstHit >= 0 && marks.length < maxMatches) {
-      if (firstHit > searchFrom) {
-        frag.appendChild(document.createTextNode(rawText.slice(searchFrom, firstHit)));
-      }
-      const mark = document.createElement("mark");
-      mark.className = "ag-chat-find-mark";
-      mark.setAttribute(MARK_ATTR, "true");
-      mark.textContent = rawText.slice(firstHit, firstHit + needleLen);
-      frag.appendChild(mark);
-      marks.push(mark);
-
-      searchFrom = firstHit + needleLen;
-      firstHit = haystack.indexOf(needle, searchFrom);
-    }
-
-    if (searchFrom < rawText.length) {
-      frag.appendChild(document.createTextNode(rawText.slice(searchFrom)));
-    }
-    node.parentNode?.replaceChild(frag, node);
+  const anchors: HitAnchor[] = [];
+  if (!container || !query) return { count: 0, marks, anchors };
+  for (let el: Element | null = container; el; el = el.parentElement) {
+    const state = findElementState(el);
+    if (el === container) states?.set(el, state);
+    if (state === FindElementState.Skip) return { count: 0, marks, anchors };
   }
 
-  return { count: marks.length, marks };
+  const root = container;
+  const doc = root.ownerDocument;
+  const literal = chatFindLiteral(query, Boolean(options?.caseSensitive));
+  const maxMatches = Math.max(1, options?.maxMatches ?? DEFAULT_MAX_MATCHES);
+  const highlights = new Map<Text, HighlightSlice[]>();
+  let parts: TextPart[] = [];
+  let preview: { top: number; bottom: number; range: Range; exhausted: boolean } | undefined;
+  const canContinue = () => marks.length < maxMatches && !preview?.exhausted;
+  function flushLine() {
+    if (parts.length === 0) return;
+    const line = parts;
+    parts = [];
+    if (!canContinue()) return;
+    if (preview) {
+      // The code preview clips pixels, not DOM nodes. Read its actual viewport
+      // and stop at the first clipped line; code is laid out in line order.
+      const first = line[0];
+      const last = line[line.length - 1];
+      const { range } = preview;
+      range.setStart(first.node, first.start);
+      range.setEnd(last.node, last.end);
+      const rect = range.getBoundingClientRect();
+      preview.exhausted = rect.bottom > preview.bottom;
+      if (preview.exhausted || rect.top < preview.top) return;
+    }
+    const text = line.map(({ node, start, end }) => node.data.slice(start, end));
+    let lineText: string | undefined;
+    const partColumns = [0];
+    for (const hit of chatFindMatchSlices(text, literal)) {
+      const first = hit[0];
+      const { node: source, start: partStart } = line[first.part];
+      const scope = source.parentElement?.closest("[data-reading-id], article") ?? root;
+      for (let i = partColumns.length; i <= first.part; i += 1) {
+        partColumns.push(partColumns[i - 1] + text[i - 1].length);
+      }
+      anchors.push({
+        scope,
+        scopeId: scope.getAttribute("data-reading-id") ?? undefined,
+        source,
+        sourceText: source.data,
+        start: partStart + first.start,
+        end: partStart + first.end,
+        line: lineText ??= text.join(""),
+        column: partColumns[first.part] + first.start,
+      });
+      const group: HTMLElement[] = [];
+      for (const slice of hit) {
+        const part = line[slice.part];
+        const mark = doc.createElement("mark");
+        mark.className = "ag-chat-find-mark";
+        mark.setAttribute(MARK_ATTR, "true");
+        const start = part.start + slice.start;
+        const end = part.start + slice.end;
+        mark.textContent = part.node.data.slice(start, end);
+        const spans = highlights.get(part.node);
+        if (spans) spans.push({ start, end, mark });
+        else highlights.set(part.node, [{ start, end, mark }]);
+        group.push(mark);
+      }
+      matchFragments.set(group[0], group);
+      marks.push(group[0]);
+      if (marks.length >= maxMatches) break;
+    }
+  }
+
+  function visit(node: Node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node as Text;
+      for (const { start, end } of chatFindLineSlices(text.data)) {
+        if (start < end) parts.push({ node: text, start, end });
+        if (end < text.length) flushLine();
+        if (!canContinue()) break;
+      }
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      const state = findElementState(el);
+      states?.set(el, state);
+      if (state === FindElementState.Skip) {
+        flushLine();
+        return;
+      }
+      const boundary = Boolean(state & FindElementState.Boundary);
+      if (boundary) flushLine();
+      const priorPreview = preview;
+      if (state & FindElementState.Preview) {
+        const box = el.getBoundingClientRect();
+        preview = { top: box.top, bottom: box.top + el.clientTop + el.clientHeight, range: doc.createRange(), exhausted: false };
+      }
+      for (let child = el.firstChild; child && canContinue(); child = child.nextSibling) visit(child);
+      if (boundary) flushLine();
+      preview = priorPreview;
+    }
+  }
+
+  visit(root);
+  flushLine();
+  // Do not change layout while measuring/traversing the rendered text.
+  for (const [node, spans] of highlights) {
+    const rawText = node.data;
+    const fragment = doc.createDocumentFragment();
+    let offset = 0;
+    for (const { start, end, mark } of spans) {
+      if (offset < start) fragment.append(rawText.slice(offset, start));
+      fragment.append(mark);
+      offset = end;
+    }
+    if (offset < rawText.length) fragment.append(rawText.slice(offset));
+    const inserted = Array.from(fragment.childNodes);
+    // Preserve the Solid-owned text node as an empty anchor so reconciliation
+    // can still update/remove it without keeping our decorated text around.
+    node.after(fragment);
+    node.data = "";
+    const restore = () => {
+      if (node.data === "") node.data = rawText;
+      for (const child of inserted) child.parentNode?.removeChild(child);
+    };
+    for (const { mark } of spans) restoreTextNode.set(mark, restore);
+  }
+  return { count: marks.length, marks, anchors };
 }
 
 export function focusChatFindMatch(
@@ -137,7 +278,9 @@ export function focusChatFindMatch(
   onJump?: (target: HTMLElement) => void,
 ): HTMLElement | null {
   for (let i = 0; i < marks.length; i += 1) {
-    marks[i].classList.toggle("is-current", i === activeIndex);
+    for (const fragment of matchFragments.get(marks[i]) ?? [marks[i]]) {
+      fragment.classList.toggle("is-current", i === activeIndex);
+    }
   }
   const target = activeIndex >= 0 && activeIndex < marks.length ? marks[activeIndex] : null;
   if (target && onJump) onJump(target);
@@ -161,35 +304,16 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
   const [activeIndex, setActiveIndex] = createSignal(-1);
 
   let inputRef: HTMLInputElement | undefined;
+  let markedContainer: HTMLElement | undefined;
   let currentMarks: HTMLElement[] = [];
+  let requestRefresh: (() => void) | undefined;
 
-  function runHighlight(preserveIndex: boolean): void {
-    const container = props.targetContainer();
-    const q = query();
-    if (!props.open || !q) {
-      clearChatFindHighlights(container);
-      currentMarks = [];
-      setMatchCount(0);
-      setActiveIndex(-1);
-      return;
-    }
-
-    const prevIdx = untrack(() => activeIndex());
-    const result = highlightChatMatches(container, q, {
-      caseSensitive: caseSensitive(),
-    });
-    currentMarks = result.marks;
-    setMatchCount(result.count);
-
-    if (result.count === 0) {
-      setActiveIndex(-1);
-      return;
-    }
-
-    const nextIdx =
-      preserveIndex && prevIdx >= 0 && prevIdx < result.count ? prevIdx : 0;
-    setActiveIndex(nextIdx);
-    focusChatFindMatch(currentMarks, nextIdx, preserveIndex && prevIdx >= 0 ? () => {} : props.onJump);
+  function resetHighlights(): void {
+    clearChatFindHighlights(markedContainer);
+    markedContainer = undefined;
+    currentMarks = [];
+    setMatchCount(0);
+    setActiveIndex(-1);
   }
 
   function stepMatch(delta: 1 | -1): void {
@@ -202,10 +326,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
   }
 
   function handleClose(): void {
-    clearChatFindHighlights(props.targetContainer());
-    currentMarks = [];
-    setMatchCount(0);
-    setActiveIndex(-1);
+    resetHighlights();
     props.onClose();
   }
 
@@ -228,21 +349,12 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
       }
     };
     window.addEventListener("keydown", handleWindowKeyDown);
-    onCleanup(() => {
-      window.removeEventListener("keydown", handleWindowKeyDown);
-      clearChatFindHighlights(props.targetContainer());
-    });
+    onCleanup(() => window.removeEventListener("keydown", handleWindowKeyDown));
   });
+  onCleanup(() => clearChatFindHighlights(markedContainer));
 
-  let previousSearch: { query: string; caseSensitive: boolean } | undefined;
   createEffect(() => {
-    if (!props.open) {
-      clearChatFindHighlights(props.targetContainer());
-      currentMarks = [];
-      setMatchCount(0);
-      setActiveIndex(-1);
-      return;
-    }
+    if (!props.open) return;
 
     queueMicrotask(() => {
       inputRef?.focus();
@@ -251,19 +363,80 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
   });
 
   createEffect(() => {
-    // Track reactive dependencies: open, query, caseSensitive, contentVersion
     const isOpen = props.open;
+    const container = props.targetContainer();
     const q = query();
     const cs = caseSensitive();
-    void props.contentVersion;
-    if (!isOpen) {
-      previousSearch = undefined;
+    if (!isOpen || !container || !q) {
+      if (isOpen && container && container !== markedContainer) clearChatFindHighlights(container);
+      resetHighlights();
       return;
     }
-    const preserveIndex = previousSearch?.query === q && previousSearch.caseSensitive === cs;
-    previousSearch = { query: q, caseSensitive: cs };
-    runHighlight(preserveIndex);
+    if (markedContainer && markedContainer !== container) clearChatFindHighlights(markedContainer);
+    markedContainer = container;
+
+    const root = container;
+    const doc = root.ownerDocument;
+    const view = doc.defaultView ?? window;
+    let states = new WeakMap<Element, FindElementState>();
+    let anchors: HitAnchor[] = [];
+    let dirty = false;
+    let frame: number | undefined;
+
+    function runHighlight(passive: boolean) {
+      states = new WeakMap();
+      const result = scanChatFindMatches(root, q, { caseSensitive: cs }, states);
+      observer.takeRecords(); // The scan consumed prior edits; don't observe its own mark writes.
+      const next = passive ? chatFindActiveIndex(anchors, result.anchors, untrack(activeIndex)) : result.count ? 0 : -1;
+      anchors = result.anchors;
+      currentMarks = result.marks;
+      setMatchCount(result.count);
+      setActiveIndex(next);
+      // A background refresh can find a new first hit, but must not move the reader.
+      focusChatFindMatch(currentMarks, next, passive ? () => {} : untrack(() => props.onJump));
+    }
+
+    function scheduleRefresh() {
+      if (!dirty || frame !== undefined || hasChatSelection(root)) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = undefined;
+        // Replacing decorated text moves native range endpoints; let copy/quote
+        // keep using the live selection until the user or renderer clears it.
+        if (hasChatSelection(root)) return;
+        dirty = false;
+        runHighlight(true);
+      });
+    }
+
+    requestRefresh = () => {
+      dirty = true;
+      scheduleRefresh();
+    };
+    const observer = new MutationObserver((records) => {
+      if (!dirty && records.some((record) => affectsChatFind(record, container, states))) requestRefresh?.();
+    });
+    observer.observe(container, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      characterDataOldValue: true,
+      attributes: true,
+      attributeOldValue: true,
+      attributeFilter: ["class", "style", "hidden", "aria-hidden", "data-ag-find-ignore", "open", "data-reading-id"],
+    });
+    doc.addEventListener("selectionchange", scheduleRefresh);
+    onCleanup(() => {
+      requestRefresh = undefined;
+      observer.disconnect();
+      doc.removeEventListener("selectionchange", scheduleRefresh);
+      if (frame !== undefined) view.cancelAnimationFrame(frame);
+    });
+    runHighlight(false);
   });
+
+  // Keep the existing caller's version signal, but batch it with rendered DOM
+  // edits and leave the observer subscribed across streaming updates.
+  createEffect(on(() => props.contentVersion, () => requestRefresh?.(), { defer: true }));
 
   const counterText = () => {
     if (!query()) return "0 / 0";

@@ -1,9 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendDraftPart, moveDraftTag, orderedDraftText, sliceDraftParts, updateDraftText } from "./composerDraft.ts";
+import { appendDraftPart, moveDraftTag, orderedDraftText, queuedComposerDraft, sliceDraftParts, updateDraftText, updateQueuedDraft } from "./composerDraft.ts";
 import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
+
+test("queue edits retain multiline source and attachments separately from the send payload", () => {
+  const image = { id: "i", index: 1, name: "screen.png", mimeType: "image/png", base64: "AA==", previewUrl: "data:image/png;base64,AA==" };
+  const legacy = { id: "q", createdAt: 12, text: "old\nbody", dispatchFailed: true, images: [image] };
+  assert.deepEqual(queuedComposerDraft(legacy), { ...emptyDraft, rawText: legacy.text, images: [image] });
+  const rawText = "new\n  body [Image #1] [附件 #1]";
+  const pastedBlocks = [{ id: "p", index: 1, text: "long text", charCount: 9, lineCount: 1 }];
+  const parts = [
+    { kind: "text", text: "new\n  body " },
+    { kind: "image", id: "i", text: "[Image #1]" },
+    { kind: "text", text: " " },
+    { kind: "paste", id: "p", text: "[附件 #1]" },
+  ];
+  const ordered = { version: 1, revision: 3, parts, selection: { start: 1, end: 2 } };
+  const payload = { ...emptyDraft, rawText, ordered, images: [image], pastedBlocks,
+    text: `${rawText}\n\n[附件 #1]\nlong text`, effort: "medium" };
+  const edited = updateQueuedDraft(legacy, payload);
+  assert.deepEqual(edited, { ...legacy, text: payload.text,
+    draft: { ...emptyDraft, rawText, ordered, images: [image], pastedBlocks } });
+  assert.notEqual(edited.draft.ordered, ordered);
+  assert.notEqual(edited.draft.images[0], image);
+  assert.equal(queuedComposerDraft(edited), edited.draft);
+  assert.equal(legacy.text, "old\nbody");
+
+  const withoutImage = updateQueuedDraft(edited, { ...emptyDraft, rawText: "text", text: "text", effort: "medium" });
+  assert.equal(withoutImage.images, undefined);
+  assert.deepEqual(withoutImage.draft.images, []);
+});
 
 test("programmatic prompt edits preserve every inline chip and its attachment data", () => {
   const chips = [
@@ -113,7 +141,13 @@ test("a failed history edit keeps original whitespace and the preview and bytes 
     ...emptyDraft,
     rawText: "  [Image #1]  ",
     images: [{ id: "edit-image", index: 1, name: "edit.png", mimeType: "image/png", base64: "AA==", previewUrl }],
+    ordered: { version: 1, revision: 0, parts: [
+      { kind: "text", text: "  " }, { kind: "image", id: "edit-image", text: "[Image #1]" }, { kind: "text", text: "  " },
+    ], selection: { start: 14, end: 14 } },
   });
+  assert.equal(composerDraftFromMessageEdit("literal [Image #1] or [Image #1]", [
+    { index: 1, dataUrl: previewUrl },
+  ], () => "edit-image").ordered, undefined, "never guess between duplicate historical references");
 });
 
 test("a side send retains its cleared snapshot only when cancelled, failed or rejected", async () => {

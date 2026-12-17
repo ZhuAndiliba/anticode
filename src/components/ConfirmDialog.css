@@ -118,6 +118,10 @@
   margin-top: 20px;
 }
 
+.ag-confirm-actions.has-alternative {
+  flex-wrap: wrap;
+}
+
 .ag-confirm-btn {
   display: inline-flex;
   align-items: center;

@@ -4,9 +4,9 @@ import { createEffect, createRoot, createSignal } from "solid-js";
 import { createStore, unwrap } from "solid-js/store";
 import { createQueueDispatcher } from "./queueDispatch.ts";
 
-function setup(items = []) {
+function setup(items = [], canDispatch) {
   const [queues, setQueues] = createStore({ chat: items });
-  const dispatch = createQueueDispatcher((key) => queues[key], (key, update) => setQueues(key, update));
+  const dispatch = createQueueDispatcher((key) => queues[key], (key, update) => setQueues(key, update), canDispatch);
   return { queues, setQueues, dispatch };
 }
 
@@ -36,6 +36,30 @@ test("success removes only the head and permits the next dispatch", async () => 
   await dispatch("chat", send);
   assert.deepEqual(unwrap(queues.chat), []);
   assert.deepEqual(sent, [first, second]);
+});
+
+test("an editing queue head is not sent or skipped; only the saved version is sent after release", async () => {
+  const first = { id: "first", text: "original" };
+  const second = { id: "second", text: "second" };
+  const [lock, setLock] = createSignal("first");
+  const { queues, setQueues, dispatch } = setup([first, second], (_key, item) => lock() !== item.id);
+  const sent = [];
+  const send = async (item) => {
+    sent.push(unwrap(item));
+    return true;
+  };
+  await Promise.all([dispatch("chat", send), dispatch("chat", send)]);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(unwrap(queues.chat), [first, second]);
+
+  const updated = { ...first, text: "new\ntext" };
+  setQueues("chat", [updated, second]);
+  await dispatch("chat", send);
+  assert.deepEqual(sent, []);
+  setLock(undefined);
+  await Promise.all([dispatch("chat", send), dispatch("chat", send)]);
+  assert.deepEqual(sent, [updated]);
+  assert.deepEqual(unwrap(queues.chat), [second]);
 });
 
 for (const failure of ["false", "reject"]) {

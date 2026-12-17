@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { childReadingFolds, messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sentPromptPosition, visitConversation } from "./readingPosition.ts";
+import {
+  childReadingFolds,
+  createTemporaryCascadeId,
+  isTemporaryCascadeId,
+  messageReadingIds,
+  migrateConversationNavigation,
+  persistedCascadeId,
+  pruneConversationNavigation,
+  readingScrollIntent,
+  readingScrollPlan,
+  readingTailStamp,
+  sentPromptPosition,
+  visitConversation,
+} from "./readingPosition.ts";
 
 test("reading IDs survive prepending earlier turns and streaming new text", () => {
   const user = { role: "you", stepIndex: 8, text: "next question" };
@@ -78,4 +91,44 @@ test("streamed segment growth changes the activity stamp even when message text 
   const messages = (text) => [{ role: "assistant", text: "", segments: [{ kind: "text", text }] }];
   assert.deepEqual(readingTailStamp(messages("one")), readingTailStamp(messages("one")));
   assert.notDeepEqual(readingTailStamp(messages("one")), readingTailStamp(messages("one two")));
+});
+
+test("temporary conversation IDs stay isolated from persisted cascade IDs and migrate cleanly in history", () => {
+  const temp1 = createTemporaryCascadeId(() => "t1");
+  const temp2 = createTemporaryCascadeId(() => "t2");
+  assert.notEqual(temp1, temp2);
+  assert.equal(isTemporaryCascadeId(""), true);
+  assert.equal(isTemporaryCascadeId("__new__"), true);
+  assert.equal(isTemporaryCascadeId(temp1), true);
+  assert.equal(isTemporaryCascadeId("real-cascade-1"), false);
+  assert.equal(persistedCascadeId(temp1), "");
+  assert.equal(persistedCascadeId("real-cascade-1"), "real-cascade-1");
+
+  const loc = (cascade) => ({ host: "local", project: "/work", cascade });
+  const migrated = migrateConversationNavigation(
+    [loc("older"), loc(temp1), loc(temp2)],
+    1,
+    "local",
+    "/work",
+    temp1,
+    "real-1",
+  );
+  assert.deepEqual(migrated, {
+    locations: [loc("older"), loc("real-1"), loc(temp2)],
+    index: 1,
+  });
+
+  // Adjacent duplicate collapses cleanly without shifting index out of bounds.
+  const deduped = migrateConversationNavigation(
+    [loc("real-1"), loc(temp1), loc(temp2)],
+    2,
+    "local",
+    "/work",
+    temp1,
+    "real-1",
+  );
+  assert.deepEqual(deduped, {
+    locations: [loc("real-1"), loc(temp2)],
+    index: 1,
+  });
 });

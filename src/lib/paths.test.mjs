@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseFileLocation, terminalFileLocations } from "./paths.ts";
+import { parseFileLocation, terminalFileLocations, toProjectRelativePath } from "./paths.ts";
 
 test("Quick Open parses line and column suffixes without splitting the drive prefix", () => {
   assert.deepEqual(parseFileLocation("src/file.ts:67:3"), { path: "src/file.ts", startLine: 67, column: 3 });
@@ -18,4 +18,13 @@ test("terminal locations decode diagnostics and quoted paths without treating UR
     ["C:\\My Folder\\main.rs", 4, undefined, 5],
   ]);
   for (const match of matches) assert.equal(line.slice(match.start, match.end), match.text);
+});
+
+test("project relative path normalization rejects escapes and absolute paths without a project root", () => {
+  assert.equal(toProjectRelativePath("/work/app", "/work/app/src/main.ts"), "src/main.ts");
+  assert.equal(toProjectRelativePath("/work/app", "src/components/"), "src/components");
+  assert.equal(toProjectRelativePath("/work/app", "/etc/passwd"), null);
+  assert.equal(toProjectRelativePath("", "/etc/passwd"), null);
+  assert.equal(toProjectRelativePath("/work/app", "../secret.txt"), null);
+  assert.equal(toProjectRelativePath("C:\\Work\\App", "c:\\work\\app\\src\\a.ts"), "src/a.ts");
 });

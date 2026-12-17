@@ -744,7 +744,9 @@ export function UsageOverview(props: UsageOverviewProps) {
     if (opts?.eventStatus) setEventFilter(opts.eventStatus);
     if (opts?.modelMode) setModelsMode(opts.modelMode);
     window.requestAnimationFrame(() => {
-      subbarRef?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const reduced = document.documentElement.dataset.motionLevel === "reduced" ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      subbarRef?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
     });
   };
 

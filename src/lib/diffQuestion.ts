@@ -5,8 +5,18 @@ export type DiffLineChange = {
   modifiedEndLineNumber: number;
 };
 
-export function diffQuestion(path: string, original: string, modified: string, change: DiffLineChange) {
-  if (!path || original.includes("\0") || modified.includes("\0")) return;
+// The Git backend in git_ops.rs replaces a binary side with this exact string.
+export const BINARY_DIFF_PLACEHOLDER = "[二进制文件，暂不支持文本差异预览]";
+
+export function isBinaryDiff(original: string, modified: string): boolean {
+  return (
+    original === BINARY_DIFF_PLACEHOLDER || modified === BINARY_DIFF_PLACEHOLDER ||
+    original.includes("\0") || modified.includes("\0")
+  );
+}
+
+export function diffQuestion(path: string, original: string, modified: string, change: DiffLineChange): string | undefined {
+  if (!path || isBinaryDiff(original, modified)) return;
   const oldLines = original.split(/\r?\n/);
   const newLines = modified.split(/\r?\n/);
   const oldStart = Math.max(1, change.originalStartLineNumber + (change.originalEndLineNumber ? 0 : 1));

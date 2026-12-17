@@ -33,6 +33,7 @@ import {
   batch,
   createEffect,
   createMemo,
+  createRoot,
   createSignal,
   createUniqueId,
   on,
@@ -46,11 +47,13 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import { moveDraftTag, orderedDraftText, sliceDraftParts, snapshotComposerDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
+import { draftAppendSuffix, hasComposerDraftContent, moveDraftTag, orderedDraftText, queuedComposerDraft, sliceDraftParts, snapshotComposerDraft, updateQueuedDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
 import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composerHistory";
-import { isCompositionKey } from "../lib/composerKeyboard";
+import { autocompleteConfirmation, composerEnterSends, isCompositionKey } from "../lib/composerKeyboard";
+import { restoreOverlayFocus, trapOverlayTab } from "../lib/overlayFocus";
 import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
-import { parseFileLocation } from "../lib/paths";
+import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
+import { FileTypeIcon } from "./FileTypeIcon";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
@@ -100,6 +103,7 @@ export type PastedTextCapsule = {
   text: string;
   charCount: number;
   lineCount: number;
+  code?: boolean;
 };
 
 export type MentionConversationItem = {
@@ -188,6 +192,19 @@ export type ComposerSendPayload = {
   effort: ReasoningEffort;
 };
 
+type QueueEditHandle = {
+  scope?: () => string | undefined;
+  save: (payload: ComposerSendPayload) => void;
+  close: () => void;
+};
+
+type QueueEdit = {
+  id: string;
+  scope?: string;
+  draft: ComposerDraft;
+  handle?: QueueEditHandle;
+};
+
 const COMPOSER_CLIPBOARD_TYPE = "application/x-antigravity-composer";
 const COMPOSER_TAG_DRAG = "application/x-antigravity-composer-tag";
 let composerClipboard: { id: string; text: string; draft: ComposerDraft; scope?: FileCandidateScope } | undefined;
@@ -202,6 +219,7 @@ export type ChatComposerProps = {
   onStop: () => void;
   disabled: boolean;
   canSend: boolean;
+  submissionBlocked?: boolean;
   pending: boolean;
   /** Pending because the agent waits on a tool approval, not because it is generating. */
   awaitingApproval?: boolean;
@@ -214,6 +232,7 @@ export type ChatComposerProps = {
   modelAriaLabel: string;
   loadingModelsLabel: string;
   sendLabel: string;
+  showSubmitLabel?: boolean;
   stopLabel: string;
   stoppingLabel: string;
   connectionModeLabel: string;
@@ -237,6 +256,7 @@ export type ChatComposerProps = {
   sendShortcut?: "enter" | "ctrl_enter";
   nativeDropPoint?: { x: number; y: number };
   nativeDropRef?: (handle: {
+    append: (scope: string, parts: readonly DraftPart[], quotes?: readonly ComposerQuoteAttachment[], pastes?: readonly PastedTextCapsule[]) => "applied" | "busy" | "unavailable";
     locate: (point: { x: number; y: number }) => DraftSelection | undefined;
     insert: (selection: DraftSelection | undefined, parts: DraftPart[], images: ComposerImageAttachment[], pastes: PastedTextCapsule[]) => void;
   } | undefined) => void;
@@ -248,6 +268,8 @@ export type ChatComposerProps = {
   fileCandidates?: FileCandidateService;
   mentionScope?: FileCandidateScope;
   mentionConversationKey?: string;
+  /** Opens a structured file citation chip; unavailable without a host/project scope. */
+  onOpenFileCitation?: (citation: string, isCurrent: () => boolean) => void;
   sentPrompts?: readonly (string | ComposerDraft)[];
   mentionConversations?: readonly MentionConversationItem[];
   slashCommands?: readonly SlashCommandItem[];
@@ -264,9 +286,10 @@ export type ChatComposerProps = {
   queuedMessages?: readonly QueuedMessage[];
   onEnqueueMessage?: (item: QueuedMessage) => void;
   onReorderQueue?: (next: QueuedMessage[]) => void;
-  onUpdateQueuedMessage?: (id: string, text: string) => void;
+  onBeginQueueEdit?: (id: string) => QueueEditHandle | undefined;
   onRemoveQueuedMessage?: (id: string) => void;
-  onSendQueuedNow?: (item: QueuedMessage) => void;
+  onSendQueuedNow?: (id: string) => void;
+  canSendQueuedNow?: boolean;
   onClearQueue?: () => void;
 
   gitStatus?: ComposerGitStatus | null;
@@ -635,7 +658,12 @@ function composeFinalText(
   if (prefix) out = out.trim() ? `${prefix}\n\n${out.trimStart()}` : prefix;
   if (pastes.length === 0) return out;
   const pasteBody = pastes
-    .map((p) => `${pasteLabels.get(p.id)}${p.label ? ` ${p.label}` : ""}\n${p.text}`)
+    .map((p) => {
+      const heading = `${pasteLabels.get(p.id)}${p.label ? ` ${p.label}` : ""}`;
+      if (!p.code) return `${heading}\n${p.text}`;
+      const fence = "`".repeat([...p.text.matchAll(/`+/g)].reduce((length, run) => Math.max(length, run[0].length + 1), 3));
+      return `${heading}\n${fence}\n${p.text}${p.text.endsWith("\n") ? "" : "\n"}${fence}`;
+    })
     .join("\n\n");
   if (!out.trim()) return pasteBody;
   return `${out.trimEnd()}\n\n${pasteBody}`;
@@ -707,6 +735,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [isEditorEmpty, setIsEditorEmpty] = createSignal(true);
   const [editingPasteId, setEditingPasteId] = createSignal<string | null>(null);
   const [pasteModalDraft, setPasteModalDraft] = createSignal("");
+  let pasteReturn: { scope?: string; selection: DraftSelection; trigger: HTMLElement | null } | undefined;
 
   // Autocomplete state
   const [caretPos, setCaretPos] = createSignal(0);
@@ -734,8 +763,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // Queue drag & inline edit state
   const [dragQueueIndex, setDragQueueIndex] = createSignal<number | null>(null);
   const [dragOverQueueIndex, setDragOverQueueIndex] = createSignal<number | null>(null);
-  const [editingQueueId, setEditingQueueId] = createSignal<string | null>(null);
-  const [editingQueueText, setEditingQueueText] = createSignal("");
+  const [queueEdit, setQueueEdit] = createSignal<QueueEdit>();
+  let queueListEl: HTMLDivElement | undefined;
 
   // Cache timer & stall copy state
   const [nowMs, setNowMs] = createSignal(Date.now());
@@ -837,7 +866,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   );
 
   const effectiveCanSend = createMemo(
-    () => !props.disabled && (props.canSend || (hasAttachments() && !props.pending)),
+    () => !props.disabled && !props.submissionBlocked && (props.canSend || (hasAttachments() && !props.pending)),
   );
 
   const canQueueNow = createMemo(
@@ -1101,9 +1130,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return offset;
   }
 
-  function setEditorCaretOffset(root: HTMLElement, targetOffset: number) {
-    const sel = window.getSelection();
-    if (!sel) return;
+  function editorRangeAtOffset(root: HTMLElement, targetOffset: number): Range {
     const clamped = Math.max(0, targetOffset);
     let remaining = clamped;
     const range = document.createRange();
@@ -1115,13 +1142,18 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const child = children[i];
         if (child.nodeType === Node.TEXT_NODE) {
           const text = child.textContent ?? "";
-          if (remaining <= text.length) {
-            range.setStart(child, remaining);
+          const length = text.replace(/\u200b/g, "").length;
+          if (remaining <= length) {
+            let domOffset = 0;
+            for (let units = 0; domOffset < text.length && units < remaining; domOffset++) {
+              if (text[domOffset] !== "\u200b") units++;
+            }
+            range.setStart(child, domOffset);
             range.collapse(true);
             placed = true;
             return;
           }
-          remaining -= text.length;
+          remaining -= length;
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const el = child as HTMLElement;
           if (
@@ -1166,6 +1198,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       range.selectNodeContents(root);
       range.collapse(false);
     }
+    return range;
+  }
+
+  function setEditorCaretOffset(root: HTMLElement, targetOffset: number) {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = editorRangeAtOffset(root, targetOffset);
     sel.removeAllRanges();
     sel.addRange(range);
     savedRange = range.cloneRange();
@@ -1426,33 +1465,27 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return chip;
   }
 
-  function extractCitationDisplayPath(citation: string): string {
-    const raw = citation.startsWith("@") ? citation.slice(1) : citation;
-    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-      return raw.slice(1, -1);
-    }
-    return raw;
-  }
-
   function createInlineFileChipEl(citation: string): HTMLSpanElement {
     const displayPath = extractCitationDisplayPath(citation);
-    const trimmed = displayPath.replace(/[\\/]+$/, "");
-    const parts = trimmed.split(/[\\/]/).filter(Boolean);
-    const baseName = parts[parts.length - 1] || displayPath;
-    const isDir = displayPath.endsWith("/") || displayPath.endsWith("\\");
+    const iconPath = parseFileLocation(displayPath).path;
+    const baseName = iconPath.split(/[\\/]/).filter(Boolean).at(-1) || displayPath;
+    const isDir = /[\\/]$/.test(iconPath);
 
     const chip = document.createElement("span");
     chip.className = "chat-composer-inline-file";
     chip.contentEditable = "false";
     chip.dataset.inlineFileCitation = citation;
     chip.title = displayPath;
-
     const icon = document.createElement("span");
     icon.className = "chat-composer-inline-file-icon";
     icon.setAttribute("aria-hidden", "true");
-    icon.innerHTML = isDir
-      ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>'
-      : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+    // FileTypeIcon is static for this citation; dispose its temporary root immediately so imperative inserts leak nothing.
+    const glyph = createRoot((dispose) => {
+      const node = FileTypeIcon({ name: baseName, directory: isDir, size: 12 });
+      dispose();
+      return node;
+    });
+    if (glyph instanceof Node) icon.append(glyph);
 
     const nameEl = document.createElement("span");
     nameEl.className = "chat-composer-inline-file-name";
@@ -1480,8 +1513,32 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       syncFromEditor();
       editorEl?.focus();
     });
+    // Keep the chip's buttons out of the editor's key routing (Enter/Tab must
+    // never send, wrap lines or drive autocomplete from inside a chip).
+    del.addEventListener("keydown", (e) => e.stopPropagation());
 
-    chip.append(icon, nameEl, del);
+    if (props.onOpenFileCitation) {
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "chat-composer-inline-file-open";
+      open.title = displayPath;
+      open.setAttribute("aria-label", `打开文件引用 ${baseName}`);
+      open.append(icon, nameEl);
+      open.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      open.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const scope = props.mentionConversationKey;
+        props.onOpenFileCitation?.(citation, () => chip.isConnected && props.mentionConversationKey === scope);
+      });
+      open.addEventListener("keydown", (e) => e.stopPropagation());
+      chip.append(open, del);
+    } else {
+      chip.append(icon, nameEl, del);
+    }
     return chip;
   }
 
@@ -1578,6 +1635,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           token.className = "chat-composer-inline-file";
           token.contentEditable = "false";
           token.dataset.inlineToken = part.text;
+          token.title = part.text;
           token.textContent = part.text;
           if (part.kind === "conversation") token.dataset.inlineConversationId = part.id;
           else {
@@ -1778,6 +1836,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   onMount(() => {
     props.nativeDropRef?.({
+      append(scope, parts, quotes, pastes) {
+        if (!editorEl?.isConnected || props.disabled || props.mentionConversationKey !== scope || lastScope !== scope) return "unavailable";
+        if (isComposing || editingPasteId()) return "busy";
+        const raw = currentDraft().rawText;
+        editorEl.focus({ preventScroll: true });
+        replaceDraftSelection(draftAppendSuffix(raw, parts), [], quotes, pastes, { start: raw.length, end: raw.length });
+        return "applied";
+      },
       locate(point) {
         const target = locateDrop(point);
         return target && { start: target.offset, end: target.offset };
@@ -2166,13 +2232,27 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   });
 
   function openPasteModal(capsule: PastedTextCapsule) {
+    pasteReturn = {
+      scope: props.mentionConversationKey,
+      selection: editorSelection(),
+      trigger: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     setEditingPasteId(capsule.id);
     setPasteModalDraft(capsule.text);
   }
 
-  function closePasteModal() {
+  function closePasteModal(restore = true) {
+    const previous = pasteReturn;
+    pasteReturn = undefined;
     setEditingPasteId(null);
     setPasteModalDraft("");
+    if (!restore || !previous) return;
+    queueMicrotask(() => {
+      if (editingPasteId() || !editorEl?.isConnected || props.mentionConversationKey !== previous.scope) return;
+      restoreOverlayFocus(editorEl);
+      restoreEditorSelection(previous.selection);
+      if (previous.trigger && previous.trigger !== document.body && previous.trigger.isConnected) restoreOverlayFocus(previous.trigger);
+    });
   }
 
   function savePasteModal() {
@@ -2181,7 +2261,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const nextText = pasteModalDraft();
     if (!nextText.trim()) {
       removePaste(id);
-      closePasteModal();
       return;
     }
     const nextList = activePastes().map((p) =>
@@ -2203,7 +2282,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const target = activePastes().find((p) => p.id === id);
     if (!target) return;
     const textToInsert = editingPasteId() === id ? pasteModalDraft() : target.text;
-    closePasteModal();
+    closePasteModal(false);
     const selection = pasteSelection(id);
     if (selection) {
       editorEl?.focus();
@@ -2229,7 +2308,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function removePaste(id: string) {
-    if (editingPasteId() === id) closePasteModal();
+    if (editingPasteId() === id) closePasteModal(false);
     const selection = pasteSelection(id);
     if (selection) {
       editorEl?.focus();
@@ -2241,18 +2320,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   }
 
-  // Close paste modal on Escape
   createEffect(() => {
-    if (!editingPasteId() || typeof window === "undefined") return;
-    const onKey = (e: KeyboardEvent) => {
-      if (isCompositionKey(e, isComposing)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closePasteModal();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    onCleanup(() => window.removeEventListener("keydown", onKey));
+    const scope = props.mentionConversationKey;
+    if (editingPasteId() && pasteReturn?.scope !== scope) closePasteModal(false);
   });
 
   // @ Mention & / Slash Command Autocomplete
@@ -2383,40 +2453,37 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const state = autocompleteState();
     const active = acIndex();
     if (!state || !autocompleteMenuOpen()) return;
-    const frame = requestAnimationFrame(() => {
+    let observed: HTMLElement | undefined;
+    const align = () => {
       const popup = autocompleteEl;
-      if (!popup || !editorEl) return;
-      const selection = editorSelection();
-      let textOffset = state.replaceStart;
-      const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT, {
-        acceptNode: (node) => node.parentElement?.closest('[contenteditable="false"]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-      });
-      let anchor = editorEl.getBoundingClientRect().left;
-      if (!lastOrdered?.parts.some((part) => part.kind !== "text") && selection.start === selection.end) {
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          const length = node.textContent?.length ?? 0;
-          if (textOffset < length) {
-            const range = document.createRange();
-            range.setStart(node, textOffset);
-            range.collapse(true);
-            anchor = range.getBoundingClientRect().left;
-            break;
-          }
-          textOffset -= length;
-        }
+      const input = editorEl;
+      const parent = popup?.offsetParent;
+      if (!popup?.isConnected || !input || !(parent instanceof HTMLElement)) return;
+      if (observed !== parent) {
+        if (observed) observer.unobserve(observed);
+        observer.observe(parent);
+        observed = parent;
       }
-      const left = popup.offsetParent?.getBoundingClientRect().left ?? 0;
-      popup.style.left = `${Math.max(4, Math.min(anchor, window.innerWidth - popup.offsetWidth - 8) - left)}px`;
+      const caret = editorRangeAtOffset(input, state.replaceStart).getBoundingClientRect();
+      const bounds = parent.getBoundingClientRect();
+      const anchor = caret.height > 0 ? caret.left : input.getBoundingClientRect().left;
+      const right = Math.min(bounds.right, window.innerWidth) - popup.offsetWidth - 4;
+      popup.style.left = `${Math.max(4, Math.min(anchor, right) - bounds.left)}px`;
       const list = popup.querySelector<HTMLElement>(".chat-composer-ac-list");
-      const item = list?.children[active] as HTMLElement | undefined;
+      const item = list?.querySelectorAll<HTMLElement>('[role="option"]')[active];
       if (list && item) {
-        const bounds = list.getBoundingClientRect();
+        const viewport = list.getBoundingClientRect();
         const row = item.getBoundingClientRect();
-        if (row.top < bounds.top) list.scrollTop -= bounds.top - row.top;
-        else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+        if (row.top < viewport.top) list.scrollTop -= viewport.top - row.top;
+        else if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
       }
+    };
+    const frame = requestAnimationFrame(align);
+    const observer = new ResizeObserver(align);
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
     });
-    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   function refreshMentionFiles() {
@@ -2738,7 +2805,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   // Send & Queue actions
   function enqueueCurrentDraft() {
-    if (!canQueueNow()) return;
+    if (props.submissionBlocked || !canQueueNow()) return;
     const draft = currentDraft();
     const finalText = composeFinalText(draft.rawText, draft.pastedBlocks, draft.quotes, draft.ordered).trim();
     const imgs = [...activeImages()];
@@ -2761,7 +2828,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function performSend() {
-    if (props.disabled || isComposing) return;
+    if (props.submissionBlocked || props.disabled || isComposing) return;
     if (props.pending) {
       if (canQueueNow()) historyCursors.delete(props.mentionConversationKey ?? "");
       enqueueCurrentDraft();
@@ -2831,6 +2898,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleKeyDown(event: KeyboardEvent) {
+    if (event.target instanceof Element && event.target.closest("button, a[href], input, textarea, select")) return;
     if (isCompositionKey(event, isComposing)) {
       event.stopPropagation();
       return;
@@ -2873,13 +2941,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setAcIndex((prev) => (prev - 1 + opts.length) % opts.length);
         return;
       }
-      if (event.key === "Enter" || event.key === "Tab") {
-        const chosen = opts[acIndex()];
-        if (chosen && (chosen.kind !== "mention" || !fileLookup().retained)) {
-          event.preventDefault();
-          applyAutocompleteOption(chosen, event.key === "Tab");
-          return;
-        }
+    }
+    if (autocompleteMenuOpen()) {
+      const chosen = autocompleteOptions()[acIndex()];
+      const lookup = autocompleteState()?.kind === "mention" ? fileLookup() : undefined;
+      const confirmation = autocompleteConfirmation(event, chosen?.kind, lookup, props.sendShortcut);
+      if (confirmation) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (confirmation === "accept" && chosen) applyAutocompleteOption(chosen, event.key === "Tab");
+        return;
       }
     }
 
@@ -2944,26 +3015,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     if (event.key === "Enter") {
-      const ctrlSend = props.sendShortcut === "ctrl_enter";
-      if (ctrlSend) {
-        if (event.ctrlKey || event.metaKey) {
-          event.preventDefault();
-          performSend();
-          return;
-        }
-        event.preventDefault();
-        rememberEdit();
-        insertPlainTextAtCaret("\n");
-        return;
-      }
-      if (event.shiftKey) {
-        event.preventDefault();
-        rememberEdit();
-        insertPlainTextAtCaret("\n");
-        return;
-      }
       event.preventDefault();
-      performSend();
+      if (composerEnterSends(event, props.sendShortcut)) {
+        performSend();
+      } else {
+        rememberEdit();
+        insertPlainTextAtCaret("\n");
+      }
     }
   }
 
@@ -2981,29 +3039,65 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function startEditQueueItem(item: QueuedMessage) {
-    setEditingQueueId(item.id);
-    setEditingQueueText(item.text);
+    if (queueEdit() || !activeQueue().some((it) => it.id === item.id)) return;
+    const handle = props.onBeginQueueEdit?.(item.id);
+    if (props.queuedMessages !== undefined && !handle) return;
+    setHoveredQueueItem(null);
+    setQueueEdit({
+      id: item.id,
+      scope: props.mentionConversationKey,
+      draft: snapshotComposerDraft(item.id, queuedComposerDraft(item)),
+      handle,
+    });
   }
 
-  function commitEditQueueItem(id: string) {
-    const nextText = editingQueueText().trim();
-    setEditingQueueId(null);
-    if (!nextText) {
-      removeQueueItem(id);
+  const queueEditScope = (edit: QueueEdit) => edit.handle?.scope ? edit.handle.scope() : edit.scope;
+
+  function closeQueueEdit(edit: QueueEdit, restoreFocus = false) {
+    if (queueEdit() !== edit) return;
+    const scope = queueEditScope(edit);
+    batch(() => {
+      setQueueEdit(undefined);
+      edit.handle?.close();
+    });
+    if (restoreFocus) queueMicrotask(() => {
+      if (queueEdit() || props.mentionConversationKey !== scope) return;
+      const trigger = Array.from(queueListEl?.querySelectorAll<HTMLButtonElement>("[data-edit-queued-id]") ?? [])
+        .find((button) => button.dataset.editQueuedId === edit.id);
+      restoreOverlayFocus(trigger ?? editorEl);
+    });
+  }
+
+  function commitEditQueueItem(edit: QueueEdit, payload: ComposerSendPayload) {
+    if (queueEdit() !== edit || (!payload.text.trim() && !payload.images.length)) return;
+    if (queueEditScope(edit) !== props.mentionConversationKey) {
+      closeQueueEdit(edit);
       return;
     }
-    if (props.queuedMessages === undefined) {
-      setLocalQueue((prev) => prev.map((it) => (it.id === id ? { ...it, text: nextText, draft: undefined } : it)));
-    }
-    props.onUpdateQueuedMessage?.(id, nextText);
+    batch(() => {
+      if (edit.handle) edit.handle.save(payload);
+      else setLocalQueue((prev) => prev.map((item) => item.id === edit.id ? updateQueuedDraft(item, payload) : item));
+      closeQueueEdit(edit, true);
+    });
   }
 
-  function removeQueueItem(id: string) {
-    if (editingQueueId() === id) setEditingQueueId(null);
-    if (props.queuedMessages === undefined) {
-      setLocalQueue((prev) => prev.filter((it) => it.id !== id));
+  createEffect(() => {
+    const edit = queueEdit();
+    if (edit && (queueEditScope(edit) !== props.mentionConversationKey || !activeQueue().some((item) => item.id === edit.id))) {
+      closeQueueEdit(edit);
     }
-    props.onRemoveQueuedMessage?.(id);
+  });
+  onCleanup(() => queueEdit()?.handle?.close());
+
+  function removeQueueItem(id: string) {
+    batch(() => {
+      if (props.queuedMessages === undefined) {
+        setLocalQueue((prev) => prev.filter((it) => it.id !== id));
+      }
+      props.onRemoveQueuedMessage?.(id);
+      const edit = queueEdit();
+      if (edit?.id === id) closeQueueEdit(edit);
+    });
   }
 
   const isDraftEmpty = () =>
@@ -3012,18 +3106,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function restoreQueueItem(item: QueuedMessage) {
     if (!isDraftEmpty() || isComposing) return;
     editorEl?.focus();
-    applyDraft(item.draft ?? { rawText: item.text, images: item.images ?? [], quotes: [], pastedBlocks: [] });
+    applyDraft(queuedComposerDraft(item));
     removeQueueItem(item.id);
     setHoveredQueueItem(null);
     editorEl?.focus();
   }
 
   function clearAllQueue() {
-    setEditingQueueId(null);
-    if (props.queuedMessages === undefined) {
-      setLocalQueue([]);
-    }
-    props.onClearQueue?.();
+    batch(() => {
+      if (props.queuedMessages === undefined) setLocalQueue([]);
+      props.onClearQueue?.();
+      const edit = queueEdit();
+      if (edit) closeQueueEdit(edit);
+    });
   }
 
   // Status Pill derived computations
@@ -3207,14 +3302,21 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               {copy.clear}
             </button>
           </div>
-          <div class="chat-composer-queue-list">
+          <div class="chat-composer-queue-list" ref={queueListEl}>
             <For each={activeQueue()}>
               {(item, idx) => {
-                const isEditing = () => editingQueueId() === item.id;
+                const isEditing = () => queueEdit()?.id === item.id;
+                const queueSlash = () => parseLeadingSlashCommand(item.text ?? "");
+                const queueDisplayRest = () => {
+                  const cmd = queueSlash();
+                  if (cmd) return cmd.rest.replace(/\s+/g, " ").trim();
+                  return item.text ? item.text.replace(/\s+/g, " ").trim() : copy.imagesOnly;
+                };
                 return (
                   <div
                     class="chat-composer-queue-item"
                     classList={{
+                      "is-editing": isEditing(),
                       "is-dragging": dragQueueIndex() === idx(),
                       "is-drag-over":
                         dragOverQueueIndex() === idx() && dragQueueIndex() !== idx(),
@@ -3249,97 +3351,73 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                       <GripVertical size={12} />
                     </span>
                     <span class="chat-composer-queue-idx">#{idx() + 1}</span>
-                    <Show
-                      when={isEditing()}
-                      fallback={(() => {
-                        const queueSlash = () => parseLeadingSlashCommand(item.text ?? "");
-                        const queueDisplayRest = () => {
-                          const cmd = queueSlash();
-                          if (cmd) return cmd.rest.replace(/\s+/g, " ").trim();
-                          return item.text ? item.text.replace(/\s+/g, " ").trim() : copy.imagesOnly;
-                        };
-                        return (
-                        <div class="chat-composer-queue-content">
-                          <Show when={queueSlash()}>
-                            {(cmd) => (
-                              <span
-                                class="chat-composer-queue-slash-chip"
-                                title={
-                                  lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())
-                                    ? `${cmd().token} - ${lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())}`
-                                    : cmd().token
-                                }
-                              >
-                                <span class="chat-composer-queue-slash-prefix" aria-hidden="true">/</span>
-                                <span>{cmd().name}</span>
-                              </span>
-                            )}
-                          </Show>
-                          <Show when={queueDisplayRest()}>
-                            <span
-                              class="chat-composer-queue-text"
-                              onMouseEnter={(e) => {
-                                const raw = item.text ?? "";
-                                if (!raw) return;
-                                const el = e.currentTarget;
-                                const truncated =
-                                  raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
-                                if (!truncated) return;
-                                const rect = el.getBoundingClientRect();
-                                setHoveredQueueItem({
-                                  id: item.id,
-                                  index: idx() + 1,
-                                  text: raw,
-                                  imageCount: item.images?.length ?? 0,
-                                  left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
-                                  top: Math.max(12, rect.top - 8),
-                                });
-                              }}
-                              onMouseLeave={() => setHoveredQueueItem(null)}
-                            >
-                              {queueDisplayRest()}
-                            </span>
-                          </Show>
-                          <Show when={item.images && item.images.length > 0}>
-                            <span class="chat-composer-queue-img-tag">
-                              {item.images!.length}{copy.imageCountSuffix}
-                            </span>
-                          </Show>
-                          <Show when={item.dispatchFailed}>
-                            <span class="chat-composer-queue-failed-tag">{copy.queueDispatchFailed}</span>
-                          </Show>
-                        </div>
-                        );
-                      })()}
-                    >
-                      <input
-                        type="text"
-                        class="chat-composer-queue-edit-input"
-                        value={editingQueueText()}
-                        onInput={(e) => setEditingQueueText(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if (isCompositionKey(e)) return;
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            commitEditQueueItem(item.id);
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            setEditingQueueId(null);
-                          }
-                        }}
-                        autofocus
-                      />
-                    </Show>
+                    <div class="chat-composer-queue-content">
+                      <Show when={queueSlash()}>
+                        {(cmd) => (
+                          <span
+                            class="chat-composer-queue-slash-chip"
+                            title={
+                              lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())
+                                ? `${cmd().token} - ${lookupSlashCommandDescription(cmd().token, effectiveSlashCommands())}`
+                                : cmd().token
+                            }
+                          >
+                            <span class="chat-composer-queue-slash-prefix" aria-hidden="true">/</span>
+                            <span>{cmd().name}</span>
+                          </span>
+                        )}
+                      </Show>
+                      <Show when={queueDisplayRest()}>
+                        <span
+                          class="chat-composer-queue-text"
+                          onMouseEnter={(e) => {
+                            const raw = item.text ?? "";
+                            if (!raw) return;
+                            const el = e.currentTarget;
+                            const truncated = raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
+                            if (!truncated) return;
+                            const rect = el.getBoundingClientRect();
+                            setHoveredQueueItem({
+                              id: item.id,
+                              index: idx() + 1,
+                              text: raw,
+                              imageCount: item.images?.length ?? 0,
+                              left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
+                              top: Math.max(12, rect.top - 8),
+                            });
+                          }}
+                          onMouseLeave={() => setHoveredQueueItem(null)}
+                        >
+                          {queueDisplayRest()}
+                        </span>
+                      </Show>
+                      <Show when={item.images && item.images.length > 0}>
+                        <span class="chat-composer-queue-img-tag">
+                          {item.images!.length}{copy.imageCountSuffix}
+                        </span>
+                      </Show>
+                      <Show when={item.dispatchFailed}>
+                        <span class="chat-composer-queue-failed-tag">{copy.queueDispatchFailed}</span>
+                      </Show>
+                    </div>
                     <div class="chat-composer-queue-actions">
                       <Show when={props.onSendQueuedNow && !isEditing()}>
                         <button
                           type="button"
                           class="chat-composer-queue-icon-btn is-send-now"
-                          title="立即插队发送"
+                          title={
+                            props.canSendQueuedNow === false
+                              ? "正在创建新会话，暂不可插队发送"
+                              : props.submissionBlocked
+                                ? "正在重新发送，请稍候"
+                                : "立即插队发送"
+                          }
                           aria-label="立即插队发送"
+                          disabled={props.disabled || Boolean(props.submissionBlocked) || props.canSendQueuedNow === false}
                           onClick={() => {
+                            if (props.disabled || props.submissionBlocked || props.canSendQueuedNow === false) return;
                             setHoveredQueueItem(null);
-                            props.onSendQueuedNow?.(item);
+                            props.onSendQueuedNow?.(item.id);
                           }}
                         >
                           <ArrowUp size={12} />
@@ -3357,33 +3435,18 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           <CornerDownRight size={12} />
                         </button>
                       </Show>
-                      <Show
-                        when={isEditing()}
-                        fallback={
-                          <button
-                            type="button"
-                            class="chat-composer-queue-icon-btn"
-                            title={copy.editQueued}
-                            aria-label={copy.editQueued}
-                            onClick={() => {
-                              setHoveredQueueItem(null);
-                              startEditQueueItem(item);
-                            }}
-                          >
-                            <Pencil size={11} />
-                          </button>
-                        }
+                      <button
+                        type="button"
+                        class="chat-composer-queue-icon-btn"
+                        data-edit-queued-id={item.id}
+                        title={copy.editQueued}
+                        aria-label={copy.editQueued}
+                        aria-expanded={isEditing()}
+                        disabled={Boolean(queueEdit())}
+                        onClick={() => startEditQueueItem(item)}
                       >
-                        <button
-                          type="button"
-                          class="chat-composer-queue-icon-btn is-confirm"
-                          title={copy.saveChanges}
-                          aria-label={copy.saveChanges}
-                          onClick={() => commitEditQueueItem(item.id)}
-                        >
-                          <Check size={12} />
-                        </button>
-                      </Show>
+                        <Pencil size={11} />
+                      </button>
                       <button
                         type="button"
                         class="chat-composer-queue-icon-btn is-danger"
@@ -3403,6 +3466,59 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             </For>
           </div>
         </div>
+      </Show>
+
+      <Show when={queueEdit()} keyed>
+        {(edit) => {
+          const [draft, setDraft] = createSignal(edit.draft);
+          return (
+            <div class="chat-composer-queue-editor" role="group" aria-label={copy.editQueued}>
+              <div class="chat-composer-queue-editor-title">{copy.editQueued}</div>
+              <ChatComposer
+                value={draft().rawText}
+                onInput={(rawText) => setDraft((prev) => ({ ...prev, rawText }))}
+                ordered={draft().ordered}
+                onOrderedChange={(ordered) => setDraft((prev) => ({ ...prev, ordered }))}
+                images={draft().images}
+                onImagesChange={(images) => setDraft((prev) => ({ ...prev, images }))}
+                quotes={draft().quotes}
+                onQuotesChange={(quotes) => setDraft((prev) => ({ ...prev, quotes }))}
+                pastedBlocks={draft().pastedBlocks}
+                onPastedBlocksChange={(pastedBlocks) => setDraft((prev) => ({ ...prev, pastedBlocks }))}
+                onSend={() => {}}
+                onSendPayload={(payload) => commitEditQueueItem(edit, payload)}
+                onCancelEdit={() => closeQueueEdit(edit, true)}
+                onStop={() => {}}
+                canSend={hasComposerDraftContent({ ...draft(), rawText: draft().rawText.trim() })}
+                disabled={false}
+                pending={false}
+                stopping={false}
+                models={[]}
+                selectedModel=""
+                onSelectModel={() => {}}
+                slashCommands={props.slashCommands}
+                fileCandidates={props.fileCandidates}
+                mentionScope={props.mentionScope}
+                mentionConversationKey={edit.id}
+                mentionConversations={props.mentionConversations}
+                onOpenFileCitation={props.onOpenFileCitation}
+                longPasteThreshold={props.longPasteThreshold}
+                sendShortcut="ctrl_enter"
+                placeholder={copy.editQueued}
+                inputAriaLabel={copy.editQueued}
+                modelAriaLabel=""
+                loadingModelsLabel=""
+                sendLabel={copy.saveChanges}
+                showSubmitLabel
+                stopLabel=""
+                stoppingLabel=""
+                connectionModeLabel=""
+                enterHintLabel={copy.queueEditShortcut}
+                inputRef={(el) => queueMicrotask(() => restoreOverlayFocus(el))}
+              />
+            </div>
+          );
+        }}
       </Show>
 
       {/* Docked reply suggestion capsules right above the composer card */}
@@ -3437,6 +3553,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       {/* Main composer card */}
       <form
         class="chat-composer-card"
+        data-native-drop-target={props.nativeDropRef ? "" : undefined}
         classList={{
           "is-disabled": props.disabled,
           "is-pending": props.pending,
@@ -3924,11 +4041,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   aria-label={props.sendLabel}
                   disabled={!effectiveCanSend()}
                 >
-                  <ArrowUp size={16} strokeWidth={2.25} />
+                  <Show when={props.showSubmitLabel} fallback={<ArrowUp size={16} strokeWidth={2.25} />}>
+                    {props.sendLabel}
+                  </Show>
                 </button>
               }
             >
-              <Show when={canQueueNow()}>
+              <Show when={!props.submissionBlocked && canQueueNow()}>
                 <button
                   type="button"
                   class="chat-composer-queue-btn"
@@ -4151,6 +4270,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 role="dialog"
                 aria-modal="true"
                 aria-label={copy.editPaste}
+                onKeyDown={(event) => {
+                  event.stopPropagation();
+                  if (isCompositionKey(event)) return;
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closePasteModal();
+                  } else trapOverlayTab(event, event.currentTarget);
+                }}
               >
                 <div class="chat-composer-paste-modal-header">
                   <div class="chat-composer-paste-modal-title">
@@ -4164,7 +4291,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     type="button"
                     class="chat-composer-modal-close"
                     aria-label={commonText.close}
-                    onClick={closePasteModal}
+                    onClick={() => closePasteModal()}
                   >
                     <X size={15} />
                   </button>
@@ -4172,6 +4299,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
                 <textarea
                   class="chat-composer-paste-modal-textarea"
+                  ref={(el) => queueMicrotask(() => restoreOverlayFocus(el))}
                   value={pasteModalDraft()}
                   onInput={(e) => setPasteModalDraft(e.currentTarget.value)}
                 />
@@ -4199,7 +4327,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     <button
                       type="button"
                       class="chat-composer-modal-btn is-subtle"
-                      onClick={closePasteModal}
+                      onClick={() => closePasteModal()}
                     >
                       {commonText.cancel}
                     </button>

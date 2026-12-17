@@ -77,6 +77,104 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+#[derive(Default)]
+struct CloseRequest {
+    state: std::sync::Mutex<CloseRequestState>,
+}
+
+#[derive(Default)]
+enum CloseRequestState {
+    #[default]
+    Idle,
+    Pending {
+        request_token: String,
+        claim_token: Option<String>,
+    },
+    Closing,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseRequestAction {
+    AlreadyClosing,
+    Hide,
+    Notify,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloseClaim {
+    request_token: String,
+    claim_token: String,
+    active_stream_count: usize,
+}
+
+impl CloseRequest {
+    fn request(&self, minimize_to_tray: bool) -> CloseRequestAction {
+        let mut state = self.state.lock().unwrap();
+        match &*state {
+            CloseRequestState::Closing => CloseRequestAction::AlreadyClosing,
+            // Repeat the wake-up without revoking a flow already running in the UI.
+            CloseRequestState::Pending { .. } => CloseRequestAction::Notify,
+            CloseRequestState::Idle if minimize_to_tray => CloseRequestAction::Hide,
+            CloseRequestState::Idle => {
+                *state = CloseRequestState::Pending {
+                    request_token: Uuid::new_v4().to_string(),
+                    claim_token: None,
+                };
+                CloseRequestAction::Notify
+            }
+        }
+    }
+
+    fn claim(&self, active_stream_count: usize) -> Option<CloseClaim> {
+        let mut state = self.state.lock().unwrap();
+        let CloseRequestState::Pending {
+            request_token,
+            claim_token,
+        } = &mut *state
+        else {
+            return None;
+        };
+        // A new mount (or retry after a failed IPC) can reclaim the same request.
+        let token = Uuid::new_v4().to_string();
+        *claim_token = Some(token.clone());
+        Some(CloseClaim {
+            request_token: request_token.clone(),
+            claim_token: token,
+            active_stream_count,
+        })
+    }
+
+    fn resolve(&self, request_token: &str, claim_token: &str, next: CloseRequestState) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !matches!(
+            &*state,
+            CloseRequestState::Pending {
+                request_token: current_request,
+                claim_token: Some(current_claim),
+            } if current_request == request_token && current_claim == claim_token
+        ) {
+            return false;
+        }
+        *state = next;
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_closing(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), CloseRequestState::Closing)
+    }
+
+    fn exit_without_main_window(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, CloseRequestState::Closing) {
+            return false;
+        }
+        *state = CloseRequestState::Closing;
+        true
+    }
+}
+
 struct ActiveSubscription {
     id: u64,
     host: String,
@@ -128,8 +226,7 @@ struct AppState {
     dropped_paths: std::sync::Mutex<std::collections::VecDeque<PathBuf>>,
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
-    force_closing: AtomicBool,
-    last_close_prompt_ms: std::sync::atomic::AtomicU64,
+    close_request: CloseRequest,
 }
 
 #[derive(Serialize)]
@@ -233,6 +330,19 @@ async fn save_projects(path: &Path, projects: &Projects) -> Result<()> {
 
 fn conversation_cache_key(host: &str, app_data_dir: &str) -> String {
     format!("{host}::{app_data_dir}")
+}
+
+fn truncate_conversation_cache_preserving_source(
+    list: &mut Vec<chat::ConversationSummary>,
+    source_id: &str,
+) {
+    const LIMIT: usize = 80;
+    if let Some(source_index) = list.iter().position(|c| c.cascade_id == source_id)
+        && source_index >= LIMIT
+    {
+        list.swap(LIMIT - 1, source_index);
+    }
+    list.truncate(LIMIT);
 }
 
 async fn conversations_file(app: &AppHandle) -> Result<PathBuf> {
@@ -2775,11 +2885,8 @@ async fn edit_and_resend(
                     existing.updated_at = Some(now);
                 }
             } else {
-                let prev = list.iter().find(|c| c.cascade_id == cascade_id).cloned();
-                if result.strategy == "recreate" {
-                    list.retain(|c| c.cascade_id != cascade_id);
-                }
                 if !list.iter().any(|c| c.cascade_id == result.cascade_id) {
+                    let prev = list.iter().find(|c| c.cascade_id == cascade_id).cloned();
                     let fallback_title = prev
                         .as_ref()
                         .map(|c| c.title.clone())
@@ -2812,7 +2919,7 @@ async fn edit_and_resend(
                             swarm: None,
                         },
                     );
-                    list.truncate(80);
+                    truncate_conversation_cache_preserving_source(list, &cascade_id);
                 }
             }
             if let Ok(path) = conversations_file(&app).await {
@@ -3716,35 +3823,79 @@ async fn probe_mcp_server(
     .map_err(error)
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ComposerDraftLoad {
+    Disabled(bool),
+    Loaded(draft_storage::DraftSnapshot),
+}
+
 #[tauri::command]
-async fn load_composer_drafts(app: AppHandle, state: State<'_, AppState>) -> CommandResult<Option<draft_storage::DraftStore>> {
+async fn load_composer_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<ComposerDraftLoad> {
+    let _guard = state.draft_storage.lock().await;
+    if !state.ssh.get_settings().await.map_err(error)?.persist_composer_drafts {
+        return Ok(ComposerDraftLoad::Disabled(false));
+    }
+    let path = app.path().app_data_dir()
+        .map_err(|_| "Unable to open draft storage")?
+        .join("composer-drafts.sqlite");
+    let store = tokio::task::spawn_blocking(move || draft_storage::load(&path))
+        .await
+        .map_err(|_| "Unable to load drafts".to_owned())?
+        .map_err(|_| "Unable to load drafts".to_owned())?;
+    Ok(ComposerDraftLoad::Loaded(store))
+}
+
+#[tauri::command]
+async fn save_composer_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_revision: String,
+    store: draft_storage::DraftStore,
+) -> CommandResult<Option<draft_storage::DraftMutation>> {
     let _guard = state.draft_storage.lock().await;
     if !state.ssh.get_settings().await.map_err(error)?.persist_composer_drafts {
         return Ok(None);
     }
-    let path = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?.join("composer-drafts.sqlite");
-    tokio::task::spawn_blocking(move || draft_storage::load(&path)).await
-        .map_err(|_| "Unable to load drafts".to_owned())?.map_err(|_| "Unable to load drafts".to_owned())
+    let path = composer_draft_path_for_write(&app).await?;
+    tokio::task::spawn_blocking(move || draft_storage::save(&path, &expected_revision, store))
+        .await
+        .map_err(|_| "Unable to save drafts".to_owned())?
+        .map(Some)
+        .map_err(|_| "Unable to save drafts".to_owned())
 }
 
-#[tauri::command]
-async fn save_composer_drafts(app: AppHandle, state: State<'_, AppState>, store: draft_storage::DraftStore) -> CommandResult<()> {
-    let _guard = state.draft_storage.lock().await;
-    if !state.ssh.get_settings().await.map_err(error)?.persist_composer_drafts {
-        return Ok(());
-    }
+async fn composer_draft_path_for_write(app: &AppHandle) -> CommandResult<PathBuf> {
     let dir = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?;
     fs::create_dir_all(&dir).await.map_err(|_| "Unable to open draft storage".to_owned())?;
-    let path = dir.join("composer-drafts.sqlite");
-    tokio::task::spawn_blocking(move || draft_storage::save(&path, store)).await
-        .map_err(|_| "Unable to save drafts".to_owned())?.map_err(|_| "Unable to save drafts".to_owned())
+    Ok(dir.join("composer-drafts.sqlite"))
 }
 
 #[tauri::command]
-async fn clear_composer_drafts(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
+async fn composer_draft_revision(app: AppHandle, state: State<'_, AppState>) -> CommandResult<String> {
     let _guard = state.draft_storage.lock().await;
     let path = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?.join("composer-drafts.sqlite");
-    draft_storage::clear(&path).map_err(|_| "Unable to clear drafts".to_owned())
+    tokio::task::spawn_blocking(move || draft_storage::revision(&path))
+        .await
+        .map_err(|_| "Unable to load draft revision".to_owned())?
+        .map_err(|_| "Unable to load draft revision".to_owned())
+}
+
+#[tauri::command]
+async fn clear_composer_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_revision: String,
+) -> CommandResult<draft_storage::DraftMutation> {
+    let _guard = state.draft_storage.lock().await;
+    let path = composer_draft_path_for_write(&app).await?;
+    tokio::task::spawn_blocking(move || draft_storage::clear(&path, &expected_revision))
+        .await
+        .map_err(|_| "Unable to clear drafts".to_owned())?
+        .map_err(|_| "Unable to clear drafts".to_owned())
 }
 
 #[tauri::command]
@@ -4180,8 +4331,37 @@ fn get_active_stream_count(state: State<'_, AppState>) -> usize {
 }
 
 #[tauri::command]
-fn confirm_force_close(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
-    state.force_closing.store(true, Ordering::SeqCst);
+fn claim_close_request(state: State<'_, AppState>) -> Option<CloseClaim> {
+    state
+        .close_request
+        .claim(state.active_streams.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+fn finish_close_request(
+    state: State<'_, AppState>,
+    request_token: String,
+    claim_token: String,
+) -> bool {
+    state
+        .close_request
+        .resolve(&request_token, &claim_token, CloseRequestState::Idle)
+}
+
+#[tauri::command]
+fn confirm_force_close(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_token: String,
+    claim_token: String,
+) -> CommandResult<()> {
+    // Validate and enter Closing atomically, before allowing the native close/quit.
+    if !state
+        .close_request
+        .resolve(&request_token, &claim_token, CloseRequestState::Closing)
+    {
+        return Err("退出请求的认领已失效，请重试。".to_owned());
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.destroy();
     }
@@ -4197,18 +4377,23 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn notify_close_request(app: &AppHandle) {
+    // The event carries no authority. The frontend can claim after a missed wake-up.
+    let _ = app.emit("app:close-requested", ());
+}
+
 fn request_app_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        let active_streams = state.active_streams.load(Ordering::SeqCst);
         if app.get_webview_window("main").is_some() {
-            show_main_window(app);
-            let _ = app.emit(
-                "app:close-requested",
-                json!({ "activeStreams": active_streams }),
-            );
+            if state.close_request.request(false) == CloseRequestAction::Notify {
+                show_main_window(app);
+                notify_close_request(app);
+            }
             return;
         }
-        state.force_closing.store(true, Ordering::SeqCst);
+        if !state.close_request.exit_without_main_window() {
+            return;
+        }
     }
     app.exit(0);
 }
@@ -4320,8 +4505,7 @@ fn main() {
                 dropped_paths: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
-                force_closing: AtomicBool::new(false),
-                last_close_prompt_ms: std::sync::atomic::AtomicU64::new(0),
+                close_request: CloseRequest::default(),
             });
             logging::info("setup completed");
             Ok(())
@@ -4338,37 +4522,22 @@ fn main() {
                     }
                 }
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let Some(state) = window.try_state::<AppState>() else {
-                    return;
-                };
-                if state.force_closing.load(Ordering::SeqCst) {
-                    return;
-                }
-                if state.minimize_to_tray.load(Ordering::SeqCst)
-                    && state.tray_ready.load(Ordering::SeqCst)
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    return;
-                }
-                let active_streams = state.active_streams.load(Ordering::SeqCst);
-                {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let prev_ms = state.last_close_prompt_ms.swap(now_ms, Ordering::SeqCst);
-                    // Fail-safe: if user clicks Close again within 4s while prompt is open (or unreachable), force close.
-                    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) <= 4_000 {
-                        state.force_closing.store(true, Ordering::SeqCst);
-                        return;
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && let Some(state) = window.try_state::<AppState>()
+            {
+                let minimize_to_tray = state.minimize_to_tray.load(Ordering::SeqCst)
+                    && state.tray_ready.load(Ordering::SeqCst);
+                match state.close_request.request(minimize_to_tray) {
+                    CloseRequestAction::AlreadyClosing => {}
+                    CloseRequestAction::Hide => {
+                        api.prevent_close();
+                        let _ = window.hide();
                     }
-                    api.prevent_close();
-                    let _ = window.emit(
-                        "app:close-requested",
-                        json!({ "activeStreams": active_streams }),
-                    );
+                    CloseRequestAction::Notify => {
+                        api.prevent_close();
+                        notify_close_request(window.app_handle());
+                    }
                 }
             }
         })
@@ -4493,6 +4662,7 @@ fn main() {
             get_storage_stats,
             load_composer_drafts,
             save_composer_drafts,
+            composer_draft_revision,
             clear_composer_drafts,
             clear_app_caches,
             scan_orphan_conversations,
@@ -4504,6 +4674,8 @@ fn main() {
             read_html_preview,
             read_local_dropped_file,
             get_active_stream_count,
+            claim_close_request,
+            finish_close_request,
             confirm_force_close,
             cancel_chat,
             respond_approval,
@@ -4534,6 +4706,17 @@ fn main() {
         }
     };
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event
+            && app_handle.get_webview_window("main").is_some()
+            && let Some(state) = app_handle.try_state::<AppState>()
+            && !state.close_request.is_closing()
+        {
+            api.prevent_exit();
+            request_app_quit(app_handle);
+            return;
+        }
+
         if let tauri::RunEvent::Exit = event {
             logging::info("app exiting: gracefully closing active language servers");
             if let Some(state) = app_handle.try_state::<AppState>() {
@@ -4649,6 +4832,67 @@ mod tests {
             assert_eq!(counter.load(Ordering::SeqCst), 1);
         }
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn close_request_repeats_wake_up_without_revoking_the_claim() {
+        let close = CloseRequest::default();
+        assert!(close.claim(0).is_none());
+        assert_eq!(close.request(true), CloseRequestAction::Hide);
+        assert!(close.claim(0).is_none());
+
+        // A tray quit (or a window close without tray support) persists even if no UI is listening.
+        assert_eq!(close.request(false), CloseRequestAction::Notify);
+        assert_eq!(close.request(true), CloseRequestAction::Notify);
+        let claim = close.claim(3).unwrap();
+        assert_eq!(
+            serde_json::to_value(&claim).unwrap(),
+            json!({
+                "requestToken": claim.request_token,
+                "claimToken": claim.claim_token,
+                "activeStreamCount": 3,
+            })
+        );
+        assert_eq!(close.request(false), CloseRequestAction::Notify);
+        assert_eq!(close.request(true), CloseRequestAction::Notify);
+        assert!(close.resolve(&claim.request_token, &claim.claim_token, CloseRequestState::Closing));
+        assert_eq!(close.request(true), CloseRequestAction::AlreadyClosing);
+        assert!(close.claim(0).is_none());
+        assert!(!close.resolve(&claim.request_token, &claim.claim_token, CloseRequestState::Idle));
+    }
+
+    #[test]
+    fn close_request_can_be_reclaimed_but_stale_or_mismatched_tokens_cannot_resolve_it() {
+        let close = CloseRequest::default();
+        close.request(false);
+        let old = close.claim(4).unwrap();
+        let current = close.claim(2).unwrap();
+        assert_eq!(current.request_token, old.request_token);
+        assert_ne!(current.claim_token, old.claim_token);
+        assert_eq!(current.active_stream_count, 2);
+        for next in [CloseRequestState::Idle, CloseRequestState::Closing] {
+            assert!(!close.resolve(&old.request_token, &old.claim_token, next));
+        }
+        assert!(!close.resolve("wrong request", &current.claim_token, CloseRequestState::Closing));
+        assert!(close.resolve(&current.request_token, &current.claim_token, CloseRequestState::Idle));
+        assert!(close.claim(0).is_none());
+
+        close.request(false);
+        let next = close.claim(0).unwrap();
+        assert_ne!(next.request_token, current.request_token);
+        assert!(!close.resolve(&current.request_token, &current.claim_token, CloseRequestState::Idle));
+        assert!(close.resolve(&next.request_token, &next.claim_token, CloseRequestState::Closing));
+    }
+
+    #[test]
+    fn close_request_does_not_wait_for_a_claim_without_the_main_window() {
+        let close = CloseRequest::default();
+        close.request(false);
+        let claim = close.claim(0).unwrap();
+        assert!(close.exit_without_main_window());
+        assert!(!close.exit_without_main_window());
+        assert!(!close.resolve(&claim.request_token, &claim.claim_token, CloseRequestState::Closing));
+        assert_eq!(close.request(false), CloseRequestAction::AlreadyClosing);
     }
 
     #[test]

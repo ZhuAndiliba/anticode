@@ -15,7 +15,9 @@ import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "./WorkspaceSearchPanel.css";
 import { commonText, workspaceSearchPanelText as zh } from "../locales/zh-CN";
+import { isCompositionKey } from "../lib/composerKeyboard";
 import { escapeRegExp, splitFilePath } from "../lib/paths";
+import { canSearchWorkspace, createWorkspaceSearchRequests, workspaceReplaceSnapshot, workspaceSearchLiteral } from "../lib/workspaceSearch";
 
 export type WorkspaceSearchMatch = {
   path: string;
@@ -36,7 +38,7 @@ export type WorkspaceSearchPanelProps = {
   connected?: boolean;
   initialQuery?: string;
   maxResults?: number;
-  onOpenMatch: (path: string, line: number, column: number) => void;
+  onOpenMatch: (path: string, line: number, column: number, literal?: string) => void;
   onClose?: () => void;
 };
 
@@ -97,57 +99,78 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
   const [showReplace, setShowReplace] = createSignal(false);
   const [caseSensitive, setCaseSensitive] = createSignal(false);
   const [isRegex, setIsRegex] = createSignal(false);
-  const [matches, setMatches] = createSignal<WorkspaceSearchMatch[]>([]);
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
+  const [selected, setSelected] = createSignal<WorkspaceSearchMatch>();
   const [searching, setSearching] = createSignal(false);
   const [replacing, setReplacing] = createSignal(false);
-  const [hasSearched, setHasSearched] = createSignal(false);
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
 
   let searchInputRef: HTMLInputElement | undefined;
+  let resultsRef: HTMLDivElement | undefined;
+  let scrollTop = 0;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-  let searchSeq = 0;
+  let confirming = false;
+  let alive = true;
 
   const isVisible = () => props.visible !== false;
   const isConnected = () => props.connected !== false;
+  const scope = createMemo(() => ({ host: props.host, project: props.project }));
+  const searchState = createMemo(() => ({
+    scope: scope(),
+    connected: isConnected(),
+    query: query(),
+    caseSensitive: caseSensitive(),
+    isRegex: isRegex(),
+    maxResults: props.maxResults ?? DEFAULT_MAX_RESULTS,
+  }));
+  type SearchState = ReturnType<typeof searchState>;
+  const requests = createWorkspaceSearchRequests<SearchState>();
+  const [result, setResult] = createSignal<{
+    submitted: SearchState;
+    matches: WorkspaceSearchMatch[];
+    isCurrent: (state: SearchState) => boolean;
+  }>();
+  const currentResult = () => {
+    const value = result();
+    return value?.submitted.scope === scope() ? value : undefined;
+  };
+  const replaceAllSnapshot = createMemo(() => {
+    if (!isVisible() || replacing() || searching()) return;
+    return workspaceReplaceSnapshot(currentResult(), searchState(), replacement());
+  });
 
-  // Apply external initialQuery updates
   createEffect(() => {
     const incoming = props.initialQuery;
-    if (typeof incoming === "string" && incoming.length > 0) {
-      setQuery(incoming);
-    }
+    if (typeof incoming === "string" && incoming.length > 0) setQuery(incoming);
   });
 
-  // Focus input when panel becomes visible
   createEffect(() => {
-    if (isVisible()) {
-      requestAnimationFrame(() => {
-        searchInputRef?.focus();
-        searchInputRef?.select();
-      });
-    }
+    if (!isVisible()) return;
+    const frame = requestAnimationFrame(() => {
+      if (!isVisible()) return;
+      if (resultsRef) resultsRef.scrollTop = scrollTop;
+      searchInputRef?.focus({ preventScroll: true });
+      searchInputRef?.select();
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
   });
 
-  // Clear results when host or project changes
   createEffect(() => {
-    void props.host;
-    void props.project;
-    setMatches([]);
+    scope();
+    setResult(undefined);
     setCollapsed(new Set<string>());
-    setHasSearched(false);
-    setError("");
-    setNotice("");
+    setSelected(undefined);
+    scrollTop = 0;
+    if (resultsRef) resultsRef.scrollTop = 0;
   });
 
   const groups = createMemo<FileMatchGroup[]>(() => {
     const map = new Map<string, WorkspaceSearchMatch[]>();
-    for (const item of matches()) {
-      const key = item.path.replace(/\\/g, "/");
-      const list = map.get(key);
+    for (const item of currentResult()?.matches ?? []) {
+      const list = map.get(item.path);
       if (list) list.push(item);
-      else map.set(key, [item]);
+      else map.set(item.path, [item]);
     }
     return [...map.entries()].map(([path, items]) => {
       const { name, dir } = splitFilePath(path);
@@ -160,68 +183,56 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     return list.length > 0 && list.every((g) => collapsed().has(g.path));
   });
 
-  async function runSearch(immediateQuery?: string) {
-    const q = immediateQuery ?? query();
-    if (!q.trim()) {
-      searchSeq++;
-      setMatches([]);
-      setHasSearched(false);
-      setError("");
-      setSearching(false);
-      return;
-    }
-    if (!props.host || !props.project || !isConnected()) {
-      return;
-    }
+  function clearDebounce() {
+    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    debounceTimer = undefined;
+  }
 
-    const token = ++searchSeq;
+  async function runSearch(submitted = searchState()) {
+    if (!isVisible() || replacing() || submitted !== searchState() || !canSearchWorkspace(submitted)) return;
+    clearDebounce();
+
+    const isCurrent = requests.start(submitted);
     setSearching(true);
     setError("");
     try {
-      const result = await invoke<WorkspaceSearchMatch[]>("search_workspace", {
-        host: props.host,
-        project: props.project,
-        query: q,
-        caseSensitive: caseSensitive(),
-        isRegex: isRegex(),
-        maxResults: props.maxResults ?? DEFAULT_MAX_RESULTS,
-      });
-      if (token !== searchSeq) return;
-      setMatches(Array.isArray(result) ? result : []);
-      setHasSearched(true);
+      const { scope: submittedScope, connected: _, ...parameters } = submitted;
+      const found = await invoke<WorkspaceSearchMatch[]>("search_workspace", { ...submittedScope, ...parameters });
+      if (!isCurrent(searchState())) return;
+      setSelected(undefined);
+      setResult({ submitted, matches: Array.isArray(found) ? found : [], isCurrent });
     } catch (err) {
-      if (token !== searchSeq) return;
-      setError(zh.runSearch(String(err)));
+      if (isCurrent(searchState())) setError(zh.runSearch(String(err)));
     } finally {
-      if (token === searchSeq) setSearching(false);
+      if (isCurrent(searchState())) setSearching(false);
     }
   }
 
-  // Debounced auto-search on query or option changes
-  createEffect(() => {
-    const q = query();
-    void caseSensitive();
-    void isRegex();
-    const visible = isVisible();
-    const connected = isConnected();
-    void props.host;
-    void props.project;
-
-    if (debounceTimer) clearTimeout(debounceTimer);
-    if (!visible || !connected) return;
-    if (!q.trim()) {
-      setMatches([]);
-      setHasSearched(false);
+  createEffect((previous: SearchState | undefined) => {
+    const submitted = searchState();
+    clearDebounce();
+    if (previous !== submitted) {
+      // Invalidate before the debounce, even if the panel is hidden.
+      requests.invalidate();
+      setSearching(false);
       setError("");
-      return;
+      setNotice("");
+      if (!submitted.query.trim()) {
+        setResult(undefined);
+        setSelected(undefined);
+      }
     }
-    debounceTimer = setTimeout(() => {
-      void runSearch(q);
-    }, 240);
+    // Hiding cancels pending work only; dispatched results can still arrive for the current state.
+    if (requests.shouldSchedule(submitted, isVisible()) && canSearchWorkspace(submitted) && !replacing()) {
+      debounceTimer = setTimeout(() => void runSearch(submitted), 240);
+    }
+    return submitted;
   });
 
   onCleanup(() => {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    alive = false;
+    requests.invalidate();
+    clearDebounce();
   });
 
   function toggleGroup(path: string) {
@@ -241,45 +252,60 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     }
   }
 
-  async function handleReplace(targetPaths?: string[]) {
-    const q = query();
-    if (!q || replacing() || isRegex() || !isConnected()) return;
+  async function handleReplace(targetPath?: string) {
+    const snapshot = replaceAllSnapshot();
+    if (confirming || !snapshot || (targetPath !== undefined && !snapshot.paths.includes(targetPath))) return;
+    const submitted = searchState();
+    const payload = targetPath === undefined ? snapshot : { ...snapshot, paths: [targetPath] };
+    const scopeLabel = targetPath === undefined ? zh.scopeLabel2(payload.paths.length) : zh.scopeLabel(targetPath);
 
-    const scopeLabel =
-      targetPaths && targetPaths.length === 1
-        ? zh.scopeLabel(targetPaths[0])
-        : zh.scopeLabel2(groups().length);
+    confirming = true;
+    let confirmed = false;
+    try {
+      confirmed = await askConfirm({
+        title: targetPath === undefined ? zh.confirmed2 : zh.confirmed,
+        message: zh.confirmedMessage(scopeLabel, payload.query, payload.replacement),
+        confirmLabel: targetPath === undefined ? zh.confirmed4 : zh.confirmed3,
+        tone: "warn",
+      });
+    } finally {
+      confirming = false;
+    }
+    if (!confirmed || !alive || snapshot !== replaceAllSnapshot()) return;
 
-    const confirmed = await askConfirm({
-      title: targetPaths ? zh.confirmed : zh.confirmed2,
-      message: zh.confirmedMessage(scopeLabel, q, replacement()),
-      confirmLabel: targetPaths ? zh.confirmed3 : zh.confirmed4,
-      tone: "warn",
-    });
-    if (!confirmed) return;
-
+    // Even a partial write or failed refresh must not allow another write from these old results.
+    requests.invalidate();
     setReplacing(true);
     setError("");
     setNotice("");
+    const isCurrent = () => alive && submitted === searchState() && payload.replacement === replacement();
+    let refresh = false;
     try {
-      const res = await invoke<ReplaceResult>("replace_in_workspace", {
-        host: props.host,
-        project: props.project,
-        query: q,
-        replacement: replacement(),
-        paths: targetPaths ?? null,
-        caseSensitive: caseSensitive(),
-      });
+      const res = await invoke<ReplaceResult>("replace_in_workspace", payload);
+      if (!isCurrent()) return;
       setNotice(zh.handleReplace(res.filesChanged, res.replacements));
-      await runSearch(q);
+      requests.markRefreshNeeded();
+      refresh = true;
     } catch (err) {
-      setError(zh.handleReplace2(String(err)));
+      if (isCurrent()) setError(zh.handleReplace2(String(err)));
     } finally {
-      setReplacing(false);
+      if (alive) {
+        setReplacing(false);
+        if (refresh) void runSearch(submitted);
+      }
     }
   }
 
-  const maxLimit = () => props.maxResults ?? DEFAULT_MAX_RESULTS;
+  function openMatch(match: WorkspaceSearchMatch) {
+    const submitted = currentResult()?.submitted;
+    if (!submitted || !isVisible() || !isConnected()) return;
+    if (resultsRef) scrollTop = resultsRef.scrollTop;
+    setSelected(match);
+    props.onOpenMatch(match.path, match.line, match.column, workspaceSearchLiteral(submitted));
+  }
+
+  const matchCount = () => currentResult()?.matches.length ?? 0;
+  const maxLimit = () => currentResult()?.submitted.maxResults ?? searchState().maxResults;
 
   return (
     <section
@@ -310,7 +336,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
             class="ws-icon-btn"
             title={zh.title}
             aria-label={zh.title}
-            disabled={!query().trim() || searching() || !isConnected()}
+            disabled={searching() || replacing() || !canSearchWorkspace(searchState())}
             onClick={() => void runSearch()}
           >
             <RefreshCw size={14} classList={{ spin: searching() }} />
@@ -351,14 +377,11 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               aria-label={zh.ariaLabel2}
               value={query()}
               disabled={!isConnected()}
-              onInput={(e) => {
-                setQuery(e.currentTarget.value);
-                setNotice("");
-              }}
+              onInput={(e) => setQuery(e.currentTarget.value)}
               onKeyDown={(e) => {
+                if (isCompositionKey(e)) return;
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  if (debounceTimer) clearTimeout(debounceTimer);
                   void runSearch();
                 } else if (e.key === "Escape" && props.onClose) {
                   e.preventDefault();
@@ -408,6 +431,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 disabled={!isConnected() || replacing()}
                 onInput={(e) => setReplacement(e.currentTarget.value)}
                 onKeyDown={(e) => {
+                  if (isCompositionKey(e)) return;
                   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     void handleReplace();
@@ -423,13 +447,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                   ? zh.wsReplaceAllBtn
                   : zh.wsReplaceAllBtn2
               }
-              disabled={
-                !isConnected() ||
-                replacing() ||
-                !query().trim() ||
-                groups().length === 0 ||
-                isRegex()
-              }
+              disabled={!replaceAllSnapshot()}
               onClick={() => void handleReplace()}
             >
               <ReplaceAll size={13} />
@@ -462,15 +480,15 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         </div>
       </Show>
 
-      <Show when={hasSearched() || searching()}>
+      <Show when={currentResult() || searching()}>
         <div class="ws-summary">
           <Show
             when={!searching()}
             fallback={<span>{zh.span}</span>}
           >
             <span>
-              {zh.span2}{matches().length}{zh.span3}{groups().length}{zh.span4}
-              <Show when={matches().length >= maxLimit()}>
+              {zh.span2}{matchCount()}{zh.span3}{groups().length}{zh.span4}
+              <Show when={matchCount() >= maxLimit()}>
                 <span class="ws-truncated">{zh.wsTruncated}{maxLimit()}{zh.wsTruncated2}</span>
               </Show>
             </span>
@@ -478,7 +496,13 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         </div>
       </Show>
 
-      <div class="ws-results">
+      <div
+        class="ws-results"
+        ref={resultsRef}
+        onScroll={(event) => {
+          if (isVisible()) scrollTop = event.currentTarget.scrollTop;
+        }}
+      >
         <Show
           when={isConnected()}
           fallback={<div class="ws-empty">{zh.wsEmpty}</div>}
@@ -489,7 +513,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
               <div class="ws-empty">
                 {searching()
                   ? zh.wsEmpty2
-                  : hasSearched()
+                  : currentResult()
                     ? zh.wsEmpty3
                     : zh.wsEmpty4}
               </div>
@@ -498,6 +522,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
             <For each={groups()}>
               {(group) => {
                 const isCollapsed = () => collapsed().has(group.path);
+                const submitted = currentResult()!.submitted;
                 return (
                   <div class="ws-group">
                     <div class="ws-group-header">
@@ -522,8 +547,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                           class="ws-group-replace-btn"
                           title={zh.title5(group.name)}
                           aria-label={zh.ariaLabel5(group.name)}
-                          disabled={replacing()}
-                          onClick={() => void handleReplace([group.path])}
+                          disabled={!replaceAllSnapshot()}
+                          onClick={() => void handleReplace(group.path)}
                         >
                           <Replace size={12} />
                         </button>
@@ -537,11 +562,12 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                               type="button"
                               class="ws-match-row"
                               title={zh.title6(match.path, match.line, match.column)}
-                              onClick={() => props.onOpenMatch(match.path, match.line, match.column)}
+                              aria-current={selected() === match ? "true" : undefined}
+                              onClick={() => openMatch(match)}
                             >
                               <span class="ws-match-line">{match.line}</span>
                               <code class="ws-match-preview">
-                                {renderMatchPreview(match.preview, query(), caseSensitive(), isRegex())}
+                                {renderMatchPreview(match.preview, submitted.query, submitted.caseSensitive, submitted.isRegex)}
                               </code>
                             </button>
                           )}

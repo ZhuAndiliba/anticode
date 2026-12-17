@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
-import { Show, createEffect, createSignal } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 import { commonText, sshHostModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isBackdropClick } from "../lib/dialog";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export function SshHostModal(props: {
   open: boolean;
@@ -28,6 +29,16 @@ export function SshHostModal(props: {
   const [error, setError] = createSignal("");
 
   const isEdit = () => !!props.editingHost;
+
+  createEffect(() => {
+    if (!props.open) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    onCleanup(() => {
+      queueMicrotask(() => {
+        if (!props.open) restoreOverlayFocus(trigger);
+      });
+    });
+  });
 
   async function loadPublicKey() {
     setLoadingKey(true);

@@ -38,7 +38,7 @@ import {
   Wrench,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { Portal } from "solid-js/web";
 import { commonText, messages as t } from "../locales/zh-CN";
@@ -73,7 +73,15 @@ import { ThemeToggle } from "./ThemeToggle";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import {
+  captureOverlayTrigger,
+  isTopmostModal,
+  restoreOverlayFocus,
+  trapOverlayTab,
+  type FocusTarget,
+} from "../lib/overlayFocus";
 
 
 export type ExtendedAppSettings = AppSettings;
@@ -346,6 +354,26 @@ export function SettingsView(props: SettingsViewProps) {
   const [showAllOtherReleases, setShowAllOtherReleases] = createSignal(false);
   const [officialImportOpen, setOfficialImportOpen] = createSignal(false);
   let lsPanelRef: HTMLDivElement | undefined;
+  let lsTrigger: FocusTarget | null = null;
+  const lsOpen = createMemo(() => Boolean(lsHostAlias()));
+  createEffect(() => {
+    if (!lsOpen()) return;
+    lsTrigger = captureOverlayTrigger(lsTrigger, lsPanelRef);
+    queueMicrotask(() => {
+      if (lsOpen() && lsPanelRef && !lsPanelRef.contains(document.activeElement) && isTopmostModal(lsPanelRef)) {
+        restoreOverlayFocus(lsPanelRef);
+      }
+    });
+    onCleanup(() => {
+      queueMicrotask(() => {
+        if (!lsOpen()) {
+          const trigger = lsTrigger;
+          lsTrigger = null;
+          restoreOverlayFocus(trigger);
+        }
+      });
+    });
+  });
 
   // SSH keys & known hosts state
   const [publicKey, setPublicKey] = createSignal("");
@@ -589,7 +617,11 @@ export function SettingsView(props: SettingsViewProps) {
     setMoreReleasesOpen(false);
     setShowAllOtherReleases(false);
     setOfficialImportOpen(false);
-    requestAnimationFrame(() => lsPanelRef?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => {
+      if (lsPanelRef && !lsPanelRef.contains(document.activeElement) && isTopmostModal(lsPanelRef)) {
+        restoreOverlayFocus(lsPanelRef);
+      }
+    });
     await loadLsStatus(alias);
   }
 
@@ -1474,9 +1506,13 @@ export function SettingsView(props: SettingsViewProps) {
                       aria-label={`${host().label} 核心版本管理`}
                       tabindex={-1}
                       onKeyDown={(e) => {
+                        if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(e.currentTarget)) return;
                         if (e.key === "Escape") {
+                          e.preventDefault();
                           e.stopPropagation();
                           setLsHostAlias("");
+                        } else {
+                          trapOverlayTab(e, e.currentTarget);
                         }
                       }}
                     >

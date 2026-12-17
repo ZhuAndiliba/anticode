@@ -11,7 +11,7 @@ import {
   Terminal,
   Wrench,
 } from "lucide-solid";
-import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./AssistantTimeline.css";
 import { commonText, assistantTimelineText as zh } from "../locales/zh-CN";
@@ -83,14 +83,14 @@ function ToolBatchRow(props: { summary: string; items: readonly string[]; readin
       </button>
       <Show when={open() && props.items.length > 0}>
         <div class="ag-tl-rail">
-          <For each={props.items}>
+          <Index each={props.items}>
             {(item) => (
               <div class="ag-tl-rail-item">
                 <Wrench size={12} class="ag-tl-rail-icon" />
-                <span>{item}</span>
+                <span>{item()}</span>
               </div>
             )}
-          </For>
+          </Index>
         </div>
       </Show>
     </div>
@@ -309,38 +309,42 @@ function TaskCardRow(props: {
 }
 
 export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
-  const segmentFolds = (segment: HistorySegment, index: number) => childReadingFolds(
-    props.readingFolds,
-    segment.kind === "task" ? `task:${segment.taskId}` : `segment:${segment.kind}:${index}`,
-  );
-  const lastTextIndex = () => {
+  const lastTextIndex = createMemo(() => {
     for (let i = props.segments.length - 1; i >= 0; i--) {
       if (props.segments[i].kind === "text") return i;
     }
     return -1;
-  };
+  });
 
   return (
     <div class="ag-timeline">
-      <For each={props.segments}>
-        {(seg, idx) => (
-          <Switch>
-            <Match when={seg.kind === "text"}>
-              {(() => {
-                const textSeg = seg as Extract<HistorySegment, { kind: "text" }>;
-                const isLastText = () => idx() === lastTextIndex();
-                const isTailSegment = () => idx() === props.segments.length - 1;
-                return (
+      <Index each={props.segments}>
+        {(seg, idx) => {
+          const asSegment = <K extends HistorySegment["kind"]>(kind: K) => {
+            const current = seg();
+            return current.kind === kind ? (current as Extract<HistorySegment, { kind: K }>) : undefined;
+          };
+          const foldKey = createMemo(() => {
+            const current = seg();
+            return current.kind === "task" ? `task:${current.taskId}` : `segment:${current.kind}:${idx}`;
+          });
+          const folds = createMemo(() => childReadingFolds(props.readingFolds, foldKey()));
+          const isLastText = () => idx === lastTextIndex();
+          const isTailSegment = () => idx === props.segments.length - 1;
+          return (
+            <Switch>
+              <Match when={asSegment("text")}>
+                {(textSeg) => (
                   <div class="ag-tl-text">
                     <MarkdownMessage
                       role="assistant"
-                      readingFolds={segmentFolds(seg, idx())}
+                      readingFolds={folds()}
                       host={props.host}
                       project={props.project}
-                      text={textSeg.text}
+                      text={textSeg().text}
                       streaming={Boolean(props.streaming && isTailSegment())}
                       showSuggestions={false}
-                      showActions={!props.streaming && Boolean(textSeg.text)}
+                      showActions={!props.streaming && Boolean(textSeg().text)}
                       onOpenFile={props.onOpenFile}
                       onOpenFileAtLine={props.onOpenFileAtLine}
                       onFileLinkContextMenu={props.onFileLinkContextMenu}
@@ -351,30 +355,27 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                       onAskBtw={props.onAskBtw}
                     />
                   </div>
-                );
-              })()}
-            </Match>
-            <Match when={seg.kind === "tools"}>
-              {(() => {
-                const toolSeg = seg as Extract<HistorySegment, { kind: "tools" }>;
-                return <ToolBatchRow readingFolds={segmentFolds(seg, idx())} summary={toolSeg.summary} items={toolSeg.items} />;
-              })()}
-            </Match>
-            <Match when={seg.kind === "event"}>
-              {(() => {
-                const evSeg = seg as Extract<HistorySegment, { kind: "event" }>;
-                return <EventRow readingFolds={segmentFolds(seg, idx())} label={evSeg.label} detail={evSeg.detail} />;
-              })()}
-            </Match>
-            <Match when={seg.kind === "task"}>
-              {(() => {
-                const taskSeg = seg as Extract<HistorySegment, { kind: "task" }>;
-                return <TaskCardRow readingFolds={segmentFolds(seg, idx())} host={props.host} task={taskSeg} />;
-              })()}
-            </Match>
-          </Switch>
-        )}
-      </For>
+                )}
+              </Match>
+              <Match when={asSegment("tools")}>
+                {(toolSeg) => (
+                  <ToolBatchRow readingFolds={folds()} summary={toolSeg().summary} items={toolSeg().items} />
+                )}
+              </Match>
+              <Match when={asSegment("event")}>
+                {(evSeg) => (
+                  <EventRow readingFolds={folds()} label={evSeg().label} detail={evSeg().detail} />
+                )}
+              </Match>
+              <Match when={asSegment("task")}>
+                {(taskSeg) => (
+                  <TaskCardRow readingFolds={folds()} host={props.host} task={taskSeg()} />
+                )}
+              </Match>
+            </Switch>
+          );
+        }}
+      </Index>
     </div>
   );
 }

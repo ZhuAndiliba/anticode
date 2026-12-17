@@ -1,7 +1,9 @@
 import type {
   ComposerImageAttachment,
   ComposerQuoteAttachment,
+  ComposerSendPayload,
   PastedTextCapsule,
+  QueuedMessage,
 } from "../components/ChatComposer";
 import type { MessageImage } from "../components/MarkdownMessage";
 
@@ -90,14 +92,23 @@ export function moveDraftTag(parts: readonly DraftPart[], id: string, offset: nu
 }
 
 export function appendDraftPart(ordered: OrderedDraft | undefined, raw: string, part: DraftPart): OrderedDraft {
+  return appendDraftParts(ordered, raw, [part]);
+}
+
+export function appendDraftParts(ordered: OrderedDraft | undefined, raw: string, additions: readonly DraftPart[]): OrderedDraft {
   const parts = ordered && orderedDraftText(ordered) === raw ? ordered.parts : [{ kind: "text", text: raw } as const];
-  const sep = raw && !/\s$/.test(raw) ? " " : "";
-  const end = raw.length + sep.length + part.text.length + 1;
+  const suffix = draftAppendSuffix(raw, additions);
+  const end = raw.length + suffix.reduce((length, part) => length + part.text.length, 0);
   return {
     version: 1, revision: (ordered?.revision ?? 0) + 1,
-    parts: [...parts, { kind: "text", text: sep }, part, { kind: "text", text: " " }],
-    selection: { start: end, end },
+    parts: [...parts, ...suffix], selection: { start: end, end },
   };
+}
+
+export function draftAppendSuffix(raw: string, additions: readonly DraftPart[]): DraftPart[] {
+  if (!additions.length) return [];
+  const sep = raw && !/\s$/.test(raw) ? " " : "";
+  return [{ kind: "text", text: sep }, ...additions.flatMap((part): DraftPart[] => [part, { kind: "text", text: " " }])];
 }
 
 export type FailedComposerDraft = ComposerDraft & { id: string };
@@ -121,25 +132,54 @@ export function hasComposerDraftContent(draft: ComposerDraft): boolean {
   return !!(draft.rawText || draft.images.length || draft.quotes.length || draft.pastedBlocks.length);
 }
 
-export function composerDraftFromMessageEdit(rawText: string, images: readonly MessageImage[], makeId: () => string): ComposerDraft {
+export function queuedComposerDraft(item: QueuedMessage): ComposerDraft {
+  return item.draft ?? { rawText: item.text, images: item.images ?? [], quotes: [], pastedBlocks: [] };
+}
+
+export function updateQueuedDraft(item: QueuedMessage, payload: ComposerSendPayload): QueuedMessage {
+  const { id: _id, ...draft } = snapshotComposerDraft(item.id, payload);
   return {
-    rawText,
-    images: images.map((image, i) => {
-      const index = image.index || i + 1;
-      const previewUrl = image.dataUrl || "";
-      const comma = previewUrl.indexOf(",");
-      return {
-        id: makeId(),
-        index,
-        name: image.name || `image-${index}.png`,
-        mimeType: image.mimeType || "image/png",
-        base64: comma >= 0 ? previewUrl.slice(comma + 1).trim() : "",
-        previewUrl,
-      };
-    }),
-    quotes: [],
-    pastedBlocks: [],
+    ...item,
+    text: payload.text.trim(),
+    images: draft.images.length ? [...draft.images] : undefined,
+    draft,
   };
+}
+
+export function composerDraftFromMessageEdit(rawText: string, images: readonly MessageImage[], makeId: () => string): ComposerDraft {
+  const recovered = images.map((image, i) => {
+    const index = image.index || i + 1;
+    const previewUrl = image.dataUrl || "";
+    const comma = previewUrl.indexOf(",");
+    return {
+      id: makeId(), index, name: image.name || `image-${index}.png`,
+      mimeType: image.mimeType || "image/png",
+      base64: comma >= 0 ? previewUrl.slice(comma + 1).trim() : "", previewUrl,
+    };
+  });
+  const references = [...rawText.matchAll(/\[Image #(\d+)\]/g)];
+  const counts = new Map<number, number>();
+  for (const match of references) {
+    const index = Number(match[1]);
+    counts.set(index, (counts.get(index) ?? 0) + 1);
+  }
+  const parts: DraftPart[] = [];
+  let cursor = 0;
+  for (const match of references) {
+    const index = Number(match[1]);
+    if (counts.get(index) !== 1) continue;
+    const candidates = recovered.filter((image) => image.index === index);
+    if (candidates.length !== 1 || !candidates[0].base64) continue;
+    if (match.index > cursor) parts.push({ kind: "text", text: rawText.slice(cursor, match.index) });
+    parts.push({ kind: "image", id: candidates[0].id, text: match[0] });
+    cursor = match.index + match[0].length;
+  }
+  let ordered: OrderedDraft | undefined;
+  if (parts.length) {
+    if (cursor < rawText.length) parts.push({ kind: "text", text: rawText.slice(cursor) });
+    ordered = { version: 1, revision: 0, parts, selection: { start: rawText.length, end: rawText.length } };
+  }
+  return { rawText, images: recovered, quotes: [], pastedBlocks: [], ...(ordered ? { ordered } : {}) };
 }
 
 export function removeFailedComposerDraft(drafts: readonly FailedComposerDraft[], id: string) {
