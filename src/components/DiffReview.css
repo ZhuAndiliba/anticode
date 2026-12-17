@@ -36,6 +36,42 @@
   color: inherit;
 }
 
+.diff-panel .diff-root-filter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  overflow-x: auto;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.diff-panel .diff-root-chip {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.diff-panel .diff-root-chip:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.diff-panel .diff-root-chip.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+
 .diff-panel .diff-count-badge {
   display: inline-flex;
   align-items: center;
@@ -350,8 +386,9 @@
   width: max-content;
   padding-right: 12px;
   font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  line-height: 1.65;
+  font-size: var(--code-font-size, var(--text-sm));
+  line-height: var(--code-line-height, 1.5);
+  font-variant-ligatures: var(--code-ligatures, none);
   color: var(--text-secondary);
 }
 

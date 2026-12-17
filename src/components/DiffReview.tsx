@@ -16,6 +16,8 @@ import type { editor } from "monaco-editor";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { t } from "../i18n";
 import { BINARY_DIFF_PLACEHOLDER, diffQuestion, isBinaryDiff, type DiffLineChange } from "../lib/diffQuestion";
+import { buildMonacoEditorOptions, type CodeFontSettings } from "../lib/editorTerminalSettings";
+import { buildWorkspaceRootEntries, formatWorkspaceDisplayPath, resolveWorkspaceTargetPath } from "../lib/workspaces";
 import { ensureMonacoThemes, type MonacoApi } from "../project-files";
 import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
@@ -35,6 +37,7 @@ export type FileDiffItem = {
 export type DiffReviewProps = {
   host: string;
   project: string;
+  roots?: readonly string[];
   items: readonly FileDiffItem[];
   onItems: (items: FileDiffItem[]) => void;
   onClose: () => void;
@@ -43,6 +46,7 @@ export type DiffReviewProps = {
   onOpenInEditor?: (path: string) => void;
   onAskAboutChange?: (text: string) => void;
   onKeepFile?: (uri: string) => void;
+  codeFont?: Partial<CodeFontSettings>;
 };
 
 type DiffLine = { kind: "context" | "added" | "removed"; text: string };
@@ -165,7 +169,11 @@ function unifiedChanges(original: string, modified: string): DiffLineChange[] {
   return changes;
 }
 
-function displayPath(path: string, project: string): string {
+function displayPath(path: string, project: string, roots?: readonly string[]): string {
+  const effectiveRoots = roots && roots.length > 0 ? roots : project ? [project] : [];
+  if (effectiveRoots.length > 1) {
+    return formatWorkspaceDisplayPath(effectiveRoots, path);
+  }
   const normPath = path.replace(/\\/g, "/");
   const normProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
   if (!normProject) return normPath;
@@ -175,7 +183,7 @@ function displayPath(path: string, project: string): string {
   return cmpPath.startsWith(cmpPrefix) ? normPath.slice(normProject.length + 1) : normPath;
 }
 
-function buildDiffTree(items: readonly FileDiffItem[], project: string): DiffTreeNode[] {
+function buildDiffTree(items: readonly FileDiffItem[], project: string, roots?: readonly string[]): DiffTreeNode[] {
   type MutableFolder = {
     name: string;
     key: string;
@@ -186,7 +194,7 @@ function buildDiffTree(items: readonly FileDiffItem[], project: string): DiffTre
   const root: MutableFolder = { name: "", key: "", folders: new Map(), files: [] };
 
   for (const item of items) {
-    const rel = displayPath(item.path, project).replace(/^\/+/, "");
+    const rel = displayPath(item.path, project, roots).replace(/^\/+/, "");
     const parts = rel.split("/").filter(Boolean);
     const name = parts.at(-1) ?? rel;
     let cursor = root;
@@ -263,6 +271,28 @@ export function DiffReview(props: DiffReviewProps) {
   const [monacoReady, setMonacoReady] = createSignal(false);
   const [monacoFailed, setMonacoFailed] = createSignal(false);
   const [hunks, setHunks] = createSignal<readonly DiffLineChange[]>([]);
+  const [rootFilter, setRootFilter] = createSignal<string>("all");
+
+  const effectiveRoots = createMemo(() =>
+    props.roots && props.roots.length > 0 ? [...props.roots] : props.project ? [props.project] : [],
+  );
+  const rootEntries = createMemo(() => buildWorkspaceRootEntries(effectiveRoots()));
+  const isMultiRoot = () => rootEntries().length > 1;
+  createEffect(() => {
+    const cur = rootFilter();
+    if (cur !== "all" && !rootEntries().some((e) => e.path === cur)) {
+      setRootFilter("all");
+    }
+  });
+  const filteredItems = createMemo(() => {
+    const filter = rootFilter();
+    if (filter === "all" || !isMultiRoot()) return props.items;
+    const roots = effectiveRoots();
+    return props.items.filter((item) => {
+      const resolved = resolveWorkspaceTargetPath(roots, item.path);
+      return resolved?.rootPath === filter;
+    });
+  });
 
   const [monacoHost, setMonacoHost] = createSignal<HTMLDivElement>();
   let diffEditor: editor.IStandaloneDiffEditor | undefined;
@@ -277,10 +307,14 @@ export function DiffReview(props: DiffReviewProps) {
   createEffect(() => {
     const wanted = props.selectedPath;
     if (!wanted) return;
+    const roots = effectiveRoots();
     const match = props.items.find(
-      (item) => item.path === wanted || displayPath(item.path, props.project) === wanted,
+      (item) => item.path === wanted || displayPath(item.path, props.project, roots) === wanted,
     );
-    if (match) select(match.uri);
+    if (match) {
+      setRootFilter("all");
+      select(match.uri);
+    }
   });
 
   // Drop stale reviewed entries when items change
@@ -297,7 +331,7 @@ export function DiffReview(props: DiffReviewProps) {
     });
   });
 
-  const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
+  const current = createMemo(() => filteredItems().find((file) => file.uri === selected()) ?? filteredItems()[0]);
   const binaryDiff = createMemo(() => {
     const file = current();
     return !!file && isBinaryDiff(file.originalContent, file.modifiedContent);
@@ -307,12 +341,12 @@ export function DiffReview(props: DiffReviewProps) {
     if (!file || binaryDiff()) return [];
     const changes = monacoFailed() ? unifiedChanges(file.originalContent, file.modifiedContent) : hunks();
     return changes.flatMap((hunk) => {
-      const text = diffQuestion(displayPath(file.path, props.project), file.originalContent, file.modifiedContent, hunk);
+      const text = diffQuestion(displayPath(file.path, props.project, effectiveRoots()), file.originalContent, file.modifiedContent, hunk);
       return text ? [{ line: Math.max(1, hunk.modifiedStartLineNumber), text }] : [];
     });
   });
-  const undoableItems = createMemo(() => props.items.filter(canUndo));
-  const treeNodes = createMemo(() => buildDiffTree(props.items, props.project));
+  const undoableItems = createMemo(() => filteredItems().filter(canUndo));
+  const treeNodes = createMemo(() => buildDiffTree(filteredItems(), props.project, effectiveRoots()));
   const reviewedCount = createMemo(() => {
     const set = reviewed();
     return props.items.filter((item) => set.has(item.uri)).length;
@@ -346,6 +380,8 @@ export function DiffReview(props: DiffReviewProps) {
     });
   });
 
+  const monacoTypography = createMemo(() => buildMonacoEditorOptions(props.codeFont));
+
   async function ensureDiffEditor() {
     const host = monacoHost();
     if (diffEditor || monacoFailed() || !host) return;
@@ -360,6 +396,7 @@ export function DiffReview(props: DiffReviewProps) {
         ensureMonacoThemes(monaco);
         loadedMonaco = monaco;
         const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
+        const typography = untrack(monacoTypography);
         diffEditor = monaco.editor.createDiffEditor(host, {
           theme: themeName,
           readOnly: true,
@@ -368,8 +405,10 @@ export function DiffReview(props: DiffReviewProps) {
           renderSideBySide: untrack(viewMode) === "split",
           minimap: { enabled: false },
           scrollBeyondLastLine: false,
-          fontSize: 12.5,
-          lineHeight: 20,
+          fontFamily: typography.fontFamily,
+          fontSize: typography.fontSize,
+          lineHeight: typography.lineHeight,
+          fontLigatures: typography.fontLigatures,
           renderIndicators: true,
           renderMarginRevertIcon: false,
           ignoreTrimWhitespace: false,
@@ -392,6 +431,22 @@ export function DiffReview(props: DiffReviewProps) {
     if (monacoReady() && loadedMonaco) {
       loadedMonaco.editor.setTheme(themeName);
     }
+  });
+
+  // Sync live code typography settings on Monaco DiffEditor
+  createEffect(() => {
+    const typography = monacoTypography();
+    if (!monacoReady() || !diffEditor || !loadedMonaco) return;
+    diffEditor.updateOptions(typography);
+    try {
+      loadedMonaco.editor.remeasureFonts();
+    } catch {
+      // Ignore font measurement errors in headless environments
+    }
+    const rafId = requestAnimationFrame(() => {
+      if (alive) diffEditor?.layout();
+    });
+    onCleanup(() => cancelAnimationFrame(rafId));
   });
 
   // Sync Side-by-Side vs Inline option
@@ -430,7 +485,7 @@ export function DiffReview(props: DiffReviewProps) {
     if (!diffEditor || !loadedMonaco) return;
     try {
       const seq = ++diffModelSeq;
-      const rel = displayPath(file.path, props.project);
+      const rel = displayPath(file.path, props.project, effectiveRoots());
       const origUri = loadedMonaco.Uri.from({
         scheme: "ag-diff-orig",
         path: toDiffModelPath(rel, seq),
@@ -461,12 +516,14 @@ export function DiffReview(props: DiffReviewProps) {
   onCleanup(() => {
     alive = false;
     diffListener?.dispose();
+    diffListener = undefined;
     try {
       diffEditor?.setModel(null);
       diffEditor?.dispose();
     } catch {
       // Ignore cleanup errors
     }
+    diffEditor = undefined;
     currentOrigModel?.dispose();
     currentModModel?.dispose();
     currentOrigModel = undefined;
@@ -475,7 +532,14 @@ export function DiffReview(props: DiffReviewProps) {
 
   async function refreshItems() {
     try {
-      props.onItems(await invoke<FileDiffItem[]>("get_diffs", { host: props.host, project: props.project }));
+      const roots = effectiveRoots();
+      props.onItems(
+        await invoke<FileDiffItem[]>("get_diffs", {
+          host: props.host,
+          project: props.project,
+          roots: roots.length > 1 ? roots : null,
+        }),
+      );
     } catch (err) {
       setError(`${t.diff.refreshError}：${String(err)}`);
     }
@@ -535,7 +599,13 @@ export function DiffReview(props: DiffReviewProps) {
     setError("");
     setApplied(false);
     try {
-      await invoke("discard_diff", { host, project, diffs });
+      const roots = effectiveRoots();
+      await invoke("discard_diff", {
+        host,
+        project,
+        diffs,
+        roots: roots.length > 1 ? roots : null,
+      });
       setApplied(true);
       await refreshItems();
     } catch (err) {
@@ -750,6 +820,38 @@ export function DiffReview(props: DiffReviewProps) {
         </header>
       </Show>
 
+      <Show when={isMultiRoot() && props.items.length > 0}>
+        <div class="diff-root-filter" role="group" aria-label="按工作区目录筛选变更">
+          <button
+            type="button"
+            class="diff-root-chip"
+            classList={{ active: rootFilter() === "all" }}
+            onClick={() => setRootFilter("all")}
+          >
+            全部 ({props.items.length})
+          </button>
+          <For each={rootEntries()}>
+            {(entry) => {
+              const count = () =>
+                props.items.filter(
+                  (item) => resolveWorkspaceTargetPath(effectiveRoots(), item.path)?.rootPath === entry.path,
+                ).length;
+              return (
+                <button
+                  type="button"
+                  class="diff-root-chip"
+                  classList={{ active: rootFilter() === entry.path }}
+                  title={entry.path}
+                  onClick={() => setRootFilter(entry.path)}
+                >
+                  {entry.label} ({count()})
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+
       <div class="diff-status" role="status">
         {busy() === "refresh" ? t.diff.refreshing : busy() === "action" ? t.diff.applying : applied() ? t.diff.applied : ""}
       </div>
@@ -804,8 +906,8 @@ export function DiffReview(props: DiffReviewProps) {
 
             <div class="diff-preview-title" title={file().path}>
               <div class="diff-preview-file-meta">
-                <FileTypeIcon name={displayPath(file().path, props.project)} size={14} />
-                <strong>{displayPath(file().path, props.project)}</strong>
+                <FileTypeIcon name={displayPath(file().path, props.project, effectiveRoots())} size={14} />
+                <strong>{displayPath(file().path, props.project, effectiveRoots())}</strong>
                 <DiffStats additions={file().additions} deletions={file().deletions} />
               </div>
               <div class="diff-preview-file-actions">

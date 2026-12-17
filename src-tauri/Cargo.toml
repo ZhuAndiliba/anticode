@@ -1,5 +1,5 @@
 [package]
-name = "antigravity-desktop"
+name = "anticode"
 version = "0.3.4"
 license = "GPL-3.0-only"
 description = "A desktop workspace for Antigravity over SSH"
@@ -23,6 +23,7 @@ sevenz-rust2 = { version = "0.28", default-features = false }
 sha2 = "0.11"
 shell-words = "1"
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"

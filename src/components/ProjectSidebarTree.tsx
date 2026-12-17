@@ -12,8 +12,10 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
+  FolderPlus,
   GitFork,
   History,
+  Layers,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -21,6 +23,7 @@ import {
   Plus,
   Search,
   Square,
+  Star,
   Trash2,
   X,
 } from "lucide-solid";
@@ -35,6 +38,7 @@ import "./ProjectSidebarTree.css";
 import { commonText, compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { pathBasename } from "../lib/paths";
+import { resolveSidebarSwarmPill } from "../lib/sidebarSwarmPill";
 import { formatRelativeTime } from "../lib/time";
 
 export type ConversationStatusBadge =
@@ -47,7 +51,9 @@ export type ConversationStatusBadge =
   | "error";
 
 export type SidebarProjectItem = {
+  id?: string;
   path: string;
+  paths?: readonly string[];
   alias?: string;
   pinned?: boolean;
   conversations: readonly ConversationSummary[];
@@ -60,6 +66,7 @@ export type ProjectSidebarTreeProps = {
   unmappedConversations?: readonly ConversationSummary[];
   archivedConversations?: readonly ConversationSummary[];
   selectedProjectPath?: string | null;
+  selectedWorkspaceId?: string | null;
   selectedCascadeId?: string | null;
   collapsedProjects?: ReadonlySet<string> | readonly string[];
   conversationStatuses?: Readonly<Record<string, ConversationStatusBadge>>;
@@ -69,20 +76,23 @@ export type ProjectSidebarTreeProps = {
   multiSelectMode?: boolean;
   onMultiSelectModeChange?: (enabled: boolean) => void;
 
-  // Project actions
-  onToggleProjectCollapse?: (projectPath: string) => void;
-  onSelectProject?: (projectPath: string) => void;
-  onNewChatInProject?: (projectPath: string) => void;
-  onTogglePinProject?: (projectPath: string, nextPinned: boolean) => void;
-  onRenameProjectAlias?: (projectPath: string, nextAlias: string) => void | Promise<void>;
+  // Project / Workspace actions
+  onToggleProjectCollapse?: (projectPath: string, workspaceId?: string) => void;
+  onSelectProject?: (projectPath: string, workspaceId?: string) => void;
+  onNewChatInProject?: (projectPath: string, workspaceId?: string) => void;
+  onNewUnmappedChat?: () => void;
+  onTogglePinProject?: (projectPath: string, nextPinned: boolean, workspaceId?: string) => void;
+  onRenameProjectAlias?: (projectPath: string, nextAlias: string, workspaceId?: string) => void | Promise<void>;
+  onManageWorkspace?: (project: SidebarProjectItem, focusAddDir?: boolean) => void;
+  onSetWorkspacePrimaryDir?: (workspaceId: string, path: string) => void | Promise<void>;
   onCopyProjectPath?: (projectPath: string) => void | Promise<void>;
   onRevealProjectInExplorer?: (projectPath: string) => void | Promise<void>;
   onOpenProjectInExternalEditor?: (projectPath: string) => void | Promise<void>;
   onArchiveAllInProject?: (projectPath: string, cascadeIds: string[]) => void | Promise<void>;
-  onHideProject?: (projectPath: string) => void | Promise<void>;
+  onHideProject?: (projectPath: string, workspaceId?: string) => void | Promise<void>;
 
   // Conversation actions
-  onSelectConversation?: (projectPath: string, conv: ConversationSummary) => void;
+  onSelectConversation?: (projectPath: string, conv: ConversationSummary, workspaceId?: string) => void;
   onTogglePinConversation?: (
     conv: ConversationSummary,
     nextPinned: boolean,
@@ -99,6 +109,7 @@ export type ProjectSidebarTreeProps = {
   onMoveConversationToProject?: (
     conv: ConversationSummary,
     targetProjectPath: string,
+    targetWorkspaceId?: string,
   ) => void | Promise<void>;
   onCopySessionId?: (conv: ConversationSummary) => void | Promise<void>;
   onCopyFullMarkdown?: (conv: ConversationSummary) => void | Promise<void>;
@@ -115,8 +126,28 @@ export type ProjectSidebarTreeProps = {
 
 type MenuTarget =
   | { kind: "project"; project: SidebarProjectItem }
-  | { kind: "conversation"; projectPath: string; conv: ConversationSummary }
+  | { kind: "conversation"; projectPath: string; workspaceId?: string; conv: ConversationSummary }
   | { kind: "archived"; conv: ConversationSummary };
+
+function workspaceItemKey(project: SidebarProjectItem): string {
+  return project.id || project.path;
+}
+
+function workspaceAttachedPaths(project: SidebarProjectItem): readonly string[] {
+  return project.paths && project.paths.length > 0 ? project.paths : [project.path];
+}
+
+function buildWorkspaceTooltip(project: SidebarProjectItem, label: string): string {
+  const paths = workspaceAttachedPaths(project);
+  if (paths.length <= 1) {
+    return label && label !== pathBasename(project.path) ? `${label} (${project.path})` : project.path;
+  }
+  const lines = [`${label}（${paths.length} 个目录）`];
+  paths.forEach((p, idx) => {
+    lines.push(idx === 0 ? `★ ${p}（主目录）` : `• ${p}`);
+  });
+  return lines.join("\n");
+}
 
 const DEFAULT_OVERFLOW_LIMIT = 6;
 const UNTITLED_LABEL = commonText.untitledConversation;
@@ -174,22 +205,24 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     }
   }
 
-  function isProjectCollapsed(projectPath: string): boolean {
+  function isProjectCollapsed(project: SidebarProjectItem): boolean {
+    const key = workspaceItemKey(project);
     if (props.collapsedProjects !== undefined) {
-      return setHas(props.collapsedProjects, projectPath);
+      return setHas(props.collapsedProjects, key) || setHas(props.collapsedProjects, project.path);
     }
-    return localCollapsed().has(projectPath);
+    return localCollapsed().has(key);
   }
 
-  function toggleProjectCollapse(projectPath: string): void {
+  function toggleProjectCollapse(project: SidebarProjectItem): void {
+    const key = workspaceItemKey(project);
     if (props.onToggleProjectCollapse) {
-      props.onToggleProjectCollapse(projectPath);
+      props.onToggleProjectCollapse(project.path, project.id);
       return;
     }
     setLocalCollapsed((prev) => {
       const next = new Set(prev);
-      if (next.has(projectPath)) next.delete(projectPath);
-      else next.add(projectPath);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }
@@ -359,7 +392,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
 
   function startProjectAliasRename(project: SidebarProjectItem): void {
     setEditingConvId(null);
-    setEditingProjectPath(project.path);
+    setEditingProjectPath(workspaceItemKey(project));
     setEditingProjectDraft(project.alias?.trim() || pathBasename(project.path));
   }
 
@@ -369,13 +402,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
   }
 
   function commitProjectAliasRename(project: SidebarProjectItem): void {
-    if (editingProjectPath() !== project.path) return;
+    const key = workspaceItemKey(project);
+    if (editingProjectPath() !== key) return;
     const raw = editingProjectDraft().trim();
     const base = pathBasename(project.path);
     const nextAlias = raw === base ? "" : raw;
     cancelProjectAliasRename();
     if (nextAlias !== (project.alias?.trim() ?? "")) {
-      void props.onRenameProjectAlias?.(project.path, nextAlias);
+      void props.onRenameProjectAlias?.(project.path, nextAlias, project.id);
     }
   }
 
@@ -407,31 +441,72 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       const project = target.project;
       const activeConvs = sortConversations(project.conversations);
       const isPinned = Boolean(project.pinned);
+      const attached = workspaceAttachedPaths(project);
+      const isMulti = attached.length > 1;
+      const primaryDirEntries: ContextMenuEntry[] = isMulti && project.id
+        ? attached.map((dirPath, idx) => ({
+            id: `ws-primary-${idx}-${dirPath}`,
+            label: idx === 0 ? `${pathBasename(dirPath)}（主目录）` : pathBasename(dirPath),
+            icon: idx === 0 ? <Star size={13} /> : <Folder size={13} />,
+            checked: idx === 0,
+            disabled: idx === 0,
+            onSelect: () => void props.onSetWorkspacePrimaryDir?.(project.id!, dirPath),
+          }))
+        : [];
 
-      return [
+      const entries: ContextMenuEntry[] = [
         {
           id: "project-new-chat",
           label: commonText.newChat,
           icon: <Plus size={13} />,
           disabled: !props.hostOnline,
-          onSelect: () => props.onNewChatInProject?.(project.path),
+          onSelect: () => props.onNewChatInProject?.(project.path, project.id),
         },
         {
           id: "project-pin",
           label: isPinned ? zh.contextMenuItems : zh.contextMenuItems2,
           icon: isPinned ? <PinOff size={13} /> : <Pin size={13} />,
-          onSelect: () => props.onTogglePinProject?.(project.path, !isPinned),
+          onSelect: () => props.onTogglePinProject?.(project.path, !isPinned, project.id),
         },
         {
           id: "project-rename-alias",
-          label: zh.contextMenuItemsLabel2,
+          label: isMulti ? "重命名工作区" : zh.contextMenuItemsLabel2,
           icon: <Pencil size={13} />,
           onSelect: () => startProjectAliasRename(project),
         },
+      ];
+
+      if (props.onManageWorkspace) {
+        entries.push(
+          { type: "divider", id: "div-ws-manage" },
+          {
+            id: "ws-add-folder",
+            label: "添加目录到工作区...",
+            icon: <FolderPlus size={13} />,
+            onSelect: () => props.onManageWorkspace?.(project, true),
+          },
+          {
+            id: "ws-manage-folders",
+            label: isMulti ? `管理工作区目录 (${attached.length})...` : "管理工作区目录...",
+            icon: <Layers size={13} />,
+            onSelect: () => props.onManageWorkspace?.(project, false),
+          },
+        );
+        if (primaryDirEntries.length > 0 && props.onSetWorkspacePrimaryDir) {
+          entries.push({
+            id: "ws-switch-primary",
+            label: "切换主目录",
+            icon: <Star size={13} />,
+            children: primaryDirEntries,
+          });
+        }
+      }
+
+      entries.push(
         { type: "divider", id: "div-project-1" },
         {
           id: "project-copy-path",
-          label: commonText.copyPath,
+          label: isMulti ? "复制主目录路径" : commonText.copyPath,
           icon: <Copy size={13} />,
           onSelect: () => {
             if (props.onCopyProjectPath) {
@@ -474,12 +549,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         },
         {
           id: "project-hide",
-          label: zh.contextMenuItemsLabel8,
-          icon: <EyeOff size={13} />,
+          label: isMulti ? "删除工作区" : zh.contextMenuItemsLabel8,
+          icon: isMulti ? <Trash2 size={13} /> : <EyeOff size={13} />,
           tone: "danger",
-          onSelect: () => void props.onHideProject?.(project.path),
+          onSelect: () => void props.onHideProject?.(project.path, project.id),
         },
-      ];
+      );
+
+      return entries;
     }
 
     if (target.kind === "archived") {
@@ -521,18 +598,22 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       ];
     }
 
-    const { conv, projectPath } = target;
+    const { conv, projectPath, workspaceId } = target;
     const currentKey = normalizePathKey(projectPath);
     const moveTargets: ContextMenuEntry[] = orderedProjects().map((proj) => {
-      const isCurrent = normalizePathKey(proj.path) === currentKey;
-      const displayName = proj.alias?.trim() || pathBasename(proj.path);
+      const isCurrent = workspaceId
+        ? proj.id === workspaceId
+        : normalizePathKey(proj.path) === currentKey;
+      const attached = workspaceAttachedPaths(proj);
+      const baseLabel = proj.alias?.trim() || pathBasename(proj.path);
+      const displayName = attached.length > 1 ? `${baseLabel} (${attached.length})` : baseLabel;
       return {
-        id: `move-to-${proj.path}`,
+        id: `move-to-${workspaceItemKey(proj)}`,
         label: displayName,
-        icon: <Folder size={13} />,
+        icon: attached.length > 1 ? <Layers size={13} /> : <Folder size={13} />,
         checked: isCurrent,
         disabled: isCurrent,
-        onSelect: () => void props.onMoveConversationToProject?.(conv, proj.path),
+        onSelect: () => void props.onMoveConversationToProject?.(conv, proj.path, proj.id),
       };
     });
 
@@ -613,7 +694,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     ];
   });
 
-  function renderConversationRow(projectPath: string, conv: ConversationSummary): JSX.Element {
+  function renderConversationRow(projectPath: string, conv: ConversationSummary, workspaceId?: string): JSX.Element {
     const isActive = () => props.selectedCascadeId === conv.cascadeId;
     const isEditing = () => editingConvId() === conv.cascadeId;
     const isChecked = () => selectedIds().has(conv.cascadeId);
@@ -627,7 +708,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         toggleSelectId(conv.cascadeId);
         return;
       }
-      props.onSelectConversation?.(projectPath, conv);
+      props.onSelectConversation?.(projectPath, conv, workspaceId);
     }
 
     return (
@@ -661,7 +742,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         role="button"
         tabIndex={0}
         onClick={handleRowClick}
-        onContextMenu={(e) => openMenuFromMouse(e, { kind: "conversation", projectPath, conv })}
+        onContextMenu={(e) => openMenuFromMouse(e, { kind: "conversation", projectPath, workspaceId, conv })}
         onKeyDown={(e) => {
           if (isEditing() || e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
@@ -757,29 +838,16 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
 
         <Show
           when={
-            !isEditing() &&
-            !multiSelectActive() &&
-            props.hostOnline &&
-            conv.swarm &&
-            (conv.swarm.state === "working" || conv.swarm.state === "standby")
+            !isEditing() && !multiSelectActive()
+              ? resolveSidebarSwarmPill(props.hostOnline, conv.swarm)
+              : null
           }
         >
-          <span
-            class="ag-tree-swarm-pill"
-            classList={{
-              "is-working": conv.swarm?.state === "working",
-              "is-standby": conv.swarm?.state === "standby",
-            }}
-            title={
-              conv.swarm?.state === "working"
-                ? `蜂群工作中：${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机`
-                : `蜂群待机中：${conv.swarm?.standbyCount ?? 0} 名成员挂起等待唤醒`
-            }
-          >
-            {conv.swarm?.state === "working"
-              ? `蜂群 ${conv.swarm.workingCount}/${conv.swarm.workingCount + conv.swarm.standbyCount}`
-              : "待机"}
-          </span>
+          {(pill) => (
+            <span class="ag-tree-swarm-pill is-working" title={pill().title}>
+              {pill().label}
+            </span>
+          )}
         </Show>
 
         <Show when={!isEditing() && !multiSelectActive()}>
@@ -868,9 +936,12 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       <div class="ag-tree-projects">
         <For each={orderedProjects()}>
           {(project) => {
+            const wsKey = () => workspaceItemKey(project);
+            const attached = () => workspaceAttachedPaths(project);
+            const isMultiDir = () => attached().length > 1;
             const convs = createMemo(() => sortConversations(project.conversations));
-            const collapsed = () => isProjectCollapsed(project.path);
-            const showAll = () => isOverflowExpanded(project.path);
+            const collapsed = () => isProjectCollapsed(project);
+            const showAll = () => isOverflowExpanded(wsKey());
             const visibleConvs = createMemo(() => {
               const list = convs();
               if (showAll() || list.length <= overflowLimit()) return list;
@@ -886,9 +957,14 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 .slice(overflowLimit())
                 .some((c) => c.cascadeId === sel);
             });
-            const isProjectActive = () =>
-              props.selectedProjectPath === project.path && !props.selectedCascadeId;
-            const isRenamingProject = () => editingProjectPath() === project.path;
+            const isProjectActive = () => {
+              if (props.selectedCascadeId) return false;
+              if (props.selectedWorkspaceId && project.id) {
+                return props.selectedWorkspaceId === project.id;
+              }
+              return props.selectedProjectPath === project.path;
+            };
+            const isRenamingProject = () => editingProjectPath() === wsKey();
             const displayLabel = () => project.alias?.trim() || pathBasename(project.path);
             const collapsedProjectBadge = createMemo<ConversationStatusBadge>(() => {
               if (!collapsed()) return "idle";
@@ -921,7 +997,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                     aria-expanded={!collapsed()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      toggleProjectCollapse(project.path);
+                      toggleProjectCollapse(project);
                     }}
                   >
                     <Show when={collapsed()} fallback={<ChevronDown size={13} />}>
@@ -935,15 +1011,24 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                       <button
                         type="button"
                         class="ag-tree-project-main"
-                        title={
-                          project.alias?.trim()
-                            ? `${project.alias.trim()} (${project.path})`
-                            : project.path
-                        }
-                        onClick={() => props.onSelectProject?.(project.path)}
+                        title={buildWorkspaceTooltip(project, displayLabel())}
+                        onClick={() => props.onSelectProject?.(project.path, project.id)}
                       >
-                        <Folder size={14} class="ag-tree-folder-icon" />
+                        <Show
+                          when={isMultiDir()}
+                          fallback={<Folder size={14} class="ag-tree-folder-icon" />}
+                        >
+                          <Layers size={14} class="ag-tree-folder-icon is-multi" />
+                        </Show>
                         <span class="ag-tree-project-name">{displayLabel()}</span>
+                        <Show when={isMultiDir()}>
+                          <span
+                            class="ag-tree-multi-badge"
+                            title={buildWorkspaceTooltip(project, displayLabel())}
+                          >
+                            {attached().length}
+                          </span>
+                        </Show>
                         <Show when={project.pinned}>
                           <Pin size={10} class="ag-tree-project-pin" aria-label={zh.ariaLabel2} />
                         </Show>
@@ -1018,7 +1103,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                           aria-label={zh.title}
                           onClick={(e) => {
                             e.stopPropagation();
-                            props.onNewChatInProject?.(project.path);
+                            props.onNewChatInProject?.(project.path, project.id);
                           }}
                         >
                           <Plus size={13} />
@@ -1040,13 +1125,13 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 <Show when={!collapsed() && convs().length > 0}>
                   <div class="ag-tree-conv-list">
                     <For each={visibleConvs()}>
-                      {(conv) => renderConversationRow(project.path, conv)}
+                      {(conv) => renderConversationRow(project.path, conv, project.id)}
                     </For>
                     <Show when={convs().length > overflowLimit()}>
                       <button
                         type="button"
                         class="ag-tree-overflow-toggle"
-                        onClick={() => toggleOverflowExpanded(project.path)}
+                        onClick={() => toggleOverflowExpanded(wsKey())}
                       >
                         <Show
                           when={showAll()}
@@ -1085,19 +1170,35 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
 
             return (
               <div class="ag-tree-project-block ag-tree-unmapped-block">
-                <button
-                  type="button"
-                  class="ag-tree-unmapped-head"
-                  aria-expanded={!unmappedCollapsed()}
-                  onClick={() => setUnmappedCollapsed((v) => !v)}
-                >
-                  <Show when={unmappedCollapsed()} fallback={<ChevronDown size={12} />}>
-                    <ChevronRight size={12} />
+                <div class="ag-tree-unmapped-row">
+                  <button
+                    type="button"
+                    class="ag-tree-unmapped-head"
+                    aria-expanded={!unmappedCollapsed()}
+                    onClick={() => setUnmappedCollapsed((v) => !v)}
+                  >
+                    <Show when={unmappedCollapsed()} fallback={<ChevronDown size={12} />}>
+                      <ChevronRight size={12} />
+                    </Show>
+                    <History size={12} />
+                    <span>{zh.span8}</span>
+                    <span class="ag-tree-conv-count">{unmappedActive().length}</span>
+                  </button>
+                  <Show when={props.hostOnline && props.onNewUnmappedChat}>
+                    <button
+                      type="button"
+                      class="ag-tree-icon-btn ag-tree-unmapped-add"
+                      title={zh.newUnmappedChat}
+                      aria-label={zh.newUnmappedChat}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        props.onNewUnmappedChat?.();
+                      }}
+                    >
+                      <Plus size={13} />
+                    </button>
                   </Show>
-                  <History size={12} />
-                  <span>{zh.span8}</span>
-                  <span class="ag-tree-conv-count">{unmappedActive().length}</span>
-                </button>
+                </div>
                 <Show when={!unmappedCollapsed()}>
                   <div class="ag-tree-conv-list">
                     <For each={visibleUnmapped()}>

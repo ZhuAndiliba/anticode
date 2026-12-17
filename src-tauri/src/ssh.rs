@@ -70,7 +70,11 @@ impl DataDirMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub auto_connect: bool,
@@ -99,6 +103,18 @@ pub struct AppSettings {
     pub persist_composer_drafts: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_keybindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub keybindings_version: u8,
+    pub code_font_family: String,
+    pub code_font_size: f64,
+    pub code_line_height: f64,
+    pub code_font_ligatures: bool,
+    pub terminal_font_family: String,
+    pub terminal_font_size: f64,
+    pub terminal_line_height: f64,
+    pub terminal_cursor_style: String,
+    pub terminal_cursor_blink: bool,
+    pub terminal_scrollback: u32,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -205,7 +221,7 @@ pub fn normalize_project_path_key(path: &str) -> String {
     normalized
 }
 
-fn clean_project_path_for_storage(path: &str) -> String {
+pub fn clean_project_path_for_storage(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -291,6 +307,52 @@ fn sanitize_external_editor(editor: &str) -> String {
         lowered
     } else {
         "auto".to_owned()
+    }
+}
+
+fn sanitize_font_family(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(256));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let unsafe_char = matches!(ch, ';' | '{' | '}' | '<' | '>' | '\\') || ch.is_control();
+        let mapped = if unsafe_char || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= 256 {
+            break;
+        }
+        cleaned.push(mapped);
+        count += 1;
+    }
+    cleaned.trim().to_owned()
+}
+
+fn sanitize_clamped_f64(value: f64, default: f64, min: f64, max: f64, decimals: i32) -> f64 {
+    if !value.is_finite() {
+        return default;
+    }
+    let clamped = value.clamp(min, max);
+    let factor = 10_f64.powi(decimals);
+    (clamped * factor).round() / factor
+}
+
+fn sanitize_terminal_cursor_style(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if matches!(lowered.as_str(), "block" | "underline" | "bar") {
+        lowered
+    } else {
+        "block".to_owned()
     }
 }
 
@@ -404,6 +466,16 @@ impl AppSettings {
                     .then(|| (k.to_owned(), v.to_owned()))
             })
             .collect();
+        self.code_font_family = sanitize_font_family(&self.code_font_family);
+        self.code_font_size = sanitize_clamped_f64(self.code_font_size, 13.0, 10.0, 24.0, 1);
+        self.code_line_height = sanitize_clamped_f64(self.code_line_height, 1.5, 1.1, 2.2, 2);
+        self.terminal_font_family = sanitize_font_family(&self.terminal_font_family);
+        self.terminal_font_size =
+            sanitize_clamped_f64(self.terminal_font_size, 12.5, 10.0, 24.0, 1);
+        self.terminal_line_height =
+            sanitize_clamped_f64(self.terminal_line_height, 1.38, 1.0, 2.2, 2);
+        self.terminal_cursor_style = sanitize_terminal_cursor_style(&self.terminal_cursor_style);
+        self.terminal_scrollback = self.terminal_scrollback.clamp(500, 50_000);
     }
 }
 
@@ -434,6 +506,17 @@ impl Default for AppSettings {
             paste_collapse_threshold: 600,
             persist_composer_drafts: false,
             custom_keybindings: BTreeMap::new(),
+            keybindings_version: 0,
+            code_font_family: String::new(),
+            code_font_size: 13.0,
+            code_line_height: 1.5,
+            code_font_ligatures: false,
+            terminal_font_family: String::new(),
+            terminal_font_size: 12.5,
+            terminal_line_height: 1.38,
+            terminal_cursor_style: "block".to_owned(),
+            terminal_cursor_blink: true,
+            terminal_scrollback: 5000,
         }
     }
 }
@@ -811,6 +894,393 @@ fn generate_ed25519_keypair() -> Result<(String, String)> {
     Ok((private_pem.to_string(), format!("{public_openssh}\n")))
 }
 
+pub const APP_IDENTIFIER: &str = "com.zhuandiliba.anticode";
+pub const LEGACY_APP_IDENTIFIER: &str = "com.zhuandiliba.antigravitydesktop";
+const LEGACY_MIGRATION_MARKER: &str = ".migrated-from-antigravitydesktop";
+const MAX_MIGRATION_DEPTH: usize = 32;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfigMigrationReport {
+    pub migrated: bool,
+    pub already_migrated: bool,
+    pub legacy_found: bool,
+    pub copied_files: usize,
+    pub skipped_existing: usize,
+    pub skipped_symlinks: usize,
+    pub errors: Vec<String>,
+}
+
+fn copy_missing_tree(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    report: &mut ConfigMigrationReport,
+) {
+    if depth > MAX_MIGRATION_DEPTH {
+        report.errors.push(format!(
+            "max migration depth exceeded at {}",
+            src.display()
+        ));
+        return;
+    }
+    let entries = match std::fs::read_dir(src) {
+        Ok(it) => it,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("read_dir {}: {err}", src.display()));
+            return;
+        }
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("dir entry in {}: {err}", src.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if name == LEGACY_MIGRATION_MARKER {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let src_meta = match std::fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("metadata {}: {err}", src_path.display()));
+                continue;
+            }
+        };
+        let ft = src_meta.file_type();
+        if ft.is_symlink() {
+            report.skipped_symlinks += 1;
+            continue;
+        }
+        if ft.is_dir() {
+            let mut created_dir = false;
+            match std::fs::symlink_metadata(&dst_path) {
+                Ok(dst_meta) => {
+                    if !dst_meta.file_type().is_dir() {
+                        report.skipped_existing += 1;
+                        continue;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let mut dir_builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        dir_builder.mode(0o700);
+                    }
+                    if let Err(create_err) = dir_builder.create(&dst_path) {
+                        if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+                            report.errors.push(format!(
+                                "create_dir {}: {create_err}",
+                                dst_path.display()
+                            ));
+                            continue;
+                        }
+                    } else {
+                        created_dir = true;
+                    }
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("metadata {}: {err}", dst_path.display()));
+                    continue;
+                }
+            }
+            copy_missing_tree(&src_path, &dst_path, depth + 1, report);
+            #[cfg(unix)]
+            if created_dir {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = src_meta.permissions().mode() & 0o777;
+                if let Err(err) =
+                    std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(mode))
+                {
+                    report
+                        .errors
+                        .push(format!("chmod {}: {err}", dst_path.display()));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = created_dir;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+
+        let mut src_file = match std::fs::File::open(&src_path) {
+            Ok(f) => f,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("open {}: {err}", src_path.display()));
+                continue;
+            }
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        let src_mode = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = src_meta.permissions().mode() & 0o777;
+            // Start with owner-only subset of source mode so secrets (e.g. 0o600 SSH keys)
+            // are never transiently wider than source permissions on disk.
+            opts.mode(mode & 0o700);
+            mode
+        };
+        let mut dst_file = match opts.open(&dst_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                report.skipped_existing += 1;
+                continue;
+            }
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("create {}: {err}", dst_path.display()));
+                continue;
+            }
+        };
+        if let Err(err) = std::io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            let _ = std::fs::remove_file(&dst_path);
+            report
+                .errors
+                .push(format!("copy {} -> {}: {err}", src_path.display(), dst_path.display()));
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = dst_file.set_permissions(std::fs::Permissions::from_mode(src_mode)) {
+                report
+                    .errors
+                    .push(format!("chmod {}: {err}", dst_path.display()));
+            }
+        }
+        let _ = dst_file.sync_all();
+        report.copied_files += 1;
+    }
+}
+
+fn strip_path_prefix_flexible(candidate: &str, prefix: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = Path::new(candidate).strip_prefix(prefix) {
+        return Some(rel.to_path_buf());
+    }
+    let clean_candidate = candidate
+        .strip_prefix(r"\\?\")
+        .unwrap_or(candidate)
+        .replace('\\', "/");
+    let prefix_str = prefix.to_string_lossy();
+    let clean_prefix = prefix_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&prefix_str)
+        .replace('\\', "/");
+    let trimmed_prefix = clean_prefix.trim_end_matches('/');
+    if trimmed_prefix.is_empty() {
+        return None;
+    }
+    let matches_prefix = if cfg!(windows) {
+        let cand_lower = clean_candidate.to_ascii_lowercase();
+        let pref_lower = trimmed_prefix.to_ascii_lowercase();
+        cand_lower == pref_lower || cand_lower.starts_with(&format!("{pref_lower}/"))
+    } else {
+        clean_candidate == trimmed_prefix
+            || clean_candidate.starts_with(&format!("{trimmed_prefix}/"))
+    };
+    if !matches_prefix {
+        return None;
+    }
+    let rest = clean_candidate[trimmed_prefix.len()..].trim_start_matches('/');
+    let mut rel = PathBuf::new();
+    for seg in rest.split('/').filter(|s| !s.is_empty()) {
+        rel.push(seg);
+    }
+    Some(rel)
+}
+
+fn rewrite_migrated_plugin_state(
+    state_path: &Path,
+    legacy_dir: &Path,
+    canon_legacy_dir: Option<&Path>,
+    target_dir: &Path,
+    canon_target_dir: Option<&Path>,
+) -> Result<bool> {
+    let raw = std::fs::read_to_string(state_path)
+        .with_context(|| format!("read migrated {}", state_path.display()))?;
+    let mut doc: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let Some(plugins) = doc.get_mut("plugins").and_then(serde_json::Value::as_object_mut) else {
+        return Ok(false);
+    };
+
+    let target_base = canon_target_dir.unwrap_or(target_dir);
+    let mut changed = false;
+
+    for entry in plugins.values_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if obj.get("source").and_then(serde_json::Value::as_str) != Some("installed") {
+            continue;
+        }
+        let Some(old_root) = obj.get("rootPath").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let rel = strip_path_prefix_flexible(old_root, legacy_dir).or_else(|| {
+            canon_legacy_dir.and_then(|canon| strip_path_prefix_flexible(old_root, canon))
+        });
+        let Some(rel) = rel else {
+            continue;
+        };
+        let candidate_target = target_base.join(&rel);
+        let resolved_target =
+            std::fs::canonicalize(&candidate_target).unwrap_or(candidate_target);
+        let new_root = resolved_target.to_string_lossy().into_owned();
+        if new_root != old_root {
+            obj.insert("rootPath".to_owned(), serde_json::Value::String(new_root));
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let encoded = serde_json::to_vec_pretty(&doc).context("serialize migrated plugins/state.json")?;
+    let tmp_path = state_path.with_extension(format!("json.mig.{}.tmp", Uuid::new_v4()));
+    let mut tmp_opts = std::fs::OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    let orig_mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = std::fs::metadata(state_path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        tmp_opts.mode(mode & 0o700);
+        mode
+    };
+    let mut tmp_file = tmp_opts
+        .open(&tmp_path)
+        .with_context(|| format!("create {}", tmp_path.display()))?;
+    if let Err(err) = std::io::Write::write_all(&mut tmp_file, &encoded) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("write {}", tmp_path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = tmp_file.set_permissions(std::fs::Permissions::from_mode(orig_mode)) {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("chmod {}", tmp_path.display()));
+        }
+    }
+    let _ = tmp_file.sync_all();
+    drop(tmp_file);
+    #[cfg(windows)]
+    if state_path.exists() {
+        let _ = std::fs::remove_file(state_path);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, state_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("replace {}", state_path.display()));
+    }
+    Ok(true)
+}
+
+pub fn migrate_legacy_config_dir_between(
+    legacy_dir: &Path,
+    target_dir: &Path,
+) -> ConfigMigrationReport {
+    let mut report = ConfigMigrationReport::default();
+    let marker_path = target_dir.join(LEGACY_MIGRATION_MARKER);
+    if marker_path.exists() {
+        report.already_migrated = true;
+        return report;
+    }
+    if legacy_dir == target_dir {
+        return report;
+    }
+    let legacy_is_dir = std::fs::metadata(legacy_dir).is_ok_and(|m| m.is_dir());
+    if !legacy_is_dir {
+        return report;
+    }
+    report.legacy_found = true;
+
+    if let Err(err) = std::fs::create_dir_all(target_dir) {
+        report
+            .errors
+            .push(format!("create_dir_all {}: {err}", target_dir.display()));
+        return report;
+    }
+    let canon_legacy = std::fs::canonicalize(legacy_dir).ok();
+    let canon_target = std::fs::canonicalize(target_dir).ok();
+    if let (Some(a), Some(b)) = (canon_legacy.as_deref(), canon_target.as_deref())
+        && a == b
+    {
+        return report;
+    }
+
+    let target_plugin_state = target_dir.join("plugins").join("state.json");
+    let plugin_state_existed_before = std::fs::symlink_metadata(&target_plugin_state).is_ok();
+
+    copy_missing_tree(legacy_dir, target_dir, 0, &mut report);
+
+    if !plugin_state_existed_before
+        && std::fs::symlink_metadata(&target_plugin_state).is_ok_and(|m| m.file_type().is_file())
+        && let Err(err) = rewrite_migrated_plugin_state(
+            &target_plugin_state,
+            legacy_dir,
+            canon_legacy.as_deref(),
+            target_dir,
+            canon_target.as_deref(),
+        )
+    {
+        report
+            .errors
+            .push(format!("rewrite plugins/state.json: {err:#}"));
+    }
+
+    if report.errors.is_empty() {
+        let mut marker_opts = std::fs::OpenOptions::new();
+        marker_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            marker_opts.mode(0o600);
+        }
+        match marker_opts.open(&marker_path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = f.write_all(b"migrated from com.zhuandiliba.antigravitydesktop\n");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("write marker {}: {err}", marker_path.display()));
+                return report;
+            }
+        }
+        report.migrated = true;
+    }
+    report
+}
+
 impl SshStore {
     pub fn new(config_dir: PathBuf) -> Self {
         Self {
@@ -823,8 +1293,7 @@ impl SshStore {
         &self.config_dir
     }
 
-    pub fn default_app_config_dir() -> Result<PathBuf> {
-        let identifier = "com.zhuandiliba.antigravitydesktop";
+    pub fn app_config_dir_for_identifier(identifier: &str) -> Result<PathBuf> {
         #[cfg(target_os = "macos")]
         {
             let home = std::env::home_dir().context("Could not find home directory")?;
@@ -853,6 +1322,48 @@ impl SshStore {
             let home = std::env::home_dir().context("Could not find home directory")?;
             Ok(home.join(".config").join(identifier))
         }
+    }
+
+    pub fn default_app_config_dir() -> Result<PathBuf> {
+        Self::app_config_dir_for_identifier(APP_IDENTIFIER)
+    }
+
+    pub fn legacy_app_config_dir() -> Result<PathBuf> {
+        Self::app_config_dir_for_identifier(LEGACY_APP_IDENTIFIER)
+    }
+
+    /// Derives `<parent>/com.zhuandiliba.antigravitydesktop` strictly from `target_dir`'s
+    /// parent when `target_dir` ends with `APP_IDENTIFIER`. Returns `None` for non-standard
+    /// paths so we never cross-migrate config files into an unrelated directory.
+    pub fn legacy_sibling_dir_for(target_dir: &Path) -> Option<PathBuf> {
+        if target_dir.file_name().and_then(|n| n.to_str()) == Some(APP_IDENTIFIER) {
+            target_dir.parent().map(|p| p.join(LEGACY_APP_IDENTIFIER))
+        } else {
+            None
+        }
+    }
+
+    /// Safely copies missing files and subdirectories from the sibling legacy directory
+    /// (`<parent>/com.zhuandiliba.antigravitydesktop`) into `target_dir` once without
+    /// falling back to `legacy_app_config_dir()`. Used for `app_data_dir()` on Linux.
+    pub fn migrate_legacy_sibling_dir(target_dir: &Path) -> ConfigMigrationReport {
+        let Some(legacy_dir) = Self::legacy_sibling_dir_for(target_dir) else {
+            return ConfigMigrationReport::default();
+        };
+        migrate_legacy_config_dir_between(&legacy_dir, target_dir)
+    }
+
+    /// Safely copies missing files and subdirectories from the legacy
+    /// `com.zhuandiliba.antigravitydesktop` config directory into `target_dir` once.
+    /// Never overwrites existing files and never deletes the legacy directory.
+    pub fn migrate_legacy_config_dir(target_dir: &Path) -> ConfigMigrationReport {
+        let legacy_dir = Self::legacy_sibling_dir_for(target_dir)
+            .or_else(|| Self::legacy_app_config_dir().ok());
+
+        let Some(legacy_dir) = legacy_dir else {
+            return ConfigMigrationReport::default();
+        };
+        migrate_legacy_config_dir_between(&legacy_dir, target_dir)
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -2010,6 +2521,16 @@ mod tests {
         assert_eq!(legacy.low_quota_alert_percent, 15);
         assert_eq!(legacy.stall_hint_minutes, 5);
         assert_eq!(legacy.theme_preset, "default");
+        assert_eq!(legacy.code_font_family, "");
+        assert_eq!(legacy.code_font_size, 13.0);
+        assert_eq!(legacy.code_line_height, 1.5);
+        assert!(!legacy.code_font_ligatures);
+        assert_eq!(legacy.terminal_font_family, "");
+        assert_eq!(legacy.terminal_font_size, 12.5);
+        assert_eq!(legacy.terminal_line_height, 1.38);
+        assert_eq!(legacy.terminal_cursor_style, "block");
+        assert!(legacy.terminal_cursor_blink);
+        assert_eq!(legacy.terminal_scrollback, 5000);
 
         // Full settings round-trip with camelCase JSON keys
         let mut full = AppSettings {
@@ -2049,6 +2570,17 @@ mod tests {
             paste_collapse_threshold: 1200,
             persist_composer_drafts: true,
             custom_keybindings: BTreeMap::from([("openBtw".into(), "Ctrl+Shift+B".into())]),
+            keybindings_version: 2,
+            code_font_family: "Fira Code, JetBrains Mono".into(),
+            code_font_size: 14.5,
+            code_line_height: 1.65,
+            code_font_ligatures: true,
+            terminal_font_family: "MesloLGS NF".into(),
+            terminal_font_size: 13.0,
+            terminal_line_height: 1.25,
+            terminal_cursor_style: "bar".into(),
+            terminal_cursor_blink: false,
+            terminal_scrollback: 12_000,
         };
         let value = serde_json::to_value(&full).unwrap();
         assert_eq!(value["sendShortcut"], "ctrl_enter");
@@ -2057,6 +2589,17 @@ mod tests {
         assert_eq!(value["approvalPolicy"], "auto_safe");
         assert_eq!(value["pasteCollapseThreshold"], 1200);
         assert_eq!(value["customKeybindings"]["openBtw"], "Ctrl+Shift+B");
+        assert_eq!(value["keybindingsVersion"], 2);
+        assert_eq!(value["codeFontFamily"], "Fira Code, JetBrains Mono");
+        assert_eq!(value["codeFontSize"], 14.5);
+        assert_eq!(value["codeLineHeight"], 1.65);
+        assert_eq!(value["codeFontLigatures"], true);
+        assert_eq!(value["terminalFontFamily"], "MesloLGS NF");
+        assert_eq!(value["terminalFontSize"], 13.0);
+        assert_eq!(value["terminalLineHeight"], 1.25);
+        assert_eq!(value["terminalCursorStyle"], "bar");
+        assert_eq!(value["terminalCursorBlink"], false);
+        assert_eq!(value["terminalScrollback"], 12_000);
         assert_eq!(value["externalEditor"], "cursor");
         assert_eq!(value["notificationsEnabled"], false);
         assert_eq!(value["minimizeToTray"], true);
@@ -2085,6 +2628,42 @@ mod tests {
         let decoded: AppSettings = serde_json::from_value(value).unwrap();
         full.sanitize();
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn app_settings_sanitizes_code_font_and_terminal_bounds() {
+        let mut s = AppSettings {
+            code_font_family: "  JetBrains Mono; } body { \n".into(),
+            code_font_size: 42.0,
+            code_line_height: f64::NAN,
+            code_font_ligatures: true,
+            terminal_font_family: "MesloLGS NF\t<script>".into(),
+            terminal_font_size: 3.0,
+            terminal_line_height: 9.5,
+            terminal_cursor_style: "  UNDERLINE ".into(),
+            terminal_cursor_blink: false,
+            terminal_scrollback: 100,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.code_font_family, "JetBrains Mono body");
+        assert_eq!(s.code_font_size, 24.0);
+        assert_eq!(s.code_line_height, 1.5);
+        assert!(s.code_font_ligatures);
+        assert_eq!(s.terminal_font_family, "MesloLGS NF script");
+        assert_eq!(s.terminal_font_size, 10.0);
+        assert_eq!(s.terminal_line_height, 2.2);
+        assert_eq!(s.terminal_cursor_style, "underline");
+        assert!(!s.terminal_cursor_blink);
+        assert_eq!(s.terminal_scrollback, 500);
+
+        s.terminal_cursor_style = "invalid".into();
+        s.terminal_scrollback = 999_999;
+        s.code_font_size = f64::INFINITY;
+        s.sanitize();
+        assert_eq!(s.terminal_cursor_style, "block");
+        assert_eq!(s.terminal_scrollback, 50_000);
+        assert_eq!(s.code_font_size, 13.0);
     }
 
     #[test]
@@ -2199,5 +2778,328 @@ mod tests {
         assert_eq!(store.get_settings().await.unwrap(), fallback_editor);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_and_legacy_config_dir_use_expected_identifiers() {
+        let current = SshStore::default_app_config_dir().unwrap();
+        let legacy = SshStore::legacy_app_config_dir().unwrap();
+        assert_eq!(
+            current.file_name().and_then(|n| n.to_str()),
+            Some(APP_IDENTIFIER)
+        );
+        assert_eq!(
+            legacy.file_name().and_then(|n| n.to_str()),
+            Some(LEGACY_APP_IDENTIFIER)
+        );
+        assert_eq!(current.parent(), legacy.parent());
+    }
+
+    #[test]
+    fn legacy_config_migration_is_noop_on_fresh_install() {
+        let root = std::env::temp_dir().join(format!("anticode-mig-fresh-{}", Uuid::new_v4()));
+        let legacy = root.join(LEGACY_APP_IDENTIFIER);
+        let target = root.join(APP_IDENTIFIER);
+
+        let report = migrate_legacy_config_dir_between(&legacy, &target);
+        assert!(!report.legacy_found);
+        assert!(!report.migrated);
+        assert!(!report.already_migrated);
+        assert_eq!(report.copied_files, 0);
+        assert!(report.errors.is_empty());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn legacy_config_migration_copies_missing_preserves_existing_and_unix_perms_once() {
+        let root = std::env::temp_dir().join(format!("anticode-mig-test-{}", Uuid::new_v4()));
+        let legacy = root.join(LEGACY_APP_IDENTIFIER);
+        let target = root.join(APP_IDENTIFIER);
+        std::fs::create_dir_all(legacy.join("ssh")).unwrap();
+        std::fs::create_dir_all(legacy.join("plugins/demo")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        std::fs::write(legacy.join("settings.json"), r#"{"theme":"legacy"}"#).unwrap();
+        std::fs::write(legacy.join("projects.json"), r#"{"local":["/app"]}"#).unwrap();
+        std::fs::write(legacy.join("ssh/id_ed25519"), "LEGACY-PRIVATE-KEY\n").unwrap();
+        std::fs::write(legacy.join("ssh/id_ed25519.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(legacy.join("ssh/known_hosts.json"), "{}").unwrap();
+        std::fs::write(legacy.join("plugins/demo/manifest.json"), r#"{"id":"demo"}"#).unwrap();
+
+        // Pre-existing files in target (e.g. fresh settings + app.log from logging::init) must NOT be overwritten
+        std::fs::write(target.join("settings.json"), r#"{"theme":"new-target"}"#).unwrap();
+        std::fs::write(target.join("app.log"), "new log line\n").unwrap();
+        std::fs::write(legacy.join("app.log"), "old log line\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(legacy.join("ssh"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(
+                legacy.join("ssh/id_ed25519"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                legacy.join("ssh/known_hosts.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                legacy.join("ssh/id_ed25519.pub"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            let outside = root.join("outside-secret.txt");
+            std::fs::write(&outside, "secret").unwrap();
+            symlink(&outside, legacy.join("escape-link")).unwrap();
+        }
+
+        // First migration via public sibling resolver
+        let report = SshStore::migrate_legacy_config_dir(&target);
+        assert!(report.legacy_found);
+        assert!(report.migrated);
+        assert!(!report.already_migrated);
+        assert!(report.errors.is_empty(), "unexpected errors: {:?}", report.errors);
+        assert_eq!(report.copied_files, 5);
+        assert_eq!(report.skipped_existing, 2);
+
+        // Existing target files were never overwritten
+        assert_eq!(
+            std::fs::read_to_string(target.join("settings.json")).unwrap(),
+            r#"{"theme":"new-target"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("app.log")).unwrap(),
+            "new log line\n"
+        );
+
+        // Missing files & nested subdirs were migrated intact
+        assert_eq!(
+            std::fs::read_to_string(target.join("projects.json")).unwrap(),
+            r#"{"local":["/app"]}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("ssh/id_ed25519")).unwrap(),
+            "LEGACY-PRIVATE-KEY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("plugins/demo/manifest.json")).unwrap(),
+            r#"{"id":"demo"}"#
+        );
+
+        // Legacy directory remains untouched (never deleted)
+        assert!(legacy.join("projects.json").exists());
+        assert!(legacy.join("ssh/id_ed25519").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(report.skipped_symlinks, 1);
+            assert!(!target.join("escape-link").exists());
+            assert_eq!(
+                std::fs::metadata(target.join("ssh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(target.join("ssh/id_ed25519"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(target.join("ssh/known_hosts.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(target.join("ssh/id_ed25519.pub"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
+
+        // Subsequent launch is idempotent and does not resurrect files the user later deleted
+        std::fs::remove_file(target.join("projects.json")).unwrap();
+        let second = SshStore::migrate_legacy_config_dir(&target);
+        assert!(second.already_migrated);
+        assert!(!second.migrated);
+        assert_eq!(second.copied_files, 0);
+        assert!(!target.join("projects.json").exists());
+
+        // Same-directory guard is a no-op
+        let same_report = migrate_legacy_config_dir_between(&legacy, &legacy);
+        assert!(!same_report.migrated);
+        assert_eq!(same_report.copied_files, 0);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_config_migration_rewrites_installed_plugin_root_path_and_preserves_dev() {
+        let root = std::env::temp_dir().join(format!("anticode-mig-plugins-{}", Uuid::new_v4()));
+        let legacy = root.join(LEGACY_APP_IDENTIFIER);
+        let target = root.join(APP_IDENTIFIER);
+        let installed_a = legacy.join("plugins/installed/com.example.alpha");
+        let installed_b = legacy.join("plugins/installed/com.example.beta");
+        std::fs::create_dir_all(&installed_a).unwrap();
+        std::fs::create_dir_all(&installed_b).unwrap();
+        std::fs::write(installed_a.join("plugin.json"), r#"{"id":"com.example.alpha"}"#).unwrap();
+        std::fs::write(installed_b.join("plugin.json"), r#"{"id":"com.example.beta"}"#).unwrap();
+
+        let canon_installed_b =
+            std::fs::canonicalize(&installed_b).unwrap_or_else(|_| installed_b.clone());
+        let dev_path = root.join("external-dev-plugin");
+        let state_json = serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "com.example.alpha": {
+                    "id": "com.example.alpha",
+                    "source": "installed",
+                    "trusted": false,
+                    "status": "enabled",
+                    "rootPath": installed_a.to_string_lossy().into_owned(),
+                    "grantedPermissions": ["theme.tokens"]
+                },
+                "com.example.beta": {
+                    "id": "com.example.beta",
+                    "source": "installed",
+                    "trusted": true,
+                    "status": "disabled",
+                    "rootPath": canon_installed_b.to_string_lossy().into_owned(),
+                    "grantedPermissions": []
+                },
+                "com.example.dev": {
+                    "id": "com.example.dev",
+                    "source": "dev",
+                    "trusted": false,
+                    "status": "enabled",
+                    "rootPath": dev_path.to_string_lossy().into_owned(),
+                    "grantedPermissions": []
+                }
+            }
+        });
+        std::fs::write(
+            legacy.join("plugins/state.json"),
+            serde_json::to_vec_pretty(&state_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = migrate_legacy_config_dir_between(&legacy, &target);
+        assert!(report.migrated);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+        let migrated_raw = std::fs::read_to_string(target.join("plugins/state.json")).unwrap();
+        let migrated: serde_json::Value = serde_json::from_str(&migrated_raw).unwrap();
+        let expected_a = std::fs::canonicalize(target.join("plugins/installed/com.example.alpha"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_b = std::fs::canonicalize(target.join("plugins/installed/com.example.beta"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(
+            migrated["plugins"]["com.example.alpha"]["rootPath"].as_str(),
+            Some(expected_a.as_str())
+        );
+        assert_eq!(
+            migrated["plugins"]["com.example.beta"]["rootPath"].as_str(),
+            Some(expected_b.as_str())
+        );
+        // Dev plugin rootPath must remain untouched
+        assert_eq!(
+            migrated["plugins"]["com.example.dev"]["rootPath"].as_str(),
+            Some(dev_path.to_string_lossy().as_ref())
+        );
+        // Legacy state.json remains unmodified
+        let legacy_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(legacy.join("plugins/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            legacy_after["plugins"]["com.example.alpha"]["rootPath"].as_str(),
+            Some(installed_a.to_string_lossy().as_ref())
+        );
+
+        // Pre-existing target plugins/state.json must NEVER be overwritten or rewritten
+        let target2 = root.join("target2").join(APP_IDENTIFIER);
+        std::fs::create_dir_all(target2.join("plugins")).unwrap();
+        let existing_state = r#"{"version":1,"plugins":{"keep":{"id":"keep","source":"installed","trusted":false,"status":"enabled","rootPath":"/keep/path"}}}"#;
+        std::fs::write(target2.join("plugins/state.json"), existing_state).unwrap();
+        let report2 = migrate_legacy_config_dir_between(&legacy, &target2);
+        assert!(report2.migrated);
+        assert_eq!(
+            std::fs::read_to_string(target2.join("plugins/state.json")).unwrap(),
+            existing_state
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_sibling_dir_migration_handles_separate_data_dir_without_config_fallback() {
+        let root = std::env::temp_dir().join(format!("anticode-mig-data-{}", Uuid::new_v4()));
+        let share = root.join("share");
+        let legacy_data = share.join(LEGACY_APP_IDENTIFIER);
+        let target_data = share.join(APP_IDENTIFIER);
+
+        std::fs::create_dir_all(legacy_data.join("btw")).unwrap();
+        std::fs::create_dir_all(legacy_data.join("conversation_snapshots")).unwrap();
+        std::fs::write(legacy_data.join("btw/thread-1.json"), r#"{"id":"t1"}"#).unwrap();
+        std::fs::write(legacy_data.join("composer-drafts.sqlite"), b"sqlite-bytes").unwrap();
+        std::fs::write(
+            legacy_data.join("conversation_snapshots/2026-12-17.json"),
+            r#"{"count":3}"#,
+        )
+        .unwrap();
+
+        let report = SshStore::migrate_legacy_sibling_dir(&target_data);
+        assert!(report.legacy_found);
+        assert!(report.migrated);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.copied_files, 3);
+        assert_eq!(
+            std::fs::read_to_string(target_data.join("btw/thread-1.json")).unwrap(),
+            r#"{"id":"t1"}"#
+        );
+        assert_eq!(
+            std::fs::read(target_data.join("composer-drafts.sqlite")).unwrap(),
+            b"sqlite-bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_data.join("conversation_snapshots/2026-12-17.json"))
+                .unwrap(),
+            r#"{"count":3}"#
+        );
+
+        // Idempotent on second call
+        let second = SshStore::migrate_legacy_sibling_dir(&target_data);
+        assert!(second.already_migrated);
+        assert_eq!(second.copied_files, 0);
+
+        // Non-standard directory name returns None from legacy_sibling_dir_for and does NOT fall back
+        let nonstandard = root.join("custom-data-dir");
+        assert_eq!(SshStore::legacy_sibling_dir_for(&nonstandard), None);
+        let no_fallback = SshStore::migrate_legacy_sibling_dir(&nonstandard);
+        assert!(!no_fallback.legacy_found);
+        assert!(!no_fallback.migrated);
+        assert_eq!(no_fallback.copied_files, 0);
+        assert!(!nonstandard.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

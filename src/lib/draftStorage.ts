@@ -10,7 +10,7 @@ export function findRestoredTemporaryCascadeId(
   host: string,
   project: string,
 ): string | undefined {
-  if (!host || !project) return undefined;
+  if (!host) return undefined;
   let legacy: string | undefined;
   for (const key of keys) {
     try {

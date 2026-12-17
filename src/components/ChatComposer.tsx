@@ -21,6 +21,9 @@ import {
   MoreHorizontal,
   Pencil,
   RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Slash,
   Sparkles,
   Square,
@@ -55,11 +58,22 @@ import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
+import {
+  bindHoverPreviewDismiss,
+  createHoverPreviewController,
+  isHoverAnchorAlive,
+} from "../lib/hoverPreview";
+import { normalizeWorkspacePathKey } from "../lib/workspaces";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
 } from "../lib/slashCommand";
+import {
+  normalizeApprovalPolicy,
+  type ApprovalPolicy,
+  type ConversationApprovalOverride,
+} from "../lib/conversationApproval";
 
 export type ComposerModel = {
   id: string;
@@ -283,6 +297,11 @@ export type ChatComposerProps = {
   onSelectEffort?: (effort: ReasoningEffort) => void;
   showEffortPicker?: boolean;
 
+  approvalPolicyOverride?: ConversationApprovalOverride;
+  effectiveApprovalPolicy?: ApprovalPolicy;
+  globalApprovalPolicy?: ApprovalPolicy | string;
+  onSelectApprovalPolicy?: (override: ConversationApprovalOverride) => void;
+
   queuedMessages?: readonly QueuedMessage[];
   onEnqueueMessage?: (item: QueuedMessage) => void;
   onReorderQueue?: (next: QueuedMessage[]) => void;
@@ -337,7 +356,7 @@ type AutocompleteState =
   | { kind: "slash"; query: string; replaceStart: number; replaceEnd: number };
 
 type AutocompleteOption =
-  | { kind: "mention"; path: string; isDir: boolean; baseName: string; dirName: string }
+  | { kind: "mention"; path: string; isDir: boolean; baseName: string; dirName: string; rootLabel?: string }
   | { kind: "conversation"; item: MentionConversationItem }
   | { kind: "slash"; item: SlashCommandItem; displayName: string };
 
@@ -671,6 +690,7 @@ function composeFinalText(
 
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const modelListboxId = `ag-composer-model-list-${createUniqueId()}`;
+  const approvalListboxId = `ag-composer-approval-list-${createUniqueId()}`;
   let editorEl: HTMLDivElement | undefined;
   let draggingTag: string | undefined;
   const [dragPoint, setDragPoint] = createSignal<{ x: number; y: number }>();
@@ -682,6 +702,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let modelPopoverRef: HTMLDivElement | undefined;
   let powerTriggerRef: HTMLButtonElement | undefined;
   let powerPopoverRef: HTMLDivElement | undefined;
+  let approvalTriggerRef: HTMLButtonElement | undefined;
+  let approvalPopoverRef: HTMLDivElement | undefined;
+  let approvalPosFrame: number | undefined;
   let dragDepth = 0;
   let isComposing = false;
   let lastSyncedText = "";
@@ -706,32 +729,44 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [draggingConversation, setDraggingConversation] = createSignal(false);
   const [draggingProjectFile, setDraggingProjectFile] = createSignal(false);
-  const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
+  type HoveredInlineImg = {
     img: ComposerImageAttachment;
     left: number;
     top: number;
-  } | null>(null);
-  const [hoveredInlineQuote, setHoveredInlineQuote] = createSignal<{
+    anchor: HTMLElement;
+  };
+  type HoveredInlineQuote = {
     quote: ComposerQuoteAttachment;
     left: number;
     top: number;
-  } | null>(null);
-  const [hoveredQueueItem, setHoveredQueueItem] = createSignal<{
+    anchor: HTMLElement;
+  };
+  type HoveredQueueItem = {
     id: string;
     index: number;
     text: string;
     imageCount: number;
     left: number;
     top: number;
-  } | null>(null);
+    anchor: HTMLElement;
+  };
+  const [hoveredInlineImg, setHoveredInlineImg] = createSignal<HoveredInlineImg | null>(null);
+  const [hoveredInlineQuote, setHoveredInlineQuote] = createSignal<HoveredInlineQuote | null>(null);
+  const [hoveredQueueItem, setHoveredQueueItem] = createSignal<HoveredQueueItem | null>(null);
+  const imgHover = createHoverPreviewController<HoveredInlineImg>({ onChange: setHoveredInlineImg });
+  const quoteHover = createHoverPreviewController<HoveredInlineQuote>({ onChange: setHoveredInlineQuote });
+  const queueHover = createHoverPreviewController<HoveredQueueItem>({ onChange: setHoveredQueueItem });
 
-  createEffect(() => {
-    const hovered = hoveredQueueItem();
-    if (!hovered) return;
-    if (!activeQueue().some((q) => q.id === hovered.id)) {
-      setHoveredQueueItem(null);
-    }
-  });
+  function dismissInlineHoverPreviews() {
+    imgHover.clear();
+    quoteHover.clear();
+  }
+
+  function dismissAllHoverPreviews() {
+    imgHover.clear();
+    quoteHover.clear();
+    queueHover.clear();
+  }
   const [isEditorEmpty, setIsEditorEmpty] = createSignal(true);
   const [editingPasteId, setEditingPasteId] = createSignal<string | null>(null);
   const [pasteModalDraft, setPasteModalDraft] = createSignal("");
@@ -760,6 +795,17 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [powerOpen, setPowerOpen] = createSignal(false);
   const [powerPos, setPowerPos] = createSignal<{ left: number; bottom: number } | null>(null);
 
+  // Per-conversation approval policy popover state
+  const [approvalMenuOpen, setApprovalMenuOpen] = createSignal(false);
+  const [approvalActiveIndex, setApprovalActiveIndex] = createSignal(0);
+  const [approvalMenuPos, setApprovalMenuPos] = createSignal<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+    direction: "up" | "down";
+  } | null>(null);
+
   // Queue drag & inline edit state
   const [dragQueueIndex, setDragQueueIndex] = createSignal<number | null>(null);
   const [dragOverQueueIndex, setDragOverQueueIndex] = createSignal<number | null>(null);
@@ -783,6 +829,114 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const activeQueue = createMemo<readonly QueuedMessage[]>(() =>
     props.queuedMessages !== undefined ? props.queuedMessages : localQueue(),
   );
+
+  // Reactive liveness & lifecycle guards for floating hover previews
+  createEffect(() => {
+    const hovered = hoveredInlineImg();
+    const imgs = activeImages();
+    if (!hovered && !imgHover.hasPendingTimer()) return;
+    imgHover.syncLiveness((cur) =>
+      imgs.some(
+        (img) =>
+          img.id === cur.img.id &&
+          img.index === cur.img.index &&
+          img.previewUrl === cur.img.previewUrl,
+      ),
+    );
+  });
+
+  createEffect(() => {
+    const hovered = hoveredInlineQuote();
+    const quotes = activeQuotes();
+    if (!hovered && !quoteHover.hasPendingTimer()) return;
+    quoteHover.syncLiveness((cur) =>
+      quotes.some(
+        (q) =>
+          q.id === cur.quote.id &&
+          q.index === cur.quote.index &&
+          q.text === cur.quote.text,
+      ),
+    );
+  });
+
+  createEffect(() => {
+    const hovered = hoveredQueueItem();
+    const queue = activeQueue();
+    const editingId = queueEdit()?.id;
+    if (!hovered && !queueHover.hasPendingTimer()) return;
+    queueHover.syncLiveness(
+      (cur) =>
+        cur.id !== editingId &&
+        queue.some(
+          (q, idx) =>
+            q.id === cur.id &&
+            idx + 1 === cur.index &&
+            (q.text ?? "") === cur.text &&
+            (q.images?.length ?? 0) === cur.imageCount,
+        ),
+    );
+  });
+
+  createEffect(() => {
+    if (props.disabled) {
+      dismissAllHoverPreviews();
+    }
+  });
+
+  createEffect(
+    on(
+      () => props.mentionConversationKey,
+      () => dismissAllHoverPreviews(),
+      { defer: true },
+    ),
+  );
+
+  createEffect(() => {
+    const img = hoveredInlineImg();
+    const quote = hoveredInlineQuote();
+    const queue = hoveredQueueItem();
+    const activeAnchor = img?.anchor ?? quote?.anchor ?? queue?.anchor ?? null;
+    if (!activeAnchor || typeof window === "undefined") return;
+
+    if (!isHoverAnchorAlive(activeAnchor)) {
+      dismissAllHoverPreviews();
+      return;
+    }
+
+    const unbind = bindHoverPreviewDismiss({
+      windowObj: window,
+      documentObj: document,
+      getAnchor: () =>
+        hoveredInlineImg()?.anchor ??
+        hoveredInlineQuote()?.anchor ??
+        hoveredQueueItem()?.anchor ??
+        null,
+      onDismiss: dismissAllHoverPreviews,
+    });
+
+    let observer: MutationObserver | undefined;
+    if (typeof MutationObserver !== "undefined") {
+      const observeRoot = img || quote ? editorEl : queueListEl;
+      if (observeRoot) {
+        observer = new MutationObserver(() => {
+          const currentAnchor =
+            hoveredInlineImg()?.anchor ??
+            hoveredInlineQuote()?.anchor ??
+            hoveredQueueItem()?.anchor ??
+            null;
+          if (!isHoverAnchorAlive(currentAnchor)) {
+            dismissAllHoverPreviews();
+          }
+        });
+        observer.observe(observeRoot, { childList: true, subtree: true });
+      }
+    }
+
+    onCleanup(() => {
+      observer?.disconnect();
+      unbind();
+    });
+  });
   const modelGroups = createMemo<BaseModelGroup[]>(() => groupComposerModels(props.models));
 
   const modelFamilySections = createMemo<
@@ -849,6 +1003,83 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     () => EFFORT_LEVELS.find((e) => e.id === effectiveEffort()) ?? EFFORT_LEVELS[1],
   );
 
+  const showApprovalControl = createMemo(
+    () => Boolean(props.onSelectApprovalPolicy) && !props.onCancelEdit,
+  );
+
+  const normalizedGlobalApprovalPolicy = createMemo<ApprovalPolicy>(() =>
+    normalizeApprovalPolicy(props.globalApprovalPolicy, "ask"),
+  );
+
+  const effectiveApprovalPolicy = createMemo<ApprovalPolicy>(() => {
+    if (props.effectiveApprovalPolicy) return props.effectiveApprovalPolicy;
+    return props.approvalPolicyOverride ?? normalizedGlobalApprovalPolicy();
+  });
+
+  const isApprovalOverridden = createMemo(() => props.approvalPolicyOverride != null);
+
+  function approvalPolicyShortLabel(policy: ApprovalPolicy): string {
+    switch (policy) {
+      case "auto_all":
+        return zh.approvalAutoAllLabel;
+      case "auto_safe":
+        return zh.approvalAutoSafeLabel;
+      default:
+        return zh.approvalAskLabel;
+    }
+  }
+
+  const approvalOptions = createMemo(() => {
+    const globalLabel = approvalPolicyShortLabel(normalizedGlobalApprovalPolicy());
+    return [
+      {
+        key: "default",
+        value: null as ConversationApprovalOverride,
+        label: zh.approvalFollowDefault,
+        desc: zh.approvalFollowDefaultDesc(globalLabel),
+        tone: "default" as const,
+      },
+      {
+        key: "ask",
+        value: "ask" as ConversationApprovalOverride,
+        label: zh.approvalAskLabel,
+        desc: zh.approvalAskDesc,
+        tone: "safe" as const,
+      },
+      {
+        key: "auto_safe",
+        value: "auto_safe" as ConversationApprovalOverride,
+        label: zh.approvalAutoSafeLabel,
+        desc: zh.approvalAutoSafeDesc,
+        tone: "balanced" as const,
+      },
+      {
+        key: "auto_all",
+        value: "auto_all" as ConversationApprovalOverride,
+        label: zh.approvalAutoAllLabel,
+        desc: zh.approvalAutoAllDesc,
+        tone: "danger" as const,
+      },
+    ];
+  });
+
+  const selectedApprovalOptionIndex = createMemo(() => {
+    const override = props.approvalPolicyOverride ?? null;
+    const idx = approvalOptions().findIndex((opt) => opt.value === override);
+    return idx >= 0 ? idx : 0;
+  });
+
+  const approvalTriggerTitle = createMemo(() => {
+    const effectiveLabel = approvalPolicyShortLabel(effectiveApprovalPolicy());
+    if (isApprovalOverridden()) {
+      return zh.approvalTriggerTitleOverride(
+        effectiveLabel,
+        approvalPolicyShortLabel(normalizedGlobalApprovalPolicy()),
+      );
+    }
+    return zh.approvalTriggerTitleDefault(effectiveLabel);
+  });
+
   const unsupportedEffortLabels = createMemo<string[]>(() => {
     const group = activeModelGroup();
     if (!group || group.supportedEfforts.length < 2) return [];
@@ -897,8 +1128,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     onCleanup(() => window.clearInterval(id));
   });
 
+  function cancelApprovalPosFrame() {
+    if (approvalPosFrame !== undefined) {
+      cancelAnimationFrame(approvalPosFrame);
+      approvalPosFrame = undefined;
+    }
+  }
+
   onCleanup(() => {
     if (stallCopyTimer !== undefined) clearTimeout(stallCopyTimer);
+    cancelApprovalPosFrame();
+    imgHover.dispose();
+    quoteHover.dispose();
+    queueHover.dispose();
   });
 
   function updateImages(next: ComposerImageAttachment[]) {
@@ -1390,7 +1632,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     del.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      setHoveredInlineImg(null);
+      imgHover.clear();
       rememberEdit();
       chip.remove();
       syncFromEditor();
@@ -1398,15 +1640,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
 
     chip.addEventListener("mouseenter", () => {
+      if (props.disabled || !chip.isConnected) return;
+      quoteHover.clear();
+      queueHover.clear();
       const rect = chip.getBoundingClientRect();
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
       const top = Math.max(12, rect.top - 10);
-      setHoveredInlineImg({ img, left, top });
+      imgHover.show({ img, left, top, anchor: chip });
     });
     chip.addEventListener("mouseleave", () => {
-      if (hoveredInlineImg()?.img.id === img.id) {
-        setHoveredInlineImg(null);
-      }
+      imgHover.hide((cur) => cur.img.id === img.id && cur.anchor === chip);
     });
 
     chip.append(thumb, label, del);
@@ -1442,7 +1685,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     del.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      setHoveredInlineQuote(null);
+      quoteHover.clear();
       rememberEdit();
       chip.remove();
       syncFromEditor();
@@ -1450,15 +1693,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
 
     chip.addEventListener("mouseenter", () => {
+      if (props.disabled || !chip.isConnected) return;
+      imgHover.clear();
+      queueHover.clear();
       const rect = chip.getBoundingClientRect();
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - 360));
       const top = Math.max(12, rect.top - 10);
-      setHoveredInlineQuote({ quote, left, top });
+      quoteHover.show({ quote, left, top, anchor: chip });
     });
     chip.addEventListener("mouseleave", () => {
-      if (hoveredInlineQuote()?.quote.id === quote.id) {
-        setHoveredInlineQuote(null);
-      }
+      quoteHover.hide((cur) => cur.quote.id === quote.id && cur.anchor === chip);
     });
 
     chip.append(mark, textEl, del);
@@ -1678,10 +1922,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     savedRange = null;
+    dismissInlineHoverPreviews();
     root.replaceChildren(frag);
     for (const chip of root.querySelectorAll<HTMLElement>("[data-draft-part-id], [data-inline-img-id], [data-inline-quote-id]")) {
       chip.draggable = true;
       chip.addEventListener("dragstart", (event) => {
+        dismissInlineHoverPreviews();
         draggingTag = chip.dataset.draftPartId ?? chip.dataset.inlineImgId ?? chip.dataset.inlineQuoteId;
         event.dataTransfer?.setData(COMPOSER_TAG_DRAG, draggingTag ?? "");
         if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
@@ -1748,10 +1994,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalImages(reindexed);
       }
       props.onImagesChange?.(reindexed);
-      if (hoveredInlineImg() && !presentImgIds.has(hoveredInlineImg()!.img.id)) {
-        setHoveredInlineImg(null);
-      }
     }
+    imgHover.syncLiveness((cur) => presentImgIds.has(cur.img.id));
 
     const currentQuotes = activeQuotes();
     const survivingQuotes = currentQuotes.filter((q) => presentQuoteIds.has(q.id));
@@ -1765,10 +2009,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalQuotes(reindexed);
       }
       props.onQuotesChange?.(reindexed);
-      if (hoveredInlineQuote() && !presentQuoteIds.has(hoveredInlineQuote()!.quote.id)) {
-        setHoveredInlineQuote(null);
-      }
     }
+    quoteHover.syncLiveness((cur) => presentQuoteIds.has(cur.quote.id));
 
     if (finalImages !== currentImages || finalQuotes !== currentQuotes) {
       ({ text, parts } = serializeEditor(editorEl));
@@ -2190,7 +2432,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       try {
         const parsed = JSON.parse(rawProjFile) as { host?: string; project?: string; paths?: unknown[] };
         const scope = props.mentionScope;
-        if (scope && parsed.host === scope.host && parsed.project === scope.project && Array.isArray(parsed.paths)) {
+        const parsedProjectKey = typeof parsed.project === "string" ? normalizeWorkspacePathKey(parsed.project) : "";
+        const scopeMatchesProject = Boolean(
+          scope &&
+          parsedProjectKey &&
+          (normalizeWorkspacePathKey(scope.project) === parsedProjectKey ||
+            (scope.roots ?? []).some((root) => normalizeWorkspacePathKey(root) === parsedProjectKey)),
+        );
+        if (scope && parsed.host === scope.host && scopeMatchesProject && Array.isArray(parsed.paths)) {
           const parts = [...new Set(parsed.paths)].flatMap((path): DraftPart[] =>
             typeof path === "string" && path.trim() ? [
               { kind: "file", id: uid("file-tag"), text: formatFileCitation(path) }, { kind: "text", text: " " },
@@ -2232,6 +2481,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   });
 
   function openPasteModal(capsule: PastedTextCapsule) {
+    dismissAllHoverPreviews();
     pasteReturn = {
       scope: props.mentionConversationKey,
       selection: editorSelection(),
@@ -2429,15 +2679,23 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     for (const [index, file] of files.slice(0, MAX_AUTOCOMPLETE_ITEMS).entries()) {
-      const slashIdx = file.path.lastIndexOf("/");
+      const displayTarget = file.relativePath !== undefined ? file.relativePath : file.path;
+      const slashIdx = displayTarget.lastIndexOf("/");
+      const baseName = displayTarget ? displayTarget.slice(slashIdx + 1) : (file.rootLabel ?? file.path);
+      const dirName = displayTarget
+        ? slashIdx >= 0
+          ? displayTarget.slice(0, slashIdx)
+          : ""
+        : (file.rootPath ?? "");
       scored.push({
         score: (q ? 79 : 20) - index,
         opt: {
           kind: "mention",
           path: file.path,
           isDir: file.directory,
-          baseName: file.path.slice(slashIdx + 1),
-          dirName: slashIdx >= 0 ? file.path.slice(0, slashIdx) : "",
+          baseName,
+          dirName,
+          rootLabel: file.rootLabel,
         },
       });
     }
@@ -2592,6 +2850,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function openModelMenu(initialIndex?: number) {
     if (props.models.length === 0) return;
     setPowerOpen(false);
+    setApprovalMenuOpen(false);
     if (!updateModelMenuPosition()) return;
     const list = orderedModelGroups();
     const fallbackIndex = activeModelFlatIndex() >= 0 ? activeModelFlatIndex() : list.length > 0 ? 0 : -1;
@@ -2772,9 +3031,177 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
     closeModelMenu(false);
+    setApprovalMenuOpen(false);
     updatePowerPosition();
     setPowerOpen(true);
   }
+
+  // Per-conversation approval policy popover positioning, keyboard navigation & outside-click
+  function updateApprovalMenuPosition(): boolean {
+    if (!approvalTriggerRef || typeof window === "undefined") return false;
+    const rect = approvalTriggerRef.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+
+    const pad = 8;
+    const gap = 6;
+    const width = Math.min(296, window.innerWidth - pad * 2);
+    const spaceAbove = rect.top - pad - gap;
+    const spaceBelow = window.innerHeight - rect.bottom - pad - gap;
+    const direction: "up" | "down" = spaceAbove < 210 && spaceBelow > spaceAbove ? "down" : "up";
+    const left = Math.max(
+      pad,
+      Math.min(Math.round(rect.left), Math.round(window.innerWidth - pad - width)),
+    );
+    setApprovalMenuPos({
+      left,
+      top: direction === "down" ? Math.round(rect.bottom + gap) : undefined,
+      bottom: direction === "up" ? Math.round(window.innerHeight - rect.top + gap) : undefined,
+      width,
+      direction,
+    });
+    return true;
+  }
+
+  function openApprovalMenu(initialIndex?: number) {
+    if (!showApprovalControl() || props.disabled) return;
+    closeModelMenu(false);
+    setPowerOpen(false);
+    if (!updateApprovalMenuPosition()) return;
+    setApprovalActiveIndex(initialIndex ?? selectedApprovalOptionIndex());
+    setApprovalMenuOpen(true);
+    approvalTriggerRef?.focus();
+    cancelApprovalPosFrame();
+    approvalPosFrame = requestAnimationFrame(() => {
+      approvalPosFrame = undefined;
+      if (approvalMenuOpen()) updateApprovalMenuPosition();
+    });
+  }
+
+  function closeApprovalMenu(restoreFocus = false) {
+    cancelApprovalPosFrame();
+    if (!approvalMenuOpen()) return;
+    setApprovalMenuOpen(false);
+    if (restoreFocus) {
+      approvalTriggerRef?.focus();
+    }
+  }
+
+  function commitApprovalOption(index: number) {
+    const option = approvalOptions()[index];
+    if (!option) return;
+    props.onSelectApprovalPolicy?.(option.value);
+    closeApprovalMenu(true);
+  }
+
+  function handleApprovalTriggerKeyDown(event: KeyboardEvent) {
+    if (!showApprovalControl() || props.disabled || isCompositionKey(event, isComposing)) return;
+    if (approvalMenuOpen()) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowUp":
+      case "Enter":
+      case " ": {
+        event.preventDefault();
+        openApprovalMenu(selectedApprovalOptionIndex());
+        break;
+      }
+    }
+  }
+
+  createEffect(() => {
+    if ((props.disabled || !showApprovalControl()) && approvalMenuOpen()) {
+      closeApprovalMenu(false);
+    }
+  });
+
+  createEffect(
+    on(
+      () => props.mentionConversationKey,
+      () => {
+        if (approvalMenuOpen()) closeApprovalMenu(false);
+      },
+      { defer: true },
+    ),
+  );
+
+  createEffect(() => {
+    if (!approvalMenuOpen() || typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (approvalTriggerRef?.contains(target) || approvalPopoverRef?.contains(target)) return;
+      closeApprovalMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isCompositionKey(e, isComposing)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeApprovalMenu(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        closeApprovalMenu(false);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const count = approvalOptions().length;
+      if (count === 0) return;
+      switch (e.key) {
+        case "ArrowDown": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex((i) => (i + 1) % count);
+          break;
+        }
+        case "ArrowUp": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex((i) => (i - 1 + count) % count);
+          break;
+        }
+        case "Home": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex(0);
+          break;
+        }
+        case "End": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex(count - 1);
+          break;
+        }
+        case "Enter":
+        case " ": {
+          e.preventDefault();
+          e.stopPropagation();
+          commitApprovalOption(approvalActiveIndex());
+          break;
+        }
+      }
+    };
+    const onResize = () => {
+      if (!updateApprovalMenuPosition()) closeApprovalMenu(false);
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && approvalPopoverRef?.contains(target)) return;
+      if (!updateApprovalMenuPosition()) closeApprovalMenu(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    });
+  });
 
   createEffect(() => {
     if (!powerOpen() || typeof window === "undefined") return;
@@ -2806,6 +3233,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // Send & Queue actions
   function enqueueCurrentDraft() {
     if (props.submissionBlocked || !canQueueNow()) return;
+    dismissAllHoverPreviews();
     const draft = currentDraft();
     const finalText = composeFinalText(draft.rawText, draft.pastedBlocks, draft.quotes, draft.ordered).trim();
     const imgs = [...activeImages()];
@@ -2835,6 +3263,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
     if (!effectiveCanSend()) return;
+    dismissAllHoverPreviews();
     historyCursors.delete(props.mentionConversationKey ?? "");
 
     const { rawText, ordered } = currentDraft();
@@ -3042,7 +3471,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (queueEdit() || !activeQueue().some((it) => it.id === item.id)) return;
     const handle = props.onBeginQueueEdit?.(item.id);
     if (props.queuedMessages !== undefined && !handle) return;
-    setHoveredQueueItem(null);
+    queueHover.clear();
     setQueueEdit({
       id: item.id,
       scope: props.mentionConversationKey,
@@ -3105,14 +3534,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function restoreQueueItem(item: QueuedMessage) {
     if (!isDraftEmpty() || isComposing) return;
+    queueHover.clear();
     editorEl?.focus();
     applyDraft(queuedComposerDraft(item));
     removeQueueItem(item.id);
-    setHoveredQueueItem(null);
     editorEl?.focus();
   }
 
   function clearAllQueue() {
+    queueHover.clear();
     batch(() => {
       if (props.queuedMessages === undefined) setLocalQueue([]);
       props.onClearQueue?.();
@@ -3323,7 +3753,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     }}
                     draggable={!isEditing()}
                     onDragStart={(e) => {
-                      setHoveredQueueItem(null);
+                      queueHover.clear();
                       setDragQueueIndex(idx());
                       if (e.dataTransfer) {
                         e.dataTransfer.effectAllowed = "move";
@@ -3371,22 +3801,26 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         <span
                           class="chat-composer-queue-text"
                           onMouseEnter={(e) => {
+                            if (props.disabled || isEditing()) return;
                             const raw = item.text ?? "";
                             if (!raw) return;
                             const el = e.currentTarget;
+                            if (!el.isConnected) return;
                             const truncated = raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
                             if (!truncated) return;
+                            dismissInlineHoverPreviews();
                             const rect = el.getBoundingClientRect();
-                            setHoveredQueueItem({
+                            queueHover.show({
                               id: item.id,
                               index: idx() + 1,
                               text: raw,
                               imageCount: item.images?.length ?? 0,
                               left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
                               top: Math.max(12, rect.top - 8),
+                              anchor: el,
                             });
                           }}
-                          onMouseLeave={() => setHoveredQueueItem(null)}
+                          onMouseLeave={() => queueHover.hide((cur) => cur.id === item.id)}
                         >
                           {queueDisplayRest()}
                         </span>
@@ -3416,7 +3850,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           disabled={props.disabled || Boolean(props.submissionBlocked) || props.canSendQueuedNow === false}
                           onClick={() => {
                             if (props.disabled || props.submissionBlocked || props.canSendQueuedNow === false) return;
-                            setHoveredQueueItem(null);
+                            queueHover.clear();
                             props.onSendQueuedNow?.(item.id);
                           }}
                         >
@@ -3453,7 +3887,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         title={copy.removeQueued}
                         aria-label={copy.removeQueued}
                         onClick={() => {
-                          setHoveredQueueItem(null);
+                          queueHover.clear();
                           removeQueueItem(item.id);
                         }}
                       >
@@ -3672,6 +4106,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                                       <span class="chat-composer-ac-sub">{m().dirName}</span>
                                     </Show>
                                   </span>
+                                  <Show when={m().rootLabel}>
+                                    <span class="chat-composer-ac-badge">{m().rootLabel}</span>
+                                  </Show>
                                 </>
                               )}
                             </Show>
@@ -4025,6 +4462,70 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <span class="chat-composer-power-label">{currentEffortMeta().short}</span>
               </button>
             </Show>
+
+            {/* Per-conversation approval safety policy selector */}
+            <Show when={showApprovalControl()}>
+              <button
+                ref={approvalTriggerRef}
+                type="button"
+                role="combobox"
+                class="chat-composer-approval-trigger"
+                classList={{
+                  "is-open": approvalMenuOpen(),
+                  "is-overridden": isApprovalOverridden(),
+                  "is-auto-safe": effectiveApprovalPolicy() === "auto_safe",
+                  "is-auto-all": effectiveApprovalPolicy() === "auto_all",
+                }}
+                disabled={props.disabled}
+                aria-label={zh.approvalAriaLabel}
+                aria-haspopup="listbox"
+                aria-expanded={approvalMenuOpen()}
+                aria-controls={approvalMenuOpen() ? approvalListboxId : undefined}
+                aria-activedescendant={
+                  approvalMenuOpen()
+                    ? `${approvalListboxId}-opt-${approvalActiveIndex()}`
+                    : undefined
+                }
+                title={approvalTriggerTitle()}
+                onClick={() => {
+                  if (approvalMenuOpen()) {
+                    closeApprovalMenu(false);
+                  } else {
+                    openApprovalMenu();
+                  }
+                }}
+                onKeyDown={handleApprovalTriggerKeyDown}
+              >
+                <span class="chat-composer-approval-icon" aria-hidden="true">
+                  <Show
+                    when={effectiveApprovalPolicy() === "auto_all"}
+                    fallback={
+                      <Show
+                        when={effectiveApprovalPolicy() === "auto_safe"}
+                        fallback={<Shield size={12} />}
+                      >
+                        <ShieldCheck size={12} />
+                      </Show>
+                    }
+                  >
+                    <ShieldAlert size={12} />
+                  </Show>
+                </span>
+                <span class="chat-composer-approval-label">
+                  {approvalPolicyShortLabel(effectiveApprovalPolicy())}
+                </span>
+                <span
+                  class="chat-composer-approval-tag"
+                  classList={{
+                    "is-override": isApprovalOverridden(),
+                    "is-auto-all": effectiveApprovalPolicy() === "auto_all",
+                  }}
+                >
+                  {isApprovalOverridden() ? zh.approvalTagOverride : zh.approvalTagDefault}
+                </span>
+                <ChevronDown class="chat-composer-approval-chevron" size={11} aria-hidden="true" />
+              </button>
+            </Show>
           </div>
 
           <div class="chat-composer-right">
@@ -4250,6 +4751,95 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   </p>
                 </Show>
               </div>
+            </div>
+          </Portal>
+        )}
+      </Show>
+
+      {/* Per-conversation approval policy selector popover */}
+      <Show when={approvalMenuOpen() && showApprovalControl() && approvalMenuPos()}>
+        {(pos) => (
+          <Portal>
+            <div
+              ref={approvalPopoverRef}
+              id={approvalListboxId}
+              role="listbox"
+              aria-label={zh.approvalAriaLabel}
+              class="chat-composer-approval-popover"
+              classList={{
+                "is-up": pos().direction === "up",
+                "is-down": pos().direction === "down",
+              }}
+              style={{
+                left: `${pos().left}px`,
+                top: pos().top !== undefined ? `${pos().top}px` : undefined,
+                bottom: pos().bottom !== undefined ? `${pos().bottom}px` : undefined,
+                width: `${pos().width}px`,
+              }}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <div class="chat-composer-approval-head">
+                <span class="chat-composer-approval-head-title">
+                  <Shield size={12} />
+                  <span>{zh.approvalPopoverTitle}</span>
+                </span>
+                <span class="chat-composer-approval-scope-tag">{zh.approvalPopoverScopeTag}</span>
+              </div>
+
+              <div class="chat-composer-approval-options">
+                <For each={approvalOptions()}>
+                  {(opt, idx) => {
+                    const isSelected = () => selectedApprovalOptionIndex() === idx();
+                    const isHighlighted = () => approvalActiveIndex() === idx();
+                    return (
+                      <div
+                        id={`${approvalListboxId}-opt-${idx()}`}
+                        role="option"
+                        aria-selected={isSelected()}
+                        class="chat-composer-approval-option"
+                        classList={{
+                          "is-selected": isSelected(),
+                          "is-highlighted": isHighlighted(),
+                          "is-danger-option": opt.tone === "danger",
+                        }}
+                        onMouseEnter={() => setApprovalActiveIndex(idx())}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => commitApprovalOption(idx())}
+                      >
+                        <span class="chat-composer-approval-opt-icon" aria-hidden="true">
+                          <Show
+                            when={opt.tone === "danger"}
+                            fallback={
+                              <Show
+                                when={opt.tone === "balanced"}
+                                fallback={<Shield size={13} />}
+                              >
+                                <ShieldCheck size={13} />
+                              </Show>
+                            }
+                          >
+                            <ShieldAlert size={13} />
+                          </Show>
+                        </span>
+                        <span class="chat-composer-approval-opt-body">
+                          <span class="chat-composer-approval-opt-label">{opt.label}</span>
+                          <span class="chat-composer-approval-opt-desc">{opt.desc}</span>
+                        </span>
+                        <span class="chat-composer-approval-opt-check" aria-hidden="true">
+                          <Show when={isSelected()}>
+                            <Check size={13} />
+                          </Show>
+                        </span>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+
+              <p class="chat-composer-approval-note">
+                <AlertTriangle size={11} />
+                <span>{zh.approvalSafetyNote}</span>
+              </p>
             </div>
           </Portal>
         )}

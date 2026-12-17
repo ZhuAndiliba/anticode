@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { macDragRegion } from "../lib/platform";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -16,6 +17,7 @@ import {
   EyeOff,
   Flame,
   FolderInput,
+  FolderOpen,
   HardDrive,
   Keyboard,
   KeyRound,
@@ -42,6 +44,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createStore } from "solid-js/store";
 import { Portal } from "solid-js/web";
 import { commonText, messages as t } from "../locales/zh-CN";
+import { normalizeApprovalPolicy } from "../lib/conversationApproval";
 import {
   authMethodLabel,
   effectiveDataDirMode,
@@ -65,6 +68,7 @@ import { AppUpdater } from "./AppUpdater";
 import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
+import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
@@ -75,6 +79,7 @@ import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import {
   captureOverlayTrigger,
   isTopmostModal,
@@ -101,6 +106,8 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "ssh", tab: "ssh", title: zh.settingsSearchIndexTitle2, keywords: zh.settingsSearchIndexKeywords2 },
   { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
   { id: "workflow-theme", tab: "workflow", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
+  { id: "workflow-code-font", tab: "workflow", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
+  { id: "workflow-terminal", tab: "workflow", title: zh.settingsSearchIndexTitleTerminal, keywords: zh.settingsSearchIndexKeywordsTerminal },
   { id: "workflow-startup", tab: "workflow", title: zh.settingsSearchIndexTitle5, keywords: zh.settingsSearchIndexKeywords5 },
   { id: "workflow-editor", tab: "workflow", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
   { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
@@ -350,12 +357,22 @@ export function SettingsView(props: SettingsViewProps) {
   const [installProgress, setInstallProgress] = createStore<Record<string, LsInstallProgress | undefined>>({});
   const [customPathOpen, setCustomPathOpen] = createSignal(false);
   const [customPathDraft, setCustomPathDraft] = createSignal("");
+  const [browsingLsPath, setBrowsingLsPath] = createSignal(false);
+  const nativeDialogAvailable = isNativeDialogAvailable();
+  let lsBrowseToken = 0;
+  let customLsInputRef: HTMLInputElement | undefined;
+  let customLsBrowseBtnRef: HTMLButtonElement | undefined;
   const [moreReleasesOpen, setMoreReleasesOpen] = createSignal(false);
   const [showAllOtherReleases, setShowAllOtherReleases] = createSignal(false);
   const [officialImportOpen, setOfficialImportOpen] = createSignal(false);
   let lsPanelRef: HTMLDivElement | undefined;
   let lsTrigger: FocusTarget | null = null;
   const lsOpen = createMemo(() => Boolean(lsHostAlias()));
+  createEffect(() => {
+    lsHostAlias();
+    lsBrowseToken++;
+    setBrowsingLsPath(false);
+  });
   createEffect(() => {
     if (!lsOpen()) return;
     lsTrigger = captureOverlayTrigger(lsTrigger, lsPanelRef);
@@ -753,7 +770,42 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
+  async function handleBrowseCustomLsPath(targetAlias: string) {
+    const key = hostKey(targetAlias);
+    if (!nativeDialogAvailable || browsingLsPath() || lsActionBusy[key] === "customPath") return;
+    const token = ++lsBrowseToken;
+    setBrowsingLsPath(true);
+    let didPick = false;
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browseCustomLsTitle,
+        defaultPath: customPathDraft().trim() || undefined,
+      });
+      if (token !== lsBrowseToken || lsHostAlias() !== targetAlias) return;
+      if (picked) {
+        didPick = true;
+        setCustomPathDraft(picked);
+      }
+    } finally {
+      if (token === lsBrowseToken) {
+        setBrowsingLsPath(false);
+        queueMicrotask(() => {
+          if (token !== lsBrowseToken || lsHostAlias() !== targetAlias) return;
+          const target = didPick
+            ? (customLsInputRef?.isConnected ? customLsInputRef : lsPanelRef)
+            : (customLsBrowseBtnRef?.isConnected && !customLsBrowseBtnRef.disabled
+                ? customLsBrowseBtnRef
+                : customLsInputRef?.isConnected
+                  ? customLsInputRef
+                  : lsPanelRef);
+          target?.focus();
+        });
+      }
+    }
+  }
+
   async function saveCustomLsPath(alias: string, pathValue: string | null) {
+    if (browsingLsPath()) return;
     const key = hostKey(alias);
     setLsError(key, undefined);
     setLsActionBusy(key, "customPath");
@@ -924,7 +976,7 @@ export function SettingsView(props: SettingsViewProps) {
 
   return (
     <div class="settings-shell">
-      <header class="settings-topbar">
+      <header class="settings-topbar" data-tauri-drag-region={macDragRegion()}>
         <div class="settings-topbar-left">
           <button type="button" class="secondary compact settings-back-btn" onClick={props.onBack}>
             <ArrowLeft size={14} />
@@ -935,7 +987,7 @@ export function SettingsView(props: SettingsViewProps) {
             <span>{zh.span}</span>
           </div>
         </div>
-        <div class="settings-search-wrap">
+        <div class="settings-search-wrap" data-tauri-drag-region="false">
           <Search size={14} class="settings-search-icon" />
           <input
             type="search"
@@ -1497,7 +1549,7 @@ export function SettingsView(props: SettingsViewProps) {
 
                   return (
                     <Portal>
-                    <div class="ls-drawer-backdrop" onClick={() => setLsHostAlias("")} />
+                    <div class="ls-drawer-backdrop" onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }} />
                     <div
                       class="ls-detail-panel"
                       ref={lsPanelRef}
@@ -1510,7 +1562,7 @@ export function SettingsView(props: SettingsViewProps) {
                         if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
-                          setLsHostAlias("");
+                          if (!browsingLsPath()) setLsHostAlias("");
                         } else {
                           trapOverlayTab(e, e.currentTarget);
                         }
@@ -1537,7 +1589,7 @@ export function SettingsView(props: SettingsViewProps) {
                           <button
                             type="button"
                             class="secondary compact"
-                            disabled={loading()}
+                            disabled={loading() || browsingLsPath()}
                             onClick={() => void loadLsStatus(alias())}
                           >
                             <RefreshCw size={12} classList={{ spin: loading() }} />
@@ -1548,7 +1600,8 @@ export function SettingsView(props: SettingsViewProps) {
                             class="icon"
                             title={commonText.close}
                             aria-label={commonText.close}
-                            onClick={() => setLsHostAlias("")}
+                            disabled={browsingLsPath()}
+                            onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }}
                           >
                             <X size={15} />
                           </button>
@@ -2099,7 +2152,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 type="button"
                                 class="ls-custom-toggle"
                                 aria-expanded={customPathOpen()}
-                                onClick={() => setCustomPathOpen(!customPathOpen())}
+                                disabled={browsingLsPath()}
+                                onClick={() => { if (!browsingLsPath()) setCustomPathOpen(!customPathOpen()); }}
                               >
                                 <Show when={customPathOpen()} fallback={<ChevronRight size={14} />}>
                                   <ChevronDown size={14} />
@@ -2116,14 +2170,28 @@ export function SettingsView(props: SettingsViewProps) {
                                   </p>
                                   <div class="ls-custom-row">
                                     <input
+                                      ref={(el) => { customLsInputRef = el; }}
                                       placeholder="/path/to/language_server"
                                       value={customPathDraft()}
                                       onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
                                     />
+                                    <Show when={host().kind === "local"}>
+                                      <button
+                                        ref={(el) => { customLsBrowseBtnRef = el; }}
+                                        type="button"
+                                        class="secondary compact"
+                                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                                        disabled={!nativeDialogAvailable || busy() === "customPath" || browsingLsPath()}
+                                        onClick={() => void handleBrowseCustomLsPath(alias())}
+                                      >
+                                        <FolderOpen size={13} />
+                                        {commonText.browse}
+                                      </button>
+                                    </Show>
                                     <button
                                       type="button"
                                       class="primary compact"
-                                      disabled={busy() === "customPath"}
+                                      disabled={busy() === "customPath" || browsingLsPath()}
                                       onClick={() =>
                                         void saveCustomLsPath(alias(), customPathDraft().trim() || null)
                                       }
@@ -2133,7 +2201,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     <button
                                       type="button"
                                       class="secondary compact"
-                                      disabled={busy() === "customPath" || !st().customPath}
+                                      disabled={busy() === "customPath" || browsingLsPath() || !st().customPath}
                                       onClick={() => void saveCustomLsPath(alias(), null)}
                                     >
                                       {commonText.clear}
@@ -2394,7 +2462,7 @@ export function SettingsView(props: SettingsViewProps) {
                   <CustomSelect
                     class="settings-select"
                     ariaLabel={zh.strong8}
-                    value={props.settings.approvalPolicy || "ask"}
+                    value={normalizeApprovalPolicy(props.settings.approvalPolicy, "ask")}
                     options={APPROVAL_POLICY_OPTIONS}
                     disabled={savingSettings()}
                     onChange={(value) => void updateSettings({ approvalPolicy: value })}
@@ -2409,15 +2477,16 @@ export function SettingsView(props: SettingsViewProps) {
                       <strong>{zh.strong9}</strong>
                       <p>{zh.p20}</p>
                     </div>
-                    <div class="general-preset-group" role="group" aria-label={zh.ariaLabel7}>
+                    <div class="general-preset-row" role="group" aria-label={zh.ariaLabel7}>
                       <For each={PASTE_COLLAPSE_PRESETS}>
                         {(preset) => (
                           <button
                             type="button"
-                            class="secondary compact"
+                            class="general-preset-btn"
                             classList={{
                               active: (props.settings.pasteCollapseThreshold ?? 600) === preset.value,
                             }}
+                            aria-pressed={(props.settings.pasteCollapseThreshold ?? 600) === preset.value}
                             disabled={savingSettings()}
                             onClick={() =>
                               void updateSettings({ pasteCollapseThreshold: preset.value })
@@ -2466,6 +2535,13 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
 
               </div>
+
+              {/* 代码字体与终端配置 */}
+              <SettingsEditorTerminalCards
+                settings={props.settings}
+                savingSettings={savingSettings()}
+                onUpdateSettings={updateSettings}
+              />
 
               {/* 启动、连接与数据目录 */}
               <div class="settings-card">

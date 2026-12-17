@@ -1,4 +1,4 @@
-use antigravity_desktop::{ls::LsManager, remote::Remote, ssh::SshStore};
+use anticode::{ls::LsManager, remote::Remote, ssh::SshStore};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main]
@@ -7,6 +7,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "local".to_owned());
     let config_dir = SshStore::default_app_config_dir()?;
+    let _ = SshStore::migrate_legacy_config_dir(&config_dir);
     let store = SshStore::new(config_dir.clone());
     let ls = LsManager::new(config_dir);
     let target = store.resolve_target(&alias).await?;

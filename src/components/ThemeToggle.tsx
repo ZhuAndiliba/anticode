@@ -70,7 +70,7 @@ export function ThemeToggle(props: { variant?: "icon" | "segmented" }): JSX.Elem
             <ThemeModeIcon mode={themeMode()} size={15} />
           </button>
           <Show when={menuOpen()}>
-            <div class="ag-theme-menu" role="menu" aria-label={zh.ariaLabel}>
+            <div class="ag-theme-menu" role="menu" aria-label={zh.ariaLabel} data-tauri-drag-region="false">
               <For each={MODE_OPTIONS}>
                 {(item) => (
                   <button

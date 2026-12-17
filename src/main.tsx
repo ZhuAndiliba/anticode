@@ -1,8 +1,10 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { initPlatform, macDragRegion } from "./lib/platform";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
+import { canChatInScope, canDispatchToTarget, canStartNewChatOnHost, resolveNewChatProjectPath } from "./lib/chatScope";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
   appendDraftParts,
@@ -24,6 +26,23 @@ import { isCompositionKey } from "./lib/composerKeyboard";
 import { restoreOverlayFocus, trapOverlayTab } from "./lib/overlayFocus";
 import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporter, captureDraftRemoval, draftArchive, draftContents, findRestoredTemporaryCascadeId, unpackDraftArchive, type DraftMutation, type DraftSnapshot } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
+import {
+  clearHostConversationApprovalOverrides,
+  conversationApprovalKey,
+  copyConversationApprovalOverride,
+  deleteConversationApprovalOverrides,
+  evaluateConversationApprovals,
+  hasNewManualApproval,
+  loadConversationApprovalOverrides,
+  migrateConversationApprovalOverride,
+  normalizeApprovalPolicy,
+  parseConversationApprovalKey,
+  resolveConversationApprovalPolicy,
+  saveConversationApprovalOverrides,
+  setConversationApprovalOverride,
+  type ConversationApprovalOverride,
+  type ConversationApprovalOverrides,
+} from "./lib/conversationApproval";
 import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
@@ -44,6 +63,7 @@ import {
   FolderPlus,
   GitBranch,
   GitCompareArrows,
+  Layers,
   LayoutGrid,
   ListChecks,
   MessageSquare,
@@ -117,7 +137,16 @@ import {
 } from "./components/MarkdownMessage";
 import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
 import { SelectionQuoteBar } from "./components/SelectionQuoteBar";
-import { matchesShortcutCombo, SHORTCUT_DEFINITIONS } from "./components/SettingsShortcutsDataTab";
+import {
+  formatShortcutDisplay,
+  matchesShortcutCombo,
+  SHORTCUT_DEFINITIONS,
+} from "./components/SettingsShortcutsDataTab";
+import {
+  CURRENT_KEYBINDINGS_VERSION,
+  detectHostPlatform,
+  isUnmodifiedFunctionShortcut,
+} from "./lib/hotkeys";
 import {
   ProjectSidebarTree,
   type ConversationStatusBadge,
@@ -127,6 +156,7 @@ import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { HostKindIcon, SettingsView } from "./components/SettingsView";
 import { SshHostModal } from "./components/SshHostModal";
+import { WorkspaceModal, type WorkspaceModalMode } from "./components/WorkspaceModal";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { MessageCopyButton, ThinkingDots } from "./components/ThinkingDots";
 import {
@@ -143,13 +173,36 @@ import {
 } from "./lib/usageOverview";
 import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
-import { commonText, closeGuard, diffReviewText, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
+import { commonText, closeGuard, diffReviewText, editorText, messages as t, projectSidebarTreeText, serverUpdate } from "./locales/zh-CN";
 import { extractCitationDisplayPath, parseFileLocation, splitFilePath, toProjectRelativePath } from "./lib/paths";
+import {
+  deleteWorkspace as deleteWorkspaceApi,
+  listHostWorkspaces,
+  renameWorkspace as renameWorkspaceApi,
+  setWorkspacePrimaryDir as setWorkspacePrimaryDirApi,
+} from "./lib/workspaceApi";
+import {
+  formatWorkspaceDisplayPath,
+  groupConversationsByWorkspace,
+  matchConversationWorkspace,
+  normalizeWorkspacePathKey,
+  resolveWorkspaceTargetPath,
+  workspacesFromLegacyProjects,
+} from "./lib/workspaces";
 import type { OpenFileRequest, ProjectCodeSelection } from "./project-files";
 import { pluginEventBus } from "./plugins/events";
 import { pluginHost, setPluginNoticeHandler, setPluginViewOpenHandler } from "./plugins/host";
 import { PluginViewHost, SlotHost } from "./plugins/SlotHost";
-import { initTheme } from "./theme";
+import { applyHostThemeTokens, initTheme } from "./theme";
+import {
+  buildCodeCssTokens,
+  DEFAULT_CODE_FONT_SETTINGS,
+  DEFAULT_EDITOR_TERMINAL_SETTINGS,
+  normalizeCodeFontSettings,
+  normalizeEditorTerminalSettings,
+  type CodeFontSettings,
+  type EditorTerminalSettings,
+} from "./lib/editorTerminalSettings";
 import {
   DEFAULT_APP_SETTINGS,
   formatBytes,
@@ -184,6 +237,7 @@ import {
   type StreamTelemetry,
   type TargetKind,
   type UserQuotaSummary,
+  type Workspace,
 } from "./types";
 
 // Heavy panels are split out of the startup bundle and loaded on first use.
@@ -795,11 +849,41 @@ function App() {
 
   const [hosts, setHosts] = createSignal<Host[]>([]);
   const [projects, setProjects] = createSignal<Record<string, string[]>>({});
+  const [workspacesByHost, setWorkspacesByHost] = createSignal<Record<string, Workspace[]>>({});
   const [settings, setSettings] = createSignal<AppSettings>(normalizeAppSettings(DEFAULT_APP_SETTINGS));
+  const codeFontSettings = createMemo<CodeFontSettings>(
+    () => normalizeCodeFontSettings(settings()),
+    DEFAULT_CODE_FONT_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.codeFontFamily === b.codeFontFamily &&
+        a.codeFontSize === b.codeFontSize &&
+        a.codeLineHeight === b.codeLineHeight &&
+        a.codeFontLigatures === b.codeFontLigatures,
+    },
+  );
+  const terminalRuntimeSettings = createMemo<EditorTerminalSettings>(
+    () => normalizeEditorTerminalSettings(settings()),
+    DEFAULT_EDITOR_TERMINAL_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.codeFontFamily === b.codeFontFamily &&
+        a.terminalFontFamily === b.terminalFontFamily &&
+        a.terminalFontSize === b.terminalFontSize &&
+        a.terminalLineHeight === b.terminalLineHeight &&
+        a.terminalCursorStyle === b.terminalCursorStyle &&
+        a.terminalCursorBlink === b.terminalCursorBlink &&
+        a.terminalScrollback === b.terminalScrollback,
+    },
+  );
+  createEffect(() => {
+    applyHostThemeTokens(buildCodeCssTokens(codeFontSettings()));
+  });
   const [stoppingConflictHost, setStoppingConflictHost] = createSignal("");
-  const pendingResume = new Map<string, { projectPath: string; conv: ConversationSummary }>();
+  const pendingResume = new Map<string, { projectPath: string; conv: ConversationSummary; workspaceId?: string }>();
   const [selectedHost, selectHost] = createSignal("");
   const [selectedPath, selectPath] = createSignal("");
+  const [selectedWorkspaceId, selectWorkspaceId] = createSignal("");
   const [selectedCascade, selectCascade] = createSignal("");
   const [view, setView] = createSignal<"workspace" | "overview" | "settings" | "plugin">("workspace");
   const [activePluginViewKey, setActivePluginViewKey] = createSignal<string | null>(null);
@@ -825,10 +909,7 @@ function App() {
   >({});
   const [chats, setChats] = createStore<Record<string, Chat>>({});
   const [reconnectingCascade, setReconnectingCascade] = createSignal("");
-  const [adding, setAdding] = createSignal("");
-  const [newPath, setNewPath] = createSignal("");
-  const [projectError, setProjectError] = createSignal("");
-  const [addingBusy, setAddingBusy] = createSignal(false);
+  const [workspaceModal, setWorkspaceModal] = createSignal<WorkspaceModalMode | null>(null);
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
@@ -918,8 +999,14 @@ function App() {
   const [accountBusyHost, setAccountBusyHost] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
-  const fileCandidates = createFileCandidateService(({ host, project, query }, refresh) =>
-    invoke<FileCandidate[]>("search_file_candidates", { host, project, query, refresh }),
+  const fileCandidates = createFileCandidateService(({ host, project, roots, query }, refresh) =>
+    invoke<FileCandidate[]>("search_file_candidates", {
+      host,
+      project,
+      roots: roots && roots.length > 1 ? roots : null,
+      query,
+      refresh,
+    }),
   );
   const [slashCommandsByScope, setSlashCommandsByScope] = createStore<Record<string, SlashCommandItem[]>>({});
   const [gitSummaryByProject, setGitSummaryByProject] = createStore<Record<string, GitStatusSummary | null>>({});
@@ -939,8 +1026,10 @@ function App() {
     info: FileLinkInfo;
   } | null>(null);
 
-  // Per-chat goals (/goal), /btw side threads, unread notifications, stall tick, toast
+  // Per-chat goals (/goal), approval overrides, /btw side threads, unread notifications, stall tick, toast
   const [goalVersion, setGoalVersion] = createSignal(0);
+  const [conversationApprovalOverrides, setConversationApprovalOverrides] =
+    createSignal<ConversationApprovalOverrides>(loadConversationApprovalOverrides());
   const [btwThreads, setBtwThreads] = createStore<Record<string, ManagedBtwThread[]>>({});
   const [unreadMap, setUnreadMap] = createSignal<Record<string, UnreadEntry>>({});
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
@@ -969,6 +1058,118 @@ function App() {
   const epochs = new Map<string, number>();
   const slashFetchInflight = new Set<string>();
   const historySyncInflight = new Set<string>();
+  const autoApprovedByConversation = new Map<string, Set<string>>();
+
+  function updateConversationApprovalOverrides(
+    updater: (prev: ConversationApprovalOverrides) => ConversationApprovalOverrides,
+  ) {
+    let changed = false;
+    let updated: ConversationApprovalOverrides | undefined;
+    setConversationApprovalOverrides((prev) => {
+      const next = updater(prev);
+      if (next !== prev) {
+        changed = true;
+        updated = next;
+      }
+      return next;
+    });
+    if (changed && updated) {
+      saveConversationApprovalOverrides(updated);
+    }
+  }
+
+  function migrateConversationApproval(host: string, fromCascade: string, toCascade: string) {
+    updateConversationApprovalOverrides((prev) =>
+      migrateConversationApprovalOverride(prev, host, fromCascade, toCascade),
+    );
+  }
+
+  function copyConversationApproval(host: string, fromCascade: string, toCascade: string) {
+    updateConversationApprovalOverrides((prev) =>
+      copyConversationApprovalOverride(prev, host, fromCascade, toCascade),
+    );
+  }
+
+  function clearDeletedConversationApprovals(host: string, deleted: ReadonlySet<string>) {
+    for (const cascadeId of deleted) {
+      const convKey = conversationApprovalKey(host, cascadeId);
+      if (convKey) autoApprovedByConversation.delete(convKey);
+    }
+    updateConversationApprovalOverrides((prev) =>
+      deleteConversationApprovalOverrides(prev, host, deleted),
+    );
+  }
+
+  function clearHostConversationApprovals(host: string) {
+    if (!host) return;
+    for (const convKey of [...autoApprovedByConversation.keys()]) {
+      const parsed = parseConversationApprovalKey(convKey);
+      if (parsed && parsed[0] === host) {
+        autoApprovedByConversation.delete(convKey);
+      }
+    }
+    updateConversationApprovalOverrides((prev) =>
+      clearHostConversationApprovalOverrides(prev, host),
+    );
+  }
+
+  function enforceConversationApprovalPolicy(
+    host: string,
+    project: string,
+    cascadeId: string,
+    approvals: readonly PendingApproval[],
+    prevApprovals: readonly PendingApproval[],
+  ): { shouldNotifyManual: boolean } {
+    if (!host || !cascadeId || approvals.length === 0) {
+      return { shouldNotifyManual: false };
+    }
+    const { autoApprove, requireManual } = evaluateConversationApprovals({
+      overrides: conversationApprovalOverrides(),
+      host,
+      cascadeId,
+      globalDefault: settings().approvalPolicy,
+      approvals,
+    });
+    if (autoApprove.length > 0) {
+      const convKey = conversationApprovalKey(host, cascadeId);
+      let seen = autoApprovedByConversation.get(convKey);
+      if (!seen) {
+        if (autoApprovedByConversation.size >= 200) {
+          const oldestKey = autoApprovedByConversation.keys().next().value;
+          if (oldestKey !== undefined) autoApprovedByConversation.delete(oldestKey);
+        }
+        seen = new Set<string>();
+        autoApprovedByConversation.set(convKey, seen);
+      }
+      for (const item of autoApprove) {
+        const aKey = approvalKey(item);
+        if (seen.has(aKey)) continue;
+        seen.add(aKey);
+        const scopedSeen = seen;
+        void invoke("respond_approval", {
+          host,
+          project,
+          cascadeId,
+          response: {
+            trajectoryId: item.trajectoryId,
+            stepIndex: item.stepIndex,
+            variant: item.variant,
+            confirm: true,
+            ...(item.variant === "runCommand" && item.commandLine
+              ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
+              : {}),
+            ...(item.pathUri ? { pathUri: item.pathUri } : {}),
+            ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
+          },
+        }).catch(() => {
+          scopedSeen.delete(aKey);
+        });
+      }
+    }
+    return {
+      shouldNotifyManual: hasNewManualApproval(prevApprovals, requireManual, approvalKey),
+    };
+  }
 
   function showToast(text: string, kind: "info" | "success" | "error" = "info", action?: ToastAction) {
     const id = ++toastSeq;
@@ -980,11 +1181,70 @@ function App() {
   }
 
   const projectPaths = (alias: string): string[] => (Object.hasOwn(projects(), alias) ? projects()[alias] : []);
+  const hostWorkspaces = (alias: string): Workspace[] => {
+    const map = workspacesByHost();
+    if (Object.hasOwn(map, alias)) return map[alias];
+    return workspacesFromLegacyProjects(projectPaths(alias));
+  };
   const matches = (value: string) => value.toLowerCase().includes(query().trim().toLowerCase());
   const current = createMemo(() => hosts().find((host) => host.alias === selectedHost()));
-  const addingHost = createMemo(() => hosts().find((host) => host.alias === adding()));
   const session = () => sessions[hostKey(selectedHost())] ?? { phase: "offline" as Phase };
   const hostHistory = (host: string) => history[hostKey(host)] ?? { items: [] };
+
+  const activeWorkspace = createMemo<Workspace | undefined>(() => {
+    const host = selectedHost();
+    if (!host) return undefined;
+    const list = hostWorkspaces(host);
+    const wsId = selectedWorkspaceId();
+    if (wsId) {
+      const byId = list.find((w) => w.id === wsId);
+      if (byId) return byId;
+    }
+    const path = selectedPath();
+    if (!path) return undefined;
+    const norm = normalizeWorkspacePathKey(path);
+    return (
+      list.find((w) => normalizeWorkspacePathKey(w.primaryPath) === norm) ??
+      list.find((w) => w.paths.some((p) => normalizeWorkspacePathKey(p) === norm))
+    );
+  });
+
+  const activeWorkspacePaths = createMemo<string[]>(() => {
+    const ws = activeWorkspace();
+    if (ws && ws.paths.length > 0) return ws.paths;
+    const p = selectedPath();
+    return p ? [p] : [];
+  });
+
+  function workspaceDisplayName(host: string, ws: Workspace): string {
+    if (ws.paths.length === 1) {
+      const alias = projectAliasFor(host, ws.primaryPath);
+      if (alias) return alias;
+    }
+    return ws.name || basename(ws.primaryPath);
+  }
+
+  const activeWorkspaceDisplayName = createMemo<string>(() => {
+    const ws = activeWorkspace();
+    if (ws) return workspaceDisplayName(selectedHost(), ws);
+    const p = selectedPath();
+    return p ? projectAliasFor(selectedHost(), p) || basename(p) : "";
+  });
+
+  function workspaceRootsFor(host: string, project: string): string[] {
+    if (host === selectedHost()) {
+      const active = activeWorkspace();
+      if (active && normalizeWorkspacePathKey(active.primaryPath) === normalizeWorkspacePathKey(project)) {
+        return active.paths;
+      }
+    }
+    const list = hostWorkspaces(host);
+    const norm = normalizeWorkspacePathKey(project);
+    const matched =
+      list.find((w) => normalizeWorkspacePathKey(w.primaryPath) === norm) ??
+      list.find((w) => w.paths.some((p) => normalizeWorkspacePathKey(p) === norm));
+    return matched?.paths.length ? matched.paths : project ? [project] : [];
+  }
 
   function projectAliasFor(host: string, projectPath: string): string | undefined {
     const map = settings().projectAliases?.[host];
@@ -997,9 +1257,10 @@ function App() {
     return undefined;
   }
 
-  function isProjectPinned(host: string, projectPath: string): boolean {
+  function isProjectPinned(host: string, projectPath: string, workspaceId?: string): boolean {
     const list = settings().pinnedProjects?.[host];
     if (!list?.length) return false;
+    if (workspaceId && list.includes(workspaceId)) return true;
     const target = normalizePath(projectPath);
     return list.some((p) => normalizePath(p) === target);
   }
@@ -1009,9 +1270,10 @@ function App() {
     if (stored.length === 0) return new Set();
     const normSet = new Set(stored.map(normalizePath));
     const result = new Set<string>(stored);
-    for (const path of projectPaths(host)) {
-      if (normSet.has(normalizePath(path))) {
-        result.add(path);
+    for (const ws of hostWorkspaces(host)) {
+      if (stored.includes(ws.id) || normSet.has(normalizePath(ws.primaryPath))) {
+        result.add(ws.id);
+        result.add(ws.primaryPath);
       }
     }
     return result;
@@ -1022,10 +1284,38 @@ function App() {
       (host) =>
         matches(host.label) ||
         matches(host.alias) ||
-        projectPaths(host.alias).some((p) => matches(p) || matches(projectAliasFor(host.alias, p) ?? "")) ||
+        hostWorkspaces(host.alias).some(
+          (ws) =>
+            matches(workspaceDisplayName(host.alias, ws)) ||
+            ws.paths.some((p) => matches(p)),
+        ) ||
         hostHistory(host.alias).items.some((conv) => matches(conv.title)),
     ),
   );
+
+  const globalApprovalPolicy = createMemo(() =>
+    normalizeApprovalPolicy(settings().approvalPolicy, "ask"),
+  );
+  const activeConversationApproval = createMemo(() =>
+    resolveConversationApprovalPolicy(
+      conversationApprovalOverrides(),
+      selectedHost(),
+      selectedCascade(),
+      settings().approvalPolicy,
+    ),
+  );
+
+  function setActiveConversationApprovalPolicy(nextOverride: ConversationApprovalOverride) {
+    const host = selectedHost();
+    if (!host) return;
+    const currentCascade = selectedCascade();
+    const cascadeId = currentCascade || ensureTempCascade(host, selectedPath(), false);
+    if (!cascadeId) return;
+    if (!currentCascade) selectCascade(cascadeId);
+    updateConversationApprovalOverrides((prev) =>
+      setConversationApprovalOverride(prev, host, cascadeId, nextOverride),
+    );
+  }
 
   const activeTempByProject = new Map<string, string>();
   const activePersistedCascade = () => persistedCascadeId(selectedCascade());
@@ -1042,7 +1332,7 @@ function App() {
   }
 
   function ensureTempCascade(host: string, project: string, forceFresh = false): string {
-    if (!host || !project) return "";
+    if (!host) return "";
     const scope = makeProjectScopeKey(host, project);
     if (!forceFresh) {
       const existing = activeTempByProject.get(scope);
@@ -1081,6 +1371,7 @@ function App() {
   const isConfiguredProject = createMemo(() => {
     const host = selectedHost();
     const path = selectedPath();
+    if (activeWorkspace()) return true;
     return !!path && projectPaths(host).includes(path);
   });
   const activeConversation = createMemo(() => {
@@ -1093,8 +1384,21 @@ function App() {
     if (conv) return conv.title || t.sidebar.untitledConversation;
     return activePersistedCascade() ? t.sidebar.untitledConversation : t.chat.newConversationTitle;
   });
-  const canChat = () => isConfiguredProject() || Boolean(activePersistedCascade());
-  const ready = () => session().phase === "online" && !!session().model && canChat();
+  const allConfiguredProjectPaths = (alias: string): string[] =>
+    Array.from(
+      new Set([...projectPaths(alias), ...hostWorkspaces(alias).flatMap((w) => w.paths)]),
+    );
+  const canStartNewChat = () =>
+    canStartNewChatOnHost({ host: selectedHost(), phase: session().phase, model: session().model });
+  const canChat = () =>
+    canChatInScope({
+      host: selectedHost(),
+      project: selectedPath(),
+      configuredProjects: allConfiguredProjectPaths(selectedHost()),
+      persistedCascadeId: activePersistedCascade(),
+      hasActiveCascade: Boolean(selectedCascade()),
+    });
+  const ready = () => canStartNewChat() && canChat();
   const canBrowse = () => isConfiguredProject() && (session().phase === "online" || !!session().filesReady);
 
   const activeStreamCount = createMemo(() => {
@@ -1105,7 +1409,9 @@ function App() {
     return count;
   });
 
-  const searchableProjectKey = createMemo(() => isConfiguredProject() ? JSON.stringify([selectedHost(), selectedPath()]) : "");
+  const searchableProjectKey = createMemo(() =>
+    isConfiguredProject() ? JSON.stringify([selectedHost(), selectedPath(), ...activeWorkspacePaths()]) : "",
+  );
   const [mountedSearchScope, setMountedSearchScope] = createSignal("");
   createEffect(() => {
     const key = searchableProjectKey();
@@ -1425,27 +1731,12 @@ function App() {
     }
   }
 
-  function conversationsForProject(host: string, projectPath: string): ConversationSummary[] {
-    const target = normalizePath(projectPath);
-    const hostInfo = hosts().find((h) => h.alias === host);
-    const alias = projectAliasFor(host, projectPath) ?? "";
-    return hostHistory(host).items.filter(
-      (item) =>
-        !item.archived &&
-        item.workspacePaths.some((p) => normalizePath(p) === target) &&
-        (matches(hostInfo?.label ?? host) ||
-          matches(host) ||
-          matches(projectPath) ||
-          matches(alias) ||
-          matches(item.title)),
-    );
+  function groupedConversationsForHost(host: string) {
+    return groupConversationsByWorkspace(hostWorkspaces(host), hostHistory(host).items);
   }
 
   function unmappedConversations(host: string): ConversationSummary[] {
-    const configured = new Set(projectPaths(host).map(normalizePath));
-    return hostHistory(host).items.filter(
-      (item) => !item.archived && !item.workspacePaths.some((p) => configured.has(normalizePath(p))),
-    );
+    return groupedConversationsForHost(host).unmapped;
   }
 
   function archivedConversationsForHost(host: string): ConversationSummary[] {
@@ -1454,21 +1745,27 @@ function App() {
 
   function sidebarProjectsForHost(host: string): SidebarProjectItem[] {
     const hostInfo = hosts().find((h) => h.alias === host);
+    const { byWorkspaceId } = groupedConversationsForHost(host);
     const items: SidebarProjectItem[] = [];
-    for (const path of projectPaths(host)) {
-      const alias = projectAliasFor(host, path);
-      const convs = conversationsForProject(host, path);
-      const visible =
+    for (const ws of hostWorkspaces(host)) {
+      const displayName = workspaceDisplayName(host, ws);
+      const rawConvs = byWorkspaceId.get(ws.id) ?? [];
+      const hostOrWorkspaceMatched =
         matches(hostInfo?.label ?? host) ||
         matches(host) ||
-        matches(path) ||
-        matches(alias ?? "") ||
-        convs.length > 0;
+        matches(displayName) ||
+        ws.paths.some((p) => matches(p));
+      const convs = hostOrWorkspaceMatched
+        ? rawConvs
+        : rawConvs.filter((item) => matches(item.title));
+      const visible = hostOrWorkspaceMatched || convs.length > 0;
       if (!visible) continue;
       items.push({
-        path,
-        alias,
-        pinned: isProjectPinned(host, path),
+        id: ws.id,
+        path: ws.primaryPath,
+        paths: ws.paths,
+        alias: displayName,
+        pinned: isProjectPinned(host, ws.primaryPath, ws.id),
         conversations: convs,
       });
     }
@@ -1805,8 +2102,32 @@ function App() {
       }
       setHosts(result.hosts);
       setProjects(result.projects);
+      const nextWorkspaces: Record<string, Workspace[]> = {};
+      if (result.workspaces) {
+        for (const [alias, list] of Object.entries(result.workspaces)) {
+          nextWorkspaces[alias] = list;
+        }
+      } else {
+        for (const [alias, paths] of Object.entries(result.projects)) {
+          nextWorkspaces[alias] = workspacesFromLegacyProjects(paths);
+        }
+      }
+      setWorkspacesByHost(nextWorkspaces);
       if (result.settings) {
-        setSettings(normalizeAppSettings(result.settings));
+        const rawVersion =
+          typeof result.settings.keybindingsVersion === "number"
+            ? result.settings.keybindingsVersion
+            : 0;
+        const normalized = normalizeAppSettings(result.settings);
+        setSettings(normalized);
+        if (
+          rawVersion < CURRENT_KEYBINDINGS_VERSION &&
+          Object.keys(result.settings.customKeybindings ?? {}).length > 0
+        ) {
+          void invoke<AppSettings>("save_app_settings", { settings: normalized })
+            .then((saved) => setSettings(normalizeAppSettings(saved)))
+            .catch(() => {});
+        }
       }
       if (result.conversations) {
         for (const host of result.hosts) {
@@ -1823,19 +2144,23 @@ function App() {
 
       const defaultAlias = result.settings?.defaultTarget ?? "local";
       const defaultHost = result.hosts.find((host) => host.alias === defaultAlias);
+      const firstWorkspaceFor = (alias: string) => nextWorkspaces[alias]?.[0];
 
       if (!didAutoConnect) {
         didAutoConnect = true;
         if (result.settings?.autoConnect && defaultHost) {
-          open(defaultHost.alias, result.projects[defaultHost.alias]?.[0] ?? "");
+          const first = firstWorkspaceFor(defaultHost.alias);
+          open(defaultHost.alias, first?.primaryPath ?? result.projects[defaultHost.alias]?.[0] ?? "", "", first?.id ?? "");
           void connect(defaultHost.alias);
         } else if (!result.hosts.some((host) => host.alias === selectedHost())) {
           const alias = defaultHost?.alias ?? result.hosts[0]?.alias ?? "";
-          open(alias, result.projects[alias]?.[0] ?? "");
+          const first = firstWorkspaceFor(alias);
+          open(alias, first?.primaryPath ?? result.projects[alias]?.[0] ?? "", "", first?.id ?? "");
         }
       } else if (!result.hosts.some((host) => host.alias === selectedHost())) {
         const alias = defaultHost?.alias ?? result.hosts[0]?.alias ?? "";
-        open(alias, result.projects[alias]?.[0] ?? "");
+        const first = firstWorkspaceFor(alias);
+        open(alias, first?.primaryPath ?? result.projects[alias]?.[0] ?? "", "", first?.id ?? "");
       }
 
       for (const host of result.hosts) {
@@ -1879,16 +2204,23 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isCompositionKey(event)) return;
       const mod = event.ctrlKey || event.metaKey;
-      const lowerKey = event.key.toLowerCase();
       const comboFor = shortcutCombo;
+      const targetEl = event.target instanceof Element ? event.target : null;
+      const inEditorOrTerminal = Boolean(targetEl?.closest(".monaco-editor, .xterm"));
+      const matchesGlobalAction = (combo: string) => {
+        if (isUnmodifiedFunctionShortcut(combo) && (event.defaultPrevented || inEditorOrTerminal)) {
+          return false;
+        }
+        return matchesShortcutCombo(event, combo);
+      };
 
-      if (matchesShortcutCombo(event, comboFor("globalSearch"))) {
+      if (matchesGlobalAction(comboFor("globalSearch"))) {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
         return;
       }
 
-      if (matchesShortcutCombo(event, comboFor("quickOpen"))) {
+      if (matchesGlobalAction(comboFor("quickOpen"))) {
         if (view() === "workspace" && isConfiguredProject()) {
           event.preventDefault();
           setQuickOpenVisible((prev) => !prev);
@@ -1896,15 +2228,15 @@ function App() {
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("newChat"))) {
-        if (view() === "workspace" && ready()) {
+      if (matchesGlobalAction(comboFor("newChat"))) {
+        if (view() === "workspace" && canStartNewChat()) {
           event.preventDefault();
           startNewChat();
           return;
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("openBtw"))) {
+      if (matchesGlobalAction(comboFor("openBtw"))) {
         if (view() === "workspace") {
           event.preventDefault();
           openBtwCard();
@@ -1912,14 +2244,13 @@ function App() {
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("openSettings"))) {
+      if (matchesGlobalAction(comboFor("openSettings"))) {
         event.preventDefault();
         setView((prev) => (prev === "settings" ? "workspace" : "settings"));
         return;
       }
 
-      if (matchesShortcutCombo(event, comboFor("chatFind"))) {
-        const targetEl = event.target instanceof Element ? event.target : null;
+      if (matchesGlobalAction(comboFor("chatFind"))) {
         const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
         if (!inMonaco && view() === "workspace" && Boolean(messageListEl())) {
           event.preventDefault();
@@ -1928,15 +2259,15 @@ function App() {
         }
       }
 
-      // Ctrl+Alt+F -> GlobalSearchModal (legacy alias)
-      if (mod && event.altKey && !event.shiftKey && lowerKey === "f") {
+      // Mod+Alt+F -> GlobalSearchModal (legacy alias)
+      if (matchesShortcutCombo(event, "Mod+Alt+F")) {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
         return;
       }
 
-      // Ctrl+Shift+F -> Workspace Search panel
-      if (mod && event.shiftKey && !event.altKey && lowerKey === "f") {
+      // Mod+Shift+F -> Workspace Search panel
+      if (matchesShortcutCombo(event, "Mod+Shift+F")) {
         event.preventDefault();
         if (view() !== "workspace") setView("workspace");
         selectPanel("Search");
@@ -1944,7 +2275,7 @@ function App() {
       }
 
       // Ctrl+` -> Toggle Terminal
-      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
+      if (matchesShortcutCombo(event, "Ctrl+`")) {
         event.preventDefault();
         if (view() !== "workspace") {
           setView("workspace");
@@ -1962,7 +2293,7 @@ function App() {
       }
 
       if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-        if (/Mac/i.test(navigator.platform) && isTextNavigationTarget(event.target)) return;
+        if (detectHostPlatform() === "macos" && isTextNavigationTarget(event.target)) return;
         if (!event.defaultPrevented && isConversationNavigationTarget(event.target)) {
           navigateConversation(event.key === "ArrowLeft" ? -1 : 1);
         }
@@ -1970,10 +2301,13 @@ function App() {
         return;
       }
 
-      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload)
+      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload) without hijacking macOS Ctrl+P / Ctrl+R
       if (
         event.key === "F5" ||
-        (mod && !event.altKey && (lowerKey === "r" || lowerKey === "p"))
+        matchesShortcutCombo(event, "Mod+R") ||
+        matchesShortcutCombo(event, "Mod+Shift+R") ||
+        matchesShortcutCombo(event, "Mod+P") ||
+        matchesShortcutCombo(event, "Mod+Shift+P")
       ) {
         event.preventDefault();
       }
@@ -2324,7 +2658,6 @@ function App() {
       const epoch = epochs.get(host);
       let hydrated = false;
       let wasRunning = false;
-      const autoApprovedKeys = new Set<string>();
 
       const initialKey = makeChatKey(host, activeProject, cascadeId);
       const existingInitial = chats[initialKey];
@@ -2378,7 +2711,7 @@ function App() {
         }
 
         const prevChat = chats[finalKey];
-        const prevApprovalsCount = prevChat?.approvals?.length ?? 0;
+        const prevApprovals = [...(prevChat?.approvals ?? [])];
         const prevError = prevChat?.error;
         const resendGuard = activeResends.get(finalKey);
         if (resendGuard) {
@@ -2536,38 +2869,17 @@ function App() {
           setChats(finalKey, "lastErrorDiagnosis", null);
         }
 
-        // Auto-approval policy (strictly never auto-approves askQuestion / deploy / elicitation)
+        // Per-conversation auto-approval policy (strictly isolated by (host, cascadeId);
+        // never auto-approves askQuestion / deploy / elicitation)
         if (event.approvals.length > 0) {
-          const policy = settings().approvalPolicy || "ask";
-          if (policy === "auto_safe" || policy === "auto_all") {
-            for (const item of event.approvals) {
-              const aKey = approvalKey(item);
-              if (autoApprovedKeys.has(aKey)) continue;
-              const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
-              if (isStructured) continue;
-              if (policy === "auto_safe" && item.variant === "runCommand") continue;
-              autoApprovedKeys.add(aKey);
-              void invoke("respond_approval", {
-                host,
-                project: resolvedProject,
-                cascadeId: event.cascadeId,
-                response: {
-                  trajectoryId: item.trajectoryId,
-                  stepIndex: item.stepIndex,
-                  variant: item.variant,
-                  confirm: true,
-                  ...(item.variant === "runCommand" && item.commandLine
-                    ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
-                    : {}),
-                  ...(item.pathUri ? { pathUri: item.pathUri } : {}),
-                  ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
-                },
-              }).catch(() => {
-                autoApprovedKeys.delete(aKey);
-              });
-            }
-          }
-          if (prevApprovalsCount === 0) {
+          const { shouldNotifyManual } = enforceConversationApprovalPolicy(
+            host,
+            resolvedProject,
+            event.cascadeId,
+            event.approvals,
+            prevApprovals,
+          );
+          if (shouldNotifyManual) {
             notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
           }
         }
@@ -2620,10 +2932,12 @@ function App() {
         }
       });
 
+      const activeRoots = activeWorkspacePaths();
       void invoke<number>("subscribe_conversation", {
         host,
         cascadeId,
         project: activeProject || null,
+        roots: activeRoots.length > 1 ? activeRoots : null,
         onUpdate: channel,
       })
         .then((id) => {
@@ -2655,12 +2969,24 @@ function App() {
     });
   });
 
-  function open(alias: string, path = "", cascadeId = "") {
-    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
+  function open(alias: string, path = "", cascadeId = "", workspaceId?: string) {
+    const resolvedCascade = cascadeId || (path ? ensureTempCascade(alias, path, false) : "");
     const persisted = persistedCascadeId(resolvedCascade);
+    const resolvedWsId = (() => {
+      if (workspaceId !== undefined) return workspaceId;
+      if (!alias || !path) return "";
+      const list = hostWorkspaces(alias);
+      const norm = normalizeWorkspacePathKey(path);
+      return (
+        list.find((w) => normalizeWorkspacePathKey(w.primaryPath) === norm)?.id ??
+        list.find((w) => w.paths.some((p) => normalizeWorkspacePathKey(p) === norm))?.id ??
+        ""
+      );
+    })();
     batch(() => {
       selectHost(alias);
       selectPath(path);
+      selectWorkspaceId(resolvedWsId);
       selectCascade(resolvedCascade);
       setCallback("");
       if (alias && persisted) {
@@ -2669,37 +2995,48 @@ function App() {
     });
   }
 
-  function openInWorkspace(alias: string, path = "", cascadeId = "") {
-    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
+  function openInWorkspace(alias: string, path = "", cascadeId = "", workspaceId?: string) {
+    const resolvedCascade = cascadeId || (path ? ensureTempCascade(alias, path, false) : "");
     const current = currentConversationLocation();
     const next = { host: alias, project: path, cascade: resolvedCascade };
     if (!sameConversation(current, next)) {
       const history = conversationNavigation();
       setConversationNavigation(visitConversation(history.locations, history.index, current, next));
     }
-    showConversationLocation(next);
+    showConversationLocation(next, workspaceId);
   }
 
-  function showConversationLocation({ host: alias, project: path, cascade: cascadeId }: ConversationLocation) {
-    if (alias !== selectedHost() || path !== selectedPath()) {
+  function showConversationLocation({ host: alias, project: path, cascade: cascadeId }: ConversationLocation, workspaceId?: string) {
+    if (alias !== selectedHost() || path !== selectedPath() || (workspaceId !== undefined && workspaceId !== selectedWorkspaceId())) {
       setOpenFileRequest(null);
     }
-    open(alias, path, cascadeId);
+    open(alias, path, cascadeId, workspaceId);
     setView("workspace");
   }
 
-  function startNewChat(host = selectedHost(), path = selectedPath()) {
-    if (!host || !path) return;
+  function startNewChat(host = selectedHost(), path?: string, workspaceId?: string) {
+    if (!host) return;
+    const configured = allConfiguredProjectPaths(host);
+    const targetPath = resolveNewChatProjectPath(
+      host === selectedHost() ? selectedPath() : "",
+      configured,
+      path,
+    );
+    if (targetPath && !configured.includes(targetPath)) return;
+    const targetWorkspaceId = targetPath ? workspaceId : "";
     const current = selectedCascade();
+    const sameWs = targetWorkspaceId === undefined || targetWorkspaceId === selectedWorkspaceId();
     const reuseExisting =
       selectedHost() === host &&
-      selectedPath() === path &&
+      selectedPath() === targetPath &&
+      sameWs &&
       isTemporaryCascadeId(current) &&
       Boolean(current) &&
-      isTempChatEmpty(host, path, current);
-    const tempId = reuseExisting ? current : ensureTempCascade(host, path, true);
-    openInWorkspace(host, path, tempId);
-    const key = makeChatKey(host, path, tempId);
+      isTempChatEmpty(host, targetPath, current);
+    const tempId = reuseExisting ? current : ensureTempCascade(host, targetPath, true);
+    closeCompactRail();
+    openInWorkspace(host, targetPath, tempId, targetWorkspaceId);
+    const key = makeChatKey(host, targetPath, tempId);
     setChats(key, {
       messages: [],
       loading: false,
@@ -2713,6 +3050,11 @@ function App() {
       telemetry: null,
       speedHistory: [],
       lastErrorDiagnosis: null,
+    });
+    queueMicrotask(() => {
+      if (chatKey() === key && composerInputRef?.isConnected) {
+        composerInputRef.focus();
+      }
     });
   }
 
@@ -2794,7 +3136,7 @@ function App() {
     setLsMemoryByHost(hostKey(host), null);
     setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: undefined });
     if (selectedHost() === host) {
-      selectCascade(ensureTempCascade(host, selectedPath(), false));
+      selectCascade(selectedPath() ? ensureTempCascade(host, selectedPath(), false) : "");
     }
     for (const key of Object.keys(chats)) {
       if (key.startsWith(`["${host}",`)) {
@@ -2919,9 +3261,13 @@ function App() {
         setHistory(hostKey(host), { items, loading: false, error: undefined });
         if (!silent) {
           try {
-            const syncedProjects = await invoke<string[]>("list_host_projects", { host });
+            const [syncedProjects, syncedWorkspaces] = await Promise.all([
+              invoke<string[]>("list_host_projects", { host }),
+              listHostWorkspaces(host),
+            ]);
             if (epochs.get(host) === epoch) {
               setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+              setWorkspacesByHost((prev) => ({ ...prev, [host]: syncedWorkspaces }));
             }
           } catch {
             // Ignore non-fatal project sync refresh error
@@ -2937,13 +3283,23 @@ function App() {
     }
   }
 
-  async function resumeConversation(host: string, projectPath: string, conv: ConversationSummary, recordVisit = true) {
-    const resolvedPath = projectPath || conv.workspacePaths[0] || "";
-    if (recordVisit) openInWorkspace(host, resolvedPath, conv.cascadeId);
-    else showConversationLocation({ host, project: resolvedPath, cascade: conv.cascadeId });
+  async function resumeConversation(
+    host: string,
+    projectPath: string,
+    conv: ConversationSummary,
+    recordVisit = true,
+    workspaceId?: string,
+  ) {
+    const matchedWs =
+      (workspaceId ? hostWorkspaces(host).find((w) => w.id === workspaceId) : undefined) ??
+      matchConversationWorkspace(hostWorkspaces(host), conv.workspacePaths);
+    const resolvedPath = matchedWs?.primaryPath || projectPath || conv.workspacePaths[0] || "";
+    const resolvedWsId = matchedWs?.id ?? workspaceId ?? "";
+    if (recordVisit) openInWorkspace(host, resolvedPath, conv.cascadeId, resolvedWsId);
+    else showConversationLocation({ host, project: resolvedPath, cascade: conv.cascadeId }, resolvedWsId);
     const currentPhase = sessions[hostKey(host)]?.phase ?? "offline";
     if (currentPhase !== "online") {
-      pendingResume.set(host, { projectPath: resolvedPath, conv });
+      pendingResume.set(host, { projectPath: resolvedPath, conv, workspaceId: resolvedWsId });
       if (currentPhase === "offline" && !sessions[hostKey(host)]?.conflict) {
         void connect(host);
       }
@@ -2964,34 +3320,176 @@ function App() {
     });
   }
 
-  // Sidebar Project & Conversation Management Handlers
-  async function toggleProjectCollapse(host: string, projectPath: string) {
+  // Sidebar Project & Workspace Management Handlers
+  async function toggleProjectCollapse(host: string, projectPath: string, workspaceId?: string) {
     const currentMap = { ...(settings().collapsedProjects ?? {}) };
     const existing = [...(currentMap[host] ?? [])];
+    const targetKey = workspaceId || projectPath;
     const targetNorm = normalizePath(projectPath);
-    const idx = existing.findIndex((p) => normalizePath(p) === targetNorm);
-    if (idx >= 0) {
-      existing.splice(idx, 1);
+    const idIdx = existing.indexOf(targetKey);
+    const pathIdx = existing.findIndex((p) => normalizePath(p) === targetNorm);
+    if (idIdx >= 0 || pathIdx >= 0) {
+      const nextList = existing.filter((p) => p !== targetKey && normalizePath(p) !== targetNorm);
+      if (nextList.length > 0) currentMap[host] = nextList;
+      else delete currentMap[host];
     } else {
-      existing.push(projectPath);
+      existing.push(targetKey);
+      currentMap[host] = existing;
     }
-    if (existing.length > 0) currentMap[host] = existing;
-    else delete currentMap[host];
     await patchAppSettings({ collapsedProjects: currentMap });
   }
 
-  async function togglePinProject(host: string, projectPath: string, nextPinned: boolean) {
+  async function togglePinProject(host: string, projectPath: string, nextPinned: boolean, workspaceId?: string) {
     const currentMap = { ...(settings().pinnedProjects ?? {}) };
-    const existing = (currentMap[host] ?? []).filter((p) => normalizePath(p) !== normalizePath(projectPath));
+    const targetKey = workspaceId || projectPath;
+    const targetNorm = normalizePath(projectPath);
+    const existing = (currentMap[host] ?? []).filter((p) => p !== targetKey && normalizePath(p) !== targetNorm);
     if (nextPinned) {
-      existing.push(projectPath);
+      existing.push(targetKey);
     }
     if (existing.length > 0) currentMap[host] = existing;
     else delete currentMap[host];
     await patchAppSettings({ pinnedProjects: currentMap });
   }
 
-  async function renameProjectAlias(host: string, projectPath: string, nextAlias: string) {
+  async function syncHostWorkspaceState(host: string) {
+    const [syncedProjects, syncedWorkspaces] = await Promise.all([
+      invoke<string[]>("list_host_projects", { host }),
+      listHostWorkspaces(host),
+    ]);
+    setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+    setWorkspacesByHost((prev) => ({ ...prev, [host]: syncedWorkspaces }));
+    return syncedWorkspaces;
+  }
+
+  async function applyUpdatedWorkspace(host: string, updated: Workspace) {
+    const previousActive = activeWorkspace();
+    const wasSelected =
+      selectedHost() === host &&
+      (previousActive?.id === updated.id || selectedWorkspaceId() === updated.id);
+    const oldPrimary = selectedPath();
+    const oldPaths = previousActive?.paths ?? [];
+    const currentCascade = selectedCascade();
+    const synced = await syncHostWorkspaceState(host);
+    const fresh = synced.find((w) => w.id === updated.id) ?? updated;
+    setWorkspaceModal((prev) =>
+      prev && prev.kind === "manage" && prev.host.alias === host && prev.workspace.id === fresh.id
+        ? { ...prev, workspace: fresh }
+        : prev,
+    );
+    if (wasSelected) {
+      const primaryChanged = Boolean(oldPrimary) && oldPrimary !== fresh.primaryPath;
+      const pathsChanged =
+        oldPaths.length !== fresh.paths.length ||
+        oldPaths.some((p, idx) => p !== fresh.paths[idx]);
+      batch(() => {
+        if (primaryChanged && currentCascade) {
+          const oldKey = makeChatKey(host, oldPrimary, currentCascade);
+          const newKey = makeChatKey(host, fresh.primaryPath, currentCascade);
+          if (oldKey !== newKey) {
+            if (chats[oldKey]) {
+              setChats(newKey, { ...chats[oldKey] });
+            }
+            const pendingDraft = readComposerDraft(oldKey);
+            if (hasComposerDraftContent(pendingDraft) && !hasComposerDraftContent(readComposerDraft(newKey))) {
+              writeComposerDraft(newKey, pendingDraft);
+              writeComposerDraft(oldKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+            }
+            const queued = queues[oldKey];
+            if (queued?.length) {
+              const edit = queuedEdit();
+              if (edit?.key === oldKey && queued.some((item) => item.id === edit.id)) {
+                setQueuedEdit({ ...edit, key: newKey });
+              }
+              setQueues(newKey, [...(queues[newKey] ?? []), ...queued]);
+              setQueues(oldKey, []);
+            }
+            const failed = failedComposerDrafts[oldKey];
+            if (failed?.length) {
+              setFailedComposerDrafts(newKey, [...(failedComposerDrafts[newKey] ?? []), ...failed]);
+              setFailedComposerDrafts(oldKey, undefined);
+            }
+            if (pendingUserEcho[oldKey]) {
+              setPendingUserEcho(newKey, pendingUserEcho[oldKey]);
+              setPendingUserEcho(oldKey, null);
+            }
+            const existingBtw = btwThreads[oldKey];
+            if (existingBtw?.length) {
+              setBtwThreads(newKey, [...existingBtw]);
+              setBtwThreads(oldKey, []);
+            }
+            if (isTemporaryCascadeId(currentCascade)) {
+              const oldScope = makeProjectScopeKey(host, oldPrimary);
+              const newScope = makeProjectScopeKey(host, fresh.primaryPath);
+              if (activeTempByProject.get(oldScope) === currentCascade) {
+                activeTempByProject.delete(oldScope);
+                activeTempByProject.set(newScope, currentCascade);
+              }
+              const oldPos = readingPositions.get(oldKey);
+              if (oldPos) {
+                readingPositions.set(newKey, oldPos);
+                readingPositions.delete(oldKey);
+              }
+            }
+          }
+        }
+        if (primaryChanged) {
+          const oldScope = makeProjectScopeKey(host, oldPrimary);
+          const newScope = makeProjectScopeKey(host, fresh.primaryPath);
+          const oldRecent = recentFilesByProject[oldScope];
+          if (oldRecent?.length && !(recentFilesByProject[newScope]?.length)) {
+            setRecentFilesByProject(newScope, [...oldRecent]);
+          }
+        }
+        selectWorkspaceId(fresh.id);
+        if (selectedPath() !== fresh.primaryPath) {
+          selectPath(fresh.primaryPath);
+        }
+        if ((primaryChanged || pathsChanged) && persistedCascadeId(currentCascade)) {
+          setConversationRefresh((r) => r + 1);
+        }
+      });
+    }
+    fileCandidates.invalidate({
+      host,
+      project: fresh.primaryPath,
+      roots: fresh.paths.length > 1 ? fresh.paths : undefined,
+    });
+    if (oldPrimary && (oldPrimary !== fresh.primaryPath || oldPaths.length !== fresh.paths.length)) {
+      fileCandidates.invalidate({
+        host,
+        project: oldPrimary,
+        roots: oldPaths.length > 1 ? oldPaths : undefined,
+      });
+    }
+  }
+
+  async function renameProjectAlias(host: string, projectPath: string, nextAlias: string, workspaceId?: string) {
+    if (workspaceId) {
+      try {
+        const updated = await renameWorkspaceApi(host, workspaceId, nextAlias);
+        // Clear any legacy projectAliases override for single-dir workspaces so the new name takes effect cleanly.
+        const legacyMap = settings().projectAliases?.[host];
+        if (legacyMap && Object.keys(legacyMap).some((k) => normalizePath(k) === normalizePath(projectPath))) {
+          const nextAliases: Record<string, Record<string, string>> = {};
+          for (const [h, entries] of Object.entries(settings().projectAliases ?? {})) {
+            nextAliases[h] = { ...entries };
+          }
+          const hostMap = nextAliases[host] ?? {};
+          for (const k of Object.keys(hostMap)) {
+            if (normalizePath(k) === normalizePath(projectPath)) delete hostMap[k];
+          }
+          if (Object.keys(hostMap).length > 0) nextAliases[host] = hostMap;
+          else delete nextAliases[host];
+          await patchAppSettings({ projectAliases: nextAliases });
+        }
+        await applyUpdatedWorkspace(host, updated);
+        return;
+      } catch (err) {
+        showToast(`重命名工作区失败：${String(err)}`, "error");
+        return;
+      }
+    }
     const currentMap: Record<string, Record<string, string>> = {};
     for (const [h, entries] of Object.entries(settings().projectAliases ?? {})) {
       currentMap[h] = { ...entries };
@@ -3010,8 +3508,52 @@ function App() {
     await patchAppSettings({ projectAliases: currentMap });
   }
 
-  async function hideProject(host: string, projectPath: string) {
-    const label = projectAliasFor(host, projectPath) || basename(projectPath);
+  async function switchWorkspacePrimaryDir(host: string, workspaceId: string, dirPath: string) {
+    try {
+      const updated = await setWorkspacePrimaryDirApi(host, workspaceId, dirPath);
+      await applyUpdatedWorkspace(host, updated);
+      showToast(`已将主目录切换为 ${basename(updated.primaryPath)}`, "success");
+    } catch (error) {
+      showToast(`切换主目录失败：${String(error)}`, "error");
+    }
+  }
+
+  async function deleteWorkspaceWithConfirm(host: string, ws: Workspace) {
+    const label = workspaceDisplayName(host, ws);
+    const confirmed = await askConfirm({
+      title: "删除工作区",
+      message:
+        ws.paths.length > 1
+          ? `确定要从侧边栏移除多目录工作区「${label}」（共 ${ws.paths.length} 个目录）吗？磁盘文件与历史对话不会被删除。`
+          : zh.confirmedMessage(label),
+      confirmLabel: "删除工作区",
+      tone: "warn",
+    });
+    if (!confirmed) return;
+    try {
+      const saved = await deleteWorkspaceApi(host, ws.id, true);
+      setSettings(normalizeAppSettings(saved));
+      const remaining = await syncHostWorkspaceState(host);
+      if (
+        selectedHost() === host &&
+        (selectedWorkspaceId() === ws.id || normalizePath(selectedPath()) === normalizePath(ws.primaryPath))
+      ) {
+        const nextWs = remaining[0];
+        open(host, nextWs?.primaryPath ?? "", "", nextWs?.id ?? "");
+      }
+      showToast(`已移除工作区「${label}」`, "success");
+    } catch (error) {
+      showToast(`删除工作区失败：${String(error)}`, "error");
+    }
+  }
+
+  async function hideProject(host: string, projectPath: string, workspaceId?: string) {
+    const ws = workspaceId ? hostWorkspaces(host).find((w) => w.id === workspaceId) : undefined;
+    if (ws && ws.paths.length > 1) {
+      await deleteWorkspaceWithConfirm(host, ws);
+      return;
+    }
+    const label = ws ? workspaceDisplayName(host, ws) : projectAliasFor(host, projectPath) || basename(projectPath);
     const confirmed = await askConfirm({
       title: zh.confirmedTitle,
       message: zh.confirmedMessage(label),
@@ -3023,13 +3565,10 @@ function App() {
       const saved = await invoke<AppSettings>("hide_project", { host, path: projectPath });
       setSettings(normalizeAppSettings(saved));
       const targetNorm = normalizePath(projectPath);
-      setProjects((prev) => ({
-        ...prev,
-        [host]: (prev[host] ?? []).filter((p) => normalizePath(p) !== targetNorm),
-      }));
+      const remaining = await syncHostWorkspaceState(host);
       if (selectedHost() === host && normalizePath(selectedPath()) === targetNorm) {
-        const remaining = projectPaths(host)[0] ?? "";
-        open(host, remaining, "");
+        const nextWs = remaining[0];
+        open(host, nextWs?.primaryPath ?? "", "", nextWs?.id ?? "");
       }
       showToast(zh.hideProject(label), "success");
     } catch (error) {
@@ -3196,14 +3735,21 @@ function App() {
         hostHistory(host).items.filter((item) => item.cascadeId !== conv.cascadeId),
       );
       clearUnread(host, conv.cascadeId);
-      const fallback = selectedHost() === host && selectedCascade() === conv.cascadeId
-        ? ensureTempCascade(host, selectedPath(), false)
-        : "";
+      const isActiveDeleted = selectedHost() === host && selectedCascade() === conv.cascadeId;
+      const fallbackPath = isConfiguredProject() ? selectedPath() : "";
+      const fallback = isActiveDeleted ? ensureTempCascade(host, fallbackPath, false) : "";
       clearDeletedConversationDrafts(host, new Set([conv.cascadeId]));
-      clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
-      if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
-        selectCascade(fallback);
-      }
+      clearDeletedConversationApprovals(host, new Set([conv.cascadeId]));
+      batch(() => {
+        if (isActiveDeleted && selectedPath() !== fallbackPath) {
+          selectPath(fallbackPath);
+          if (!fallbackPath) selectWorkspaceId("");
+        }
+        clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
+        if (isActiveDeleted) {
+          selectCascade(fallback);
+        }
+      });
       showToast(zh.deleteConversationDirect, "success");
     } catch (error) {
       if (epochs.get(host) === epoch) {
@@ -3234,19 +3780,26 @@ function App() {
     }
     if (epochs.get(host) !== epoch) return;
     if (deleted.size > 0) {
-      const fallback = selectedHost() === host && deleted.has(selectedCascade())
-        ? ensureTempCascade(host, selectedPath(), false)
-        : "";
+      const isActiveDeleted = selectedHost() === host && deleted.has(selectedCascade());
+      const fallbackPath = isConfiguredProject() ? selectedPath() : "";
+      const fallback = isActiveDeleted ? ensureTempCascade(host, fallbackPath, false) : "";
       clearDeletedConversationDrafts(host, deleted);
-      clearDeletedReadingState(host, deleted, fallback);
-      setHistory(
-        hostKey(host),
-        "items",
-        hostHistory(host).items.filter((item) => !deleted.has(item.cascadeId)),
-      );
-      if (selectedHost() === host && deleted.has(selectedCascade())) {
-        selectCascade(fallback);
-      }
+      clearDeletedConversationApprovals(host, deleted);
+      batch(() => {
+        if (isActiveDeleted && selectedPath() !== fallbackPath) {
+          selectPath(fallbackPath);
+          if (!fallbackPath) selectWorkspaceId("");
+        }
+        clearDeletedReadingState(host, deleted, fallback);
+        setHistory(
+          hostKey(host),
+          "items",
+          hostHistory(host).items.filter((item) => !deleted.has(item.cascadeId)),
+        );
+        if (isActiveDeleted) {
+          selectCascade(fallback);
+        }
+      });
       showToast(zh.batchDeleteConversations(deleted.size), "success");
     }
   }
@@ -3279,29 +3832,47 @@ function App() {
     }
   }
 
-  async function moveConversationProject(host: string, conv: ConversationSummary, targetProjectPath: string) {
+  async function moveConversationProject(
+    host: string,
+    conv: ConversationSummary,
+    targetProjectPath: string,
+    targetWorkspaceId?: string,
+  ) {
     if (!host || !targetProjectPath) return;
     const epoch = epochs.get(host);
+    const targetWs = targetWorkspaceId
+      ? hostWorkspaces(host).find((w) => w.id === targetWorkspaceId)
+      : hostWorkspaces(host).find((w) => normalizePath(w.primaryPath) === normalizePath(targetProjectPath));
+    const targetPaths = targetWs?.paths.length ? targetWs.paths : [targetProjectPath];
     try {
       await invoke<string>("move_conversation_project", {
         host,
         cascadeId: conv.cascadeId,
         projectPath: targetProjectPath,
+        workspaceId: targetWs?.id ?? null,
+        workspacePaths: targetPaths,
       });
       if (epochs.get(host) !== epoch) return;
       const nextItems = hostHistory(host).items.map((item) =>
-        item.cascadeId === conv.cascadeId ? { ...item, workspacePaths: [targetProjectPath] } : item,
+        item.cascadeId === conv.cascadeId ? { ...item, workspacePaths: targetPaths } : item,
       );
       setHistory(hostKey(host), "items", nextItems);
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         const oldKey = makeChatKey(host, selectedPath(), conv.cascadeId);
         const newKey = makeChatKey(host, targetProjectPath, conv.cascadeId);
-        if (oldKey !== newKey && chats[oldKey]) {
-          setChats(newKey, { ...chats[oldKey] });
-        }
-        selectPath(targetProjectPath);
+        batch(() => {
+          if (oldKey !== newKey && chats[oldKey]) {
+            setChats(newKey, { ...chats[oldKey] });
+          }
+          selectPath(targetProjectPath);
+          if (targetWs) selectWorkspaceId(targetWs.id);
+          if (oldKey !== newKey && persistedCascadeId(conv.cascadeId)) {
+            setConversationRefresh((r) => r + 1);
+          }
+        });
       }
-      showToast(zh.moveConversationProject(projectAliasFor(host, targetProjectPath) || basename(targetProjectPath)), "success");
+      const label = targetWs ? workspaceDisplayName(host, targetWs) : projectAliasFor(host, targetProjectPath) || basename(targetProjectPath);
+      showToast(zh.moveConversationProject(label), "success");
       void loadHistory(host, epoch);
     } catch (error) {
       showToast(zh.moveConversationProject2(String(error)), "error");
@@ -3380,7 +3951,7 @@ function App() {
           if (queued) {
             pendingResume.delete(host);
             if (selectedHost() === host && selectedCascade() === queued.conv.cascadeId) {
-              void resumeConversation(host, queued.projectPath, queued.conv, false);
+              void resumeConversation(host, queued.projectPath, queued.conv, false, queued.workspaceId);
             }
           }
         }
@@ -3492,7 +4063,9 @@ function App() {
       await runWithHostKeyRetry(() => invoke("upgrade_language_server", { host }));
       if (epochs.get(host) !== epoch) return;
       resetHostChats(host);
-      if (selectedHost() === host) selectCascade(ensureTempCascade(host, selectedPath(), false));
+      if (selectedHost() === host) {
+        selectCascade(selectedPath() ? ensureTempCascade(host, selectedPath(), false) : "");
+      }
       await poll(host, epoch);
     } catch (error) {
       if (epochs.get(host) !== epoch) return;
@@ -3588,40 +4161,34 @@ function App() {
   }
 
   function showAdd(host: string, initialPath = "") {
+    const hostObj = hosts().find((h) => h.alias === host);
+    if (!hostObj) return;
     dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-    setAdding(host);
-    setNewPath(initialPath);
-    setProjectError("");
+    setWorkspaceModal({ kind: "create", host: hostObj, initialPath });
   }
 
-  function closeAdd() {
+  function openManageWorkspaceModal(host: string, project: SidebarProjectItem | Workspace, focusAddDir = false) {
+    const hostObj = hosts().find((h) => h.alias === host);
+    if (!hostObj) return;
+    const wsId = "primaryPath" in project ? project.id : project.id;
+    const wsPath = "primaryPath" in project ? project.primaryPath : project.path;
+    const resolved =
+      (wsId ? hostWorkspaces(host).find((w) => w.id === wsId) : undefined) ??
+      hostWorkspaces(host).find((w) => normalizePath(w.primaryPath) === normalizePath(wsPath));
+    if (!resolved) return;
+    dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    setWorkspaceModal({ kind: "manage", host: hostObj, workspace: resolved, focusAddDir });
+  }
+
+  function closeWorkspaceModal() {
     const trigger = dialogTrigger;
-    setAdding("");
+    setWorkspaceModal(null);
     queueMicrotask(() => (trigger?.isConnected ? trigger : openProjectButton)?.focus());
   }
-
-  async function addProject(event: SubmitEvent) {
-    event.preventDefault();
-    const host = adding();
-    const path = newPath().trim();
-    setAddingBusy(true);
-    setProjectError("");
-    try {
-      await invoke("add_project", { host, path });
-      await refresh();
-      setCollapsed(hostKey(host), false);
-      openInWorkspace(host, path, host === selectedHost() && path === selectedPath() ? selectedCascade() : "");
-      closeAdd();
-    } catch (error) {
-      setProjectError(String(error));
-    } finally {
-      setAddingBusy(false);
-    }
-  }
-
   // File Opening, Citation, Diff Navigation & Context Menu
   function openFileInEditor(info: {
     path: string;
+    rootPath?: string;
     startLine?: number;
     endLine?: number;
     column?: number;
@@ -3644,6 +4211,7 @@ function App() {
     setOpenFileRequest({
       host,
       project,
+      rootPath: info.rootPath,
       path: info.path,
       startLine: info.startLine,
       endLine: info.endLine,
@@ -3654,14 +4222,16 @@ function App() {
     });
     if (info.directory) return;
     const scopeKey = makeProjectScopeKey(host, project);
+    const recentPath = formatWorkspaceDisplayPath(activeWorkspacePaths(), info.path, info.rootPath);
     setRecentFilesByProject(scopeKey, (prev) => {
-      const next = [info.path, ...(prev ?? []).filter((p) => p !== info.path)];
+      const next = [recentPath, ...(prev ?? []).filter((p) => p !== recentPath)];
       return next.slice(0, 20);
     });
   }
 
   function openFileAtLine(info: {
     path: string;
+    rootPath?: string;
     startLine?: number;
     endLine?: number;
     column?: number;
@@ -3675,7 +4245,16 @@ function App() {
         (Boolean(project) &&
           (isImageFilePath(info.path) || (isHtmlFilePath(info.path) && !info.startLine))))
     ) {
-      setArtifactPreviewPath(info.path);
+      const resolved =
+        !isBrainArtifactPath(info.path) && activeWorkspacePaths().length > 1
+          ? resolveWorkspaceTargetPath(activeWorkspacePaths(), info.path, info.rootPath)
+          : null;
+      const targetPreviewPath = resolved
+        ? resolveFullPath(resolved.rootPath, resolved.relativePath)
+        : info.rootPath
+          ? resolveFullPath(info.rootPath, info.path)
+          : info.path;
+      setArtifactPreviewPath(targetPreviewPath);
       return;
     }
     openFileInEditor(info);
@@ -3685,6 +4264,7 @@ function App() {
   async function openComposerFileCitation(citation: string, isEditorCurrent: () => boolean) {
     const host = selectedHost();
     const project = selectedPath();
+    const roots = activeWorkspacePaths();
     const scope = chatKey();
     const fileIntent = openFileNonce;
     const intent = ++citationOpenIntent;
@@ -3699,15 +4279,22 @@ function App() {
     }
     const raw = extractCitationDisplayPath(citation);
     const location = parseFileLocation(raw);
-    const direct = toProjectRelativePath(project, raw);
-    const relative = toProjectRelativePath(project, location.path);
-    if (!relative || raw.startsWith("//") || raw.includes("://")) {
+    if (raw.startsWith("//") || raw.includes("://")) {
+      unusable();
+      return;
+    }
+    const directResolved = resolveWorkspaceTargetPath(roots, raw);
+    const locResolved = resolveWorkspaceTargetPath(roots, location.path);
+    const targetRoot = locResolved?.rootPath ?? directResolved?.rootPath ?? project;
+    const relative = locResolved?.relativePath ?? toProjectRelativePath(targetRoot, location.path);
+    const direct = directResolved?.rootPath === targetRoot ? directResolved.relativePath : toProjectRelativePath(targetRoot, raw);
+    if (!relative) {
       unusable();
       return;
     }
     const { dir, name } = splitFilePath(relative);
     try {
-      const entries = await invoke<{ name: string; directory: boolean }[]>("list_project_dir", { host, project, path: dir });
+      const entries = await invoke<{ name: string; directory: boolean }[]>("list_project_dir", { host, project: targetRoot, path: dir });
       if (!isCurrent() || !canBrowse()) return;
       // A real filename ending in #L12 takes priority over citation syntax.
       const exact = direct && direct !== relative ? entries.find((item) => item.name === splitFilePath(direct).name) : undefined;
@@ -3718,6 +4305,7 @@ function App() {
       }
       openFileInEditor({
         path: exact && direct ? direct : relative,
+        rootPath: targetRoot,
         directory: entry.directory,
         ...(!exact && !entry.directory ? { startLine: location.startLine, endLine: location.endLine, column: location.column } : {}),
       });
@@ -3822,24 +4410,26 @@ function App() {
     ];
   });
 
-  function openGitDiffInReview(diff: GitFileDiff & { staged: boolean }) {
+  function openGitDiffInReview(diff: GitFileDiff & { staged: boolean; rootPath?: string }) {
     const host = selectedHost();
     const project = selectedPath();
     if (!host || !project) return;
-    const uri = `git://${diff.staged ? "staged" : "working"}/${diff.path}`;
+    const targetRoot = diff.rootPath || project;
+    const fullPath = resolveFullPath(targetRoot, diff.path);
+    const uri = `git://${diff.staged ? "staged" : "working"}/${fullPath}`;
     setGitDiffPreview({
       host,
       project,
       item: {
         uri,
-        path: diff.path,
+        path: fullPath,
         originalContent: diff.originalContent,
         modifiedContent: diff.modifiedContent,
         additions: diff.additions,
         deletions: diff.deletions,
       },
     });
-    setSelectedDiffPath(diff.path);
+    setSelectedDiffPath(fullPath);
     selectPanel("Changes");
   }
 
@@ -3872,6 +4462,7 @@ function App() {
 
   function migrateGoalAndSideState(host: string, project: string, fromCascade: string, toCascade: string) {
     if (fromCascade === toCascade || !toCascade) return;
+    migrateConversationApproval(host, fromCascade, toCascade);
     const fromGoalKey = goalStorageKey(host, project, fromCascade);
     const toGoalKey = goalStorageKey(host, project, toCascade);
     const existingGoal = readStoredGoal(fromGoalKey);
@@ -4146,6 +4737,8 @@ function App() {
         images: null,
         effort: "low",
         ephemeral: true,
+        workspaceId: sideCascadeId ? null : activeWorkspace()?.id ?? null,
+        workspacePaths: sideCascadeId ? null : activeWorkspacePaths(),
         onUpdate: channel,
       });
       if (epochs.get(host) !== epoch) return false;
@@ -4771,13 +5364,16 @@ function App() {
       const host = selectedHost();
       const project = selectedPath();
       const current = selectedCascade();
-      if (host && project && isTemporaryCascadeId(current) && isTempChatEmpty(host, project, current)) {
+      if (host && isTemporaryCascadeId(current) && (!current || isTempChatEmpty(host, project, current))) {
         const restoredTemp = findRestoredTemporaryCascadeId(Object.keys(stored), host, project);
         if (restoredTemp && restoredTemp !== current) {
+          migrateConversationApproval(host, current, restoredTemp);
           activeTempByProject.set(makeProjectScopeKey(host, project), restoredTemp);
           selectCascade(restoredTemp);
-          setConversationNavigation(({ locations, index }) =>
-            migrateConversationNavigation(locations, index, host, project, current, restoredTemp));
+          if (current) {
+            setConversationNavigation(({ locations, index }) =>
+              migrateConversationNavigation(locations, index, host, project, current, restoredTemp));
+          }
         }
       }
     });
@@ -5111,7 +5707,7 @@ function App() {
   ) {
     if (
       !host ||
-      (!persistedCascadeId(initialCascade) && !project) ||
+      (!persistedCascadeId(initialCascade) && Boolean(project) && !projectPaths(host).includes(project)) ||
       !canSendQueuedMessageNow(key, initialCascade) ||
       isQueuedItemEditing(key, id)
     ) return;
@@ -5152,8 +5748,14 @@ function App() {
     const text = params.text.trim();
     const imageList = params.images ?? [];
     const model = sessions[hostKey(host)]?.model;
-    const hostOnline = sessions[hostKey(host)]?.phase === "online";
-    const canSendToTarget = hostOnline && Boolean(model) && (projectPaths(host).includes(project) || Boolean(backendCascadeId));
+    const canSendToTarget = canDispatchToTarget({
+      host,
+      project,
+      configuredProjects: allConfiguredProjectPaths(host),
+      backendCascadeId,
+      phase: sessions[hostKey(host)]?.phase,
+      model,
+    });
     const wasPending = Boolean(chats[activeKey]?.pending);
     if (
       (!text && imageList.length === 0) ||
@@ -5216,6 +5818,10 @@ function App() {
     if (chatKey() === activeKey) scroll();
 
     try {
+      const ws =
+        host === selectedHost() && activeWorkspace() && normalizePath(activeWorkspace()!.primaryPath) === normalizePath(project)
+          ? activeWorkspace()
+          : hostWorkspaces(host).find((w) => normalizePath(w.primaryPath) === normalizePath(project));
       const returnedCascadeId = await invoke<string>("dispatch_message", {
         host,
         project,
@@ -5224,6 +5830,8 @@ function App() {
         cascadeId: backendCascadeId || null,
         images: wireImages.length > 0 ? wireImages : null,
         effort: params.effort ?? (selectedEffort() || null),
+        workspaceId: ws?.id ?? null,
+        workspacePaths: ws?.paths.length ? ws.paths : project ? [project] : null,
       });
       if (epochs.get(host) !== epoch) return false;
       if (returnedCascadeId && returnedCascadeId !== backendCascadeId) {
@@ -5340,6 +5948,9 @@ function App() {
       if (targetStarted) return;
       targetStarted = true;
       finalCascadeId = id;
+      if (id && id !== cascadeId) {
+        copyConversationApproval(host, cascadeId, id);
+      }
       const nextKey = makeChatKey(host, project, id);
       const showTarget = chatKey() === sourceKey;
       const fresh = stepIndex === 0 && id !== cascadeId;
@@ -5393,10 +6004,19 @@ function App() {
           applyStreamingAssistantPatch(activeKey, { text: event.text });
           break;
         case "approvals": {
-          const prevCount = chats[activeKey]?.approvals?.length ?? 0;
+          const prevApprovals = [...(chats[activeKey]?.approvals ?? [])];
           setChats(activeKey, "approvals", event.items);
-          if (prevCount === 0 && event.items.length > 0) {
-            notifyIfNeeded("approval", host, project, finalCascadeId);
+          if (event.items.length > 0) {
+            const { shouldNotifyManual } = enforceConversationApprovalPolicy(
+              host,
+              project,
+              finalCascadeId,
+              event.items,
+              prevApprovals,
+            );
+            if (shouldNotifyManual) {
+              notifyIfNeeded("approval", host, project, finalCascadeId);
+            }
           }
           break;
         }
@@ -5507,18 +6127,32 @@ function App() {
   // Derived Composer Footer Status & Workbench Props
   const activeProjectScope = createMemo(() => makeProjectScopeKey(selectedHost(), selectedPath()));
 
-  function fileCandidateScope(host: string, path: string) {
+  function fileCandidateScope(host: string, path: string, workspaceId?: string) {
     if (!host || !path) return;
+    const list = hostWorkspaces(host);
+    const ws =
+      (workspaceId ? list.find((w) => w.id === workspaceId) : undefined) ??
+      list.find((w) => normalizePath(w.primaryPath) === normalizePath(path)) ??
+      list.find((w) => w.paths.some((p) => normalizePath(p) === normalizePath(path)));
+    if (ws) {
+      return {
+        host,
+        project: ws.primaryPath,
+        ...(ws.paths.length > 1 ? { roots: ws.paths } : {}),
+      };
+    }
     const project = projectPaths(host).find((item) => normalizePath(item) === normalizePath(path));
     if (project) return { host, project };
   }
 
   function invalidateFileCandidates(host: string, path: string) {
-    const scope = fileCandidateScope(host, path);
+    const scope = fileCandidateScope(host, path, host === selectedHost() ? selectedWorkspaceId() : undefined);
     if (scope) fileCandidates.invalidate(scope);
   }
 
-  const activeFileCandidateScope = createMemo(() => fileCandidateScope(selectedHost(), selectedPath()));
+  const activeFileCandidateScope = createMemo(() =>
+    fileCandidateScope(selectedHost(), selectedPath(), activeWorkspace()?.id),
+  );
   const activeMentionConversations = createMemo<readonly MentionConversationItem[]>(() => {
     const host = selectedHost();
     const currentId = activePersistedCascade();
@@ -5743,7 +6377,7 @@ function App() {
     const hasDiffs = effectiveDiffItems().length > 0;
     const emptyNewChat = c
       ? !c.loading && c.messages.length === 0 && !c.pending
-      : isConfiguredProject() && !activePersistedCascade();
+      : (isConfiguredProject() || Boolean(selectedCascade())) && !activePersistedCascade();
     if (!hasDiffs && emptyNewChat) {
       if (untrack(inspector)) {
         setInspector(false);
@@ -5789,14 +6423,14 @@ function App() {
             trapOverlayTab(event, event.currentTarget);
           }
         }}>
-          <div class="brand">
+          <div class="brand" data-tauri-drag-region={macDragRegion()}>
             <OrbitMark />
-            <strong>Antigravity</strong>
+            <strong>{t.brand.name}</strong>
             <span class="studio-badge">{ui("studio")}</span>
           </div>
           <div class="rail-tools">
             <div class="rail-action-row">
-              <button class="new-chat-btn" disabled={!ready()} onClick={() => startNewChat()}>
+              <button class="new-chat-btn" disabled={!canStartNewChat()} onClick={() => startNewChat()}>
                 <Plus size={15} />
                 <span>{t.sidebar.newChat}</span>
               </button>
@@ -5924,6 +6558,11 @@ function App() {
                               selectedProjectPath={
                                 view() === "workspace" && selectedHost() === host.alias ? selectedPath() : null
                               }
+                              selectedWorkspaceId={
+                                view() === "workspace" && selectedHost() === host.alias
+                                  ? (activeWorkspace()?.id ?? null)
+                                  : null
+                              }
                               selectedCascadeId={
                                 view() === "workspace" && selectedHost() === host.alias ? activePersistedCascade() : null
                               }
@@ -5931,11 +6570,22 @@ function App() {
                               conversationStatuses={conversationStatusesForHost(host.alias)}
                               unreadCascadeIds={unreadCascadeSetForHost(host.alias)}
                               awaitingApprovalCascadeIds={awaitingApprovalSetForHost(host.alias)}
-                              onToggleProjectCollapse={(path) => void toggleProjectCollapse(host.alias, path)}
-                              onSelectProject={(path) => openInWorkspace(host.alias, path, "")}
-                              onNewChatInProject={(path) => startNewChat(host.alias, path)}
-                              onTogglePinProject={(path, nextPinned) => void togglePinProject(host.alias, path, nextPinned)}
-                              onRenameProjectAlias={(path, nextAlias) => void renameProjectAlias(host.alias, path, nextAlias)}
+                              onToggleProjectCollapse={(path, wsId) => void toggleProjectCollapse(host.alias, path, wsId)}
+                              onSelectProject={(path, wsId) => openInWorkspace(host.alias, path, "", wsId)}
+                              onNewChatInProject={(path, wsId) => startNewChat(host.alias, path, wsId)}
+                              onNewUnmappedChat={() => startNewChat(host.alias, "")}
+                              onTogglePinProject={(path, nextPinned, wsId) =>
+                                void togglePinProject(host.alias, path, nextPinned, wsId)
+                              }
+                              onRenameProjectAlias={(path, nextAlias, wsId) =>
+                                void renameProjectAlias(host.alias, path, nextAlias, wsId)
+                              }
+                              onManageWorkspace={(project, focusAddDir) =>
+                                openManageWorkspaceModal(host.alias, project, focusAddDir)
+                              }
+                              onSetWorkspacePrimaryDir={(wsId, dirPath) =>
+                                void switchWorkspacePrimaryDir(host.alias, wsId, dirPath)
+                              }
                               onCopyProjectPath={(path) =>
                                 void copyText(path).then((ok) => {
                                   if (ok) showToast(zh.text, "success");
@@ -5946,10 +6596,10 @@ function App() {
                               onArchiveAllInProject={(_path, ids) =>
                                 void batchArchiveConversations(host.alias, ids, true)
                               }
-                              onHideProject={(path) => void hideProject(host.alias, path)}
-                              onSelectConversation={(projectPath, conv) => {
+                              onHideProject={(path, wsId) => void hideProject(host.alias, path, wsId)}
+                              onSelectConversation={(projectPath, conv, wsId) => {
                                 closeCompactRail();
-                                void resumeConversation(host.alias, projectPath, conv);
+                                void resumeConversation(host.alias, projectPath, conv, true, wsId);
                               }}
                               onTogglePinConversation={(conv, nextPinned) =>
                                 void setConversationPinned(host.alias, conv, nextPinned)
@@ -5963,8 +6613,8 @@ function App() {
                               onForkConversation={(conv) =>
                                 void forkConversation(host.alias, conv.cascadeId, undefined, conv.workspacePaths[0])
                               }
-                              onMoveConversationToProject={(conv, targetPath) =>
-                                void moveConversationProject(host.alias, conv, targetPath)
+                              onMoveConversationToProject={(conv, targetPath, targetWsId) =>
+                                void moveConversationProject(host.alias, conv, targetPath, targetWsId)
                               }
                               onCopySessionId={(conv) =>
                                 void copyText(conv.cascadeId).then((ok) => {
@@ -6089,6 +6739,7 @@ function App() {
                   onAddSshHost={openAddSshModal}
                   onEditSshHost={openEditSshModal}
                   onDeletedHost={async (alias) => {
+                    clearHostConversationApprovals(alias);
                     finishDisconnect(alias);
                     await refresh();
                   }}
@@ -6149,7 +6800,7 @@ function App() {
           }
         >
           <div class="workspace-shell" inert={compactRailOpen()}>
-            <header class="topbar">
+            <header class="topbar" data-tauri-drag-region={macDragRegion()}>
               <div class="breadcrumbs">
                 <button
                   ref={compactRailToggle}
@@ -6164,12 +6815,36 @@ function App() {
                   <PanelLeft size={16} />
                 </button>
                 <span title={current()?.label}>{current()?.label ?? t.topbar.workspace}</span>
-                <Show when={selectedPath()}>
+                <Show
+                  when={selectedPath()}
+                  fallback={
+                    <Show when={Boolean(selectedCascade())}>
+                      <span class="slash">/</span>
+                      <strong>{projectSidebarTreeText.span8}</strong>
+                    </Show>
+                  }
+                >
                   <span class="slash">/</span>
-                  <strong title={selectedPath()}>{projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}</strong>
+                  <strong title={activeWorkspacePaths().join("\n")}>
+                    {activeWorkspaceDisplayName()}
+                  </strong>
+                  <Show when={activeWorkspace() && activeWorkspacePaths().length > 1}>
+                    <button
+                      type="button"
+                      class="ws-multi-pill"
+                      title={`点击管理工作区目录：\n${activeWorkspacePaths().join("\n")}`}
+                      onClick={() => {
+                        const ws = activeWorkspace();
+                        if (ws) openManageWorkspaceModal(selectedHost(), ws, false);
+                      }}
+                    >
+                      <Layers size={11} />
+                      <span>{activeWorkspacePaths().length} 目录</span>
+                    </button>
+                  </Show>
                 </Show>
               </div>
-              <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel}>
+              <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel} data-tauri-drag-region="false">
                 <button
                   type="button"
                   class="mode-btn"
@@ -6197,13 +6872,13 @@ function App() {
                 <button
                   type="button"
                   class="topbar-search-btn"
-                  title={zh.globalSearchTitle(shortcutCombo("globalSearch"))}
+                  title={zh.globalSearchTitle(formatShortcutDisplay(shortcutCombo("globalSearch")))}
                   aria-label={zh.ariaLabel}
                   onClick={() => setGlobalSearchOpen(true)}
                 >
                   <Search size={13} />
                   <span class="topbar-search-label">{zh.workbenchTabsLabel2}</span>
-                  <kbd class="topbar-kbd">{shortcutCombo("globalSearch")}</kbd>
+                  <kbd class="topbar-kbd">{formatShortcutDisplay(shortcutCombo("globalSearch"))}</kbd>
                 </button>
                 <Show
                   when={session().upgrading}
@@ -6352,7 +7027,7 @@ function App() {
                     }
                   >
                     <Show
-                      when={session().phase === "online" && (selectedPath() || activePersistedCascade())}
+                      when={session().phase === "online" && (selectedPath() || Boolean(selectedCascade()))}
                       fallback={
                         <Show
                           when={!(filesVisible() && canBrowse())}
@@ -6386,6 +7061,8 @@ function App() {
                               kind={current()?.kind}
                               connect={() => connect(selectedHost())}
                               add={() => showAdd(selectedHost())}
+                              newChat={() => startNewChat(selectedHost(), "")}
+                              canNewChat={canStartNewChat()}
                               open={() => login("open_login")}
                               submit={() => login("submit_login")}
                               manageLs={() => openSettings(selectedHost())}
@@ -6531,7 +7208,7 @@ function App() {
                                 type="button"
                                 class="icon"
                                 classList={{ active: chatFindOpen() }}
-                                title={zh.title3}
+                                title={zh.chatFindTitle(formatShortcutDisplay(shortcutCombo("chatFind")))}
                                 aria-label={zh.ariaLabel2}
                                 onClick={() => setChatFindOpen((prev) => !prev)}
                               >
@@ -6609,37 +7286,42 @@ function App() {
                                     <div class="chat-empty">
                                       <OrbitMark />
                                       <h2>{t.chat.emptyTitle}</h2>
-                                      <p>
-                                        {t.chat.emptyDescriptionPrefix}
-                                        <strong>
-                                          {projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}
-                                        </strong>
-                                        {t.chat.emptyDescriptionSuffix}
-                                      </p>
-                                      <div class="prompts">
-                                        <For each={t.chat.starterPromptCards}>
-                                          {(card) => (
-                                            <button
-                                              type="button"
-                                              class="prompt-card"
-                                              onClick={() => {
-                                                const key = chatKey();
-                                                writeComposerDraft(key, updateDraftText(readComposerDraft(key), card.prompt, "replace"));
-                                                queueMicrotask(() => composerInputRef?.focus());
-                                              }}
-                                            >
-                                              <span class="prompt-card-icon">
-                                                <StarterPromptIcon kind={card.icon} />
-                                              </span>
-                                              <span class="prompt-card-body">
-                                                <span class="prompt-card-title">{card.title}</span>
-                                                <span class="prompt-card-sub">{card.subtitle}</span>
-                                              </span>
-                                              <ArrowUpRight size={14} class="prompt-card-arrow" />
-                                            </button>
-                                          )}
-                                        </For>
-                                      </div>
+                                      <Show
+                                        when={selectedPath()}
+                                        fallback={<p>{t.chat.emptyNoProjectDescription}</p>}
+                                      >
+                                        <p>
+                                          {t.chat.emptyDescriptionPrefix}
+                                          <strong>
+                                            {activeWorkspaceDisplayName()}
+                                          </strong>
+                                          {t.chat.emptyDescriptionSuffix}
+                                        </p>
+                                        <div class="prompts">
+                                          <For each={t.chat.starterPromptCards}>
+                                            {(card) => (
+                                              <button
+                                                type="button"
+                                                class="prompt-card"
+                                                onClick={() => {
+                                                  const key = chatKey();
+                                                  writeComposerDraft(key, updateDraftText(readComposerDraft(key), card.prompt, "replace"));
+                                                  queueMicrotask(() => composerInputRef?.focus());
+                                                }}
+                                              >
+                                                <span class="prompt-card-icon">
+                                                  <StarterPromptIcon kind={card.icon} />
+                                                </span>
+                                                <span class="prompt-card-body">
+                                                  <span class="prompt-card-title">{card.title}</span>
+                                                  <span class="prompt-card-sub">{card.subtitle}</span>
+                                                </span>
+                                                <ArrowUpRight size={14} class="prompt-card-arrow" />
+                                              </button>
+                                            )}
+                                          </For>
+                                        </div>
+                                      </Show>
                                     </div>
                                   }
                                 >
@@ -6856,6 +7538,7 @@ function App() {
                                                 role="user"
                                                 text={echo().text}
                                                 images={echo().images}
+                                                slashCommands={activeSlashCommands()}
                                                 showSuggestions={false}
                                                 showActions={false}
                                               />
@@ -7063,6 +7746,10 @@ function App() {
                               onSelectModel={(id) => setSessions(hostKey(selectedHost()), "model", id)}
                               selectedEffort={selectedEffort()}
                               onSelectEffort={setSelectedEffort}
+                              approvalPolicyOverride={activeConversationApproval().overridePolicy}
+                              effectiveApprovalPolicy={activeConversationApproval().effectivePolicy}
+                              globalApprovalPolicy={globalApprovalPolicy()}
+                              onSelectApprovalPolicy={setActiveConversationApprovalPolicy}
                               images={composerImages[chatKey()] ?? []}
                               onImagesChange={(next) => setComposerImages(chatKey(), next)}
                               quotes={composerQuotes[chatKey()] ?? []}
@@ -7134,7 +7821,7 @@ function App() {
                                 }
                                 queueMicrotask(() => composerInputRef?.focus());
                               }}
-                              placeholder={t.chat.inputPlaceholder}
+                              placeholder={selectedPath() ? t.chat.inputPlaceholder : t.chat.inputPlaceholderNoProject}
                               inputAriaLabel={t.chat.inputAriaLabel}
                               modelAriaLabel={t.chat.modelAriaLabel}
                               loadingModelsLabel={t.chat.loadingModels}
@@ -7214,6 +7901,7 @@ function App() {
                     <ProjectFiles
                       host={item.host}
                       project={item.project}
+                      roots={workspaceRootsFor(item.host, item.project)}
                       connected={
                         projectPaths(item.host).includes(item.project) &&
                         (sessions[hostKey(item.host)]?.phase === "online" || !!sessions[hostKey(item.host)]?.filesReady)
@@ -7243,6 +7931,7 @@ function App() {
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
+                      codeFont={codeFontSettings()}
                     />
                   )}
                 </For>
@@ -7252,11 +7941,13 @@ function App() {
                   <WorkspaceSearchPanel
                     host={selectedHost()}
                     project={selectedPath()}
+                    roots={activeWorkspacePaths()}
                     visible={panelOpen() && tab() === "Search"}
                     connected={canBrowse()}
-                    onOpenMatch={(path, line, column, literal) =>
+                    onOpenMatch={(path, line, column, literal, rootPath) =>
                       openFileInEditor({
                         path,
+                        rootPath,
                         startLine: line,
                         column,
                         searchMatch: { literal },
@@ -7270,9 +7961,10 @@ function App() {
                   <GitPanel
                     host={selectedHost()}
                     project={selectedPath()}
+                    roots={activeWorkspacePaths()}
                     visible={panelOpen() && tab() === "Git"}
                     connected={canBrowse()}
-                    onOpenFile={(path) => openFileAtLine({ path })}
+                    onOpenFile={(path, rootPath) => openFileAtLine({ path, rootPath })}
                     onOpenGitDiff={(diff) => openGitDiffInReview(diff)}
                     onDraftCommitMessage={(diffSummary) => draftCommitMessageInComposer(diffSummary)}
                   />
@@ -7296,6 +7988,7 @@ function App() {
                       <DiffReview
                         host={host}
                         project={project}
+                        roots={workspaceRootsFor(host, project)}
                         items={effectiveDiffItems()}
                         selectedPath={selectedDiffPath()}
                         embedded={true}
@@ -7318,6 +8011,7 @@ function App() {
                           }
                         }}
                         onClose={() => setInspector(false)}
+                        codeFont={codeFontSettings()}
                       />
                     );
                   }}
@@ -7329,13 +8023,14 @@ function App() {
                   host={selectedHost()}
                   hostLabel={current()?.label}
                   hostKind={current()?.kind}
-                  cwd={selectedPath()}
+                  cwd={activeWorkspace()?.primaryPath || selectedPath()}
                   onCountChange={setTerminalCount}
                   onHostKeyPrompt={promptHostKeyTrust}
                   onOpenLocation={(host, project, location) => {
                     if (host !== selectedHost() || project !== selectedPath() || !isConfiguredProject()) return;
                     openFileInEditor(location);
                   }}
+                  terminalSettings={terminalRuntimeSettings()}
                 />
 
                 {/* Usage & Overview */}
@@ -7451,62 +8146,31 @@ function App() {
           </div>
         </Show>
 
-        {/* Add Project Dialog */}
-        <Show when={adding()}>
-          <dialog
-            class="dialog"
-            ref={(element) => queueMicrotask(() => element.showModal())}
-            aria-labelledby="add-title"
-            onClose={closeAdd}
-            onCancel={(event) => {
-              event.preventDefault();
-              closeAdd();
-            }}
-            onClick={(event) => {
-              if (!addingBusy() && isDialogBackdropClick(event)) {
-                closeAdd();
-              }
-            }}
-          >
-            <form onSubmit={addProject}>
-              <div class="dialog-top">
-                <div class="emblem">
-                  <FolderPlus size={22} />
-                </div>
-                <button
-                  class="icon"
-                  type="button"
-                  title={t.dialog.close}
-                  aria-label={t.dialog.close}
-                  onClick={closeAdd}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-              <h2 id="add-title">{t.dialog.addProjectTitle}</h2>
-              <p>{t.dialog.addProjectDesc(addingHost()?.label ?? adding(), addingHost()?.kind)}</p>
-              <label for="project-path">{t.dialog.projectPathLabel}</label>
-              <input
-                id="project-path"
-                autofocus
-                placeholder={t.dialog.projectPathPlaceholder(addingHost()?.kind)}
-                value={newPath()}
-                onInput={(event) => setNewPath(event.currentTarget.value)}
-              />
-              <Show when={projectError()}>
-                <div class="notice error">{projectError()}</div>
-              </Show>
-              <div class="dialog-buttons">
-                <button type="button" class="secondary" onClick={closeAdd}>
-                  {t.dialog.cancel}
-                </button>
-                <button class="primary" disabled={addingBusy() || !newPath().trim()}>
-                  {t.dialog.addFolder}
-                </button>
-              </div>
-            </form>
-          </dialog>
-        </Show>
+        {/* Create / Manage Workspace Dialog */}
+        <WorkspaceModal
+          mode={workspaceModal()}
+          onClose={closeWorkspaceModal}
+          onCreated={async (host, created) => {
+            await refresh();
+            setCollapsed(hostKey(host), false);
+            openInWorkspace(
+              host,
+              created.primaryPath,
+              host === selectedHost() && created.id === selectedWorkspaceId() ? selectedCascade() : "",
+              created.id,
+            );
+            showToast(
+              created.paths.length > 1
+                ? `已创建多目录工作区「${created.name}」（${created.paths.length} 个目录）`
+                : `已添加项目「${created.name}」`,
+              "success",
+            );
+          }}
+          onUpdated={async (host, updated) => {
+            await applyUpdatedWorkspace(host, updated);
+          }}
+          onRequestDelete={(host, ws) => void deleteWorkspaceWithConfirm(host, ws)}
+        />
 
         {/* Add / Edit SSH Host Modal */}
         <SshHostModal
@@ -7708,6 +8372,8 @@ function SwitchPhase(props: {
   kind?: TargetKind;
   connect: () => unknown;
   add: () => unknown;
+  newChat?: () => unknown;
+  canNewChat?: boolean;
   open: () => unknown;
   submit: () => unknown;
   manageLs: () => unknown;
@@ -7735,9 +8401,16 @@ function SwitchPhase(props: {
       </Show>
       <Show when={props.phase === "online"}>
         <p>{t.empty.onlineNoProjectDescription(props.kind)}</p>
-        <button class="primary" onClick={props.add}>
-          <FolderPlus size={16} /> {t.sidebar.addProjectFolder}
-        </button>
+        <div class="empty-actions">
+          <button class="primary" onClick={props.add}>
+            <FolderPlus size={16} /> {t.sidebar.addProjectFolder}
+          </button>
+          <Show when={props.newChat}>
+            <button type="button" class="secondary" disabled={!props.canNewChat} onClick={props.newChat}>
+              <Plus size={15} /> {t.sidebar.newChat}
+            </button>
+          </Show>
+        </div>
       </Show>
       <Show when={props.phase === "signIn" || props.phase === "authorizing"}>
         <form
@@ -7773,5 +8446,6 @@ function SwitchPhase(props: {
   );
 }
 
+initPlatform();
 initTheme();
 render(() => <App />, document.getElementById("root")!);

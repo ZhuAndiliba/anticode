@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-desktop",
+  "name": "anticode",
   "version": "0.3.4",
   "license": "GPL-3.0-only",
   "private": true,
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "@xterm/addon-fit": "^0.11.0",

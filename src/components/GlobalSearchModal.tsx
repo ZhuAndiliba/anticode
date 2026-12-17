@@ -24,6 +24,7 @@ import { Portal } from "solid-js/web";
 import "./GlobalSearchModal.css";
 import { commonText, globalSearchModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { formatShortcutTokens, matchesShortcutCombo } from "../lib/hotkeys";
 import { escapeRegExp, pathBasename } from "../lib/paths";
 import type { ConversationBodyHit } from "../lib/conversationSearch";
 
@@ -123,10 +124,8 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
       if (props.enableShortcut === false) return;
       if (
-        (event.ctrlKey || event.metaKey) &&
-        event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "f"
+        matchesShortcutCombo(event, props.shortcutCombo || "Mod+Alt+F") ||
+        matchesShortcutCombo(event, "Mod+Alt+F")
       ) {
         event.preventDefault();
         if (props.open) {
@@ -538,7 +537,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
                 <span>{zh.span10}</span>
               </span>
               <span class="ag-gsearch-hint">
-                <For each={(props.shortcutCombo || "Ctrl+Alt+F").split("+")}>
+                <For each={formatShortcutTokens(props.shortcutCombo || "Mod+Alt+F")}>
                   {(key) => <kbd>{key}</kbd>}
                 </For>
                 <span>{zh.span11}</span>

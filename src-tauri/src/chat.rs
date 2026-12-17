@@ -759,25 +759,252 @@ fn user_input_images(step: &Value) -> Vec<HistoryImage> {
     images
 }
 
-fn user_input_text(step: &Value) -> Option<String> {
-    let input = step.get("userInput")?;
-    if let Some(items) = input["items"].as_array() {
-        let joined = items
+const STRUCTURED_SLASH_POINTERS: [&str; 22] = [
+    "/item/slashCommand/info/name",
+    "/item/slashCommand/name",
+    "/item/slashCommand/command",
+    "/slashCommand/info/name",
+    "/slashCommand/name",
+    "/slashCommand/command",
+    "/item/slash_command/info/name",
+    "/item/slash_command/name",
+    "/item/slash_command/command",
+    "/slash_command/info/name",
+    "/slash_command/name",
+    "/slash_command/command",
+    "/item/workflow/info/name",
+    "/item/workflow/name",
+    "/workflow/info/name",
+    "/workflow/name",
+    "/item/skill/info/name",
+    "/item/skill/name",
+    "/item/skill/skillName",
+    "/skill/info/name",
+    "/skill/name",
+    "/skill/skillName",
+];
+
+fn normalize_structured_slash_token(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_start_matches('/').trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some(format!("/{name}"))
+}
+
+fn extract_structured_slash_token(value: &Value) -> Option<String> {
+    STRUCTURED_SLASH_POINTERS
+        .iter()
+        .find_map(|ptr| value.pointer(ptr).and_then(Value::as_str))
+        .and_then(normalize_structured_slash_token)
+}
+
+fn extract_skill_tag_names(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut names = Vec::new();
+    let mut cursor = 0;
+    while let Some(open_rel) = lower[cursor..].find("<skill>") {
+        let content_start = cursor + open_rel + "<skill>".len();
+        let Some(close_rel) = lower[content_start..].find("</skill>") else {
+            break;
+        };
+        let inner = &text[content_start..content_start + close_rel];
+        let inner_lower = &lower[content_start..content_start + close_rel];
+
+        let quoted = inner_lower.find("use the").and_then(|idx| {
+            let after = &inner[idx + "use the".len()..];
+            if !after.chars().next().is_some_and(char::is_whitespace) {
+                return None;
+            }
+            let rest = after.trim_start().strip_prefix('"')?;
+            let q2 = rest.find('"')?;
+            let tail = rest[q2 + 1..].trim_start().to_ascii_lowercase();
+            if tail.starts_with("skill") {
+                let name = rest[..q2].trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            } else {
+                None
+            }
+        });
+
+        let folder = inner_lower
+            .find("path to the skill file is:")
+            .and_then(|idx| {
+                let after = inner[idx + "path to the skill file is:".len()..].trim_start();
+                let path = after
+                    .split(|c: char| c.is_whitespace() || c == '<')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let mut prev = None;
+                let mut last = None;
+                for seg in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    prev = last;
+                    last = Some(seg);
+                }
+                match last {
+                    Some(seg) if seg.eq_ignore_ascii_case("skill.md") => prev,
+                    other => other,
+                }
+                .map(str::to_owned)
+            });
+
+        if let Some(name) = quoted.or(folder) {
+            names.push(name);
+        }
+        cursor = content_start + close_rel + "</skill>".len();
+    }
+    names
+}
+
+fn has_inline_at_slash_mention(text: &str, cmd_key: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix("@[") else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    rest[..end]
+        .trim()
+        .strip_prefix('/')
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case(cmd_key))
+}
+
+fn prepend_slash_if_missing(token: &str, text: &str) -> String {
+    let key = token.trim_start_matches('/').to_ascii_lowercase();
+    let already_in_text = chat_ops::parse_leading_slash_command(text)
+        .is_some_and(|(cmd, _)| cmd == key)
+        || extract_skill_tag_names(text)
             .iter()
-            .filter_map(|item| item["text"].as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("");
-        if !joined.trim().is_empty() {
-            return Some(joined);
+            .any(|name| name.eq_ignore_ascii_case(&key))
+        || has_inline_at_slash_mention(text, &key);
+    if already_in_text {
+        return text.trim_start_matches([' ', '\t']).to_owned();
+    }
+    let trimmed_leading = text.trim_start_matches([' ', '\t']);
+    if trimmed_leading.is_empty() {
+        token.to_owned()
+    } else if trimmed_leading.starts_with(['\n', '\r']) {
+        format!("{token}{trimmed_leading}")
+    } else {
+        format!("{token} {trimmed_leading}")
+    }
+}
+
+fn join_user_input_items(items: &[Value]) -> Option<(String, bool)> {
+    let plain_text: String = items
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let leading_plain_cmd =
+        chat_ops::parse_leading_slash_command(&plain_text).map(|(cmd, _)| cmd);
+    let skill_tag_names: HashSet<String> = extract_skill_tag_names(&plain_text)
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut out = String::new();
+    let mut seen_structured = HashSet::new();
+    let mut saw_structured = false;
+    let mut last_was_structured = false;
+    let mut skipped_leading_structured = false;
+
+    for item in items {
+        if let Some(token) = extract_structured_slash_token(item) {
+            saw_structured = true;
+            let key = token.trim_start_matches('/').to_ascii_lowercase();
+            let already_in_text = leading_plain_cmd.as_deref() == Some(key.as_str())
+                || skill_tag_names.contains(&key)
+                || has_inline_at_slash_mention(&plain_text, &key);
+            if already_in_text || !seen_structured.insert(key) {
+                if out.trim().is_empty() {
+                    out.clear();
+                    skipped_leading_structured = true;
+                }
+            } else {
+                if out.trim().is_empty() {
+                    out.clear();
+                } else if !out.chars().last().is_some_and(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(&token);
+                last_was_structured = true;
+            }
+        }
+        if let Some(text) = item["text"].as_str().filter(|text| !text.is_empty()) {
+            if out.is_empty() && skipped_leading_structured {
+                let trimmed = text.trim_start();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                    skipped_leading_structured = false;
+                }
+            } else if last_was_structured {
+                if text.starts_with(['\n', '\r']) {
+                    out.push_str(text);
+                    last_was_structured = false;
+                } else {
+                    let trimmed = text.trim_start_matches([' ', '\t']);
+                    if trimmed.starts_with(['\n', '\r']) {
+                        out.push_str(trimmed);
+                        last_was_structured = false;
+                    } else if !trimmed.is_empty() {
+                        out.push(' ');
+                        out.push_str(trimmed);
+                        last_was_structured = false;
+                    }
+                }
+            } else {
+                out.push_str(text);
+            }
         }
     }
+
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some((out, saw_structured))
+    }
+}
+
+fn user_input_text(step: &Value) -> Option<String> {
+    let input = step.get("userInput")?;
+    if let Some(items) = input["items"].as_array()
+        && let Some((reconstructed, saw_structured_slash)) = join_user_input_items(items)
+    {
+        if !saw_structured_slash
+            && chat_ops::parse_leading_slash_command(&reconstructed).is_none()
+            && let Some(resp) = input["userResponse"].as_str()
+            && let Some((resp_cmd, resp_trailing)) = chat_ops::parse_leading_slash_command(resp)
+            && !resp_trailing.is_empty()
+            && resp_trailing == reconstructed.trim()
+        {
+            let raw_token = resp
+                .split_whitespace()
+                .next()
+                .filter(|t| t.starts_with('/'))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/{resp_cmd}"));
+            return Some(format!("{raw_token} {}", reconstructed.trim()));
+        }
+        return Some(reconstructed);
+    }
+
+    let top_level_slash = extract_structured_slash_token(input);
     for field in ["userResponse", "query"] {
         if let Some(text) = input[field].as_str().filter(|text| !text.trim().is_empty()) {
+            if let Some(token) = top_level_slash {
+                return Some(prepend_slash_if_missing(&token, text));
+            }
             return Some(text.to_owned());
         }
     }
-    None
+    top_level_slash
 }
 
 fn assistant_step_text(step: &Value) -> Option<&str> {
@@ -2262,7 +2489,11 @@ pub async fn list_conversations_hydrated(
     extra_known_ids: &[String],
     hydrate_from_disk: bool,
 ) -> Result<Vec<ConversationSummary>> {
-    let project_uri = project.map(workspace_uri).transpose()?;
+    let project_uri = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(workspace_uri)
+        .transpose()?;
     let (mut response, product_items) = tokio::try_join!(
         remote.unary("GetAllCascadeTrajectories", json!({})),
         async { Ok(fetch_product_conversations(remote).await) },
@@ -3521,13 +3752,65 @@ pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
     Ok(parse_user_quota(&user_status, quota_summary.as_ref()))
 }
 
-pub async fn start(remote: &Remote, path: &str) -> Result<String> {
+pub fn build_workspace_uris(paths: &[String]) -> Result<Vec<String>> {
+    let uris = start_cascade_workspace_uris_for_paths(paths)?;
+    ensure!(
+        !uris.is_empty(),
+        "At least one workspace directory path is required"
+    );
+    Ok(uris)
+}
+
+pub fn start_cascade_workspace_uris_for_paths(paths: &[String]) -> Result<Vec<String>> {
+    let mut uris = Vec::new();
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let uri = workspace_uri(trimmed)?;
+        if !uris.iter().any(|existing| existing == &uri) {
+            uris.push(uri);
+        }
+    }
+    Ok(uris)
+}
+
+pub fn start_cascade_workspace_uris(path: &str) -> Result<Vec<String>> {
+    start_cascade_workspace_uris_for_paths(&[path.to_owned()])
+}
+
+pub fn start_cascade_payload(path: &str) -> Result<Value> {
+    Ok(json!({
+        "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+        "workspaceUris": start_cascade_workspace_uris(path)?
+    }))
+}
+
+pub fn validate_dispatch_project(
+    configured_projects: Option<&[String]>,
+    existing_cascade: Option<&str>,
+    project: &str,
+) -> Result<String> {
+    let project_trimmed = project.trim().to_owned();
+    if existing_cascade.is_none() && !project_trimmed.is_empty() {
+        let is_configured = configured_projects
+            .is_some_and(|paths| paths.iter().any(|path| path == &project_trimmed));
+        if !is_configured {
+            bail!("This project is not configured for the selected host.");
+        }
+    }
+    Ok(project_trimmed)
+}
+
+pub async fn start_with_paths(remote: &Remote, paths: &[String]) -> Result<String> {
+    let workspace_uris = start_cascade_workspace_uris_for_paths(paths)?;
     let result = remote
         .unary(
             "StartCascade",
             json!({
                 "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-                "workspaceUris": [workspace_uri(path)?]
+                "workspaceUris": workspace_uris
             }),
         )
         .await?;
@@ -3535,6 +3818,10 @@ pub async fn start(remote: &Remote, path: &str) -> Result<String> {
         .as_str()
         .map(str::to_owned)
         .context("The language server did not return a conversation ID")
+}
+
+pub async fn start(remote: &Remote, path: &str) -> Result<String> {
+    start_with_paths(remote, &[path.to_owned()]).await
 }
 
 fn envelope(body: Value) -> Result<Vec<u8>> {
@@ -3769,11 +4056,45 @@ pub async fn respond_approval(
 }
 
 pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<Vec<FileDiffItem>> {
+    get_diffs_in_roots(remote, cascade, &[project.to_owned()]).await
+}
+
+fn strip_root_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = path.strip_prefix(prefix) {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if is_windows_drive_path(prefix) && is_windows_drive_path(path) {
+        let path_lower = path.to_lowercase();
+        let pref_lower = prefix.to_lowercase();
+        if path_lower.starts_with(&pref_lower) && path.is_char_boundary(prefix.len()) {
+            let rest = &path[prefix.len()..];
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+pub async fn get_diffs_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+) -> Result<Vec<FileDiffItem>> {
     let response = remote
         .unary("GetTrajectoryFileDiffs", json!({"conversationId": cascade}))
         .await?;
-    let root = workspace_path_from_uri(&workspace_uri(project)?).context("Invalid project path")?;
-    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let mut root_prefixes: Vec<(String, String)> = Vec::new();
+    for project in roots {
+        if let Ok(uri) = workspace_uri(project)
+            && let Some(root) = workspace_path_from_uri(&uri)
+        {
+            let prefix = format!("{}/", root.trim_end_matches('/'));
+            root_prefixes.push((project.clone(), prefix));
+        }
+    }
+    ensure!(!root_prefixes.is_empty(), "Invalid project path");
+    // Longest prefix first so nested roots resolve to the most specific root.
+    root_prefixes.sort_by_key(|item| std::cmp::Reverse(item.1.len()));
+
     let raw_diffs: Vec<FileDiffItem> = response["diffs"]
         .as_array()
         .into_iter()
@@ -3785,13 +4106,15 @@ pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<
         let mut futs = Vec::with_capacity(chunk.len());
         for diff in chunk {
             let diff = diff.clone();
-            let prefix_ref = prefix.as_str();
+            let prefixes = &root_prefixes;
             futs.push(async move {
                 let path = workspace_path_from_uri(&diff.uri);
-                if let Some(rel) = path.as_deref().and_then(|p| p.strip_prefix(prefix_ref))
-                    && !rel.is_empty()
-                {
-                    let disk = files::read(remote, project, rel).await;
+                if let Some((matched_project, rel)) = path.as_deref().and_then(|p| {
+                    prefixes.iter().find_map(|(proj, pref)| {
+                        strip_root_prefix(p, pref.as_str()).map(|r| (proj.as_str(), r))
+                    })
+                }) {
+                    let disk = files::read(remote, matched_project, rel).await;
                     if !diff.matches_workspace(disk.as_deref()) {
                         return None;
                     }
@@ -3825,9 +4148,7 @@ impl ReviewedDiff {
             "只能撤销工作区文件中的 agent 更改。"
         );
         let path = workspace_path_from_uri(&self.uri).context("无效的文件地址。")?;
-        let relative = path
-            .strip_prefix(prefix)
-            .context("文件不在当前工作区内。")?;
+        let relative = strip_root_prefix(&path, prefix).context("文件不在当前工作区内。")?;
         files::validate_relative_path(relative)
     }
 
@@ -3845,14 +4166,46 @@ pub async fn discard_diff(
     project: &str,
     diffs: Vec<ReviewedDiff>,
 ) -> Result<()> {
-    let root = files::normalize_project_root(project)?;
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    let mut paths = HashSet::new();
+    discard_diff_in_roots(remote, cascade, &[project.to_owned()], diffs).await
+}
+
+pub async fn discard_diff_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+    diffs: Vec<ReviewedDiff>,
+) -> Result<()> {
+    let mut root_prefixes: Vec<(String, String)> = Vec::new();
+    for project in roots {
+        if let Ok(root) = files::normalize_project_root(project) {
+            let prefix = format!("{}/", root.trim_end_matches('/'));
+            root_prefixes.push((project.clone(), prefix));
+        }
+    }
+    ensure!(!root_prefixes.is_empty(), "invalidProjectPath");
+    root_prefixes.sort_by_key(|item| std::cmp::Reverse(item.1.len()));
+
+    let mut seen_targets = HashSet::new();
     let mut edits = Vec::new();
     for diff in diffs {
-        let path = diff.path_in(&prefix)?;
-        ensure!(paths.insert(path.clone()), "不能重复撤销同一个文件。");
-        edits.push((path, diff));
+        let mut matched: Option<(String, String)> = None;
+        let mut last_err = None;
+        for (proj, prefix) in &root_prefixes {
+            match diff.path_in(prefix) {
+                Ok(rel) => {
+                    matched = Some((proj.clone(), rel));
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let (matched_project, path) = matched
+            .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("文件不在当前工作区内。")))?;
+        ensure!(
+            seen_targets.insert((matched_project.clone(), path.clone())),
+            "不能重复撤销同一个文件。"
+        );
+        edits.push((matched_project, path, diff));
     }
     if edits.is_empty() {
         return Ok(());
@@ -3863,12 +4216,12 @@ pub async fn discard_diff(
     let current = response["diffs"]
         .as_array()
         .context("无法读取当前会话的文件差异。")?;
-    for (path, diff) in &edits {
+    for (matched_project, path, diff) in &edits {
         ensure!(
             current.iter().any(|item| diff.matches(item)),
             "「{path}」的会话差异已变化，或缺少可安全撤销的文本快照。"
         );
-        let disk = files::read(remote, project, path)
+        let disk = files::read(remote, matched_project, path)
             .await
             .with_context(|| format!("无法验证「{path}」的当前内容，未撤销。"))?;
         ensure!(
@@ -3876,10 +4229,10 @@ pub async fn discard_diff(
             "「{path}」在 agent 编辑后又有更改，未撤销。"
         );
     }
-    for (path, diff) in edits {
+    for (matched_project, path, diff) in edits {
         files::write(
             remote,
-            project,
+            &matched_project,
             &path,
             &diff.original_content,
             &diff.modified_content,
@@ -4451,12 +4804,18 @@ async fn resolve_slash_command_dispatch(
 
     let matched_entry = commands_resp
         .as_ref()
-        .and_then(|resp| resp["commands"].as_array().or_else(|| resp.as_array()))
+        .and_then(|resp| {
+            resp["commands"]
+                .as_array()
+                .or_else(|| resp["slashCommands"].as_array())
+                .or_else(|| resp.as_array())
+        })
         .into_iter()
         .flatten()
         .find(|entry| {
             entry
                 .pointer("/info/name")
+                .or_else(|| entry.get("name"))
                 .and_then(Value::as_str)
                 .map(|n| n.trim().trim_start_matches('/').to_ascii_lowercase())
                 .as_deref()
@@ -4682,10 +5041,36 @@ impl Drop for SubscriptionActiveGuard {
     }
 }
 
+fn collect_effective_diff_roots(
+    workspace_paths: &[String],
+    extra_roots: &[String],
+    effective_project: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in workspace_paths
+        .iter()
+        .map(String::as_str)
+        .chain(extra_roots.iter().map(String::as_str))
+        .chain(std::iter::once(effective_project))
+    {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = crate::ssh::normalize_project_path_key(trimmed);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 pub async fn subscribe_conversation(
     remote: &Remote,
     cascade_id: String,
     project: String,
+    extra_roots: Vec<String>,
     active_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     stream: Channel<ConversationStreamEvent>,
@@ -4801,14 +5186,19 @@ pub async fn subscribe_conversation(
         return;
     }
 
+    let effective_roots =
+        collect_effective_diff_roots(&workspace_paths, &extra_roots, &effective_project);
+
     // Fetch workspace diffs asynchronously AFTER delivering initial chat messages so
     // opening a conversation never stalls on per-file disk/WSL/SSH diff verification.
     let mut initial_diffs_fut: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<FileDiffItem>>> + Send + '_>>,
-    > = if !effective_project.is_empty() {
+    > = if !effective_roots.is_empty() {
         let c = cascade.clone();
-        let p = effective_project.clone();
-        Some(Box::pin(async move { get_diffs(remote, &c, &p).await }))
+        let roots = effective_roots.clone();
+        Some(Box::pin(async move {
+            get_diffs_in_roots(remote, &c, &roots).await
+        }))
     } else {
         None
     };
@@ -4962,8 +5352,10 @@ pub async fn subscribe_conversation(
                                         &image_cache,
                                     );
                                 }
-                                let next_diffs = if finished_now && !effective_project.is_empty() {
-                                    get_diffs(remote, &cascade, &effective_project).await.ok()
+                                let next_diffs = if finished_now && !effective_roots.is_empty() {
+                                    get_diffs_in_roots(remote, &cascade, &effective_roots)
+                                        .await
+                                        .ok()
                                 } else {
                                     None
                                 };
@@ -5150,11 +5542,11 @@ pub async fn subscribe_conversation(
                                 count_prefix_messages(&steps, cached_turn_offset, &image_cache);
                         }
                     }
-                    if !effective_project.is_empty() {
+                    if !effective_roots.is_empty() {
                         let fresh_diffs_res = tokio::select! {
                             biased;
                             _ = cancel.changed() => return,
-                            res = get_diffs(remote, &cascade, &effective_project) => res,
+                            res = get_diffs_in_roots(remote, &cascade, &effective_roots) => res,
                         };
                         if let Ok(fresh_diffs) = fresh_diffs_res {
                             diffs.clear();
@@ -5371,6 +5763,23 @@ pub async fn send_message(
     opts: SendOptions,
     stream: Channel<ChatEvent>,
 ) -> Result<()> {
+    let roots = if project.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![project.to_owned()]
+    };
+    send_message_in_roots(remote, cascade, &roots, model, input, opts, stream).await
+}
+
+pub async fn send_message_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+    model: &str,
+    input: String,
+    opts: SendOptions,
+    stream: Channel<ChatEvent>,
+) -> Result<()> {
     let cascade = validate_cascade_id(cascade)?;
     let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
     // Validate input and image attachments before opening the stream.
@@ -5405,7 +5814,7 @@ pub async fn send_message(
         return Ok(());
     }
 
-    let turn = receive_turn(remote, cascade, project, response, offset, &stream).await;
+    let turn = receive_turn(remote, cascade, roots, response, offset, &stream).await;
     let cleared = stream.send(ChatEvent::Approvals { items: Vec::new() });
     let cancelled = turn?;
     cleared?;
@@ -5418,7 +5827,7 @@ pub async fn send_message(
 async fn receive_turn(
     remote: &Remote,
     cascade: &str,
-    project: &str,
+    roots: &[String],
     mut response: reqwest::Response,
     offset: usize,
     stream: &Channel<ChatEvent>,
@@ -5529,7 +5938,8 @@ async fn receive_turn(
                 if (status.ends_with("_IDLE") || run_errored)
                     && (busy || cancelled || run_errored || !replies.is_empty())
                 {
-                    if let Ok(items) = get_diffs(remote, cascade, project).await
+                    if !roots.is_empty()
+                        && let Ok(items) = get_diffs_in_roots(remote, cascade, roots).await
                         && !items.iter().eq(diffs.values())
                     {
                         stream.send(ChatEvent::Diffs { items })?;
@@ -5690,6 +6100,62 @@ mod tests {
             "file:///tmp/my%20project"
         );
         assert_eq!(workspace_uri("/../tmp/../..").unwrap(), "file:///");
+    }
+
+    #[test]
+    fn start_cascade_workspace_uris_allows_empty_and_validates_non_empty_paths() {
+        assert_eq!(start_cascade_workspace_uris("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            start_cascade_workspace_uris("   \t ").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            start_cascade_payload("").unwrap(),
+            json!({
+                "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+                "workspaceUris": []
+            })
+        );
+        assert_eq!(
+            start_cascade_workspace_uris(" /tmp/my project ").unwrap(),
+            vec!["file:///tmp/my%20project"]
+        );
+        assert_eq!(
+            start_cascade_workspace_uris(r"D:\code\app").unwrap(),
+            vec!["file:///D:/code/app"]
+        );
+        assert!(start_cascade_workspace_uris("relative/path").is_err());
+        assert!(start_cascade_workspace_uris("~/project").is_err());
+        assert!(start_cascade_workspace_uris("/tmp/bad\0path").is_err());
+    }
+
+    #[test]
+    fn validate_dispatch_project_allows_empty_standalone_and_enforces_configured_projects() {
+        let configured = vec!["/home/dev/app".to_owned()];
+        // Standalone project-less new chats succeed even with zero configured projects.
+        assert_eq!(validate_dispatch_project(None, None, "").unwrap(), "");
+        assert_eq!(validate_dispatch_project(Some(&[]), None, "   ").unwrap(), "");
+        assert_eq!(
+            validate_dispatch_project(Some(&configured), None, "").unwrap(),
+            ""
+        );
+        // Configured projects succeed (and trim outer whitespace).
+        assert_eq!(
+            validate_dispatch_project(Some(&configured), None, " /home/dev/app ").unwrap(),
+            "/home/dev/app"
+        );
+        // Unregistered non-empty projects remain blocked for new chats.
+        assert!(validate_dispatch_project(None, None, "/home/dev/other").is_err());
+        assert!(validate_dispatch_project(Some(&configured), None, "/home/dev/other").is_err());
+        // Existing cascades can continue regardless of whether the project is configured.
+        assert_eq!(
+            validate_dispatch_project(None, Some("cid-123"), "/home/dev/other").unwrap(),
+            "/home/dev/other"
+        );
+        assert_eq!(
+            validate_dispatch_project(None, Some("cid-123"), "").unwrap(),
+            ""
+        );
     }
 
     #[test]
@@ -7191,5 +7657,305 @@ mod tests {
         let finished = parse_swarm_summary_badge(&finished_doc, &live).unwrap();
         assert_eq!(finished.state, "finished");
         assert_eq!(finished.standby_count, 0);
+    }
+
+    #[test]
+    fn preserves_structured_slash_commands_in_user_input_history_and_live_stream() {
+        let trailing = "处理pr 和3个BUG 4个功能。一起做。自己安排如何协作。";
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm", "type": 2}}}},
+                        {"text": format!(" {trailing}")}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "/grill-me"}}}},
+                        {"text": "帮我梳理登录方案"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "plan"}}}},
+                        {"text": "\n拆解迁移步骤"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"workflow": {"name": "deploy"}}},
+                        {"text": " staging"}
+                    ]
+                }
+            }),
+        ];
+
+        let history = parse_history_steps(&steps);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, "you");
+        assert_eq!(history[0].text, format!("/swarm {trailing}"));
+        assert_eq!(history[1].text, "/grill-me 帮我梳理登录方案");
+        assert_eq!(history[2].text, "/plan\n拆解迁移步骤");
+        assert_eq!(history[3].text, "/deploy staging");
+
+        // Verify live snapshot and turn delta paths use the exact same reconstruction.
+        let mut live_steps = BTreeMap::new();
+        live_steps.insert(0, steps[0].clone());
+        let cache = BTreeMap::new();
+        let approvals = BTreeMap::new();
+        let diffs = BTreeMap::new();
+        let telemetry = StreamTelemetry::default();
+        let snapshot = build_conversation_snapshot(
+            "11111111-1111-4111-8111-111111111111",
+            &live_steps,
+            &cache,
+            true,
+            &approvals,
+            &diffs,
+            &telemetry,
+            None,
+            &[],
+        );
+        match snapshot {
+            ConversationStreamEvent::Snapshot { messages, .. } => {
+                assert_eq!(messages[0].role, "you");
+                assert_eq!(messages[0].text, format!("/swarm {trailing}"));
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+        let delta = build_turn_delta(
+            "11111111-1111-4111-8111-111111111111",
+            &live_steps,
+            &cache,
+            0,
+            0,
+            true,
+            true,
+            &approvals,
+            None,
+            &telemetry,
+            None,
+        );
+        match delta {
+            ConversationStreamEvent::TurnDelta { tail_messages, .. } => {
+                assert_eq!(tail_messages[0].role, "you");
+                assert_eq!(tail_messages[0].text, format!("/swarm {trailing}"));
+            }
+            other => panic!("expected TurnDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preserves_standalone_structured_slash_commands_without_falling_back_to_prompt() {
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "compact", "type": 1}}}}
+                    ],
+                    "userResponse": "Expanded internal compaction instructions"
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"slashCommand": {"name": "learn"}},
+                        {"text": "   "}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "code-review"}}}},
+                        {"text": " [Image #1]"}
+                    ],
+                    "media": [{
+                        "mimeType": "image/png",
+                        "inlineData": "iVBORw0KGgo=",
+                        "description": "[Image #1] diff.png"
+                    }]
+                }
+            }),
+        ];
+
+        let parsed = parse_history_steps(&steps);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].text, "/compact");
+        assert_eq!(parsed[1].text, "/learn");
+        assert_eq!(parsed[2].text, "/code-review [Image #1]");
+        assert_eq!(parsed[2].images.len(), 1);
+    }
+
+    #[test]
+    fn deduplicates_slash_commands_and_handles_slash_skill_combinations() {
+        let steps = vec![
+            // Text already starts with /swarm (dedup case-insensitively, strip stray leading space)
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "SWARM"}}}},
+                        {"text": " /swarm 处理pr"}
+                    ]
+                }
+            }),
+            // Prefix name mismatch (/swarm vs /swarm-extra) must NOT falsely dedup
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " /swarm-extra 任务"}
+                    ]
+                }
+            }),
+            // Same-name inline <SKILL> block avoids duplicating /swarm
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " <SKILL>You are requested to use the \"swarm\" skill. The path to the skill file is: /skills/swarm/SKILL.md</SKILL>\n处理pr"}
+                    ]
+                }
+            }),
+            // Aliased native_swarm <SKILL> preserves /swarm prefix so frontend renders /swarm
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " <SKILL>You are requested to use the \"native_swarm\" skill. The path to the skill file is: /builtin/native_swarm/SKILL.md</SKILL>\n处理pr"}
+                    ]
+                }
+            }),
+            // Slash command + DIFFERENT <SKILL> preserves both
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "plan"}}}},
+                        {"text": " <SKILL>You are requested to use the \"plugin-first\" skill. The path to the skill file is: /repo/.agents/skills/plugin-first/SKILL.md</SKILL>\n重构菜单"}
+                    ]
+                }
+            }),
+            // Structured slashCommand + structured skill + trailing text
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"item": {"skill": {"info": {"name": "plugin-first"}}}},
+                        {"text": " 一起做"}
+                    ]
+                }
+            }),
+            // Inline @[/swarm] avoids duplicate prefix
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " @[/swarm] 一起做"}
+                    ]
+                }
+            }),
+            // Non-slash scope item (file) must not become a /command
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"file": {"name": "chat.rs"}}},
+                        {"text": "检查这个文件"}
+                    ]
+                }
+            }),
+            // Recover leading /command from userResponse when LS dropped slashCommand from items
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"text": " 处理pr"}
+                    ],
+                    "userResponse": "/swarm 处理pr"
+                }
+            }),
+        ];
+
+        let parsed = parse_history_steps(&steps);
+        assert_eq!(parsed.len(), 9);
+        assert_eq!(parsed[0].text, "/swarm 处理pr");
+        assert_eq!(parsed[1].text, "/swarm /swarm-extra 任务");
+        assert_eq!(
+            parsed[2].text,
+            "<SKILL>You are requested to use the \"swarm\" skill. The path to the skill file is: /skills/swarm/SKILL.md</SKILL>\n处理pr"
+        );
+        assert_eq!(
+            parsed[3].text,
+            "/swarm <SKILL>You are requested to use the \"native_swarm\" skill. The path to the skill file is: /builtin/native_swarm/SKILL.md</SKILL>\n处理pr"
+        );
+        assert_eq!(
+            parsed[4].text,
+            "/plan <SKILL>You are requested to use the \"plugin-first\" skill. The path to the skill file is: /repo/.agents/skills/plugin-first/SKILL.md</SKILL>\n重构菜单"
+        );
+        assert_eq!(parsed[5].text, "/swarm /plugin-first 一起做");
+        assert_eq!(parsed[6].text, "@[/swarm] 一起做");
+        assert_eq!(parsed[7].text, "检查这个文件");
+        assert_eq!(parsed[8].text, "/swarm 处理pr");
+    }
+
+    #[test]
+    fn build_workspace_uris_preserves_primary_order_and_deduplicates() {
+        let uris = build_workspace_uris(&[
+            "/home/dev/web/".into(),
+            "/home/dev/api".into(),
+            "/home/dev/web".into(),
+            "   ".into(),
+            "/home/dev/my app".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            uris,
+            vec![
+                "file:///home/dev/web",
+                "file:///home/dev/api",
+                "file:///home/dev/my%20app",
+            ]
+        );
+        assert!(build_workspace_uris(&[]).is_err());
+        assert!(build_workspace_uris(&["  ".into()]).is_err());
+    }
+
+    #[test]
+    fn collect_effective_diff_roots_merges_and_deduplicates_all_sources() {
+        let merged = collect_effective_diff_roots(
+            &["/home/dev/web/".into(), "/home/dev/api".into()],
+            &["/home/dev/web".into(), "/home/dev/shared".into()],
+            "/home/dev/api/",
+        );
+        assert_eq!(
+            merged,
+            vec!["/home/dev/web/", "/home/dev/api", "/home/dev/shared"]
+        );
+        assert!(collect_effective_diff_roots(&[], &[], "   ").is_empty());
+        assert_eq!(
+            collect_effective_diff_roots(&[], &[], "/home/dev/solo"),
+            vec!["/home/dev/solo"]
+        );
     }
 }

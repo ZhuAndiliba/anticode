@@ -8,6 +8,11 @@ import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import {
+  bindHoverPreviewDismiss,
+  createHoverPreviewController,
+  isHoverAnchorAlive,
+} from "../lib/hoverPreview";
+import {
   captureOverlayTrigger,
   isTopmostModal,
   restoreOverlayFocus,
@@ -17,8 +22,10 @@ import {
 import { ChatComposer, type ChatComposerProps, type ComposerSendPayload } from "./ChatComposer";
 import { composerDraftFromMessageEdit, type ComposerDraft } from "../lib/composerDraft";
 import {
+  extractUserDirectives,
   lookupSlashCommandDescription,
-  parseLeadingSlashCommand,
+  type ExtractedSkillTag,
+  type ExtractedSlashCommand,
   type SlashCommandMeta,
 } from "../lib/slashCommand";
 
@@ -91,74 +98,6 @@ function parseActionHref(raw: string, label = ""): ParsedActionLink | null {
     if (id) return { kind: "conversation", target: id, rawUrl: trimmed };
   }
   return null;
-}
-
-type ExtractedSkillTag = {
-  name: string;
-  path?: string;
-};
-
-function extractSkillTags(raw: string): {
-  skills: ExtractedSkillTag[];
-  cleanBody: string;
-  plainCopy: string;
-} {
-  if (!raw || !/<SKILL>/i.test(raw)) {
-    return { skills: [], cleanBody: raw, plainCopy: raw };
-  }
-  const skills: ExtractedSkillTag[] = [];
-  const seen = new Set<string>();
-  const cleanBody = raw
-    .replace(
-      /(?:^|\s)(\/[a-zA-Z0-9_-]+)?\s*<SKILL>([\s\S]*?)<\/SKILL>/gi,
-      (_match, slashPrefix: string | undefined, inner: string) => {
-        const quotedName = inner.match(/use the\s+"([^"]+)"\s+skill/i)?.[1]?.trim();
-        const pathMatch = inner.match(/path to the skill file is:\s*([^\s<]+)/i)?.[1]?.trim();
-        const folderFallback = pathMatch
-          ? pathMatch.replace(/\/SKILL\.md$/i, "").split(/[\\/]/).filter(Boolean).pop()
-          : undefined;
-        const slashName = slashPrefix ? slashPrefix.slice(1) : undefined;
-        const name = (slashName || quotedName || folderFallback || "skill").trim();
-        if (!seen.has(name.toLowerCase())) {
-          seen.add(name.toLowerCase());
-          skills.push({ name, path: pathMatch });
-        }
-        return "\n";
-      },
-    )
-    .replace(/^\s*\n+/, "")
-    .trim();
-
-  const prefixText = skills.map((s) => `/${s.name}`).join(" ");
-  const plainCopy = [prefixText, cleanBody].filter(Boolean).join(" ").trim();
-  return { skills, cleanBody, plainCopy };
-}
-
-type ExtractedSlashCommand = {
-  token: string;
-  name: string;
-};
-
-function extractUserDirectives(raw: string): {
-  slashCommand: ExtractedSlashCommand | null;
-  skills: ExtractedSkillTag[];
-  cleanBody: string;
-  plainCopy: string;
-} {
-  const { skills, cleanBody: afterSkills, plainCopy } = extractSkillTags(raw);
-  const leading = parseLeadingSlashCommand(afterSkills);
-  if (!leading) {
-    return { slashCommand: null, skills, cleanBody: afterSkills, plainCopy };
-  }
-  const duplicatedBySkill = skills.some(
-    (s) => s.name.toLowerCase() === leading.name.toLowerCase(),
-  );
-  return {
-    slashCommand: duplicatedBySkill ? null : { token: leading.token, name: leading.name },
-    skills,
-    cleanBody: leading.rest,
-    plainCopy,
-  };
 }
 
 function normalizeActionDirectives(raw: string): string {
@@ -1613,20 +1552,54 @@ function InlineImageChip(props: {
   index: number;
   handlers?: FileLinkHandlers;
 }): JSX.Element {
-  const [hoverPos, setHoverPos] = createSignal<{ left: number; top: number } | null>(null);
+  type HoverState = { left: number; top: number; anchor: HTMLButtonElement };
+  const [hoverPos, setHoverPos] = createSignal<HoverState | null>(null);
+  const hoverCtrl = createHoverPreviewController<HoverState>({ onChange: setHoverPos });
   const matched = createMemo(() => {
     const list = props.handlers?.images;
     if (!list || list.length === 0) return undefined;
     return list.find((img) => img.index === props.index) ?? list[props.index - 1];
   });
 
+  createEffect(() => {
+    const img = matched();
+    if (!img) {
+      hoverCtrl.clear();
+      return;
+    }
+    if (hoverPos() || hoverCtrl.hasPendingTimer()) {
+      hoverCtrl.syncLiveness();
+    }
+  });
+
+  createEffect(() => {
+    const active = hoverPos();
+    if (!active || typeof window === "undefined") return;
+    if (!isHoverAnchorAlive(active.anchor)) {
+      hoverCtrl.clear();
+      return;
+    }
+    const unbind = bindHoverPreviewDismiss({
+      windowObj: window,
+      documentObj: document,
+      getAnchor: () => hoverPos()?.anchor ?? null,
+      onDismiss: () => hoverCtrl.clear(),
+    });
+    onCleanup(unbind);
+  });
+
+  onCleanup(() => {
+    hoverCtrl.dispose();
+  });
+
   function handleMouseEnter(event: MouseEvent) {
     const img = matched();
-    if (!img) return;
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const anchor = event.currentTarget as HTMLButtonElement;
+    if (!img || !anchor.isConnected) return;
+    const rect = anchor.getBoundingClientRect();
     const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
     const top = Math.max(12, rect.top - 10);
-    setHoverPos({ left, top });
+    hoverCtrl.show({ left, top, anchor });
   }
 
   return (
@@ -1637,8 +1610,10 @@ function InlineImageChip(props: {
         classList={{ "has-preview": Boolean(matched()) }}
         title={matched() ? zh.mdInlineImgChip(matched()!.name) : zh.mdInlineImgChip2(props.index)}
         onMouseEnter={handleMouseEnter}
-        onMouseLeave={() => setHoverPos(null)}
+        onMouseLeave={() => hoverCtrl.hide()}
+        onBlur={() => hoverCtrl.clear()}
         onClick={() => {
+          hoverCtrl.clear();
           const img = matched();
           if (img) props.handlers?.onPreviewImage?.(img);
         }}

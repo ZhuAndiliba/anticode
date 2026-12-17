@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, KeyRound, Lock, Server, X } from "lucide-solid";
+import { Check, Copy, FolderOpen, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 import { commonText, sshHostModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isBackdropClick } from "../lib/dialog";
+import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export function SshHostModal(props: {
@@ -26,7 +27,12 @@ export function SshHostModal(props: {
   const [loadingKey, setLoadingKey] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const [browsingKey, setBrowsingKey] = createSignal(false);
   const [error, setError] = createSignal("");
+  const nativeDialogAvailable = isNativeDialogAvailable();
+  let keyBrowseToken = 0;
+  let keyPathInputRef: HTMLInputElement | undefined;
+  let keyBrowseBtnRef: HTMLButtonElement | undefined;
 
   const isEdit = () => !!props.editingHost;
 
@@ -53,8 +59,11 @@ export function SshHostModal(props: {
   }
 
   createEffect(() => {
-    if (!props.open) return;
+    const open = props.open;
     const host = props.editingHost;
+    keyBrowseToken++;
+    setBrowsingKey(false);
+    if (!open) return;
     setAlias(host?.alias ?? "");
     setHostname(host?.hostname ?? "");
     setPort(String(host?.port ?? 22));
@@ -76,6 +85,37 @@ export function SshHostModal(props: {
       setTimeout(() => setCopied(false), 1800);
     } else {
       setError(commonText.clipboardWriteFailed);
+    }
+  }
+
+  async function handleBrowsePrivateKey() {
+    if (!nativeDialogAvailable || browsingKey() || saving()) return;
+    const token = ++keyBrowseToken;
+    setBrowsingKey(true);
+    let didPick = false;
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browsePrivateKeyTitle,
+        defaultPath: privateKeyPath().trim() || "~/.ssh",
+      });
+      if (token !== keyBrowseToken || !props.open) return;
+      if (picked) {
+        didPick = true;
+        setPrivateKeyPath(picked);
+      }
+    } finally {
+      if (token === keyBrowseToken) {
+        setBrowsingKey(false);
+        queueMicrotask(() => {
+          if (token !== keyBrowseToken || !props.open) return;
+          const el = didPick
+            ? keyPathInputRef
+            : (keyBrowseBtnRef?.isConnected && !keyBrowseBtnRef.disabled
+                ? keyBrowseBtnRef
+                : keyPathInputRef);
+          if (el?.isConnected && !el.disabled) el.focus();
+        });
+      }
     }
   }
 
@@ -106,6 +146,7 @@ export function SshHostModal(props: {
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
+    if (saving() || browsingKey()) return;
     const validationError = validate();
     if (validationError) {
       setError(validationError);
@@ -145,11 +186,11 @@ export function SshHostModal(props: {
         ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
         aria-labelledby="ssh-host-modal-title"
         onClick={(e) => {
-          if (!saving() && isBackdropClick(e)) props.onClose();
+          if (!saving() && !browsingKey() && isBackdropClick(e)) props.onClose();
         }}
         onCancel={(event) => {
           event.preventDefault();
-          if (!saving()) props.onClose();
+          if (!saving() && !browsingKey()) props.onClose();
         }}
       >
         <form onSubmit={(e) => void handleSubmit(e)}>
@@ -162,8 +203,8 @@ export function SshHostModal(props: {
               class="icon"
               title={commonText.close}
               aria-label={commonText.close}
-              disabled={saving()}
-              onClick={props.onClose}
+              disabled={saving() || browsingKey()}
+              onClick={() => { if (!saving() && !browsingKey()) props.onClose(); }}
             >
               <X size={18} />
             </button>
@@ -297,12 +338,26 @@ export function SshHostModal(props: {
             <Show when={authMethod() === "privateKey"}>
               <div class="form-field">
                 <label for="ssh-key-path">{zh.label7}</label>
-                <input
-                  id="ssh-key-path"
-                  placeholder={zh.placeholder4}
-                  value={privateKeyPath()}
-                  onInput={(e) => setPrivateKeyPath(e.currentTarget.value)}
-                />
+                <div class="input-with-browse">
+                  <input
+                    ref={(el) => { keyPathInputRef = el; }}
+                    id="ssh-key-path"
+                    placeholder={zh.placeholder4}
+                    value={privateKeyPath()}
+                    onInput={(e) => setPrivateKeyPath(e.currentTarget.value)}
+                  />
+                  <button
+                    ref={(el) => { keyBrowseBtnRef = el; }}
+                    type="button"
+                    class="secondary compact"
+                    title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                    disabled={!nativeDialogAvailable || saving() || browsingKey()}
+                    onClick={() => void handleBrowsePrivateKey()}
+                  >
+                    <FolderOpen size={13} />
+                    {commonText.browse}
+                  </button>
+                </div>
               </div>
               <div class="form-field">
                 <label for="ssh-passphrase">{zh.label8}</label>
@@ -327,10 +382,15 @@ export function SshHostModal(props: {
           </Show>
 
           <div class="dialog-buttons">
-            <button type="button" class="secondary" disabled={saving()} onClick={props.onClose}>
+            <button
+              type="button"
+              class="secondary"
+              disabled={saving() || browsingKey()}
+              onClick={() => { if (!saving() && !browsingKey()) props.onClose(); }}
+            >
               {commonText.cancel}
             </button>
-            <button type="submit" class="primary" disabled={saving()}>
+            <button type="submit" class="primary" disabled={saving() || browsingKey()}>
               {saving() ? commonText.saving : isEdit() ? zh.primary2 : zh.primary3}
             </button>
           </div>

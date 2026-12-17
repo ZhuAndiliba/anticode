@@ -19,6 +19,7 @@ import {
   type ChatFindTextSlice,
 } from "../lib/chatFindText";
 import { commonText, chatFindBarText as zh } from "../locales/zh-CN";
+import { matchesShortcutCombo } from "../lib/hotkeys";
 
 export type ChatFindHighlightOptions = {
   caseSensitive?: boolean;
@@ -333,12 +334,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
   onMount(() => {
     const handleWindowKeyDown = (event: KeyboardEvent) => {
       if (props.enableShortcut === false) return;
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "f"
-      ) {
+      if (matchesShortcutCombo(event, "Mod+F")) {
         event.preventDefault();
         if (props.open) {
           inputRef?.focus();

@@ -65,7 +65,7 @@ textarea:focus-visible,
   outline-offset: var(--focus-offset);
 }
 
-:where(input, textarea) {
+:where(input:not([type="checkbox"]):not([type="radio"]), textarea) {
   width: 100%;
   min-width: 0;
   padding: 9px 12px;
@@ -80,10 +80,28 @@ textarea:focus-visible,
     background-color var(--dur-fast) var(--ease-out);
 }
 
-:where(input, textarea):focus {
+:where(input:not([type="checkbox"]):not([type="radio"]), textarea):focus {
   border-color: var(--border-focus);
   box-shadow: 0 0 0 3px var(--accent-glow);
   outline: none;
+}
+
+:where(input[type="checkbox"], input[type="radio"]) {
+  width: auto;
+  min-width: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
 .chat-composer-input:focus,
@@ -426,6 +444,22 @@ code {
   gap: 9px;
   padding: 0 14px;
   flex: none;
+}
+
+:root[data-platform="macos"] .rail > .brand {
+  height: auto;
+  min-height: 70px;
+  padding: 34px 14px 10px;
+}
+
+:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar, .ov-header) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:root[data-platform="macos"] :is(.topbar, .settings-topbar, .ag-plugin-view-topbar, .ov-header) input {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .brand strong {
@@ -1034,6 +1068,25 @@ code {
   padding-right: 2px;
 }
 
+.updater-icon-btn {
+  position: relative;
+}
+
+.updater-icon-btn.updater-has-update {
+  color: var(--accent);
+}
+
+.updater-icon-btn.updater-has-update::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 /* ==========================================================================
    Workspace Shell, Full-Width Topbar & Mode Switcher
    ========================================================================== */
@@ -1081,6 +1134,26 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.breadcrumbs .ws-multi-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.breadcrumbs .ws-multi-pill:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .slash {
@@ -2792,6 +2865,30 @@ main.chat-pane {
   margin-top: 6px;
 }
 
+.input-with-browse {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.dialog .input-with-browse {
+  margin-top: 6px;
+}
+
+.ssh-host-dialog .form-field .input-with-browse {
+  margin-top: 0;
+}
+
+.input-with-browse input {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.input-with-browse button {
+  flex: none;
+}
+
 .dialog-buttons {
   display: flex;
   justify-content: flex-end;
@@ -3111,6 +3208,16 @@ main.chat-pane {
     inset: 46px auto 0 0;
     width: min(280px, 84vw);
     box-shadow: var(--shadow-lg);
+  }
+
+  :root[data-platform="macos"] .workspace-layout > .workspace-shell > .topbar {
+    padding-left: 82px;
+  }
+
+  :root[data-platform="macos"] .workspace-layout > .rail > .brand {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 14px;
   }
 
   .compact-rail-scrim {

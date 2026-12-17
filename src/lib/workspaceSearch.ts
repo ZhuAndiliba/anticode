@@ -21,7 +21,7 @@ export function createWorkspaceSearchRequests<State>() {
 }
 
 type WorkspaceSearchState = {
-  scope: { host: string; project: string };
+  scope: { host: string; project: string; roots?: readonly string[] };
   connected: boolean;
   query: string;
   caseSensitive: boolean;
@@ -29,13 +29,13 @@ type WorkspaceSearchState = {
 };
 
 export function canSearchWorkspace({ scope, connected, query }: WorkspaceSearchState): boolean {
-  return connected && !!scope.host && !!scope.project && !!query.trim();
+  return connected && !!scope.host && !!(scope.project || scope.roots?.length) && !!query.trim();
 }
 
 export function workspaceReplaceSnapshot<State extends WorkspaceSearchState>(
   result: {
     submitted: State;
-    matches: readonly { path: string }[];
+    matches: readonly { path: string; rootPath?: string }[];
     isCurrent: (currentState: State) => boolean;
   } | undefined,
   current: State,
@@ -45,7 +45,44 @@ export function workspaceReplaceSnapshot<State extends WorkspaceSearchState>(
   const paths = [...new Set(result.matches.map(({ path }) => path))];
   if (!paths.length) return;
   const { scope, query, caseSensitive } = result.submitted;
-  return { ...scope, query, caseSensitive, replacement, paths };
+  return { host: scope.host, project: scope.project, query, caseSensitive, replacement, paths };
+}
+
+export function workspaceMultiRootReplaceSnapshots<State extends WorkspaceSearchState>(
+  result: {
+    submitted: State;
+    matches: readonly { path: string; rootPath?: string }[];
+    isCurrent: (currentState: State) => boolean;
+  } | undefined,
+  current: State,
+  replacement: string,
+  target?: { path: string; rootPath?: string },
+) {
+  if (!result || !result.isCurrent(current) || current.isRegex || !canSearchWorkspace(current)) return;
+  const { scope, query, caseSensitive } = result.submitted;
+  const grouped = new Map<string, Set<string>>();
+  for (const match of result.matches) {
+    const project = match.rootPath || scope.project;
+    if (target) {
+      const targetProject = target.rootPath || scope.project;
+      if (project !== targetProject || match.path !== target.path) continue;
+    }
+    let set = grouped.get(project);
+    if (!set) {
+      set = new Set<string>();
+      grouped.set(project, set);
+    }
+    set.add(match.path);
+  }
+  if (!grouped.size) return;
+  return [...grouped.entries()].map(([project, paths]) => ({
+    host: scope.host,
+    project,
+    query,
+    caseSensitive,
+    replacement,
+    paths: [...paths],
+  }));
 }
 
 function isSingleLineLiteral(text: string | undefined): text is string {

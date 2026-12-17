@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  Folder,
   GitBranch,
   GitCommitHorizontal,
   History,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Star,
   Trash2,
   Undo2,
   X,
@@ -27,6 +29,7 @@ import { FileTypeIcon } from "./FileTypeIcon";
 import "./GitPanel.css";
 import { gitPanelText as zh } from "../locales/zh-CN";
 import { splitFilePath } from "../lib/paths";
+import { buildWorkspaceRootEntries } from "../lib/workspaces";
 import type { GitFileEntry, GitStatusSummary } from "../types";
 
 export type GitFileDiff = {
@@ -73,10 +76,11 @@ export type GitStashEntry = {
 export type GitPanelProps = {
   host: string;
   project: string;
+  roots?: readonly string[];
   visible?: boolean;
   connected?: boolean;
-  onOpenGitDiff?: (diff: GitFileDiff & { staged: boolean }) => void;
-  onOpenFile?: (path: string) => void;
+  onOpenGitDiff?: (diff: GitFileDiff & { staged: boolean; rootPath?: string }) => void;
+  onOpenFile?: (path: string, rootPath?: string) => void;
   onDraftCommitMessage?: (diffSummary: string) => Promise<string> | string;
 };
 
@@ -177,6 +181,20 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   const [commitFilesError, setCommitFilesError] = createSignal<Record<string, string>>({});
 
   const [stashes, setStashes] = createSignal<GitStashEntry[]>([]);
+  const [selectedRoot, setSelectedRoot] = createSignal<string>(props.project);
+
+  const rootEntries = createMemo(() =>
+    buildWorkspaceRootEntries(props.roots && props.roots.length > 0 ? props.roots : props.project ? [props.project] : []),
+  );
+  const isMultiRoot = () => rootEntries().length > 1;
+  createEffect(() => {
+    const entries = rootEntries();
+    const cur = selectedRoot();
+    if (!cur || !entries.some((e) => e.path === cur)) {
+      setSelectedRoot(props.project || entries[0]?.path || "");
+    }
+  });
+  const activeProject = () => selectedRoot() || props.project;
 
   let statusSeq = 0;
   // Only the most recently requested diff may be shown.
@@ -197,10 +215,10 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
   });
 
   async function refreshStatus(silent = false) {
-    if (!props.host || !props.project || !isConnected()) return;
+    const project = activeProject();
+    if (!props.host || !project || !isConnected()) return;
     const token = ++statusSeq;
     const host = props.host;
-    const project = props.project;
     if (!silent) {
       setBusyOp("refresh");
       setLoadingCommits(true);
@@ -252,12 +270,12 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     }
   }
 
-  // Refresh whenever panel becomes visible or project changes
+  // Refresh whenever panel becomes visible or active project/root changes
   createEffect(() => {
     const visible = isVisible();
     const connected = isConnected();
     const host = props.host;
-    const project = props.project;
+    const project = activeProject();
     if (!visible || !connected || !host || !project) return;
     diffSeq++;
     setLoadingDiff(false);
@@ -302,7 +320,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       const list = await invoke<GitBranchInfo[]>("git_branches", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
       });
       setBranches(Array.isArray(list) ? list : []);
     } catch (err) {
@@ -320,7 +338,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       await invoke("git_checkout", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
         branch: trimmed,
         create,
       });
@@ -342,7 +360,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       await invoke(kind === "pull" ? "git_pull" : "git_push", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
       });
       flashNotice(kind === "pull" ? copy.pullComplete : copy.pushComplete);
       await refreshStatus(true);
@@ -358,7 +376,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setBusyOp("stage");
     setError("");
     try {
-      await invoke("git_stage", { host: props.host, project: props.project, paths });
+      await invoke("git_stage", { host: props.host, project: activeProject(), paths });
       await refreshStatus(true);
     } catch (err) {
       setError(copy.stageError(String(err)));
@@ -372,7 +390,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setBusyOp("stage");
     setError("");
     try {
-      await invoke("git_unstage", { host: props.host, project: props.project, paths });
+      await invoke("git_unstage", { host: props.host, project: activeProject(), paths });
       await refreshStatus(true);
     } catch (err) {
       setError(copy.unstageError(String(err)));
@@ -398,7 +416,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       await invoke("git_discard_file", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
         path: entry.path,
       });
       if (inlineDiff()?.path === entry.path) setInlineDiff(null);
@@ -453,7 +471,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       const res = await invoke<GitCommitResult>("git_commit", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
         message: msg,
       });
       setCommitMessage("");
@@ -474,15 +492,16 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setLoadingDiff(true);
     setError("");
     const token = ++diffSeq;
+    const project = activeProject();
     try {
       const diff = await invoke<GitFileDiff>("git_file_diff", {
         host: props.host,
-        project: props.project,
+        project,
         path: entry.path,
         staged,
       });
       if (token !== diffSeq) return;
-      const enriched = { ...diff, staged };
+      const enriched = { ...diff, staged, rootPath: project };
       if (props.onOpenGitDiff) {
         props.onOpenGitDiff(enriched);
       } else {
@@ -503,7 +522,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     if (commitFilesMap()[hash] !== undefined || loadingCommitFiles()[hash]) return;
 
     const host = props.host;
-    const project = props.project;
+    const project = activeProject();
     setLoadingCommitFiles((prev) => ({ ...prev, [hash]: true }));
     setCommitFilesError((prev) => ({ ...prev, [hash]: "" }));
     try {
@@ -532,16 +551,17 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     setLoadingDiff(true);
     setError("");
     const token = ++diffSeq;
+    const project = activeProject();
     try {
       const diff = await invoke<GitFileDiff>("git_commit_file_diff", {
         host: props.host,
-        project: props.project,
+        project,
         hash: commit.hash,
         path: file.path,
       });
       if (token !== diffSeq) return;
       if (props.onOpenGitDiff) {
-        props.onOpenGitDiff({ ...diff, staged: false });
+        props.onOpenGitDiff({ ...diff, staged: false, rootPath: project });
       } else {
         setInlineDiff({
           ...diff,
@@ -563,7 +583,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       await invoke("git_stash_apply", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
         index: entry.index,
       });
       flashNotice(zh.applyStash(entry.index));
@@ -590,7 +610,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
     try {
       await invoke("git_stash_drop", {
         host: props.host,
-        project: props.project,
+        project: activeProject(),
         index: entry.index,
       });
       flashNotice(zh.dropStash(entry.index));
@@ -671,7 +691,7 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
               aria-label={copy.openFile(parts.name)}
               onClick={(e) => {
                 e.stopPropagation();
-                props.onOpenFile?.(rowProps.entry.path);
+                props.onOpenFile?.(rowProps.entry.path, activeProject());
               }}
             >
               <ExternalLink size={12} />
@@ -736,6 +756,29 @@ export function GitPanel(props: GitPanelProps): JSX.Element {
       aria-label={copy.sourceControl}
       aria-busy={!!busyOp() || loadingDiff()}
     >
+      <Show when={isMultiRoot()}>
+        <div class="git-root-switcher" role="tablist" aria-label="切换 Git 仓库目录">
+          <For each={rootEntries()}>
+            {(entry) => (
+              <button
+                type="button"
+                role="tab"
+                class="git-root-tab"
+                classList={{ active: activeProject() === entry.path }}
+                aria-selected={activeProject() === entry.path}
+                title={entry.isPrimary ? `${entry.path}（主目录）` : entry.path}
+                onClick={() => setSelectedRoot(entry.path)}
+              >
+                <Folder size={12} />
+                <span>{entry.label}</span>
+                <Show when={entry.isPrimary}>
+                  <Star size={10} class="git-root-primary-star" />
+                </Show>
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
       <header class="git-header">
         <div class="git-branch-wrap">
           <button
