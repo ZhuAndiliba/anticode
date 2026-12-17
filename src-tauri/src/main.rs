@@ -4459,6 +4459,26 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
     Ok(true)
 }
 
+fn log_legacy_migration(kind: &str, migration: &ssh::ConfigMigrationReport) {
+    if !migration.legacy_found || migration.already_migrated {
+        return;
+    }
+    if migration.errors.is_empty() {
+        logging::info(&format!(
+            "migrated legacy {kind} dir: copied_files={} skipped_existing={} skipped_symlinks={}",
+            migration.copied_files, migration.skipped_existing, migration.skipped_symlinks
+        ));
+    } else {
+        logging::error(&format!(
+            "legacy {kind} dir migration finished with {} error(s) (copied={} skipped={}): {}",
+            migration.errors.len(),
+            migration.copied_files,
+            migration.skipped_existing,
+            migration.errors.join("; ")
+        ));
+    }
+}
+
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
@@ -4467,21 +4487,20 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
-            let migration = ssh::SshStore::migrate_legacy_config_dir(&config_dir);
-            if migration.legacy_found && !migration.already_migrated {
-                if migration.errors.is_empty() {
-                    logging::info(&format!(
-                        "migrated legacy config dir: copied_files={} skipped_existing={} skipped_symlinks={}",
-                        migration.copied_files, migration.skipped_existing, migration.skipped_symlinks
-                    ));
-                } else {
-                    logging::error(&format!(
-                        "legacy config dir migration finished with {} error(s) (copied={} skipped={}): {}",
-                        migration.errors.len(),
-                        migration.copied_files,
-                        migration.skipped_existing,
-                        migration.errors.join("; ")
-                    ));
+            let config_migration = ssh::SshStore::migrate_legacy_config_dir(&config_dir);
+            log_legacy_migration("config", &config_migration);
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let same_dir = data_dir == config_dir
+                    || matches!(
+                        (
+                            std::fs::canonicalize(&data_dir),
+                            std::fs::canonicalize(&config_dir),
+                        ),
+                        (Ok(a), Ok(b)) if a == b
+                    );
+                if !same_dir {
+                    let data_migration = ssh::SshStore::migrate_legacy_sibling_dir(&data_dir);
+                    log_legacy_migration("data", &data_migration);
                 }
             }
             logging::info(&format!("setup config_dir={}", config_dir.display()));
