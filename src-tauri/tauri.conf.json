@@ -10,13 +10,21 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "Antigravity Desktop", "width": 1150, "height": 750, "minWidth": 710, "minHeight": 550 }],
+    "windows": [{
+      "title": "Antigravity Desktop",
+      "width": 1150,
+      "height": 750,
+      "minWidth": 710,
+      "minHeight": 550,
+      "titleBarStyle": "Overlay",
+      "hiddenTitle": true
+    }],
     "security": {
       "csp": "default-src 'self'; script-src 'self' http://agplugin.localhost https://agplugin.localhost agplugin:; style-src 'self' 'unsafe-inline' http://agplugin.localhost https://agplugin.localhost agplugin:; worker-src 'self'; font-src 'self' http://agplugin.localhost https://agplugin.localhost agplugin:; img-src 'self' data: blob: http://agplugin.localhost https://agplugin.localhost agplugin:; frame-src 'self' http://agpreview.localhost https://agpreview.localhost agpreview: data: blob:; connect-src ipc: http://ipc.localhost http://agplugin.localhost https://agplugin.localhost agplugin:",
       "capabilities": [{
         "identifier": "desktop-updates",
         "windows": ["main"],
-        "permissions": ["core:event:default", "core:window:default", "updater:default", "process:allow-restart"]
+        "permissions": ["core:event:default", "core:window:default", "core:window:allow-start-dragging", "updater:default", "process:allow-restart"]
       }]
     }
   },

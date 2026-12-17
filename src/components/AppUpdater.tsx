@@ -1,16 +1,23 @@
+import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { CircleArrowUp, Download, RefreshCw } from "lucide-solid";
+import { CircleArrowUp, Download, ExternalLink, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
-import { appUpdate as t, messages } from "../locales/zh-CN";
-import { appUpdaterText as zh } from "../locales/zh-CN";
+import { appUpdate as t, appUpdaterText as zh, messages } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
+import {
+  resolveUpdateCheck,
+  shouldSurfaceUpdaterStatus,
+  type FallbackUpdateCheck,
+  type ManualUpdateInfo,
+} from "../lib/updaterFallback";
 
 export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;
   let dialogTrigger: HTMLElement | null = null;
   const [update, setUpdate] = createSignal<Update>();
+  const [manualUpdate, setManualUpdate] = createSignal<ManualUpdateInfo>();
   const [stage, setStage] = createSignal<"checking" | "downloading" | "installing">();
   const [message, setMessage] = createSignal("");
   const [percent, setPercent] = createSignal<number>();
@@ -24,21 +31,47 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     }
   }
 
-  async function checkForUpdate(manual: boolean) {
+  async function openReleasePage(url?: string) {
+    try {
+      await invoke("open_release_url", { url: url ?? null });
+    } catch {
+      setMessage(t.openReleaseError);
+    }
+  }
+
+  async function checkForUpdate(manual: boolean, force = false) {
     if (manual) open();
-    if (stage() || update()) return;
+    if (stage()) return;
+    if (!force && (update() || manualUpdate())) return;
     setMessage("");
+    if (force) {
+      setUpdate(undefined);
+      setManualUpdate(undefined);
+    }
     setStage("checking");
     try {
-      const candidate = await check({ timeout: 15_000 });
-      if (candidate) {
-        setUpdate(candidate);
+      const outcome = await resolveUpdateCheck({
+        checkSigned: () => check({ timeout: 15_000 }),
+        checkFallback: () => invoke<FallbackUpdateCheck>("check_github_release_fallback"),
+        currentVersion: messages.brand.version,
+      });
+      const surface = shouldSurfaceUpdaterStatus({
+        manual,
+        isPanel: isPanel(),
+        dialogOpen: Boolean(dialog?.open),
+      });
+      if (outcome.kind === "signed") {
+        setManualUpdate(undefined);
+        setUpdate(outcome.update);
         open();
-      } else if (isPanel() || dialog?.open) {
-        setMessage(t.current);
+      } else if (outcome.kind === "manual") {
+        setManualUpdate(outcome.update);
+      } else if (outcome.kind === "upToDate") {
+        setManualUpdate(undefined);
+        if (surface) setMessage(t.currentVersion(outcome.version));
+      } else if (surface) {
+        setMessage(t.checkError);
       }
-    } catch {
-      if (isPanel() || dialog?.open) setMessage(t.checkError);
     } finally {
       setStage(undefined);
     }
@@ -70,6 +103,16 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
   }
 
   const installing = () => stage() === "downloading" || stage() === "installing";
+  const hasAnyUpdate = () => Boolean(update() || manualUpdate());
+
+  const iconTitle = () => {
+    const signed = update();
+    if (signed) return t.available(signed.version);
+    const manual = manualUpdate();
+    if (manual) return t.manualAvailable(manual.version);
+    return t.check;
+  };
+
   onMount(() => {
     if (props.autoCheck !== false) {
       void checkForUpdate(false);
@@ -111,24 +154,54 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
               <span class="updater-panel-sub">
                 {update()
                   ? t.available(update()!.version)
-                  : stage()
-                    ? t[stage()!]
-                    : message() || zh.updaterPanelSub}
+                  : manualUpdate()
+                    ? t.manualAvailable(manualUpdate()!.version)
+                    : stage()
+                      ? t[stage()!]
+                      : message() || zh.updaterPanelSub}
               </span>
             </div>
             <div class="updater-panel-actions">
               <Show
                 when={update()}
                 fallback={
-                  <button
-                    type="button"
-                    class="secondary"
-                    disabled={!!stage()}
-                    onClick={() => void checkForUpdate(true)}
+                  <Show
+                    when={manualUpdate()}
+                    fallback={
+                      <button
+                        type="button"
+                        class="secondary"
+                        disabled={!!stage()}
+                        onClick={() => void checkForUpdate(true)}
+                      >
+                        <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                        {stage() === "checking" ? t.checking : t.check}
+                      </button>
+                    }
                   >
-                    <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
-                    {stage() === "checking" ? t.checking : t.check}
-                  </button>
+                    {(manual) => (
+                      <>
+                        <button
+                          type="button"
+                          class="primary"
+                          onClick={() => void openReleasePage(manual().releaseUrl)}
+                        >
+                          <ExternalLink size={13} />
+                          {t.downloadRelease}
+                        </button>
+                        <button
+                          type="button"
+                          class="secondary"
+                          title={t.check}
+                          aria-label={t.check}
+                          disabled={!!stage()}
+                          onClick={() => void checkForUpdate(true, true)}
+                        >
+                          <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                        </button>
+                      </>
+                    )}
+                  </Show>
                 }
               >
                 {(candidate) => (
@@ -148,14 +221,24 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
           <Show when={stage() === "downloading"}>
             <ProgressBar />
           </Show>
-          <Show when={update()?.body}>
-            {(body) => <pre class="updater-notes">{body()}</pre>}
+          <Show when={manualUpdate() && message()}>
+            <p class="updater-panel-sub" aria-live="polite">{message()}</p>
+          </Show>
+          <Show when={update()?.body || manualUpdate()?.notes}>
+            {(notes) => <pre class="updater-notes">{notes()}</pre>}
           </Show>
         </div>
       }
     >
       <>
-        <button type="button" class="icon" title={t.check} aria-label={t.check} onClick={() => void checkForUpdate(true)}>
+        <button
+          type="button"
+          class="icon updater-icon-btn"
+          classList={{ "updater-has-update": hasAnyUpdate() }}
+          title={iconTitle()}
+          aria-label={iconTitle()}
+          onClick={() => void checkForUpdate(true)}
+        >
           <CircleArrowUp size={13} />
         </button>
         <dialog
@@ -173,20 +256,45 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             if (installing()) event.preventDefault();
           }}
         >
-          <h2>{update() ? t.available(update()!.version) : t.check}</h2>
-          <Show when={update()?.body}>{(body) => <p class="update-notes">{body()}</p>}</Show>
+          <h2>
+            {update()
+              ? t.available(update()!.version)
+              : manualUpdate()
+                ? t.available(manualUpdate()!.version)
+                : t.check}
+          </h2>
+          <Show when={manualUpdate()}>
+            {(manual) => <p aria-live="polite">{t.manualAvailable(manual().version)}</p>}
+          </Show>
+          <Show when={update()?.body || manualUpdate()?.notes}>
+            {(notes) => <p class="update-notes">{notes()}</p>}
+          </Show>
           <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
           <Show when={stage() === "downloading"}>
             <ProgressBar />
           </Show>
           <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
           <div class="dialog-buttons">
-            <button type="button" class="secondary" disabled={installing()} onClick={() => dialog.close()}>{t.close}</button>
-            <Show when={update()}>{(candidate) => (
-              <button type="button" class="primary" disabled={installing()} onClick={() => void install(candidate())}>
-                {t.install}
+            <button type="button" class="secondary" disabled={installing()} onClick={() => dialog.close()}>
+              {t.close}
+            </button>
+            <Show when={update()}>
+              {(candidate) => (
+                <button type="button" class="primary" disabled={installing()} onClick={() => void install(candidate())}>
+                  {t.install}
+                </button>
+              )}
+            </Show>
+            <Show when={!update() && manualUpdate()}>
+              <button
+                type="button"
+                class="primary"
+                onClick={() => void openReleasePage(manualUpdate()?.releaseUrl)}
+              >
+                <ExternalLink size={13} />
+                {t.downloadRelease}
               </button>
-            )}</Show>
+            </Show>
           </div>
         </dialog>
       </>

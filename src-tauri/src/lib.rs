@@ -13,4 +13,5 @@ pub mod remote;
 pub mod ssh;
 pub mod swarm;
 pub mod terminal;
+pub mod updater;
 pub mod usage_analytics;

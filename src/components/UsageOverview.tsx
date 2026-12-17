@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { macDragRegion } from "../lib/platform";
 import {
   Activity,
   AlertTriangle,
@@ -819,7 +820,7 @@ export function UsageOverview(props: UsageOverviewProps) {
     <div class="ov-page" classList={{ "is-embedded": Boolean(props.embedded) }}>
       <div class="ov-content">
         {/* Top Page Header */}
-        <header class="ov-header">
+        <header class="ov-header" data-tauri-drag-region={!props.embedded ? macDragRegion() : undefined}>
           <div class="ov-header-left">
             <Show when={!props.embedded && props.onBack}>
               <button type="button" class="ov-back-btn" onClick={() => props.onBack?.()} title={zh.title}>

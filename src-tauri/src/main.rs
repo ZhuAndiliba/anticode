@@ -3,7 +3,7 @@
 use antigravity_desktop::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
-    ssh, swarm, terminal, usage_analytics,
+    ssh, swarm, terminal, updater, usage_analytics,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -310,6 +310,21 @@ async fn log_frontend_error(message: String) -> CommandResult<()> {
     let preview: String = message.chars().take(800).collect();
     logging::error(&format!("frontend: {preview}"));
     Ok(())
+}
+
+#[tauri::command]
+async fn check_github_release_fallback() -> CommandResult<updater::FallbackUpdateCheck> {
+    updater::check_github_latest_release()
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn open_release_url(app: AppHandle, url: Option<String>) -> CommandResult<()> {
+    let safe_url = updater::sanitize_release_url(url.as_deref());
+    app.opener()
+        .open_url(safe_url, None::<&str>)
+        .map_err(|err| error(anyhow::Error::from(err)))
 }
 
 async fn projects_file(app: &AppHandle) -> Result<PathBuf> {
@@ -4562,6 +4577,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,
             log_frontend_error,
+            check_github_release_fallback,
+            open_release_url,
             sidebar,
             get_app_settings,
             save_app_settings,
