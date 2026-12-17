@@ -3521,13 +3521,33 @@ pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
     Ok(parse_user_quota(&user_status, quota_summary.as_ref()))
 }
 
-pub async fn start(remote: &Remote, path: &str) -> Result<String> {
+pub fn build_workspace_uris(paths: &[String]) -> Result<Vec<String>> {
+    let mut uris = Vec::new();
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let uri = workspace_uri(trimmed)?;
+        if !uris.iter().any(|existing| existing == &uri) {
+            uris.push(uri);
+        }
+    }
+    ensure!(
+        !uris.is_empty(),
+        "At least one workspace directory path is required"
+    );
+    Ok(uris)
+}
+
+pub async fn start_with_paths(remote: &Remote, paths: &[String]) -> Result<String> {
+    let workspace_uris = build_workspace_uris(paths)?;
     let result = remote
         .unary(
             "StartCascade",
             json!({
                 "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-                "workspaceUris": [workspace_uri(path)?]
+                "workspaceUris": workspace_uris
             }),
         )
         .await?;
@@ -3535,6 +3555,10 @@ pub async fn start(remote: &Remote, path: &str) -> Result<String> {
         .as_str()
         .map(str::to_owned)
         .context("The language server did not return a conversation ID")
+}
+
+pub async fn start(remote: &Remote, path: &str) -> Result<String> {
+    start_with_paths(remote, &[path.to_owned()]).await
 }
 
 fn envelope(body: Value) -> Result<Vec<u8>> {
@@ -3769,11 +3793,45 @@ pub async fn respond_approval(
 }
 
 pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<Vec<FileDiffItem>> {
+    get_diffs_in_roots(remote, cascade, &[project.to_owned()]).await
+}
+
+fn strip_root_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = path.strip_prefix(prefix) {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if is_windows_drive_path(prefix) && is_windows_drive_path(path) {
+        let path_lower = path.to_lowercase();
+        let pref_lower = prefix.to_lowercase();
+        if path_lower.starts_with(&pref_lower) && path.is_char_boundary(prefix.len()) {
+            let rest = &path[prefix.len()..];
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+pub async fn get_diffs_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+) -> Result<Vec<FileDiffItem>> {
     let response = remote
         .unary("GetTrajectoryFileDiffs", json!({"conversationId": cascade}))
         .await?;
-    let root = workspace_path_from_uri(&workspace_uri(project)?).context("Invalid project path")?;
-    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let mut root_prefixes: Vec<(String, String)> = Vec::new();
+    for project in roots {
+        if let Ok(uri) = workspace_uri(project)
+            && let Some(root) = workspace_path_from_uri(&uri)
+        {
+            let prefix = format!("{}/", root.trim_end_matches('/'));
+            root_prefixes.push((project.clone(), prefix));
+        }
+    }
+    ensure!(!root_prefixes.is_empty(), "Invalid project path");
+    // Longest prefix first so nested roots resolve to the most specific root.
+    root_prefixes.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
     let raw_diffs: Vec<FileDiffItem> = response["diffs"]
         .as_array()
         .into_iter()
@@ -3785,13 +3843,15 @@ pub async fn get_diffs(remote: &Remote, cascade: &str, project: &str) -> Result<
         let mut futs = Vec::with_capacity(chunk.len());
         for diff in chunk {
             let diff = diff.clone();
-            let prefix_ref = prefix.as_str();
+            let prefixes = &root_prefixes;
             futs.push(async move {
                 let path = workspace_path_from_uri(&diff.uri);
-                if let Some(rel) = path.as_deref().and_then(|p| p.strip_prefix(prefix_ref))
-                    && !rel.is_empty()
-                {
-                    let disk = files::read(remote, project, rel).await;
+                if let Some((matched_project, rel)) = path.as_deref().and_then(|p| {
+                    prefixes.iter().find_map(|(proj, pref)| {
+                        strip_root_prefix(p, pref.as_str()).map(|r| (proj.as_str(), r))
+                    })
+                }) {
+                    let disk = files::read(remote, matched_project, rel).await;
                     if !diff.matches_workspace(disk.as_deref()) {
                         return None;
                     }
@@ -3825,9 +3885,7 @@ impl ReviewedDiff {
             "只能撤销工作区文件中的 agent 更改。"
         );
         let path = workspace_path_from_uri(&self.uri).context("无效的文件地址。")?;
-        let relative = path
-            .strip_prefix(prefix)
-            .context("文件不在当前工作区内。")?;
+        let relative = strip_root_prefix(&path, prefix).context("文件不在当前工作区内。")?;
         files::validate_relative_path(relative)
     }
 
@@ -3845,14 +3903,46 @@ pub async fn discard_diff(
     project: &str,
     diffs: Vec<ReviewedDiff>,
 ) -> Result<()> {
-    let root = files::normalize_project_root(project)?;
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    let mut paths = HashSet::new();
+    discard_diff_in_roots(remote, cascade, &[project.to_owned()], diffs).await
+}
+
+pub async fn discard_diff_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+    diffs: Vec<ReviewedDiff>,
+) -> Result<()> {
+    let mut root_prefixes: Vec<(String, String)> = Vec::new();
+    for project in roots {
+        if let Ok(root) = files::normalize_project_root(project) {
+            let prefix = format!("{}/", root.trim_end_matches('/'));
+            root_prefixes.push((project.clone(), prefix));
+        }
+    }
+    ensure!(!root_prefixes.is_empty(), "invalidProjectPath");
+    root_prefixes.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+    let mut seen_targets = HashSet::new();
     let mut edits = Vec::new();
     for diff in diffs {
-        let path = diff.path_in(&prefix)?;
-        ensure!(paths.insert(path.clone()), "不能重复撤销同一个文件。");
-        edits.push((path, diff));
+        let mut matched: Option<(String, String)> = None;
+        let mut last_err = None;
+        for (proj, prefix) in &root_prefixes {
+            match diff.path_in(prefix) {
+                Ok(rel) => {
+                    matched = Some((proj.clone(), rel));
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let (matched_project, path) = matched
+            .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("文件不在当前工作区内。")))?;
+        ensure!(
+            seen_targets.insert((matched_project.clone(), path.clone())),
+            "不能重复撤销同一个文件。"
+        );
+        edits.push((matched_project, path, diff));
     }
     if edits.is_empty() {
         return Ok(());
@@ -3863,12 +3953,12 @@ pub async fn discard_diff(
     let current = response["diffs"]
         .as_array()
         .context("无法读取当前会话的文件差异。")?;
-    for (path, diff) in &edits {
+    for (matched_project, path, diff) in &edits {
         ensure!(
             current.iter().any(|item| diff.matches(item)),
             "「{path}」的会话差异已变化，或缺少可安全撤销的文本快照。"
         );
-        let disk = files::read(remote, project, path)
+        let disk = files::read(remote, matched_project, path)
             .await
             .with_context(|| format!("无法验证「{path}」的当前内容，未撤销。"))?;
         ensure!(
@@ -3876,10 +3966,10 @@ pub async fn discard_diff(
             "「{path}」在 agent 编辑后又有更改，未撤销。"
         );
     }
-    for (path, diff) in edits {
+    for (matched_project, path, diff) in edits {
         files::write(
             remote,
-            project,
+            &matched_project,
             &path,
             &diff.original_content,
             &diff.modified_content,
@@ -7191,5 +7281,27 @@ mod tests {
         let finished = parse_swarm_summary_badge(&finished_doc, &live).unwrap();
         assert_eq!(finished.state, "finished");
         assert_eq!(finished.standby_count, 0);
+    }
+
+    #[test]
+    fn build_workspace_uris_preserves_primary_order_and_deduplicates() {
+        let uris = build_workspace_uris(&[
+            "/home/dev/web/".into(),
+            "/home/dev/api".into(),
+            "/home/dev/web".into(),
+            "   ".into(),
+            "/home/dev/my app".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            uris,
+            vec![
+                "file:///home/dev/web",
+                "file:///home/dev/api",
+                "file:///home/dev/my%20app",
+            ]
+        );
+        assert!(build_workspace_uris(&[]).is_err());
+        assert!(build_workspace_uris(&["  ".into()]).is_err());
     }
 }

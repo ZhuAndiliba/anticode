@@ -205,7 +205,7 @@ pub fn normalize_project_path_key(path: &str) -> String {
     normalized
 }
 
-fn clean_project_path_for_storage(path: &str) -> String {
+pub fn clean_project_path_for_storage(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return String::new();

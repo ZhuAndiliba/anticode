@@ -17,13 +17,16 @@ import "./WorkspaceSearchPanel.css";
 import { commonText, workspaceSearchPanelText as zh } from "../locales/zh-CN";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { escapeRegExp, splitFilePath } from "../lib/paths";
-import { canSearchWorkspace, createWorkspaceSearchRequests, workspaceReplaceSnapshot, workspaceSearchLiteral } from "../lib/workspaceSearch";
+import { buildWorkspaceRootEntries } from "../lib/workspaces";
+import { canSearchWorkspace, createWorkspaceSearchRequests, workspaceMultiRootReplaceSnapshots, workspaceReplaceSnapshot, workspaceSearchLiteral } from "../lib/workspaceSearch";
 
 export type WorkspaceSearchMatch = {
   path: string;
   line: number;
   column: number;
   preview: string;
+  rootPath?: string;
+  rootLabel?: string;
 };
 
 export type ReplaceResult = {
@@ -34,16 +37,20 @@ export type ReplaceResult = {
 export type WorkspaceSearchPanelProps = {
   host: string;
   project: string;
+  roots?: readonly string[];
   visible?: boolean;
   connected?: boolean;
   initialQuery?: string;
   maxResults?: number;
-  onOpenMatch: (path: string, line: number, column: number, literal?: string) => void;
+  onOpenMatch: (path: string, line: number, column: number, literal?: string, rootPath?: string) => void;
   onClose?: () => void;
 };
 
 type FileMatchGroup = {
+  key: string;
   path: string;
+  rootPath?: string;
+  rootLabel?: string;
   name: string;
   dir: string;
   matches: WorkspaceSearchMatch[];
@@ -105,6 +112,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
   const [replacing, setReplacing] = createSignal(false);
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
+  const [rootFilter, setRootFilter] = createSignal<string>("all");
 
   let searchInputRef: HTMLInputElement | undefined;
   let resultsRef: HTMLDivElement | undefined;
@@ -115,7 +123,29 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
 
   const isVisible = () => props.visible !== false;
   const isConnected = () => props.connected !== false;
-  const scope = createMemo(() => ({ host: props.host, project: props.project }));
+  const rootEntries = createMemo(() =>
+    buildWorkspaceRootEntries(props.roots && props.roots.length > 0 ? props.roots : props.project ? [props.project] : []),
+  );
+  const isMultiRoot = () => rootEntries().length > 1;
+  createEffect(() => {
+    const entries = rootEntries();
+    const current = rootFilter();
+    if (current !== "all" && !entries.some((e) => e.path === current)) {
+      setRootFilter("all");
+    }
+  });
+  const activeSearchRoots = createMemo(() => {
+    const entries = rootEntries();
+    const filter = rootFilter();
+    if (filter !== "all" && entries.some((e) => e.path === filter)) {
+      return [filter];
+    }
+    return entries.map((e) => e.path);
+  });
+  const scope = createMemo(() => {
+    const roots = activeSearchRoots();
+    return { host: props.host, project: roots[0] ?? props.project, roots };
+  });
   const searchState = createMemo(() => ({
     scope: scope(),
     connected: isConnected(),
@@ -166,21 +196,40 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
   });
 
   const groups = createMemo<FileMatchGroup[]>(() => {
-    const map = new Map<string, WorkspaceSearchMatch[]>();
+    const rootLabelsByPath = new Map(rootEntries().map((e) => [e.path, e.label]));
+    const map = new Map<string, { path: string; rootPath?: string; rootLabel?: string; items: WorkspaceSearchMatch[] }>();
     for (const item of currentResult()?.matches ?? []) {
-      const list = map.get(item.path);
-      if (list) list.push(item);
-      else map.set(item.path, [item]);
+      const rootPath = item.rootPath;
+      const key = rootPath ? `${rootPath}\0${item.path}` : item.path;
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        map.set(key, {
+          path: item.path,
+          rootPath,
+          rootLabel: item.rootLabel ?? (rootPath ? rootLabelsByPath.get(rootPath) : undefined),
+          items: [item],
+        });
+      }
     }
-    return [...map.entries()].map(([path, items]) => {
-      const { name, dir } = splitFilePath(path);
-      return { path, name, dir, matches: items };
+    return [...map.entries()].map(([key, entry]) => {
+      const { name, dir } = splitFilePath(entry.path);
+      return {
+        key,
+        path: entry.path,
+        rootPath: entry.rootPath,
+        rootLabel: entry.rootLabel,
+        name,
+        dir,
+        matches: entry.items,
+      };
     });
   });
 
   const allCollapsed = createMemo(() => {
     const list = groups();
-    return list.length > 0 && list.every((g) => collapsed().has(g.path));
+    return list.length > 0 && list.every((g) => collapsed().has(g.key));
   });
 
   function clearDebounce() {
@@ -197,7 +246,12 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     setError("");
     try {
       const { scope: submittedScope, connected: _, ...parameters } = submitted;
-      const found = await invoke<WorkspaceSearchMatch[]>("search_workspace", { ...submittedScope, ...parameters });
+      const found = await invoke<WorkspaceSearchMatch[]>("search_workspace", {
+        host: submittedScope.host,
+        project: submittedScope.project,
+        roots: submittedScope.roots.length > 1 ? submittedScope.roots : null,
+        ...parameters,
+      });
       if (!isCurrent(searchState())) return;
       setSelected(undefined);
       setResult({ submitted, matches: Array.isArray(found) ? found : [], isCurrent });
@@ -248,24 +302,30 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     if (allCollapsed()) {
       setCollapsed(new Set<string>());
     } else {
-      setCollapsed(new Set(groups().map((g) => g.path)));
+      setCollapsed(new Set(groups().map((g) => g.key)));
     }
   }
 
-  async function handleReplace(targetPath?: string) {
+  async function handleReplace(target?: { path: string; rootPath?: string }) {
     const snapshot = replaceAllSnapshot();
-    if (confirming || !snapshot || (targetPath !== undefined && !snapshot.paths.includes(targetPath))) return;
+    const snapshots = workspaceMultiRootReplaceSnapshots(
+      currentResult(),
+      searchState(),
+      replacement(),
+      target,
+    );
+    if (confirming || !snapshot || !snapshots?.length) return;
     const submitted = searchState();
-    const payload = targetPath === undefined ? snapshot : { ...snapshot, paths: [targetPath] };
-    const scopeLabel = targetPath === undefined ? zh.scopeLabel2(payload.paths.length) : zh.scopeLabel(targetPath);
+    const totalFiles = snapshots.reduce((sum, item) => sum + item.paths.length, 0);
+    const scopeLabel = target === undefined ? zh.scopeLabel2(totalFiles) : zh.scopeLabel(target.path);
 
     confirming = true;
     let confirmed = false;
     try {
       confirmed = await askConfirm({
-        title: targetPath === undefined ? zh.confirmed2 : zh.confirmed,
-        message: zh.confirmedMessage(scopeLabel, payload.query, payload.replacement),
-        confirmLabel: targetPath === undefined ? zh.confirmed4 : zh.confirmed3,
+        title: target === undefined ? zh.confirmed2 : zh.confirmed,
+        message: zh.confirmedMessage(scopeLabel, snapshots[0].query, snapshots[0].replacement),
+        confirmLabel: target === undefined ? zh.confirmed4 : zh.confirmed3,
         tone: "warn",
       });
     } finally {
@@ -278,12 +338,18 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     setReplacing(true);
     setError("");
     setNotice("");
-    const isCurrent = () => alive && submitted === searchState() && payload.replacement === replacement();
+    const isCurrent = () => alive && submitted === searchState() && snapshots[0].replacement === replacement();
     let refresh = false;
     try {
-      const res = await invoke<ReplaceResult>("replace_in_workspace", payload);
+      let filesChanged = 0;
+      let replacements = 0;
+      for (const payload of snapshots) {
+        const res = await invoke<ReplaceResult>("replace_in_workspace", payload);
+        filesChanged += res.filesChanged;
+        replacements += res.replacements;
+      }
       if (!isCurrent()) return;
-      setNotice(zh.handleReplace(res.filesChanged, res.replacements));
+      setNotice(zh.handleReplace(filesChanged, replacements));
       requests.markRefreshNeeded();
       refresh = true;
     } catch (err) {
@@ -301,7 +367,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
     if (!submitted || !isVisible() || !isConnected()) return;
     if (resultsRef) scrollTop = resultsRef.scrollTop;
     setSelected(match);
-    props.onOpenMatch(match.path, match.line, match.column, workspaceSearchLiteral(submitted));
+    const resolvedRoot = match.rootPath ?? (submitted.scope.roots.length === 1 ? submitted.scope.roots[0] : undefined);
+    props.onOpenMatch(match.path, match.line, match.column, workspaceSearchLiteral(submitted), resolvedRoot);
   }
 
   const matchCount = () => currentResult()?.matches.length ?? 0;
@@ -462,6 +529,32 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         </Show>
       </div>
 
+      <Show when={isMultiRoot()}>
+        <div class="ws-root-filter" role="group" aria-label="按工作区目录筛选">
+          <button
+            type="button"
+            class="ws-root-chip"
+            classList={{ active: rootFilter() === "all" }}
+            onClick={() => setRootFilter("all")}
+          >
+            全部目录 ({rootEntries().length})
+          </button>
+          <For each={rootEntries()}>
+            {(entry) => (
+              <button
+                type="button"
+                class="ws-root-chip"
+                classList={{ active: rootFilter() === entry.path }}
+                title={entry.path}
+                onClick={() => setRootFilter(entry.path)}
+              >
+                {entry.label}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+
       <Show when={error()}>
         <div class="ws-banner error" role="alert">
           <span>{error()}</span>
@@ -521,7 +614,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
           >
             <For each={groups()}>
               {(group) => {
-                const isCollapsed = () => collapsed().has(group.path);
+                const isCollapsed = () => collapsed().has(group.key);
                 const submitted = currentResult()!.submitted;
                 return (
                   <div class="ws-group">
@@ -530,11 +623,14 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                         type="button"
                         class="ws-group-toggle"
                         aria-expanded={!isCollapsed()}
-                        title={group.path}
-                        onClick={() => toggleGroup(group.path)}
+                        title={group.rootPath ? `${group.rootPath}/${group.path}` : group.path}
+                        onClick={() => toggleGroup(group.key)}
                       >
                         {isCollapsed() ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <FileTypeIcon name={group.name} size={15} />
+                        <Show when={isMultiRoot() && group.rootLabel}>
+                          <span class="ws-group-root-badge" title={group.rootPath}>{group.rootLabel}</span>
+                        </Show>
                         <span class="ws-group-name">{group.name}</span>
                         <Show when={group.dir}>
                           <span class="ws-group-dir">{group.dir}</span>
@@ -548,7 +644,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                           title={zh.title5(group.name)}
                           aria-label={zh.ariaLabel5(group.name)}
                           disabled={!replaceAllSnapshot()}
-                          onClick={() => void handleReplace(group.path)}
+                          onClick={() => void handleReplace({ path: group.path, rootPath: group.rootPath })}
                         >
                           <Replace size={12} />
                         </button>

@@ -185,6 +185,27 @@
   color: var(--text-muted);
 }
 
+.ag-tree-folder-icon.is-multi {
+  color: var(--accent);
+}
+
+.ag-tree-multi-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+}
+
 .ag-tree-project-row.is-active .ag-tree-folder-icon {
   color: var(--accent);
 }

@@ -337,7 +337,7 @@ type AutocompleteState =
   | { kind: "slash"; query: string; replaceStart: number; replaceEnd: number };
 
 type AutocompleteOption =
-  | { kind: "mention"; path: string; isDir: boolean; baseName: string; dirName: string }
+  | { kind: "mention"; path: string; isDir: boolean; baseName: string; dirName: string; rootLabel?: string }
   | { kind: "conversation"; item: MentionConversationItem }
   | { kind: "slash"; item: SlashCommandItem; displayName: string };
 
@@ -2429,15 +2429,23 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     for (const [index, file] of files.slice(0, MAX_AUTOCOMPLETE_ITEMS).entries()) {
-      const slashIdx = file.path.lastIndexOf("/");
+      const displayTarget = file.relativePath !== undefined ? file.relativePath : file.path;
+      const slashIdx = displayTarget.lastIndexOf("/");
+      const baseName = displayTarget ? displayTarget.slice(slashIdx + 1) : (file.rootLabel ?? file.path);
+      const dirName = displayTarget
+        ? slashIdx >= 0
+          ? displayTarget.slice(0, slashIdx)
+          : ""
+        : (file.rootPath ?? "");
       scored.push({
         score: (q ? 79 : 20) - index,
         opt: {
           kind: "mention",
           path: file.path,
           isDir: file.directory,
-          baseName: file.path.slice(slashIdx + 1),
-          dirName: slashIdx >= 0 ? file.path.slice(0, slashIdx) : "",
+          baseName,
+          dirName,
+          rootLabel: file.rootLabel,
         },
       });
     }
@@ -3672,6 +3680,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                                       <span class="chat-composer-ac-sub">{m().dirName}</span>
                                     </Show>
                                   </span>
+                                  <Show when={m().rootLabel}>
+                                    <span class="chat-composer-ac-badge">{m().rootLabel}</span>
+                                  </Show>
                                 </>
                               )}
                             </Show>

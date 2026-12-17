@@ -13,7 +13,7 @@ export type QuickOpenModalProps = {
   scope?: FileCandidateScope;
   fileCandidates: FileCandidateService;
   recentFiles?: readonly string[];
-  onSelectFile: (location: ReturnType<typeof parseFileLocation>) => void;
+  onSelectFile: (location: ReturnType<typeof parseFileLocation> & { rootPath?: string }) => void;
   onClose: () => void;
 };
 
@@ -22,6 +22,9 @@ type QuickOpenResult = {
   indices: number[];
   recent?: boolean;
   directory?: boolean;
+  rootPath?: string;
+  rootLabel?: string;
+  relativePath?: string;
 };
 
 const MAX_RENDERED_RESULTS = 80;
@@ -180,7 +183,11 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
       });
       return;
     }
-    props.onSelectFile({ ...location(), path: item.path });
+    props.onSelectFile({
+      ...location(),
+      path: item.relativePath || item.path,
+      rootPath: item.rootPath,
+    });
     props.onClose();
   }
 

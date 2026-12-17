@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, sync::Mutex, time::timeout};
 
-const MAX_SCOPES: usize = 4;
+const MAX_SCOPES: usize = 16;
 const INDEX_TTL: Duration = Duration::from_secs(120);
 const INDEX_FAILURE_TTL: Duration = Duration::from_secs(30);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,8 +73,26 @@ impl std::error::Error for IndexTimeout {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileCandidate {
-    path: String,
-    directory: bool,
+    pub path: String,
+    pub directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+}
+
+impl FileCandidate {
+    fn single(path: String, directory: bool) -> Self {
+        Self {
+            path,
+            directory,
+            root_path: None,
+            root_label: None,
+            relative_path: None,
+        }
+    }
 }
 
 struct IndexedCandidate {
@@ -106,26 +124,14 @@ impl FileCandidateCache {
         slot
     }
 
-    pub async fn search(
+    async fn get_index(
         &self,
         host: &str,
         project: &str,
-        query: String,
-        refresh: bool,
-        target: impl Future<Output = Result<ResolvedTarget>>,
-    ) -> Result<Vec<FileCandidate>> {
-        self.search_with_timeout(host, project, query, refresh, target, INDEX_TIMEOUT).await
-    }
-
-    async fn search_with_timeout(
-        &self,
-        host: &str,
-        project: &str,
-        query: String,
         refresh: bool,
         target: impl Future<Output = Result<ResolvedTarget>>,
         scan_timeout: Duration,
-    ) -> Result<Vec<FileCandidate>> {
+    ) -> Result<Arc<FileIndex>> {
         let root = normalize_project_root(project)?;
         let started = Instant::now();
         let slot = self.slot(host, &root).await;
@@ -163,6 +169,80 @@ impl FileCandidateCache {
             }
         }
         .map_err(|err| anyhow::anyhow!("{err}"))?;
+        Ok(index)
+    }
+
+    pub async fn search(
+        &self,
+        host: &str,
+        project: &str,
+        query: String,
+        refresh: bool,
+        target: impl Future<Output = Result<ResolvedTarget>>,
+    ) -> Result<Vec<FileCandidate>> {
+        self.search_with_timeout(host, project, query, refresh, target, INDEX_TIMEOUT)
+            .await
+    }
+
+    pub async fn search_multi(
+        &self,
+        host: &str,
+        roots: &[String],
+        query: String,
+        refresh: bool,
+        target: ResolvedTarget,
+    ) -> Result<Vec<FileCandidate>> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        if roots.len() == 1 {
+            let target_clone = target.clone();
+            return self
+                .search(host, &roots[0], query, refresh, async move { Ok(target_clone) })
+                .await;
+        }
+        let labels = crate::workspaces::build_root_labels(roots);
+        let mut root_indices: Vec<(String, String, Arc<FileIndex>)> = Vec::with_capacity(roots.len());
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for (root, label) in roots.iter().zip(labels.iter()) {
+            let target_clone = target.clone();
+            match self
+                .get_index(
+                    host,
+                    root,
+                    refresh,
+                    async move { Ok(target_clone) },
+                    INDEX_TIMEOUT,
+                )
+                .await
+            {
+                Ok(index) => root_indices.push((root.clone(), label.clone(), index)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if root_indices.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+        tokio::task::spawn_blocking(move || search_multi_indices(&root_indices, &query))
+            .await
+            .context("File search worker panicked")
+    }
+
+    async fn search_with_timeout(
+        &self,
+        host: &str,
+        project: &str,
+        query: String,
+        refresh: bool,
+        target: impl Future<Output = Result<ResolvedTarget>>,
+        scan_timeout: Duration,
+    ) -> Result<Vec<FileCandidate>> {
+        let index = self
+            .get_index(host, project, refresh, target, scan_timeout)
+            .await?;
         tokio::task::spawn_blocking(move || index.search(&query))
             .await
             .context("File search worker panicked")
@@ -281,6 +361,145 @@ impl FileIndex {
     }
 }
 
+fn search_multi_indices(
+    roots: &[(String, String, Arc<FileIndex>)],
+    raw_query: &str,
+) -> Vec<FileCandidate> {
+    let query = raw_query.trim().replace('\\', "/");
+    let query_lower = query.to_lowercase();
+
+    // If query is empty, expose root directories first followed by top-level entries across roots.
+    if query.is_empty() {
+        let mut results = Vec::new();
+        for (root_path, label, _) in roots {
+            results.push(FileCandidate {
+                path: label.clone(),
+                directory: true,
+                root_path: Some(root_path.clone()),
+                root_label: Some(label.clone()),
+                relative_path: Some(String::new()),
+            });
+        }
+        let per_root_cap = (MAX_RESULTS.saturating_sub(results.len()) / roots.len().max(1)).max(8);
+        for (root_path, label, index) in roots {
+            for item in index.search("").into_iter().take(per_root_cap) {
+                results.push(FileCandidate {
+                    path: format!("{label}/{}", item.path),
+                    directory: item.directory,
+                    root_path: Some(root_path.clone()),
+                    root_label: Some(label.clone()),
+                    relative_path: Some(item.path),
+                });
+                if results.len() >= MAX_RESULTS {
+                    return results;
+                }
+            }
+        }
+        return results;
+    }
+
+    // Check if the query explicitly targets a specific root via `<label>/...`.
+    let mut prefix_matched = false;
+    let mut scored: Vec<(i64, usize, FileCandidate)> = Vec::new();
+    for (root_idx, (root_path, label, index)) in roots.iter().enumerate() {
+        let label_lower = label.to_lowercase();
+        let prefix = format!("{label_lower}/");
+        if query_lower.starts_with(&prefix) {
+            prefix_matched = true;
+            let sub_query = &query[label.len() + 1..];
+            for (rank, item) in index.search(sub_query).into_iter().enumerate() {
+                scored.push((
+                    1000 - rank as i64,
+                    root_idx,
+                    FileCandidate {
+                        path: format!("{label}/{}", item.path),
+                        directory: item.directory,
+                        root_path: Some(root_path.clone()),
+                        root_label: Some(label.clone()),
+                        relative_path: Some(item.path),
+                    },
+                ));
+            }
+        }
+    }
+    if prefix_matched {
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.path.cmp(&b.2.path))
+        });
+        scored.truncate(MAX_RESULTS);
+        return scored.into_iter().map(|(_, _, item)| item).collect();
+    }
+
+    // General query across all roots: also score root folders matching the query.
+    for (root_idx, (root_path, label, index)) in roots.iter().enumerate() {
+        let label_lower = label.to_lowercase();
+        if label_lower == query_lower {
+            scored.push((
+                900,
+                root_idx,
+                FileCandidate {
+                    path: label.clone(),
+                    directory: true,
+                    root_path: Some(root_path.clone()),
+                    root_label: Some(label.clone()),
+                    relative_path: Some(String::new()),
+                },
+            ));
+        } else if label_lower.starts_with(&query_lower) {
+            scored.push((
+                750,
+                root_idx,
+                FileCandidate {
+                    path: label.clone(),
+                    directory: true,
+                    root_path: Some(root_path.clone()),
+                    root_label: Some(label.clone()),
+                    relative_path: Some(String::new()),
+                },
+            ));
+        }
+        for (rank, item) in index.search(&query).into_iter().enumerate() {
+            let base_lower = item
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            let bonus = if base_lower == query_lower {
+                800
+            } else if base_lower.starts_with(&query_lower) {
+                700
+            } else if base_lower.contains(&query_lower) {
+                600
+            } else {
+                450
+            };
+            scored.push((
+                bonus - (rank as i64 * 2),
+                root_idx,
+                FileCandidate {
+                    path: format!("{label}/{}", item.path),
+                    directory: item.directory,
+                    root_path: Some(root_path.clone()),
+                    root_label: Some(label.clone()),
+                    relative_path: Some(item.path),
+                },
+            ));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.2.path.len().cmp(&b.2.path.len()))
+            .then(a.1.cmp(&b.1))
+            .then(a.2.path.cmp(&b.2.path))
+    });
+    scored.truncate(MAX_RESULTS);
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
 fn subsequence_span(text: &str, query: &str) -> Option<usize> {
     let mut chars = query.chars();
     let mut next = chars.next()?;
@@ -344,10 +563,7 @@ fn scan_local(
             if kind.is_dir() {
                 queue.push((child.path(), path.clone()));
             }
-            entries.push(FileCandidate {
-                path,
-                directory: kind.is_dir(),
-            });
+            entries.push(FileCandidate::single(path, kind.is_dir()));
         }
     }
     Ok(FileIndex::new(entries))
@@ -381,10 +597,7 @@ fn parse_candidates(output: &[u8]) -> FileIndex {
                 if kind == b'f' && visible.as_ref().is_some_and(|files| !files.contains(path)) {
                     return None;
                 }
-                Some(FileCandidate {
-                    path: path.to_owned(),
-                    directory: kind == b'd',
-                })
+                Some(FileCandidate::single(path.to_owned(), kind == b'd'))
             })
             .collect(),
     )
@@ -946,5 +1159,37 @@ mod tests {
         let index = parse_candidates(&output.stdout);
         assert_eq!(index.search("accessible")[0].path, "accessible.txt");
         assert!(index.search("hidden").is_empty());
+    }
+
+    #[test]
+    fn multi_root_candidates_prefix_labels_and_support_root_drilldown() {
+        let web = Arc::new(FileIndex::new(vec![
+            FileCandidate::single("src".into(), true),
+            FileCandidate::single("src/App.tsx".into(), false),
+            FileCandidate::single("package.json".into(), false),
+        ]));
+        let api = Arc::new(FileIndex::new(vec![
+            FileCandidate::single("src".into(), true),
+            FileCandidate::single("src/main.rs".into(), false),
+            FileCandidate::single("package.json".into(), false),
+        ]));
+        let roots = vec![
+            ("/code/web".to_owned(), "web".to_owned(), web),
+            ("/code/api".to_owned(), "api".to_owned(), api),
+        ];
+
+        // General search merges across both roots with unambiguous labels
+        let pkg = search_multi_indices(&roots, "package.json");
+        let paths: Vec<&str> = pkg.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["web/package.json", "api/package.json"]);
+        assert_eq!(pkg[0].root_path.as_deref(), Some("/code/web"));
+        assert_eq!(pkg[0].relative_path.as_deref(), Some("package.json"));
+        assert_eq!(pkg[1].root_path.as_deref(), Some("/code/api"));
+
+        // Root prefix drilldown narrows to only that root
+        let api_src = search_multi_indices(&roots, "api/src/");
+        assert_eq!(api_src.len(), 1);
+        assert_eq!(api_src[0].path, "api/src/main.rs");
+        assert_eq!(api_src[0].root_label.as_deref(), Some("api"));
     }
 }
