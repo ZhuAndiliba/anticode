@@ -427,16 +427,6 @@
   color: var(--accent);
 }
 
-.ag-tree-swarm-pill.is-standby {
-  background: rgba(16, 185, 129, 0.12);
-  border: 1px solid rgba(16, 185, 129, 0.28);
-  color: #059669;
-}
-
-:root[data-theme="dark"] .ag-tree-swarm-pill.is-standby {
-  color: #34d399;
-}
-
 .ag-tree-status-dot.is-approval {
   background: var(--warn);
   box-shadow: 0 0 0 3px var(--warn-soft);

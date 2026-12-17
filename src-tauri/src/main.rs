@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use antigravity_desktop::{
+use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
-    ssh, swarm, terminal, usage_analytics,
+    ssh, swarm, terminal, updater, usage_analytics,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -310,6 +310,21 @@ async fn log_frontend_error(message: String) -> CommandResult<()> {
     let preview: String = message.chars().take(800).collect();
     logging::error(&format!("frontend: {preview}"));
     Ok(())
+}
+
+#[tauri::command]
+async fn check_github_release_fallback() -> CommandResult<updater::FallbackUpdateCheck> {
+    updater::check_github_latest_release()
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn open_release_url(app: AppHandle, url: Option<String>) -> CommandResult<()> {
+    let safe_url = updater::sanitize_release_url(url.as_deref());
+    app.opener()
+        .open_url(safe_url, None::<&str>)
+        .map_err(|err| error(anyhow::Error::from(err)))
 }
 
 async fn projects_file(app: &AppHandle) -> Result<PathBuf> {
@@ -4407,14 +4422,14 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
     let quit_item = MenuItem::with_id(
         app,
         "tray_quit",
-        "退出 Antigravity Desktop",
+        "退出 AntiCode",
         true,
         None::<&str>,
     )?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Antigravity Desktop")
+        .tooltip("AntiCode")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -4444,6 +4459,26 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
     Ok(true)
 }
 
+fn log_legacy_migration(kind: &str, migration: &ssh::ConfigMigrationReport) {
+    if !migration.legacy_found || migration.already_migrated {
+        return;
+    }
+    if migration.errors.is_empty() {
+        logging::info(&format!(
+            "migrated legacy {kind} dir: copied_files={} skipped_existing={} skipped_symlinks={}",
+            migration.copied_files, migration.skipped_existing, migration.skipped_symlinks
+        ));
+    } else {
+        logging::error(&format!(
+            "legacy {kind} dir migration finished with {} error(s) (copied={} skipped={}): {}",
+            migration.errors.len(),
+            migration.copied_files,
+            migration.skipped_existing,
+            migration.errors.join("; ")
+        ));
+    }
+}
+
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
@@ -4453,6 +4488,22 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
+            let config_migration = ssh::SshStore::migrate_legacy_config_dir(&config_dir);
+            log_legacy_migration("config", &config_migration);
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let same_dir = data_dir == config_dir
+                    || matches!(
+                        (
+                            std::fs::canonicalize(&data_dir),
+                            std::fs::canonicalize(&config_dir),
+                        ),
+                        (Ok(a), Ok(b)) if a == b
+                    );
+                if !same_dir {
+                    let data_migration = ssh::SshStore::migrate_legacy_sibling_dir(&data_dir);
+                    log_legacy_migration("data", &data_migration);
+                }
+            }
             logging::info(&format!("setup config_dir={}", config_dir.display()));
             let (projects, conversations) = tauri::async_runtime::block_on(async {
                 fs::create_dir_all(&config_dir).await?;
@@ -4563,6 +4614,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,
             log_frontend_error,
+            check_github_release_fallback,
+            open_release_url,
             sidebar,
             get_app_settings,
             save_app_settings,
@@ -4703,7 +4756,7 @@ fn main() {
         Ok(app) => app,
         Err(err) => {
             logging::error(&format!("fatal tauri build error: {err:#}"));
-            panic!("Could not build Antigravity Desktop: {err}");
+            panic!("Could not build AntiCode: {err}");
         }
     };
     app.run(|app_handle, event| {

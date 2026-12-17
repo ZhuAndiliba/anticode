@@ -1,5 +1,5 @@
-<p align="center"><img src="website/assets/icon.svg" width="72" height="72" alt="Antigravity Desktop 标志"></p>
-<h1 align="center">Antigravity Desktop</h1>
+<p align="center"><img src="website/assets/icon.svg" width="72" height="72" alt="AntiCode 标志"></p>
+<h1 align="center">AntiCode</h1>
 <p align="center"><strong>在本机、WSL2 与远程服务器上使用 Antigravity。</strong></p>
 <p align="center">无需安装完整官方桌面应用，轻量客户端直连本机与 WSL2，内置独立 SSH、LS 多版本管理与原生 Swarm。</p>
 <p align="center">非官方开源客户端 · macOS / Windows / Linux · GPL-3.0</p>
@@ -50,7 +50,7 @@
 Linux 安装 `.deb` 示例：
 
 ```sh
-sudo apt install ./antigravity-desktop_*_amd64.deb
+sudo apt install ./anticode_*_amd64.deb
 ```
 
 独立官方 LS 自动下载当前覆盖 **Linux x86-64** 环境（远程 SSH 主机、本机 Linux 与 Windows WSL2）；Windows 原生本机支持探测导入已有官方安装或配置自定义 LS 路径（也可直接使用内置 WSL2 直连）。

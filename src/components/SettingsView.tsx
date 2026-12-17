@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { macDragRegion } from "../lib/platform";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -975,7 +976,7 @@ export function SettingsView(props: SettingsViewProps) {
 
   return (
     <div class="settings-shell">
-      <header class="settings-topbar">
+      <header class="settings-topbar" data-tauri-drag-region={macDragRegion()}>
         <div class="settings-topbar-left">
           <button type="button" class="secondary compact settings-back-btn" onClick={props.onBack}>
             <ArrowLeft size={14} />
@@ -986,7 +987,7 @@ export function SettingsView(props: SettingsViewProps) {
             <span>{zh.span}</span>
           </div>
         </div>
-        <div class="settings-search-wrap">
+        <div class="settings-search-wrap" data-tauri-drag-region="false">
           <Search size={14} class="settings-search-icon" />
           <input
             type="search"
@@ -2476,15 +2477,16 @@ export function SettingsView(props: SettingsViewProps) {
                       <strong>{zh.strong9}</strong>
                       <p>{zh.p20}</p>
                     </div>
-                    <div class="general-preset-group" role="group" aria-label={zh.ariaLabel7}>
+                    <div class="general-preset-row" role="group" aria-label={zh.ariaLabel7}>
                       <For each={PASTE_COLLAPSE_PRESETS}>
                         {(preset) => (
                           <button
                             type="button"
-                            class="secondary compact"
+                            class="general-preset-btn"
                             classList={{
                               active: (props.settings.pasteCollapseThreshold ?? 600) === preset.value,
                             }}
+                            aria-pressed={(props.settings.pasteCollapseThreshold ?? 600) === preset.value}
                             disabled={savingSettings()}
                             onClick={() =>
                               void updateSettings({ pasteCollapseThreshold: preset.value })

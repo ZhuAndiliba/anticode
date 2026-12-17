@@ -11,6 +11,7 @@ import {
   onCleanup,
   type JSX,
 } from "solid-js";
+import { macDragRegion } from "../lib/platform";
 import { commonText, pluginSlotText as zh } from "../locales/zh-CN";
 import { pluginHost } from "./host";
 import "./SlotHost.css";
@@ -272,7 +273,7 @@ export function PluginViewHost(props: PluginViewHostProps): JSX.Element {
 
   return (
     <section class="ag-plugin-view-shell">
-      <header class="ag-plugin-view-topbar">
+      <header class="ag-plugin-view-topbar" data-tauri-drag-region={macDragRegion()}>
         <button type="button" class="secondary compact" onClick={props.onBack}>
           <ArrowLeft size={14} />
           <span>{zh.backToWorkspace}</span>

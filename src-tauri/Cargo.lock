@@ -83,7 +83,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "antigravity-desktop"
+name = "anticode"
 version = "0.3.4"
 dependencies = [
  "anyhow",

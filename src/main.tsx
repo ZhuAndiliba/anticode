@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { initPlatform, macDragRegion } from "./lib/platform";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
@@ -6050,9 +6051,9 @@ function App() {
             trapOverlayTab(event, event.currentTarget);
           }
         }}>
-          <div class="brand">
+          <div class="brand" data-tauri-drag-region={macDragRegion()}>
             <OrbitMark />
-            <strong>Antigravity</strong>
+            <strong>{t.brand.name}</strong>
             <span class="studio-badge">{ui("studio")}</span>
           </div>
           <div class="rail-tools">
@@ -6411,7 +6412,7 @@ function App() {
           }
         >
           <div class="workspace-shell" inert={compactRailOpen()}>
-            <header class="topbar">
+            <header class="topbar" data-tauri-drag-region={macDragRegion()}>
               <div class="breadcrumbs">
                 <button
                   ref={compactRailToggle}
@@ -6431,7 +6432,7 @@ function App() {
                   <strong title={selectedPath()}>{projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}</strong>
                 </Show>
               </div>
-              <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel}>
+              <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel} data-tauri-drag-region="false">
                 <button
                   type="button"
                   class="mode-btn"
@@ -8064,5 +8065,6 @@ function SwitchPhase(props: {
   );
 }
 
+initPlatform();
 initTheme();
 render(() => <App />, document.getElementById("root")!);

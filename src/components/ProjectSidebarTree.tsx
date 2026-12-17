@@ -35,6 +35,7 @@ import "./ProjectSidebarTree.css";
 import { commonText, compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { pathBasename } from "../lib/paths";
+import { resolveSidebarSwarmPill } from "../lib/sidebarSwarmPill";
 import { formatRelativeTime } from "../lib/time";
 
 export type ConversationStatusBadge =
@@ -757,29 +758,16 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
 
         <Show
           when={
-            !isEditing() &&
-            !multiSelectActive() &&
-            props.hostOnline &&
-            conv.swarm &&
-            (conv.swarm.state === "working" || conv.swarm.state === "standby")
+            !isEditing() && !multiSelectActive()
+              ? resolveSidebarSwarmPill(props.hostOnline, conv.swarm)
+              : null
           }
         >
-          <span
-            class="ag-tree-swarm-pill"
-            classList={{
-              "is-working": conv.swarm?.state === "working",
-              "is-standby": conv.swarm?.state === "standby",
-            }}
-            title={
-              conv.swarm?.state === "working"
-                ? `蜂群工作中：${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机`
-                : `蜂群待机中：${conv.swarm?.standbyCount ?? 0} 名成员挂起等待唤醒`
-            }
-          >
-            {conv.swarm?.state === "working"
-              ? `蜂群 ${conv.swarm.workingCount}/${conv.swarm.workingCount + conv.swarm.standbyCount}`
-              : "待机"}
-          </span>
+          {(pill) => (
+            <span class="ag-tree-swarm-pill is-working" title={pill().title}>
+              {pill().label}
+            </span>
+          )}
         </Show>
 
         <Show when={!isEditing() && !multiSelectActive()}>
