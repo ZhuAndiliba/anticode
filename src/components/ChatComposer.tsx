@@ -55,6 +55,11 @@ import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
+import {
+  bindHoverPreviewDismiss,
+  createHoverPreviewController,
+  isHoverAnchorAlive,
+} from "../lib/hoverPreview";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
@@ -706,32 +711,44 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [draggingConversation, setDraggingConversation] = createSignal(false);
   const [draggingProjectFile, setDraggingProjectFile] = createSignal(false);
-  const [hoveredInlineImg, setHoveredInlineImg] = createSignal<{
+  type HoveredInlineImg = {
     img: ComposerImageAttachment;
     left: number;
     top: number;
-  } | null>(null);
-  const [hoveredInlineQuote, setHoveredInlineQuote] = createSignal<{
+    anchor: HTMLElement;
+  };
+  type HoveredInlineQuote = {
     quote: ComposerQuoteAttachment;
     left: number;
     top: number;
-  } | null>(null);
-  const [hoveredQueueItem, setHoveredQueueItem] = createSignal<{
+    anchor: HTMLElement;
+  };
+  type HoveredQueueItem = {
     id: string;
     index: number;
     text: string;
     imageCount: number;
     left: number;
     top: number;
-  } | null>(null);
+    anchor: HTMLElement;
+  };
+  const [hoveredInlineImg, setHoveredInlineImg] = createSignal<HoveredInlineImg | null>(null);
+  const [hoveredInlineQuote, setHoveredInlineQuote] = createSignal<HoveredInlineQuote | null>(null);
+  const [hoveredQueueItem, setHoveredQueueItem] = createSignal<HoveredQueueItem | null>(null);
+  const imgHover = createHoverPreviewController<HoveredInlineImg>({ onChange: setHoveredInlineImg });
+  const quoteHover = createHoverPreviewController<HoveredInlineQuote>({ onChange: setHoveredInlineQuote });
+  const queueHover = createHoverPreviewController<HoveredQueueItem>({ onChange: setHoveredQueueItem });
 
-  createEffect(() => {
-    const hovered = hoveredQueueItem();
-    if (!hovered) return;
-    if (!activeQueue().some((q) => q.id === hovered.id)) {
-      setHoveredQueueItem(null);
-    }
-  });
+  function dismissInlineHoverPreviews() {
+    imgHover.clear();
+    quoteHover.clear();
+  }
+
+  function dismissAllHoverPreviews() {
+    imgHover.clear();
+    quoteHover.clear();
+    queueHover.clear();
+  }
   const [isEditorEmpty, setIsEditorEmpty] = createSignal(true);
   const [editingPasteId, setEditingPasteId] = createSignal<string | null>(null);
   const [pasteModalDraft, setPasteModalDraft] = createSignal("");
@@ -783,6 +800,114 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const activeQueue = createMemo<readonly QueuedMessage[]>(() =>
     props.queuedMessages !== undefined ? props.queuedMessages : localQueue(),
   );
+
+  // Reactive liveness & lifecycle guards for floating hover previews
+  createEffect(() => {
+    const hovered = hoveredInlineImg();
+    const imgs = activeImages();
+    if (!hovered && !imgHover.hasPendingTimer()) return;
+    imgHover.syncLiveness((cur) =>
+      imgs.some(
+        (img) =>
+          img.id === cur.img.id &&
+          img.index === cur.img.index &&
+          img.previewUrl === cur.img.previewUrl,
+      ),
+    );
+  });
+
+  createEffect(() => {
+    const hovered = hoveredInlineQuote();
+    const quotes = activeQuotes();
+    if (!hovered && !quoteHover.hasPendingTimer()) return;
+    quoteHover.syncLiveness((cur) =>
+      quotes.some(
+        (q) =>
+          q.id === cur.quote.id &&
+          q.index === cur.quote.index &&
+          q.text === cur.quote.text,
+      ),
+    );
+  });
+
+  createEffect(() => {
+    const hovered = hoveredQueueItem();
+    const queue = activeQueue();
+    const editingId = queueEdit()?.id;
+    if (!hovered && !queueHover.hasPendingTimer()) return;
+    queueHover.syncLiveness(
+      (cur) =>
+        cur.id !== editingId &&
+        queue.some(
+          (q, idx) =>
+            q.id === cur.id &&
+            idx + 1 === cur.index &&
+            (q.text ?? "") === cur.text &&
+            (q.images?.length ?? 0) === cur.imageCount,
+        ),
+    );
+  });
+
+  createEffect(() => {
+    if (props.disabled) {
+      dismissAllHoverPreviews();
+    }
+  });
+
+  createEffect(
+    on(
+      () => props.mentionConversationKey,
+      () => dismissAllHoverPreviews(),
+      { defer: true },
+    ),
+  );
+
+  createEffect(() => {
+    const img = hoveredInlineImg();
+    const quote = hoveredInlineQuote();
+    const queue = hoveredQueueItem();
+    const activeAnchor = img?.anchor ?? quote?.anchor ?? queue?.anchor ?? null;
+    if (!activeAnchor || typeof window === "undefined") return;
+
+    if (!isHoverAnchorAlive(activeAnchor)) {
+      dismissAllHoverPreviews();
+      return;
+    }
+
+    const unbind = bindHoverPreviewDismiss({
+      windowObj: window,
+      documentObj: document,
+      getAnchor: () =>
+        hoveredInlineImg()?.anchor ??
+        hoveredInlineQuote()?.anchor ??
+        hoveredQueueItem()?.anchor ??
+        null,
+      onDismiss: dismissAllHoverPreviews,
+    });
+
+    let observer: MutationObserver | undefined;
+    if (typeof MutationObserver !== "undefined") {
+      const observeRoot = img || quote ? editorEl : queueListEl;
+      if (observeRoot) {
+        observer = new MutationObserver(() => {
+          const currentAnchor =
+            hoveredInlineImg()?.anchor ??
+            hoveredInlineQuote()?.anchor ??
+            hoveredQueueItem()?.anchor ??
+            null;
+          if (!isHoverAnchorAlive(currentAnchor)) {
+            dismissAllHoverPreviews();
+          }
+        });
+        observer.observe(observeRoot, { childList: true, subtree: true });
+      }
+    }
+
+    onCleanup(() => {
+      observer?.disconnect();
+      unbind();
+    });
+  });
   const modelGroups = createMemo<BaseModelGroup[]>(() => groupComposerModels(props.models));
 
   const modelFamilySections = createMemo<
@@ -899,6 +1024,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   onCleanup(() => {
     if (stallCopyTimer !== undefined) clearTimeout(stallCopyTimer);
+    imgHover.dispose();
+    quoteHover.dispose();
+    queueHover.dispose();
   });
 
   function updateImages(next: ComposerImageAttachment[]) {
@@ -1390,7 +1518,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     del.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      setHoveredInlineImg(null);
+      imgHover.clear();
       rememberEdit();
       chip.remove();
       syncFromEditor();
@@ -1398,15 +1526,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
 
     chip.addEventListener("mouseenter", () => {
+      if (props.disabled || !chip.isConnected) return;
+      quoteHover.clear();
+      queueHover.clear();
       const rect = chip.getBoundingClientRect();
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
       const top = Math.max(12, rect.top - 10);
-      setHoveredInlineImg({ img, left, top });
+      imgHover.show({ img, left, top, anchor: chip });
     });
     chip.addEventListener("mouseleave", () => {
-      if (hoveredInlineImg()?.img.id === img.id) {
-        setHoveredInlineImg(null);
-      }
+      imgHover.hide((cur) => cur.img.id === img.id && cur.anchor === chip);
     });
 
     chip.append(thumb, label, del);
@@ -1442,7 +1571,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     del.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      setHoveredInlineQuote(null);
+      quoteHover.clear();
       rememberEdit();
       chip.remove();
       syncFromEditor();
@@ -1450,15 +1579,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
 
     chip.addEventListener("mouseenter", () => {
+      if (props.disabled || !chip.isConnected) return;
+      imgHover.clear();
+      queueHover.clear();
       const rect = chip.getBoundingClientRect();
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - 360));
       const top = Math.max(12, rect.top - 10);
-      setHoveredInlineQuote({ quote, left, top });
+      quoteHover.show({ quote, left, top, anchor: chip });
     });
     chip.addEventListener("mouseleave", () => {
-      if (hoveredInlineQuote()?.quote.id === quote.id) {
-        setHoveredInlineQuote(null);
-      }
+      quoteHover.hide((cur) => cur.quote.id === quote.id && cur.anchor === chip);
     });
 
     chip.append(mark, textEl, del);
@@ -1678,10 +1808,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     savedRange = null;
+    dismissInlineHoverPreviews();
     root.replaceChildren(frag);
     for (const chip of root.querySelectorAll<HTMLElement>("[data-draft-part-id], [data-inline-img-id], [data-inline-quote-id]")) {
       chip.draggable = true;
       chip.addEventListener("dragstart", (event) => {
+        dismissInlineHoverPreviews();
         draggingTag = chip.dataset.draftPartId ?? chip.dataset.inlineImgId ?? chip.dataset.inlineQuoteId;
         event.dataTransfer?.setData(COMPOSER_TAG_DRAG, draggingTag ?? "");
         if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
@@ -1748,10 +1880,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalImages(reindexed);
       }
       props.onImagesChange?.(reindexed);
-      if (hoveredInlineImg() && !presentImgIds.has(hoveredInlineImg()!.img.id)) {
-        setHoveredInlineImg(null);
-      }
     }
+    imgHover.syncLiveness((cur) => presentImgIds.has(cur.img.id));
 
     const currentQuotes = activeQuotes();
     const survivingQuotes = currentQuotes.filter((q) => presentQuoteIds.has(q.id));
@@ -1765,10 +1895,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalQuotes(reindexed);
       }
       props.onQuotesChange?.(reindexed);
-      if (hoveredInlineQuote() && !presentQuoteIds.has(hoveredInlineQuote()!.quote.id)) {
-        setHoveredInlineQuote(null);
-      }
     }
+    quoteHover.syncLiveness((cur) => presentQuoteIds.has(cur.quote.id));
 
     if (finalImages !== currentImages || finalQuotes !== currentQuotes) {
       ({ text, parts } = serializeEditor(editorEl));
@@ -2232,6 +2360,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   });
 
   function openPasteModal(capsule: PastedTextCapsule) {
+    dismissAllHoverPreviews();
     pasteReturn = {
       scope: props.mentionConversationKey,
       selection: editorSelection(),
@@ -2806,6 +2935,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // Send & Queue actions
   function enqueueCurrentDraft() {
     if (props.submissionBlocked || !canQueueNow()) return;
+    dismissAllHoverPreviews();
     const draft = currentDraft();
     const finalText = composeFinalText(draft.rawText, draft.pastedBlocks, draft.quotes, draft.ordered).trim();
     const imgs = [...activeImages()];
@@ -2835,6 +2965,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
     if (!effectiveCanSend()) return;
+    dismissAllHoverPreviews();
     historyCursors.delete(props.mentionConversationKey ?? "");
 
     const { rawText, ordered } = currentDraft();
@@ -3042,7 +3173,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (queueEdit() || !activeQueue().some((it) => it.id === item.id)) return;
     const handle = props.onBeginQueueEdit?.(item.id);
     if (props.queuedMessages !== undefined && !handle) return;
-    setHoveredQueueItem(null);
+    queueHover.clear();
     setQueueEdit({
       id: item.id,
       scope: props.mentionConversationKey,
@@ -3105,14 +3236,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function restoreQueueItem(item: QueuedMessage) {
     if (!isDraftEmpty() || isComposing) return;
+    queueHover.clear();
     editorEl?.focus();
     applyDraft(queuedComposerDraft(item));
     removeQueueItem(item.id);
-    setHoveredQueueItem(null);
     editorEl?.focus();
   }
 
   function clearAllQueue() {
+    queueHover.clear();
     batch(() => {
       if (props.queuedMessages === undefined) setLocalQueue([]);
       props.onClearQueue?.();
@@ -3323,7 +3455,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     }}
                     draggable={!isEditing()}
                     onDragStart={(e) => {
-                      setHoveredQueueItem(null);
+                      queueHover.clear();
                       setDragQueueIndex(idx());
                       if (e.dataTransfer) {
                         e.dataTransfer.effectAllowed = "move";
@@ -3371,22 +3503,26 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         <span
                           class="chat-composer-queue-text"
                           onMouseEnter={(e) => {
+                            if (props.disabled || isEditing()) return;
                             const raw = item.text ?? "";
                             if (!raw) return;
                             const el = e.currentTarget;
+                            if (!el.isConnected) return;
                             const truncated = raw.includes("\n") || el.scrollWidth > el.clientWidth + 1;
                             if (!truncated) return;
+                            dismissInlineHoverPreviews();
                             const rect = el.getBoundingClientRect();
-                            setHoveredQueueItem({
+                            queueHover.show({
                               id: item.id,
                               index: idx() + 1,
                               text: raw,
                               imageCount: item.images?.length ?? 0,
                               left: Math.max(12, Math.min(rect.left, window.innerWidth - 420)),
                               top: Math.max(12, rect.top - 8),
+                              anchor: el,
                             });
                           }}
-                          onMouseLeave={() => setHoveredQueueItem(null)}
+                          onMouseLeave={() => queueHover.hide((cur) => cur.id === item.id)}
                         >
                           {queueDisplayRest()}
                         </span>
@@ -3416,7 +3552,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           disabled={props.disabled || Boolean(props.submissionBlocked) || props.canSendQueuedNow === false}
                           onClick={() => {
                             if (props.disabled || props.submissionBlocked || props.canSendQueuedNow === false) return;
-                            setHoveredQueueItem(null);
+                            queueHover.clear();
                             props.onSendQueuedNow?.(item.id);
                           }}
                         >
@@ -3453,7 +3589,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         title={copy.removeQueued}
                         aria-label={copy.removeQueued}
                         onClick={() => {
-                          setHoveredQueueItem(null);
+                          queueHover.clear();
                           removeQueueItem(item.id);
                         }}
                       >

@@ -8,6 +8,11 @@ import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import {
+  bindHoverPreviewDismiss,
+  createHoverPreviewController,
+  isHoverAnchorAlive,
+} from "../lib/hoverPreview";
+import {
   captureOverlayTrigger,
   isTopmostModal,
   restoreOverlayFocus,
@@ -1613,20 +1618,54 @@ function InlineImageChip(props: {
   index: number;
   handlers?: FileLinkHandlers;
 }): JSX.Element {
-  const [hoverPos, setHoverPos] = createSignal<{ left: number; top: number } | null>(null);
+  type HoverState = { left: number; top: number; anchor: HTMLButtonElement };
+  const [hoverPos, setHoverPos] = createSignal<HoverState | null>(null);
+  const hoverCtrl = createHoverPreviewController<HoverState>({ onChange: setHoverPos });
   const matched = createMemo(() => {
     const list = props.handlers?.images;
     if (!list || list.length === 0) return undefined;
     return list.find((img) => img.index === props.index) ?? list[props.index - 1];
   });
 
+  createEffect(() => {
+    const img = matched();
+    if (!img) {
+      hoverCtrl.clear();
+      return;
+    }
+    if (hoverPos() || hoverCtrl.hasPendingTimer()) {
+      hoverCtrl.syncLiveness();
+    }
+  });
+
+  createEffect(() => {
+    const active = hoverPos();
+    if (!active || typeof window === "undefined") return;
+    if (!isHoverAnchorAlive(active.anchor)) {
+      hoverCtrl.clear();
+      return;
+    }
+    const unbind = bindHoverPreviewDismiss({
+      windowObj: window,
+      documentObj: document,
+      getAnchor: () => hoverPos()?.anchor ?? null,
+      onDismiss: () => hoverCtrl.clear(),
+    });
+    onCleanup(unbind);
+  });
+
+  onCleanup(() => {
+    hoverCtrl.dispose();
+  });
+
   function handleMouseEnter(event: MouseEvent) {
     const img = matched();
-    if (!img) return;
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const anchor = event.currentTarget as HTMLButtonElement;
+    if (!img || !anchor.isConnected) return;
+    const rect = anchor.getBoundingClientRect();
     const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
     const top = Math.max(12, rect.top - 10);
-    setHoverPos({ left, top });
+    hoverCtrl.show({ left, top, anchor });
   }
 
   return (
@@ -1637,8 +1676,10 @@ function InlineImageChip(props: {
         classList={{ "has-preview": Boolean(matched()) }}
         title={matched() ? zh.mdInlineImgChip(matched()!.name) : zh.mdInlineImgChip2(props.index)}
         onMouseEnter={handleMouseEnter}
-        onMouseLeave={() => setHoverPos(null)}
+        onMouseLeave={() => hoverCtrl.hide()}
+        onBlur={() => hoverCtrl.clear()}
         onClick={() => {
+          hoverCtrl.clear();
           const img = matched();
           if (img) props.handlers?.onPreviewImage?.(img);
         }}
