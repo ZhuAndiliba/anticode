@@ -16,7 +16,7 @@ export function splitFilePath(raw: string): { name: string; dir: string } {
 
 export function parseFileLocation(input: string): { path: string; startLine?: number; endLine?: number; column?: number } {
   const path = input.trim();
-  const range = /^(.+)#L([1-9]\d*)(?:-L([1-9]\d*))?$/i.exec(path);
+  const range = /^(.+)#L([1-9]\d*)(?:-L?([1-9]\d*))?$/i.exec(path);
   const colon = range ? null : /^(.*?):([1-9]\d*)(?::([1-9]\d*))?$/.exec(path);
   const match = range ?? colon;
   if (!match || !match[1] || (colon && /^[a-z]$/i.test(match[1]))) return { path };
@@ -24,6 +24,19 @@ export function parseFileLocation(input: string): { path: string; startLine?: nu
   const last = match[3] ? Number(match[3]) : undefined;
   if (!Number.isSafeInteger(startLine) || (last !== undefined && !Number.isSafeInteger(last))) return { path };
   return { path: match[1], startLine, ...(range ? { endLine: last } : { column: last }) };
+}
+
+export function terminalFileLocations(line: string) {
+  const tokens = /(?:^|[\s([{])((?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"'<>|;(){}\[\]]+?)(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?))(?=$|[\s),;:\]}])/gi;
+  return [...line.matchAll(tokens)].flatMap((match) => {
+    const text = match[1];
+    const location = parseFileLocation(text);
+    const path = location.path.replace(/^(["'])(.*)\1$/, "$2");
+    if (!location.startLine || !path || /[\u0000-\u001f\u007f]/.test(path) ||
+        path.includes("://") || path.startsWith("//") || (!/[\\/.]/.test(path))) return [];
+    const start = match.index + match[0].length - text.length;
+    return [{ ...location, path, text, start, end: start + text.length }];
+  });
 }
 
 export function escapeRegExp(text: string): string {

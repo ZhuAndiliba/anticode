@@ -15,6 +15,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { terminal as terminalText } from "../locales/zh-CN";
+import { terminalFileLocations } from "../lib/paths";
 import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
@@ -59,6 +60,7 @@ type Props = {
   cwd: string;
   onCountChange?: (count: number) => void;
   onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
+  onOpenLocation?: (host: string, project: string, location: { path: string; startLine?: number; endLine?: number; column?: number }) => void;
 };
 
 const XTERM_THEME_DARK: ITheme = {
@@ -310,6 +312,31 @@ export function TerminalPanel(props: Props) {
     term.loadAddon(fit);
     term.open(el);
 
+    const links = term.registerLinkProvider({
+      provideLinks(y, callback) {
+        const line = term.buffer.active.getLine(y - 1);
+        if (!line || !props.onOpenLocation) return callback(undefined);
+        const cellIndex: number[] = [];
+        let text = "";
+        for (let x = 0; x < line.length; x++) {
+          const cell = line.getCell(x);
+          if (!cell || cell.getWidth() === 0) continue;
+          const chars = cell.getChars() || " ";
+          text += chars;
+          for (let i = 0; i < chars.length; i++) cellIndex.push(x + 1);
+        }
+        callback(terminalFileLocations(text).map((location) => ({
+          range: { start: { x: cellIndex[location.start], y }, end: { x: cellIndex[location.end - 1], y } },
+          text: location.text,
+          activate(event) {
+            if (!event.ctrlKey && !event.metaKey) return;
+            event.preventDefault();
+            props.onOpenLocation?.(host, cwd, location);
+          },
+        })));
+      },
+    });
+
     term.attachCustomKeyEventHandler((event) => {
       if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
         return false;
@@ -367,6 +394,7 @@ export function TerminalPanel(props: Props) {
       if (!entry) return;
       clearTimeout(entry.resizeTimer);
       entry.observer.disconnect();
+      links.dispose();
       entry.term.dispose();
       if (entry.backendId) {
         void invoke("terminal_close", { id: entry.backendId }).catch(() => {});

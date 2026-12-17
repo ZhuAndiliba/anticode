@@ -6753,6 +6753,10 @@ function App() {
                   cwd={selectedPath()}
                   onCountChange={setTerminalCount}
                   onHostKeyPrompt={promptHostKeyTrust}
+                  onOpenLocation={(host, project, location) => {
+                    if (host !== selectedHost() || project !== selectedPath() || !isConfiguredProject()) return;
+                    openFileInEditor(location);
+                  }}
                 />
 
                 {/* Usage & Overview */}
