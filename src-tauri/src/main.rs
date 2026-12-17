@@ -2018,9 +2018,14 @@ async fn list_conversations(
             !*hydrated || force_refresh.unwrap_or(false)
         };
 
+        let project_filter = project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let mut live = chat::list_conversations_hydrated(
             &session.remote,
-            project.as_deref(),
+            project_filter,
             &known_ids,
             should_hydrate,
         )
@@ -2044,7 +2049,7 @@ async fn list_conversations(
             live.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
         }
 
-        if project.is_some() {
+        if project_filter.is_some() {
             return Ok(live);
         }
 
@@ -2447,17 +2452,14 @@ async fn dispatch_message(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let project_trimmed = project.trim().to_owned();
-        if existing_cascade.is_none()
-            && !state
-                .projects
-                .lock()
-                .await
-                .get(&host)
-                .is_some_and(|paths| paths.contains(&project_trimmed))
-        {
-            bail!("This project is not configured for the selected host.");
-        }
+        let project_trimmed = {
+            let projects = state.projects.lock().await;
+            chat::validate_dispatch_project(
+                projects.get(&host).map(Vec::as_slice),
+                existing_cascade,
+                &project,
+            )?
+        };
         let session = session(&state, &host).await?;
         if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
             session
@@ -2628,17 +2630,14 @@ async fn send_message(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let project_trimmed = project.trim().to_owned();
-        if existing_cascade.is_none()
-            && !state
-                .projects
-                .lock()
-                .await
-                .get(&host)
-                .is_some_and(|paths| paths.contains(&project_trimmed))
-        {
-            bail!("This project is not configured for the selected host.");
-        }
+        let project_trimmed = {
+            let projects = state.projects.lock().await;
+            chat::validate_dispatch_project(
+                projects.get(&host).map(Vec::as_slice),
+                existing_cascade,
+                &project,
+            )?
+        };
         let session = session(&state, &host).await?;
         if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
             session
@@ -4953,5 +4952,14 @@ mod tests {
             extract_oauth_auth_code("https://antigravity.google/oauth-callback?state=xyz").is_err()
         );
         assert!(extract_oauth_auth_code("4/0Ab extra").is_err());
+    }
+
+    #[test]
+    fn ensure_project_still_rejects_empty_and_unregistered_paths() {
+        let projects = Projects::from([("local".to_owned(), vec!["/home/me/app".to_owned()])]);
+        assert!(ensure_project(&projects, "local", "/home/me/app").is_ok());
+        assert!(ensure_project(&projects, "local", "").is_err());
+        assert!(ensure_project(&projects, "local", "/home/me/other").is_err());
+        assert!(ensure_project(&projects, "missing", "").is_err());
     }
 }

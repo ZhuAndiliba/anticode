@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
+import { canChatInScope, canDispatchToTarget, canStartNewChatOnHost, resolveNewChatProjectPath } from "./lib/chatScope";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
   appendDraftParts,
@@ -143,7 +144,7 @@ import {
 } from "./lib/usageOverview";
 import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
-import { commonText, closeGuard, diffReviewText, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
+import { commonText, closeGuard, diffReviewText, editorText, messages as t, projectSidebarTreeText, serverUpdate } from "./locales/zh-CN";
 import { extractCitationDisplayPath, parseFileLocation, splitFilePath, toProjectRelativePath } from "./lib/paths";
 import type { OpenFileRequest, ProjectCodeSelection } from "./project-files";
 import { pluginEventBus } from "./plugins/events";
@@ -1042,7 +1043,7 @@ function App() {
   }
 
   function ensureTempCascade(host: string, project: string, forceFresh = false): string {
-    if (!host || !project) return "";
+    if (!host) return "";
     const scope = makeProjectScopeKey(host, project);
     if (!forceFresh) {
       const existing = activeTempByProject.get(scope);
@@ -1093,8 +1094,17 @@ function App() {
     if (conv) return conv.title || t.sidebar.untitledConversation;
     return activePersistedCascade() ? t.sidebar.untitledConversation : t.chat.newConversationTitle;
   });
-  const canChat = () => isConfiguredProject() || Boolean(activePersistedCascade());
-  const ready = () => session().phase === "online" && !!session().model && canChat();
+  const canStartNewChat = () =>
+    canStartNewChatOnHost({ host: selectedHost(), phase: session().phase, model: session().model });
+  const canChat = () =>
+    canChatInScope({
+      host: selectedHost(),
+      project: selectedPath(),
+      configuredProjects: projectPaths(selectedHost()),
+      persistedCascadeId: activePersistedCascade(),
+      hasActiveCascade: Boolean(selectedCascade()),
+    });
+  const ready = () => canStartNewChat() && canChat();
   const canBrowse = () => isConfiguredProject() && (session().phase === "online" || !!session().filesReady);
 
   const activeStreamCount = createMemo(() => {
@@ -1897,7 +1907,7 @@ function App() {
       }
 
       if (matchesShortcutCombo(event, comboFor("newChat"))) {
-        if (view() === "workspace" && ready()) {
+        if (view() === "workspace" && canStartNewChat()) {
           event.preventDefault();
           startNewChat();
           return;
@@ -2656,7 +2666,7 @@ function App() {
   });
 
   function open(alias: string, path = "", cascadeId = "") {
-    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
+    const resolvedCascade = cascadeId || (path ? ensureTempCascade(alias, path, false) : "");
     const persisted = persistedCascadeId(resolvedCascade);
     batch(() => {
       selectHost(alias);
@@ -2670,7 +2680,7 @@ function App() {
   }
 
   function openInWorkspace(alias: string, path = "", cascadeId = "") {
-    const resolvedCascade = cascadeId || ensureTempCascade(alias, path, false);
+    const resolvedCascade = cascadeId || (path ? ensureTempCascade(alias, path, false) : "");
     const current = currentConversationLocation();
     const next = { host: alias, project: path, cascade: resolvedCascade };
     if (!sameConversation(current, next)) {
@@ -2688,18 +2698,26 @@ function App() {
     setView("workspace");
   }
 
-  function startNewChat(host = selectedHost(), path = selectedPath()) {
-    if (!host || !path) return;
+  function startNewChat(host = selectedHost(), path?: string) {
+    if (!host) return;
+    const configured = projectPaths(host);
+    const targetPath = resolveNewChatProjectPath(
+      host === selectedHost() ? selectedPath() : "",
+      configured,
+      path,
+    );
+    if (targetPath && !configured.includes(targetPath)) return;
     const current = selectedCascade();
     const reuseExisting =
       selectedHost() === host &&
-      selectedPath() === path &&
+      selectedPath() === targetPath &&
       isTemporaryCascadeId(current) &&
       Boolean(current) &&
-      isTempChatEmpty(host, path, current);
-    const tempId = reuseExisting ? current : ensureTempCascade(host, path, true);
-    openInWorkspace(host, path, tempId);
-    const key = makeChatKey(host, path, tempId);
+      isTempChatEmpty(host, targetPath, current);
+    const tempId = reuseExisting ? current : ensureTempCascade(host, targetPath, true);
+    closeCompactRail();
+    openInWorkspace(host, targetPath, tempId);
+    const key = makeChatKey(host, targetPath, tempId);
     setChats(key, {
       messages: [],
       loading: false,
@@ -2713,6 +2731,11 @@ function App() {
       telemetry: null,
       speedHistory: [],
       lastErrorDiagnosis: null,
+    });
+    queueMicrotask(() => {
+      if (chatKey() === key && composerInputRef?.isConnected) {
+        composerInputRef.focus();
+      }
     });
   }
 
@@ -2794,7 +2817,7 @@ function App() {
     setLsMemoryByHost(hostKey(host), null);
     setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: undefined });
     if (selectedHost() === host) {
-      selectCascade(ensureTempCascade(host, selectedPath(), false));
+      selectCascade(selectedPath() ? ensureTempCascade(host, selectedPath(), false) : "");
     }
     for (const key of Object.keys(chats)) {
       if (key.startsWith(`["${host}",`)) {
@@ -3196,14 +3219,19 @@ function App() {
         hostHistory(host).items.filter((item) => item.cascadeId !== conv.cascadeId),
       );
       clearUnread(host, conv.cascadeId);
-      const fallback = selectedHost() === host && selectedCascade() === conv.cascadeId
-        ? ensureTempCascade(host, selectedPath(), false)
-        : "";
+      const isActiveDeleted = selectedHost() === host && selectedCascade() === conv.cascadeId;
+      const fallbackPath = isConfiguredProject() ? selectedPath() : "";
+      const fallback = isActiveDeleted ? ensureTempCascade(host, fallbackPath, false) : "";
       clearDeletedConversationDrafts(host, new Set([conv.cascadeId]));
-      clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
-      if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
-        selectCascade(fallback);
-      }
+      batch(() => {
+        if (isActiveDeleted && selectedPath() !== fallbackPath) {
+          selectPath(fallbackPath);
+        }
+        clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
+        if (isActiveDeleted) {
+          selectCascade(fallback);
+        }
+      });
       showToast(zh.deleteConversationDirect, "success");
     } catch (error) {
       if (epochs.get(host) === epoch) {
@@ -3234,19 +3262,24 @@ function App() {
     }
     if (epochs.get(host) !== epoch) return;
     if (deleted.size > 0) {
-      const fallback = selectedHost() === host && deleted.has(selectedCascade())
-        ? ensureTempCascade(host, selectedPath(), false)
-        : "";
+      const isActiveDeleted = selectedHost() === host && deleted.has(selectedCascade());
+      const fallbackPath = isConfiguredProject() ? selectedPath() : "";
+      const fallback = isActiveDeleted ? ensureTempCascade(host, fallbackPath, false) : "";
       clearDeletedConversationDrafts(host, deleted);
-      clearDeletedReadingState(host, deleted, fallback);
-      setHistory(
-        hostKey(host),
-        "items",
-        hostHistory(host).items.filter((item) => !deleted.has(item.cascadeId)),
-      );
-      if (selectedHost() === host && deleted.has(selectedCascade())) {
-        selectCascade(fallback);
-      }
+      batch(() => {
+        if (isActiveDeleted && selectedPath() !== fallbackPath) {
+          selectPath(fallbackPath);
+        }
+        clearDeletedReadingState(host, deleted, fallback);
+        setHistory(
+          hostKey(host),
+          "items",
+          hostHistory(host).items.filter((item) => !deleted.has(item.cascadeId)),
+        );
+        if (isActiveDeleted) {
+          selectCascade(fallback);
+        }
+      });
       showToast(zh.batchDeleteConversations(deleted.size), "success");
     }
   }
@@ -3492,7 +3525,9 @@ function App() {
       await runWithHostKeyRetry(() => invoke("upgrade_language_server", { host }));
       if (epochs.get(host) !== epoch) return;
       resetHostChats(host);
-      if (selectedHost() === host) selectCascade(ensureTempCascade(host, selectedPath(), false));
+      if (selectedHost() === host) {
+        selectCascade(selectedPath() ? ensureTempCascade(host, selectedPath(), false) : "");
+      }
       await poll(host, epoch);
     } catch (error) {
       if (epochs.get(host) !== epoch) return;
@@ -4771,13 +4806,15 @@ function App() {
       const host = selectedHost();
       const project = selectedPath();
       const current = selectedCascade();
-      if (host && project && isTemporaryCascadeId(current) && isTempChatEmpty(host, project, current)) {
+      if (host && isTemporaryCascadeId(current) && (!current || isTempChatEmpty(host, project, current))) {
         const restoredTemp = findRestoredTemporaryCascadeId(Object.keys(stored), host, project);
         if (restoredTemp && restoredTemp !== current) {
           activeTempByProject.set(makeProjectScopeKey(host, project), restoredTemp);
           selectCascade(restoredTemp);
-          setConversationNavigation(({ locations, index }) =>
-            migrateConversationNavigation(locations, index, host, project, current, restoredTemp));
+          if (current) {
+            setConversationNavigation(({ locations, index }) =>
+              migrateConversationNavigation(locations, index, host, project, current, restoredTemp));
+          }
         }
       }
     });
@@ -5111,7 +5148,7 @@ function App() {
   ) {
     if (
       !host ||
-      (!persistedCascadeId(initialCascade) && !project) ||
+      (!persistedCascadeId(initialCascade) && Boolean(project) && !projectPaths(host).includes(project)) ||
       !canSendQueuedMessageNow(key, initialCascade) ||
       isQueuedItemEditing(key, id)
     ) return;
@@ -5152,8 +5189,14 @@ function App() {
     const text = params.text.trim();
     const imageList = params.images ?? [];
     const model = sessions[hostKey(host)]?.model;
-    const hostOnline = sessions[hostKey(host)]?.phase === "online";
-    const canSendToTarget = hostOnline && Boolean(model) && (projectPaths(host).includes(project) || Boolean(backendCascadeId));
+    const canSendToTarget = canDispatchToTarget({
+      host,
+      project,
+      configuredProjects: projectPaths(host),
+      backendCascadeId,
+      phase: sessions[hostKey(host)]?.phase,
+      model,
+    });
     const wasPending = Boolean(chats[activeKey]?.pending);
     if (
       (!text && imageList.length === 0) ||
@@ -5743,7 +5786,7 @@ function App() {
     const hasDiffs = effectiveDiffItems().length > 0;
     const emptyNewChat = c
       ? !c.loading && c.messages.length === 0 && !c.pending
-      : isConfiguredProject() && !activePersistedCascade();
+      : (isConfiguredProject() || Boolean(selectedCascade())) && !activePersistedCascade();
     if (!hasDiffs && emptyNewChat) {
       if (untrack(inspector)) {
         setInspector(false);
@@ -5796,7 +5839,7 @@ function App() {
           </div>
           <div class="rail-tools">
             <div class="rail-action-row">
-              <button class="new-chat-btn" disabled={!ready()} onClick={() => startNewChat()}>
+              <button class="new-chat-btn" disabled={!canStartNewChat()} onClick={() => startNewChat()}>
                 <Plus size={15} />
                 <span>{t.sidebar.newChat}</span>
               </button>
@@ -5934,6 +5977,7 @@ function App() {
                               onToggleProjectCollapse={(path) => void toggleProjectCollapse(host.alias, path)}
                               onSelectProject={(path) => openInWorkspace(host.alias, path, "")}
                               onNewChatInProject={(path) => startNewChat(host.alias, path)}
+                              onNewUnmappedChat={() => startNewChat(host.alias, "")}
                               onTogglePinProject={(path, nextPinned) => void togglePinProject(host.alias, path, nextPinned)}
                               onRenameProjectAlias={(path, nextAlias) => void renameProjectAlias(host.alias, path, nextAlias)}
                               onCopyProjectPath={(path) =>
@@ -6164,7 +6208,15 @@ function App() {
                   <PanelLeft size={16} />
                 </button>
                 <span title={current()?.label}>{current()?.label ?? t.topbar.workspace}</span>
-                <Show when={selectedPath()}>
+                <Show
+                  when={selectedPath()}
+                  fallback={
+                    <Show when={Boolean(selectedCascade())}>
+                      <span class="slash">/</span>
+                      <strong>{projectSidebarTreeText.span8}</strong>
+                    </Show>
+                  }
+                >
                   <span class="slash">/</span>
                   <strong title={selectedPath()}>{projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}</strong>
                 </Show>
@@ -6352,7 +6404,7 @@ function App() {
                     }
                   >
                     <Show
-                      when={session().phase === "online" && (selectedPath() || activePersistedCascade())}
+                      when={session().phase === "online" && (selectedPath() || Boolean(selectedCascade()))}
                       fallback={
                         <Show
                           when={!(filesVisible() && canBrowse())}
@@ -6386,6 +6438,8 @@ function App() {
                               kind={current()?.kind}
                               connect={() => connect(selectedHost())}
                               add={() => showAdd(selectedHost())}
+                              newChat={() => startNewChat(selectedHost(), "")}
+                              canNewChat={canStartNewChat()}
                               open={() => login("open_login")}
                               submit={() => login("submit_login")}
                               manageLs={() => openSettings(selectedHost())}
@@ -6609,37 +6663,42 @@ function App() {
                                     <div class="chat-empty">
                                       <OrbitMark />
                                       <h2>{t.chat.emptyTitle}</h2>
-                                      <p>
-                                        {t.chat.emptyDescriptionPrefix}
-                                        <strong>
-                                          {projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}
-                                        </strong>
-                                        {t.chat.emptyDescriptionSuffix}
-                                      </p>
-                                      <div class="prompts">
-                                        <For each={t.chat.starterPromptCards}>
-                                          {(card) => (
-                                            <button
-                                              type="button"
-                                              class="prompt-card"
-                                              onClick={() => {
-                                                const key = chatKey();
-                                                writeComposerDraft(key, updateDraftText(readComposerDraft(key), card.prompt, "replace"));
-                                                queueMicrotask(() => composerInputRef?.focus());
-                                              }}
-                                            >
-                                              <span class="prompt-card-icon">
-                                                <StarterPromptIcon kind={card.icon} />
-                                              </span>
-                                              <span class="prompt-card-body">
-                                                <span class="prompt-card-title">{card.title}</span>
-                                                <span class="prompt-card-sub">{card.subtitle}</span>
-                                              </span>
-                                              <ArrowUpRight size={14} class="prompt-card-arrow" />
-                                            </button>
-                                          )}
-                                        </For>
-                                      </div>
+                                      <Show
+                                        when={selectedPath()}
+                                        fallback={<p>{t.chat.emptyNoProjectDescription}</p>}
+                                      >
+                                        <p>
+                                          {t.chat.emptyDescriptionPrefix}
+                                          <strong>
+                                            {projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}
+                                          </strong>
+                                          {t.chat.emptyDescriptionSuffix}
+                                        </p>
+                                        <div class="prompts">
+                                          <For each={t.chat.starterPromptCards}>
+                                            {(card) => (
+                                              <button
+                                                type="button"
+                                                class="prompt-card"
+                                                onClick={() => {
+                                                  const key = chatKey();
+                                                  writeComposerDraft(key, updateDraftText(readComposerDraft(key), card.prompt, "replace"));
+                                                  queueMicrotask(() => composerInputRef?.focus());
+                                                }}
+                                              >
+                                                <span class="prompt-card-icon">
+                                                  <StarterPromptIcon kind={card.icon} />
+                                                </span>
+                                                <span class="prompt-card-body">
+                                                  <span class="prompt-card-title">{card.title}</span>
+                                                  <span class="prompt-card-sub">{card.subtitle}</span>
+                                                </span>
+                                                <ArrowUpRight size={14} class="prompt-card-arrow" />
+                                              </button>
+                                            )}
+                                          </For>
+                                        </div>
+                                      </Show>
                                     </div>
                                   }
                                 >
@@ -7134,7 +7193,7 @@ function App() {
                                 }
                                 queueMicrotask(() => composerInputRef?.focus());
                               }}
-                              placeholder={t.chat.inputPlaceholder}
+                              placeholder={selectedPath() ? t.chat.inputPlaceholder : t.chat.inputPlaceholderNoProject}
                               inputAriaLabel={t.chat.inputAriaLabel}
                               modelAriaLabel={t.chat.modelAriaLabel}
                               loadingModelsLabel={t.chat.loadingModels}
@@ -7708,6 +7767,8 @@ function SwitchPhase(props: {
   kind?: TargetKind;
   connect: () => unknown;
   add: () => unknown;
+  newChat?: () => unknown;
+  canNewChat?: boolean;
   open: () => unknown;
   submit: () => unknown;
   manageLs: () => unknown;
@@ -7735,9 +7796,16 @@ function SwitchPhase(props: {
       </Show>
       <Show when={props.phase === "online"}>
         <p>{t.empty.onlineNoProjectDescription(props.kind)}</p>
-        <button class="primary" onClick={props.add}>
-          <FolderPlus size={16} /> {t.sidebar.addProjectFolder}
-        </button>
+        <div class="empty-actions">
+          <button class="primary" onClick={props.add}>
+            <FolderPlus size={16} /> {t.sidebar.addProjectFolder}
+          </button>
+          <Show when={props.newChat}>
+            <button type="button" class="secondary" disabled={!props.canNewChat} onClick={props.newChat}>
+              <Plus size={15} /> {t.sidebar.newChat}
+            </button>
+          </Show>
+        </div>
       </Show>
       <Show when={props.phase === "signIn" || props.phase === "authorizing"}>
         <form

@@ -73,6 +73,7 @@ export type ProjectSidebarTreeProps = {
   onToggleProjectCollapse?: (projectPath: string) => void;
   onSelectProject?: (projectPath: string) => void;
   onNewChatInProject?: (projectPath: string) => void;
+  onNewUnmappedChat?: () => void;
   onTogglePinProject?: (projectPath: string, nextPinned: boolean) => void;
   onRenameProjectAlias?: (projectPath: string, nextAlias: string) => void | Promise<void>;
   onCopyProjectPath?: (projectPath: string) => void | Promise<void>;
@@ -1085,19 +1086,35 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
 
             return (
               <div class="ag-tree-project-block ag-tree-unmapped-block">
-                <button
-                  type="button"
-                  class="ag-tree-unmapped-head"
-                  aria-expanded={!unmappedCollapsed()}
-                  onClick={() => setUnmappedCollapsed((v) => !v)}
-                >
-                  <Show when={unmappedCollapsed()} fallback={<ChevronDown size={12} />}>
-                    <ChevronRight size={12} />
+                <div class="ag-tree-unmapped-row">
+                  <button
+                    type="button"
+                    class="ag-tree-unmapped-head"
+                    aria-expanded={!unmappedCollapsed()}
+                    onClick={() => setUnmappedCollapsed((v) => !v)}
+                  >
+                    <Show when={unmappedCollapsed()} fallback={<ChevronDown size={12} />}>
+                      <ChevronRight size={12} />
+                    </Show>
+                    <History size={12} />
+                    <span>{zh.span8}</span>
+                    <span class="ag-tree-conv-count">{unmappedActive().length}</span>
+                  </button>
+                  <Show when={props.hostOnline && props.onNewUnmappedChat}>
+                    <button
+                      type="button"
+                      class="ag-tree-icon-btn ag-tree-unmapped-add"
+                      title={zh.newUnmappedChat}
+                      aria-label={zh.newUnmappedChat}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        props.onNewUnmappedChat?.();
+                      }}
+                    >
+                      <Plus size={13} />
+                    </button>
                   </Show>
-                  <History size={12} />
-                  <span>{zh.span8}</span>
-                  <span class="ag-tree-conv-count">{unmappedActive().length}</span>
-                </button>
+                </div>
                 <Show when={!unmappedCollapsed()}>
                   <div class="ag-tree-conv-list">
                     <For each={visibleUnmapped()}>

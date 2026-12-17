@@ -1065,11 +1065,10 @@ async fn prepare_edit_target(
     }
 
     // A failed first-step revert falls back to a new conversation without deleting the source.
-    let project_path = chat::load_conversation(remote, cascade_id)
+    let loaded = chat::load_conversation(remote, cascade_id)
         .await
-        .ok()
-        .and_then(|loaded| loaded.workspace_paths.into_iter().next())
-        .context("无法从首条消息回退重发：语言服务不支持回退且未解析到会话工作区路径。")?;
+        .context("无法从首条消息回退重发：语言服务不支持回退且无法读取原会话信息。")?;
+    let project_path = loaded.workspace_paths.into_iter().next().unwrap_or_default();
     let fresh_id = chat::start(remote, &project_path).await?;
     let fresh_id = chat::validate_cascade_id(&fresh_id)?;
     if fresh_id == cascade_id {
@@ -2667,6 +2666,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn recreates_first_step_edit_and_resend_for_projectless_conversation() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let method = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                let (status, reply) = match method.as_str() {
+                    "CancelCascadeInvocation" => ("200 OK", json!({})),
+                    "RevertToCascadeStep" => ("400 Bad Request", json!({"message": "rejected"})),
+                    "GetCascadeTrajectorySteps" => ("200 OK", json!({"steps": [{}]})),
+                    "GetCascadeTrajectory" => {
+                        ("200 OK", json!({"trajectoryMetadata": {"workspaceUris": []}}))
+                    }
+                    "StartCascade" => {
+                        assert_eq!(payload["workspaceUris"], json!([]));
+                        ("200 OK", json!({"cascadeId": "fresh-standalone"}))
+                    }
+                    "SendUserCascadeMessage" => {
+                        assert_eq!(payload["cascadeId"], "fresh-standalone");
+                        assert_eq!(payload["items"][0]["text"], "edited standalone");
+                        ("200 OK", json!({}))
+                    }
+                    unexpected => panic!("unexpected RPC: {unexpected}"),
+                };
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let result = timeout(
+            Duration::from_secs(5),
+            edit_and_resend(
+                &remote,
+                "source-standalone",
+                0,
+                "edited standalone",
+                "MODEL_TEST",
+                SendOptions::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!server.is_finished(), "unexpected RPC or malformed payload");
+        server.abort();
+        assert_eq!(result.cascade_id, "fresh-standalone");
+        assert_eq!(result.strategy, "recreate");
+        assert_eq!(result.reverted_to_step, Some(0));
     }
 
     #[test]
