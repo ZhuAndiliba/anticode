@@ -40,12 +40,25 @@ if command -v git >/dev/null 2>&1; then
   } | xargs -0 sh -c 'for path do printf "i%s\000" "$path"; done' sh
 fi
 if command -v rg >/dev/null 2>&1; then
-  printf "r\000"
-  rg --files --hidden --no-messages --null \
-    -g '!.git' -g '!node_modules' -g '!target' -g '!dist' -g '!.next' -g '!__pycache__' -g '!.venv' \
-    . 2>/dev/null | xargs -0 sh -c 'for path do printf "r%s\000" "${path#./}"; done' sh
+  {
+    rg --files --hidden --no-messages --null \
+      -g '!.git/' -g '!node_modules/' -g '!target/' -g '!dist/' -g '!.next/' -g '!__pycache__/' -g '!.venv/' \
+      . 2>/dev/null
+    [ "$?" -le 1 ] && printf ".\000"
+  } | xargs -0 sh -c 'for path do if [ "$path" = . ]; then printf "r\000"; else printf "r%s\000" "${path#./}"; fi; done' sh
 fi
+exit 0
 "#;
+
+#[derive(Debug)]
+struct TransientScanError;
+
+impl std::fmt::Display for TransientScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("File index connection interrupted")
+    }
+}
+impl std::error::Error for TransientScanError {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,14 +123,20 @@ impl FileCandidateCache {
             {
                 index.clone()
             } else {
-                let result = timeout(INDEX_TIMEOUT, async { scan(&target.await?, root).await })
-                    .await
-                    .context("Timed out indexing project files")
-                    .and_then(|result| result);
+                let result = timeout(INDEX_TIMEOUT, async {
+                    let target = target.await.context(TransientScanError)?;
+                    scan(&target, root).await
+                })
+                .await
+                .context("Timed out indexing project files")
+                .and_then(|result| result);
+                let cacheable = !result
+                    .as_ref()
+                    .is_err_and(|err| err.is::<TransientScanError>());
                 let index = result
                     .map(Arc::new)
                     .map_err(|err| Arc::<str>::from(format!("{err:#}")));
-                *cached = Some((Instant::now(), index.clone()));
+                *cached = cacheable.then(|| (Instant::now(), index.clone()));
                 index
             }
         }
@@ -430,7 +449,7 @@ async fn local_visible_files(root: &Path) -> Result<Option<HashSet<String>>> {
     let mut command = hidden_command("rg");
     command.args(["--files", "--hidden", "--no-messages", "--null"]);
     for dir in IGNORED_DIRS {
-        command.arg("-g").arg(format!("!{dir}"));
+        command.arg("-g").arg(format!("!{dir}/"));
     }
     let Ok(mut child) = command
         .arg(".")
@@ -455,7 +474,7 @@ async fn local_visible_files(root: &Path) -> Result<Option<HashSet<String>>> {
         output.len() <= MAX_INDEX_BYTES,
         "Project file index exceeds the size limit"
     );
-    if !matches!(child.wait().await?.code(), Some(0..=2)) {
+    if !matches!(child.wait().await?.code(), Some(0..=1)) {
         return Ok(None);
     }
     Ok(Some(
@@ -524,11 +543,14 @@ async fn scan(target: &ResolvedTarget, root: String) -> Result<FileIndex> {
             output
         }
         TargetTransport::Ssh(settings) => {
-            let mut pooled = ssh::open_pooled_session(settings).await?;
+            let mut pooled = ssh::open_pooled_session(settings)
+                .await
+                .context(TransientScanError)?;
             let channel = &mut pooled.channel;
             channel
                 .exec(true, build_sh_command(FIND_CANDIDATES, &[&root]))
-                .await?;
+                .await
+                .context(TransientScanError)?;
             let mut output = Vec::new();
             let mut status = None;
             while let Some(event) = channel.wait().await {
@@ -545,6 +567,7 @@ async fn scan(target: &ResolvedTarget, root: String) -> Result<FileIndex> {
                     _ => {}
                 }
             }
+            ensure!(status.is_some(), TransientScanError);
             ensure!(status == Some(0), "SSH file indexing failed");
             output
         }
@@ -633,20 +656,34 @@ mod tests {
     async fn candidate_index_caches_failure_until_refresh() {
         let cache = FileCandidateCache::default();
         let root = Fixture::new();
-        let project = root.0.to_str().unwrap();
+        let missing = root.0.join("missing");
+        let project = missing.to_str().unwrap();
         let result = cache
             .search("host", project, "a".into(), false, async {
-                anyhow::bail!("Project file index exceeds the size limit")
+                Ok(ResolvedTarget {
+                    transport: TargetTransport::Local,
+                    host: ssh::local_host(),
+                })
             })
             .await;
-        assert!(result.unwrap_err().to_string().contains("size limit"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Opening project directory")
+        );
         let result = cache
             .search("host", project, "b".into(), false, async {
                 panic!("cached failure should prevent a rescan")
             })
             .await;
-        assert!(result.unwrap_err().to_string().contains("size limit"));
-        root.write("b.txt");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Opening project directory")
+        );
+        root.write("missing/b.txt");
         let refreshed = cache
             .search("host", project, "b".into(), true, async {
                 Ok(ResolvedTarget {
@@ -657,6 +694,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed[0].path, "b.txt");
+    }
+
+    #[tokio::test]
+    async fn candidate_index_does_not_cache_target_resolution_failures() {
+        let cache = FileCandidateCache::default();
+        let root = Fixture::new();
+        let project = root.0.to_str().unwrap();
+        root.write("b.txt");
+        assert!(
+            cache
+                .search("host", project, "b".into(), false, async {
+                    anyhow::bail!("Connection refused")
+                })
+                .await
+                .is_err()
+        );
+        let results = cache
+            .search("host", project, "b".into(), false, async {
+                Ok(ResolvedTarget {
+                    transport: TargetTransport::Local,
+                    host: ssh::local_host(),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(results[0].path, "b.txt");
     }
 
     #[tokio::test]
@@ -751,6 +814,8 @@ mod tests {
         root.write("rg-ignored.txt");
         root.write("含 空格/子文件.txt");
         root.write("node_modules/package/index.ts");
+        root.write("dist");
+        root.write("target");
         std::fs::create_dir(root.0.join("empty")).unwrap();
         std::os::unix::fs::symlink("含 空格", root.0.join("symlink")).unwrap();
         let output = std::process::Command::new("sh")
@@ -778,6 +843,8 @@ mod tests {
         if visible.is_some() {
             assert!(local.search("rg-ignored.txt").is_empty());
         }
+        assert_eq!(remote.search("dist")[0].path, "dist");
+        assert_eq!(remote.search("target")[0].path, "target");
         let items = |index: FileIndex| {
             index
                 .0
@@ -786,6 +853,35 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(items(remote), items(local));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_index_uses_find_when_rg_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Fixture::new();
+        root.write("visible.txt");
+        let bin = Fixture::new();
+        bin.write("rg");
+        let rg = bin.0.join("rg");
+        std::fs::write(&rg, "#!/bin/sh\nprintf './other.txt\\000'\nexit 2\n").unwrap();
+        std::fs::set_permissions(rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.0.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", FIND_CANDIDATES, "agd"])
+            .arg(&root.0)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            parse_candidates(&output.stdout).search("visible")[0].path,
+            "visible.txt"
+        );
     }
 
     #[cfg(unix)]

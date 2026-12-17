@@ -77,12 +77,17 @@ export function pruneConversationNavigation(
   deleted: ReadonlySet<string>,
 ) {
   const keep = (item: ConversationLocation) => item.host !== host || !deleted.has(item.cascade);
-  const before = locations.slice(0, Math.max(0, index)).filter(keep);
-  const after = locations.slice(index + 1).filter(keep);
   const replacement = keep(current) ? current : { ...current, cascade: "" };
-  if (before.length && sameConversation(before[before.length - 1], replacement)) before.pop();
-  if (after.length && sameConversation(after[0], replacement)) after.shift();
-  return { locations: current.host ? [...before, replacement, ...after] : [...before, ...after], index: current.host ? before.length : -1 };
+  const next: ConversationLocation[] = [];
+  function push(item: ConversationLocation) {
+    const previous = next.at(-1);
+    if (!previous || !sameConversation(previous, item)) next.push(item);
+  }
+  locations.slice(0, Math.max(0, index)).filter(keep).forEach(push);
+  if (current.host) push(replacement);
+  const nextIndex = current.host ? next.length - 1 : -1;
+  locations.slice(index + 1).filter(keep).forEach(push);
+  return { locations: next, index: nextIndex };
 }
 
 type TailSegment =

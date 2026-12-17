@@ -70,6 +70,8 @@ test("deleting the current conversation keeps the draft between Back and Forward
     { locations: [a, draft, c], index: 1 });
   assert.deepEqual(pruneConversationNavigation([a, c], 1, c, "local", new Set(["c"])),
     { locations: [a, draft], index: 1 });
+  assert.deepEqual(pruneConversationNavigation([a, b, a, c], 3, c, "local", new Set(["b"])),
+    { locations: [a, c], index: 1 });
 });
 
 test("streamed segment growth changes the activity stamp even when message text is unchanged", () => {
