@@ -1,26 +1,25 @@
-import { invoke } from "@tauri-apps/api/core";
-import { RefreshCw, Search, X } from "lucide-solid";
+import { Folder, RefreshCw, Search, X } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { isCompositionKey } from "../lib/composerKeyboard";
+import { createFileCandidateLookup, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import "./QuickOpenModal.css";
 import { commonText, quickOpenModalText as zh } from "../locales/zh-CN";
 
 export type QuickOpenModalProps = {
   open: boolean;
-  host: string;
-  project: string;
-  files?: readonly string[];
+  scope?: FileCandidateScope;
+  fileCandidates: FileCandidateService;
   recentFiles?: readonly string[];
-  limit?: number;
   onSelectFile: (path: string) => void;
   onClose: () => void;
 };
 
-export type FuzzyMatchResult = {
+type QuickOpenResult = {
   path: string;
-  score: number;
   indices: number[];
   recent?: boolean;
+  directory?: boolean;
 };
 
 const MAX_RENDERED_RESULTS = 80;
@@ -38,81 +37,21 @@ function splitPathParts(raw: string): { dir: string; base: string; baseOffset: n
   };
 }
 
-function isWordBoundary(text: string, index: number): boolean {
-  if (index === 0) return true;
-  const prev = text[index - 1];
-  const curr = text[index];
-  if (prev === "/" || prev === "\\" || prev === "-" || prev === "_" || prev === "." || prev === " ") {
-    return true;
-  }
-  return prev >= "a" && prev <= "z" && curr >= "A" && curr <= "Z";
-}
-
-/**
- * Fast subsequence fuzzy matcher with VS Code-style scoring:
- * favors basename matches, consecutive runs, word boundaries, and compact paths.
- */
-export function fuzzyMatchPath(path: string, rawQuery: string): FuzzyMatchResult | null {
-  const query = rawQuery.trim().toLowerCase();
-  if (!query) {
-    return { path, score: 0, indices: [] };
-  }
-
-  const normalized = path.replace(/\\/g, "/");
-  const lower = normalized.toLowerCase();
-  const baseStart = normalized.lastIndexOf("/") + 1;
-
-  // Prefer matching strictly inside basename first if all query chars appear there
-  const matchFrom = (startOffset: number): number[] | null => {
+function matchIndices(path: string, rawQuery: string): number[] {
+  const query = rawQuery.trim().replace(/\\/g, "/").toLowerCase();
+  const lower = path.toLowerCase();
+  const baseStart = path.lastIndexOf("/") + 1;
+  const parent = lower.slice(0, baseStart);
+  const term = parent && query.startsWith(parent) ? query.slice(parent.length) : query;
+  if (!term) return [];
+  function matchFrom(start: number) {
     const indices: number[] = [];
-    let qi = 0;
-    for (let i = startOffset; i < lower.length && qi < query.length; i++) {
-      if (lower[i] === query[qi]) {
-        indices.push(i);
-        qi++;
-      }
+    for (let i = start; i < lower.length && indices.length < term.length; i++) {
+      if (lower[i] === term[indices.length]) indices.push(i);
     }
-    return qi === query.length ? indices : null;
-  };
-
-  const baseIndices = matchFrom(baseStart);
-  const indices = baseIndices ?? matchFrom(0);
-  if (!indices) return null;
-
-  let score = baseIndices ? 60 : 10;
-  let consecutive = 0;
-
-  for (let k = 0; k < indices.length; k++) {
-    const idx = indices[k];
-    const prevIdx = k > 0 ? indices[k - 1] : -2;
-    if (idx === prevIdx + 1) {
-      consecutive++;
-      score += 14 + Math.min(consecutive * 4, 24);
-    } else {
-      consecutive = 0;
-      if (k > 0) {
-        score -= Math.min(idx - prevIdx - 1, 12);
-      }
-    }
-
-    if (idx >= baseStart) {
-      score += 12;
-      if (idx === baseStart) score += 26;
-    }
-
-    if (isWordBoundary(normalized, idx)) {
-      score += 16;
-    }
+    return indices.length === term.length ? indices : undefined;
   }
-
-  const baseLower = lower.slice(baseStart);
-  if (baseLower === query) score += 120;
-  else if (baseLower.startsWith(query)) score += 64;
-
-  // Prefer shorter paths when match quality ties
-  score -= normalized.length * 0.25;
-
-  return { path: normalized, score, indices };
+  return matchFrom(baseStart) ?? matchFrom(0) ?? [];
 }
 
 function renderHighlightedSegment(text: string, offset: number, matchedSet: ReadonlySet<number>): JSX.Element[] {
@@ -137,74 +76,34 @@ function renderHighlightedSegment(text: string, offset: number, matchedSet: Read
 
 export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
   const [query, setQuery] = createSignal("");
-  const [fetchedFiles, setFetchedFiles] = createSignal<string[]>([]);
-  const [loading, setLoading] = createSignal(false);
-  const [error, setError] = createSignal("");
   const [activeIndex, setActiveIndex] = createSignal(0);
+  const lookup = createFileCandidateLookup(
+    () => props.fileCandidates,
+    () => props.open && props.scope ? { ...props.scope, query: query() } : undefined,
+  );
 
   let inputRef: HTMLInputElement | undefined;
   let listRef: HTMLDivElement | undefined;
-  let loadedScope = "";
-  let requestSeq = 0;
-
-  const allFiles = createMemo<readonly string[]>(() => props.files ?? fetchedFiles());
-
-  async function loadFiles(force = false) {
-    if (props.files) return;
-    if (!props.host || !props.project) {
-      setFetchedFiles([]);
-      return;
-    }
-    const scope = `${props.host}::${props.project}`;
-    if (!force && loadedScope === scope && fetchedFiles().length > 0) {
-      return;
-    }
-    const token = ++requestSeq;
-    setLoading(true);
-    setError("");
-    try {
-      const files = await invoke<string[]>("list_all_files", {
-        host: props.host,
-        project: props.project,
-        limit: props.limit ?? 2000,
-      });
-      if (token !== requestSeq) return;
-      loadedScope = scope;
-      setFetchedFiles(Array.isArray(files) ? files : []);
-    } catch (err) {
-      if (token !== requestSeq) return;
-      setError(zh.loadFiles(String(err)));
-    } finally {
-      if (token === requestSeq) setLoading(false);
-    }
+  function refreshFiles() {
+    if (props.scope) props.fileCandidates.invalidate(props.scope);
+    inputRef?.focus();
   }
 
-  // Load & focus when opened
   createEffect(() => {
     if (!props.open) return;
     setQuery("");
     setActiveIndex(0);
-    void loadFiles(false);
     requestAnimationFrame(() => {
       inputRef?.focus();
       inputRef?.select();
     });
   });
 
-  // Reset cache when project scope changes
-  createEffect(() => {
-    const scope = `${props.host}::${props.project}`;
-    if (loadedScope && loadedScope !== scope) {
-      loadedScope = "";
-      setFetchedFiles([]);
-    }
-  });
-
   // Global Escape listener while open
   createEffect(() => {
     if (!props.open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isCompositionKey(event)) {
         event.preventDefault();
         props.onClose();
       }
@@ -213,45 +112,25 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
     onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
   });
 
-  const results = createMemo<FuzzyMatchResult[]>(() => {
+  const results = createMemo<QuickOpenResult[]>(() => {
     const q = query().trim();
-    const files = allFiles();
-    const recents = props.recentFiles ?? [];
-
+    const out: QuickOpenResult[] = [];
+    const seen = new Set<string>();
     if (!q) {
-      const seen = new Set<string>();
-      const out: FuzzyMatchResult[] = [];
-      for (const recent of recents) {
+      for (const recent of props.recentFiles ?? []) {
         const norm = recent.replace(/\\/g, "/");
         if (!norm || seen.has(norm)) continue;
         seen.add(norm);
-        out.push({ path: norm, score: 1000, indices: [], recent: true });
+        out.push({ path: norm, indices: [], recent: true });
         if (out.length >= MAX_RENDERED_RESULTS) return out;
       }
-      for (const file of files) {
-        const norm = file.replace(/\\/g, "/");
-        if (!norm || seen.has(norm)) continue;
-        seen.add(norm);
-        out.push({ path: norm, score: 0, indices: [] });
-        if (out.length >= MAX_RENDERED_RESULTS) break;
-      }
-      return out;
     }
-
-    const recentSet = new Set(recents.map((item) => item.replace(/\\/g, "/")));
-    const matches: FuzzyMatchResult[] = [];
-    for (const file of files) {
-      const hit = fuzzyMatchPath(file, q);
-      if (hit) {
-        if (recentSet.has(hit.path)) {
-          hit.score += 18;
-          hit.recent = true;
-        }
-        matches.push(hit);
-      }
+    for (const item of lookup().items) {
+      if (seen.has(item.path)) continue;
+      out.push({ ...item, indices: matchIndices(item.path, q) });
+      if (out.length >= MAX_RENDERED_RESULTS) break;
     }
-    matches.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-    return matches.slice(0, MAX_RENDERED_RESULTS);
+    return out;
   });
 
   // Keep activeIndex in bounds whenever results change
@@ -282,11 +161,21 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
   function selectAt(index: number) {
     const item = results()[index];
     if (!item) return;
+    if (item.directory) {
+      setQuery(`${item.path}/`);
+      setActiveIndex(0);
+      inputRef?.focus();
+      requestAnimationFrame(() => {
+        if (inputRef && query() === `${item.path}/`) inputRef.setSelectionRange(query().length, query().length);
+      });
+      return;
+    }
     props.onSelectFile(item.path);
     props.onClose();
   }
 
   function onInputKeyDown(event: KeyboardEvent) {
+    if (isCompositionKey(event)) return;
     if (event.key === "ArrowDown" || (event.ctrlKey && event.key.toLowerCase() === "n")) {
       event.preventDefault();
       moveSelection(1);
@@ -368,24 +257,23 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
                 <X size={14} />
               </button>
             </Show>
-            <Show when={!props.files}>
+            <Show when={props.scope}>
               <button
                 type="button"
                 class="qo-icon-btn"
                 title={zh.title2}
                 aria-label={zh.title2}
-                disabled={loading()}
-                onClick={() => void loadFiles(true)}
+                onClick={refreshFiles}
               >
-                <RefreshCw size={14} classList={{ spin: loading() }} />
+                <RefreshCw size={14} classList={{ spin: lookup().loading }} />
               </button>
             </Show>
           </div>
 
-          <Show when={error()}>
+          <Show when={lookup().error}>
             <div class="qo-error" role="alert">
-              <span>{error()}</span>
-              <button type="button" class="qo-retry-btn" onClick={() => void loadFiles(true)}>
+              <span>{zh.loadFiles(lookup().error)}</span>
+              <button type="button" class="qo-retry-btn" onClick={refreshFiles}>
                 {commonText.retry}
               </button>
             </div>
@@ -393,7 +281,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
 
           <div class="qo-list" role="listbox" aria-label={zh.ariaLabel3} ref={listRef}>
             <Show
-              when={!loading() || results().length > 0}
+              when={!lookup().loading || results().length > 0}
               fallback={<div class="qo-state">{zh.qoState}</div>}
             >
               <Show
@@ -419,7 +307,9 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
                         onMouseEnter={() => setActiveIndex(index())}
                         onClick={() => selectAt(index())}
                       >
-                        <FileTypeIcon name={parts.base} size={16} />
+                        <Show when={item.directory} fallback={<FileTypeIcon name={parts.base} size={16} />}>
+                          <Folder size={16} />
+                        </Show>
                         <div class="qo-item-body">
                           <span class="qo-item-name">
                             {renderHighlightedSegment(parts.base, parts.baseOffset, hitSet)}
@@ -455,7 +345,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
               </span>
             </div>
             <span class="qo-count">
-              {allFiles().length > 0 ? zh.qoCount(allFiles().length) : ""}
+              {results().length > 0 ? zh.qoCount(results().length) : ""}
             </span>
           </footer>
         </div>

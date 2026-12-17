@@ -14,6 +14,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
+import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
   AlertTriangle,
   ArrowRight,
@@ -862,7 +863,9 @@ function App() {
   const [accountBusyHost, setAccountBusyHost] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
-  const [mentionFilesByProject, setMentionFilesByProject] = createStore<Record<string, string[]>>({});
+  const fileCandidates = createFileCandidateService(({ host, project, query }, refresh) =>
+    invoke<FileCandidate[]>("search_file_candidates", { host, project, query, refresh }),
+  );
   const [slashCommandsByScope, setSlashCommandsByScope] = createStore<Record<string, SlashCommandItem[]>>({});
   const [gitSummaryByProject, setGitSummaryByProject] = createStore<Record<string, GitStatusSummary | null>>({});
   const [quotaByHost, setQuotaByHost] = createStore<Record<string, UserQuotaSummary | null>>({});
@@ -908,7 +911,6 @@ function App() {
   const conflictTimers = new Map<string, ReturnType<typeof setInterval>>();
   const dismissedRuntimeConflict = new Map<string, number>();
   const epochs = new Map<string, number>();
-  const mentionFetchInflight = new Set<string>();
   const slashFetchInflight = new Set<string>();
   const historySyncInflight = new Set<string>();
 
@@ -1006,27 +1008,6 @@ function App() {
     setWorkbenches((items) =>
       items.some((item) => item.host === host && item.project === project) ? items : [...items, { host, project }],
     );
-  });
-
-  // Fetch mentionFiles (`list_all_files`) when active host + project becomes browsable
-  createEffect(() => {
-    const host = selectedHost();
-    const project = selectedPath();
-    const browsable = canBrowse();
-    if (!host || !project || !browsable) return;
-    const scopeKey = makeProjectScopeKey(host, project);
-    if (untrack(() => Boolean(mentionFilesByProject[scopeKey])) || mentionFetchInflight.has(scopeKey)) return;
-    mentionFetchInflight.add(scopeKey);
-    void invoke<string[]>("list_all_files", { host, project, limit: 2000 })
-      .then((files) => {
-        setMentionFilesByProject(scopeKey, files);
-      })
-      .catch(() => {
-        // Ignore transient file listing failures
-      })
-      .finally(() => {
-        mentionFetchInflight.delete(scopeKey);
-      });
   });
 
   // Fetch slashCommands (`get_slash_commands`) when active host is online
@@ -2399,10 +2380,7 @@ function App() {
           if (resolvedProject) {
             void refreshGitStatus(host, resolvedProject);
             if (currentDiffs.length > 0) {
-              const scopeKey = makeProjectScopeKey(host, resolvedProject);
-              void invoke<string[]>("list_all_files", { host, project: resolvedProject, limit: 2000 })
-                .then((files) => setMentionFilesByProject(scopeKey, files))
-                .catch(() => {});
+              invalidateFileCandidates(host, resolvedProject);
             }
           }
           const latestMessages = chats[finalKey]?.messages ?? [];
@@ -4634,10 +4612,7 @@ function App() {
         if (project) {
           void refreshGitStatus(host, project);
           if ((chats[activeKey]?.diffs?.length ?? 0) > 0) {
-            const scopeKey = makeProjectScopeKey(host, project);
-            void invoke<string[]>("list_all_files", { host, project, limit: 2000 })
-              .then((files) => setMentionFilesByProject(scopeKey, files))
-              .catch(() => {});
+            invalidateFileCandidates(host, project);
           }
         }
         void refreshHostQuota(host);
@@ -4667,7 +4642,18 @@ function App() {
   // Derived Composer Footer Status & Workbench Props
   const activeProjectScope = createMemo(() => makeProjectScopeKey(selectedHost(), selectedPath()));
 
-  const activeMentionFiles = createMemo<readonly string[]>(() => mentionFilesByProject[activeProjectScope()] ?? []);
+  function fileCandidateScope(host: string, path: string) {
+    if (!host || !path) return;
+    const project = projectPaths(host).find((item) => normalizePath(item) === normalizePath(path));
+    if (project) return { host, project };
+  }
+
+  function invalidateFileCandidates(host: string, path: string) {
+    const scope = fileCandidateScope(host, path);
+    if (scope) fileCandidates.invalidate(scope);
+  }
+
+  const activeFileCandidateScope = createMemo(() => fileCandidateScope(selectedHost(), selectedPath()));
   const activeMentionConversations = createMemo<readonly MentionConversationItem[]>(() => {
     const host = selectedHost();
     const currentId = selectedCascade();
@@ -6140,7 +6126,9 @@ function App() {
                               longPasteThreshold={settings().pasteCollapseThreshold ?? 600}
                               sendShortcut={settings().sendShortcut === "ctrl_enter" ? "ctrl_enter" : "enter"}
                               externalDraggingFiles={nativeFileDragging()}
-                              mentionFiles={activeMentionFiles()}
+                              fileCandidates={fileCandidates}
+                              mentionScope={canBrowse() ? activeFileCandidateScope() : undefined}
+                              mentionConversationKey={chatKey()}
                               mentionConversations={activeMentionConversations()}
                               onOpenBtw={() => openBtwCard()}
                               btwActiveCount={activeBtwThreads().length}
@@ -6652,9 +6640,8 @@ function App() {
         {/* Quick Open File Modal (Ctrl+P) */}
         <QuickOpenModal
           open={quickOpenVisible()}
-          host={selectedHost()}
-          project={selectedPath()}
-          files={activeMentionFiles().length > 0 ? activeMentionFiles() : undefined}
+          fileCandidates={fileCandidates}
+          scope={activeFileCandidateScope()}
           recentFiles={activeRecentFiles()}
           onSelectFile={(path) => {
             setQuickOpenVisible(false);

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, chat_ops, diagnostics, files, git_ops, logging, ls, plugins,
+    chat, chat_ops, diagnostics, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, usage_analytics,
 };
@@ -113,6 +113,7 @@ struct AppState {
     plugins: plugins::PluginHost,
     hosts: Mutex<HashMap<String, Connection>>,
     projects: Mutex<Projects>,
+    file_candidates: file_candidates::FileCandidateCache,
     conversations: Mutex<ConversationCache>,
     terminals: terminal::TerminalManager,
     active_streams: Arc<AtomicUsize>,
@@ -3179,16 +3180,20 @@ async fn terminal_close(state: State<'_, AppState>, id: String) -> CommandResult
 }
 
 #[tauri::command]
-async fn list_all_files(
+async fn search_file_candidates(
     state: State<'_, AppState>,
     host: String,
     project: String,
-    limit: Option<usize>,
-) -> CommandResult<Vec<String>> {
-    Box::pin(async {
-        let target = state.ssh.resolve_target(&host).await?;
-        files::list_all_files(&target, &project, limit.unwrap_or(2000)).await
-    })
+    query: String,
+    refresh: bool,
+) -> CommandResult<Vec<file_candidates::FileCandidate>> {
+    async {
+        ensure_registered_project(&state, &host, &project).await?;
+        state
+            .file_candidates
+            .search(&host, &project, query, refresh, state.ssh.resolve_target(&host))
+            .await
+    }
     .await
     .map_err(error)
 }
@@ -4200,6 +4205,7 @@ fn main() {
                 plugins: plugins::PluginHost::new(plugins_dir),
                 hosts: Mutex::new(HashMap::new()),
                 projects: Mutex::new(projects),
+                file_candidates: file_candidates::FileCandidateCache::default(),
                 conversations: Mutex::new(conversations),
                 terminals: terminal::TerminalManager::default(),
                 active_streams: Arc::new(AtomicUsize::new(0)),
@@ -4353,7 +4359,7 @@ fn main() {
             create_project_entry,
             rename_project_entry,
             delete_project_entry,
-            list_all_files,
+            search_file_candidates,
             search_workspace,
             replace_in_workspace,
             reveal_in_explorer,

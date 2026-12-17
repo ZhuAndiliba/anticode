@@ -18,6 +18,7 @@ import {
   Maximize2,
   MessageSquare,
   Pencil,
+  RefreshCw,
   Slash,
   Sparkles,
   Square,
@@ -32,6 +33,7 @@ import {
   createMemo,
   createSignal,
   createUniqueId,
+  on,
   onCleanup,
   onMount,
   untrack,
@@ -45,6 +47,7 @@ import { copyText } from "../lib/clipboard";
 import type { FailedComposerDraft } from "../lib/composerDraft";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { formatFileCitation } from "../lib/droppedFiles";
+import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
@@ -226,7 +229,9 @@ export type ChatComposerProps = {
   onRestoreFailedDraft?: (id: string) => void;
   onDismissFailedDraft?: (id: string) => void;
 
-  mentionFiles?: readonly string[];
+  fileCandidates?: FileCandidateService;
+  mentionScope?: FileCandidateScope;
+  mentionConversationKey?: string;
   mentionConversations?: readonly MentionConversationItem[];
   slashCommands?: readonly SlashCommandItem[];
   onSelectSlashCommand?: (command: SlashCommandItem) => void;
@@ -688,6 +693,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // Autocomplete state
   const [caretPos, setCaretPos] = createSignal(0);
   const [acDismissed, setAcDismissed] = createSignal(false);
+  const [editorFocused, setEditorFocused] = createSignal(false);
   const [acIndex, setAcIndex] = createSignal(0);
 
   // Model dropdown popover state
@@ -1960,7 +1966,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   );
 
   const autocompleteState = createMemo<AutocompleteState | null>(() => {
-    if (acDismissed() || props.disabled) return null;
+    if (acDismissed() || props.disabled || !editorFocused()) return null;
     const text = props.value ?? "";
     const pos = Math.max(0, Math.min(caretPos(), text.length));
     const before = text.slice(0, pos);
@@ -1977,22 +1983,33 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     // @ mention preceded by start or whitespace (supports both files & historical conversations)
-    const mentionMatch = before.match(/(?:^|\s)@([^\s@]*)$/);
+    const mentionMatch = fileMentionAtCaret(before);
     if (
       mentionMatch &&
-      ((props.mentionFiles?.length ?? 0) > 0 || (props.mentionConversations?.length ?? 0) > 0)
+      (props.mentionScope || (props.mentionConversations?.length ?? 0) > 0)
     ) {
-      const tokenLen = mentionMatch[1].length + 1; // "@" + query
       return {
         kind: "mention",
-        query: mentionMatch[1],
-        replaceStart: pos - tokenLen,
+        ...mentionMatch,
         replaceEnd: pos,
       };
     }
 
     return null;
   });
+
+  createEffect(on(() => props.mentionConversationKey, () => setAcDismissed(true), { defer: true }));
+
+  const fileLookup = createFileCandidateLookup(
+    () => props.fileCandidates,
+    () => {
+      const state = autocompleteState();
+      const scope = props.mentionScope;
+      if (state?.kind === "mention" && scope) {
+        return { ...scope, query: state.query, consumer: props.mentionConversationKey };
+      }
+    },
+  );
 
   const autocompleteOptions = createMemo<AutocompleteOption[]>(() => {
     const state = autocompleteState();
@@ -2017,8 +2034,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     const q = state.query.toLowerCase();
-    const convs = props.mentionConversations ?? [];
-    const files = props.mentionFiles ?? [];
+    const convs = q.includes("/") ? [] : props.mentionConversations ?? [];
+    const files = fileLookup().items;
     const scored: { opt: AutocompleteOption; score: number }[] = [];
 
     for (let idx = 0; idx < convs.length; idx++) {
@@ -2044,36 +2061,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       });
     }
 
-    for (const rawPath of files) {
-      const isDir = rawPath.endsWith("/") || rawPath.endsWith("\\");
-      const trimmed = rawPath.replace(/[\\/]+$/, "");
-      const slashIdx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-      const baseName = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
-      const dirName = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : "";
-      const lowerFull = rawPath.toLowerCase();
-      const lowerBase = baseName.toLowerCase();
-
-      let score = 0;
-      if (!q) {
-        score = isDir ? 10 : 20;
-      } else if (lowerBase.startsWith(q)) {
-        score = 100 - lowerBase.length * 0.01;
-      } else if (lowerBase.includes(q)) {
-        score = 70 - lowerBase.indexOf(q) * 0.1;
-      } else if (lowerFull.includes(q)) {
-        score = 40 - lowerFull.indexOf(q) * 0.05;
-      } else {
-        continue;
-      }
-
+    for (const [index, file] of files.slice(0, MAX_AUTOCOMPLETE_ITEMS).entries()) {
+      const slashIdx = file.path.lastIndexOf("/");
       scored.push({
-        score,
+        score: (q ? 99 : 20) - index,
         opt: {
           kind: "mention",
-          path: rawPath,
-          isDir,
-          baseName: baseName || rawPath,
-          dirName,
+          path: file.path,
+          isDir: file.directory,
+          baseName: file.path.slice(slashIdx + 1),
+          dirName: slashIdx >= 0 ? file.path.slice(0, slashIdx) : "",
         },
       });
     }
@@ -2084,6 +2081,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const autocompleteVisible = createMemo(
     () => Boolean(autocompleteState()) && autocompleteOptions().length > 0,
   );
+  const autocompleteMenuOpen = () =>
+    autocompleteVisible() || (autocompleteState()?.kind === "mention" && !!props.mentionScope);
+
+  function refreshMentionFiles() {
+    const scope = props.mentionScope;
+    if (scope) props.fileCandidates?.invalidate(scope);
+  }
 
   createEffect(() => {
     const len = autocompleteOptions().length;
@@ -2094,24 +2098,43 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   });
 
-  function applyAutocompleteOption(option: AutocompleteOption) {
+  function replaceAutocompleteToken(state: AutocompleteState, insertion: string, dismiss: boolean) {
+    const text = props.value ?? "";
+    const nextVal =
+      text.slice(0, state.replaceStart) + insertion + text.slice(state.replaceEnd);
+    const nextCaret = state.replaceStart + insertion.length;
+    const conversation = props.mentionConversationKey;
+
+    props.onInput(nextVal);
+    setCaretPos(nextCaret);
+    setAcIndex(0);
+    setAcDismissed(dismiss);
+    requestAnimationFrame(() => {
+      if (editorEl && props.mentionConversationKey === conversation) {
+        editorEl.focus();
+        setEditorCaretOffset(editorEl, nextCaret);
+      }
+    });
+  }
+
+  function applyAutocompleteOption(option: AutocompleteOption, enterDirectory = false) {
     const state = autocompleteState();
     if (!state) return;
 
-    const text = props.value ?? "";
+    if (enterDirectory && option.kind === "mention" && option.isDir) {
+      replaceAutocompleteToken(state, fileMentionFolder(option.path), false);
+      return;
+    }
+
     const insertion =
       option.kind === "slash"
         ? `${option.displayName} `
         : option.kind === "conversation"
           ? formatConversationMention(option.item)
-          : `${formatFileCitation(option.path)} `;
-    const nextVal =
-      text.slice(0, state.replaceStart) + insertion + text.slice(state.replaceEnd);
-    const nextCaret = state.replaceStart + insertion.length;
-
-    props.onInput(nextVal);
-    setCaretPos(nextCaret);
-    setAcDismissed(true);
+          : option.isDir
+            ? `@"${option.path}/" `
+            : `${formatFileCitation(option.path)} `;
+    replaceAutocompleteToken(state, insertion, true);
 
     if (option.kind === "slash") {
       props.onSelectSlashCommand?.(option.item);
@@ -2120,13 +2143,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     } else {
       props.onSelectMentionFile?.(option.path);
     }
-
-    requestAnimationFrame(() => {
-      if (editorEl) {
-        editorEl.focus();
-        setEditorCaretOffset(editorEl, nextCaret);
-      }
-    });
   }
 
   function syncCaret() {
@@ -2464,6 +2480,24 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
 
+    if (autocompleteMenuOpen() && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setAcDismissed(true);
+      return;
+    }
+    if (autocompleteState()?.kind === "mention" && props.mentionScope &&
+        (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r") {
+      event.preventDefault();
+      event.stopPropagation();
+      refreshMentionFiles();
+      return;
+    }
+    if (!autocompleteVisible() && fileLookup().loading && event.key === "Enter") {
+      event.preventDefault();
+      return;
+    }
+
     if (autocompleteVisible()) {
       const opts = autocompleteOptions();
       if (event.key === "ArrowDown") {
@@ -2479,12 +2513,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
         const chosen = opts[acIndex()];
-        if (chosen) applyAutocompleteOption(chosen);
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setAcDismissed(true);
+        if (chosen) applyAutocompleteOption(chosen, event.key === "Tab");
         return;
       }
     }
@@ -3074,7 +3103,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         </Show>
 
         {/* @ Mention & / Slash command autocomplete popup */}
-        <Show when={autocompleteVisible()}>
+        <Show when={autocompleteMenuOpen()}>
           <div
             class="chat-composer-ac-popup"
             role="listbox"
@@ -3086,11 +3115,28 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <span>
                 {autocompleteState()?.kind === "slash"
                   ? copy.slashInstructions
-                  : zh.span2}
+                  : props.mentionScope ? copy.fileMentionInstructions : zh.span2}
               </span>
+              <Show when={autocompleteState()?.kind === "mention" && props.mentionScope}>
+                <button
+                  type="button"
+                  class="chat-composer-queue-icon-btn"
+                  tabIndex={-1}
+                  title={copy.refreshFileCandidates}
+                  aria-label={copy.refreshFileCandidates}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={refreshMentionFiles}
+                >
+                  <RefreshCw size={12} />
+                </button>
+              </Show>
             </div>
             <div class="chat-composer-ac-list">
-              <For each={autocompleteOptions()}>
+              <For each={autocompleteOptions()} fallback={
+                <div class="chat-composer-ac-header" role="status">
+                  {fileLookup().error ? copy.fileCandidateError : fileLookup().loading ? copy.fileCandidateLoading : copy.fileCandidateEmpty}
+                </div>
+              }>
                 {(option, idx) => (
                   <button
                     type="button"
@@ -3238,8 +3284,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             syncFromEditor();
           }}
           onClick={syncCaret}
+          onFocus={() => setEditorFocused(true)}
           onBlur={() => {
             isComposing = false;
+            setEditorFocused(false);
             saveCurrentSelection();
           }}
           onKeyUp={(e) => {

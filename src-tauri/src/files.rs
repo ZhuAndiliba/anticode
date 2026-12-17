@@ -20,7 +20,6 @@ use url::Url;
 const MAX_FILE: usize = 2 * 1024 * 1024;
 const DIR: &str = "FILE_TYPE_DIRECTORY";
 const FILE: &str = "FILE_TYPE_FILE";
-const DEFAULT_LIST_LIMIT: usize = 2000;
 const MAX_LIST_LIMIT: usize = 50_000;
 const DEFAULT_SEARCH_LIMIT: usize = 500;
 const MAX_SEARCH_LIMIT: usize = 5000;
@@ -49,7 +48,7 @@ struct ProjectPath {
     parts: Vec<String>,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.contains('/')
         && !name.contains('\\')
@@ -544,86 +543,6 @@ fn list_all_files_local(root: &Path, limit: usize) -> Result<Vec<String>> {
     files.sort_unstable();
     files.truncate(limit);
     Ok(files)
-}
-
-pub async fn list_all_files(
-    target: &ResolvedTarget,
-    project: &str,
-    limit: usize,
-) -> Result<Vec<String>> {
-    let project_root = normalize_project_root(project)?;
-    let cap = if limit == 0 {
-        DEFAULT_LIST_LIMIT
-    } else {
-        limit.min(MAX_LIST_LIMIT)
-    };
-
-    match &target.transport {
-        TargetTransport::Local => {
-            let root = PathBuf::from(&project_root);
-            tokio::task::spawn_blocking(move || list_all_files_local(&root, cap))
-                .await
-                .context("list_all_files worker panicked")?
-        }
-        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
-            let script = r#"
-if [ ! -d "$1" ]; then
-  echo "Project directory does not exist" >&2
-  exit 2
-fi
-cd -- "$1" || exit 2
-if command -v rg >/dev/null 2>&1; then
-  rg --files --hidden --no-messages \
-    -g '!.git' -g '!.git/**' \
-    -g '!node_modules' -g '!node_modules/**' \
-    -g '!target' -g '!target/**' \
-    -g '!dist' -g '!dist/**' \
-    -g '!.next' -g '!.next/**' \
-    -g '!__pycache__' -g '!__pycache__/**' \
-    -g '!.venv' -g '!.venv/**' \
-    . 2>/dev/null | sed 's|^\./||' | head -n "$2"
-  exit 0
-fi
-find . \( -name .git -o -name node_modules -o -name target -o -name dist -o -name .next -o -name __pycache__ -o -name .venv \) -prune -o -type f -print 2>/dev/null | sed 's|^\./||' | head -n "$2"
-"#;
-            let cap_str = cap.to_string();
-            let (code, stdout, stderr) = run_remote_shell(
-                &target.transport,
-                script,
-                &[&project_root, &cap_str],
-                None,
-                REMOTE_CMD_TIMEOUT,
-            )
-            .await?;
-            if code != 0 {
-                let err = stderr.trim();
-                bail!(
-                    "{}",
-                    if err.is_empty() {
-                        "Failed to list project files."
-                    } else {
-                        err
-                    }
-                );
-            }
-            let mut seen = HashSet::new();
-            let mut out = Vec::new();
-            for line in stdout.lines() {
-                let trimmed = line.trim_end_matches('\r').trim_start_matches("./");
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if ProjectPath::new(project, trimmed).is_ok() && seen.insert(trimmed.to_owned()) {
-                    out.push(trimmed.to_owned());
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-            }
-            out.sort_unstable();
-            Ok(out)
-        }
-    }
 }
 
 fn truncate_preview(raw: &str) -> String {
@@ -2305,10 +2224,10 @@ mod tests {
         };
         let project = root.to_string_lossy().into_owned();
 
-        let files = list_all_files(&target, &project, 2000).await.unwrap();
+        let files = list_all_files_local(&root, 2000).unwrap();
         assert_eq!(files, vec!["README.md", "src/bin.dat", "src/lib.rs"]);
 
-        let capped = list_all_files(&target, &project, 1).await.unwrap();
+        let capped = list_all_files_local(&root, 1).unwrap();
         assert_eq!(capped.len(), 1);
 
         let fallback = search_local_fallback(&root, "needle", false, 50).unwrap();

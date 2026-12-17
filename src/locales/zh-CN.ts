@@ -312,6 +312,11 @@ export const chatComposer = {
   dropImage: "松开鼠标添加图片附件",
   slashCommand: "快捷斜杠命令",
   slashInstructions: "斜杠命令 (↑↓ 选择  Enter / Tab 补全)",
+  fileMentionInstructions: "↑↓ 选择 · Enter 插入 · Tab 浏览目录",
+  refreshFileCandidates: "刷新文件索引",
+  fileCandidateError: "读取文件索引失败，可刷新重试",
+  fileCandidateLoading: "正在查找项目文件…",
+  fileCandidateEmpty: "没有匹配的文件或目录",
   builtIn: "内置",
   pasteCapsuleHint: "点击查看、编辑或展开到输入框",
   pasteSummaryStart: "粘贴文本 (",
@@ -1858,9 +1863,9 @@ export const quickOpenModalText = {
   qoState3: "当前项目暂无可打开的文件",
   qoRecentTag: "最近打开",
   qoHint: " 选择",
-  qoHint2: " 打开",
+  qoHint2: " 打开 / 浏览",
   qoHint3: " 关闭",
-  qoCount: (length: unknown) => `共索引 ${length} 个文件`,
+  qoCount: (length: number) => `显示 ${length} 项`,
 };
 
 export const goalAndStepsBarText = {
