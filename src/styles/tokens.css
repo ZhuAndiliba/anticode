@@ -84,6 +84,14 @@
   --text-lg: 16px;
   --text-xl: 20px;
   --text-2xl: 24px;
+  --line-control: 1.35;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --icon-sm: 16px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --focus-outline: 2px solid var(--border-focus);
+  --focus-offset: 2px;
 
   /* Theme Extension Hooks (Reserved for theme presets & visual plugins) */
   --surface-alpha: 1;

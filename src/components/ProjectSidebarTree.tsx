@@ -354,7 +354,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     event.preventDefault();
     event.stopPropagation();
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom + 4) }, target);
+    openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom + 4), trigger: event.currentTarget as HTMLElement }, target);
   }
 
   function startProjectAliasRename(project: SidebarProjectItem): void {

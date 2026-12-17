@@ -9,6 +9,7 @@ import {
   Show,
   type JSX,
 } from "solid-js";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 import { Portal } from "solid-js/web";
 import "./CustomSelect.css";
 import { customSelectText as zh } from "../locales/zh-CN";
@@ -137,7 +138,7 @@ export function CustomSelect(props: {
     setOpen(false);
     setActiveIndex(-1);
     if (restoreFocus) {
-      triggerRef?.focus();
+      restoreOverlayFocus(triggerRef);
     }
   }
 

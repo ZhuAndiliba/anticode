@@ -19,6 +19,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
+import { restoreOverlayFocus } from "./lib/overlayFocus";
 import { createDraftRestoreGate, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
@@ -44,6 +45,7 @@ import {
   LayoutGrid,
   ListChecks,
   MessageSquare,
+  PanelLeft,
   PanelRightClose,
   PanelRightOpen,
   Plus,
@@ -849,6 +851,13 @@ function App() {
 
   const [workbenches, setWorkbenches] = createSignal<{ host: string; project: string }[]>([]);
   const [workspaceMode, setWorkspaceMode] = createSignal<"agent" | "ide">(readStoredMode());
+  const [compactRailOpen, setCompactRailOpen] = createSignal(false);
+  let compactRailToggle: HTMLButtonElement | undefined;
+  let workspaceRail: HTMLElement | undefined;
+  createEffect(() => {
+    view();
+    setCompactRailOpen(false);
+  });
   const [railWidth, setRailWidth] = createSignal<number>(
     readStoredWidth(STORAGE_RAIL_WIDTH, DEFAULT_RAIL_WIDTH, 196, 360),
   );
@@ -983,6 +992,17 @@ function App() {
   );
 
   const chatKey = () => makeChatKey(selectedHost(), selectedPath(), selectedCascade());
+  createEffect(on(chatKey, () => {
+    if (!compactRailOpen()) return;
+    if (workspaceRail?.contains(document.activeElement)) restoreOverlayFocus(compactRailToggle);
+    setCompactRailOpen(false);
+  }, { defer: true }));
+
+  function toggleCompactRail() {
+    const open = !compactRailOpen();
+    setCompactRailOpen(open);
+    if (open) restoreOverlayFocus(workspaceRail);
+  }
   const chat = () => chats[chatKey()];
   const isConfiguredProject = createMemo(() => {
     const host = selectedHost();
@@ -5351,8 +5371,16 @@ function App() {
       <div class="ag-wallpaper-slot" aria-hidden="true">
         <SlotHost slotId="wallpaper" />
       </div>
-      <div class="shell" style={{ "--rail-width": `${railWidth()}px` }}>
-        <aside class="rail">
+      <div class="shell" classList={{
+        "workspace-layout": view() === "workspace",
+        "compact-rail-open": compactRailOpen(),
+      }} style={{ "--rail-width": `${railWidth()}px` }}>
+        <aside ref={workspaceRail} class="rail" id="workspace-rail" tabIndex={-1} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !compactRailOpen()) return;
+          event.stopPropagation();
+          setCompactRailOpen(false);
+          restoreOverlayFocus(compactRailToggle);
+        }}>
           <div class="brand">
             <OrbitMark />
             <strong>Antigravity</strong>
@@ -5613,6 +5641,12 @@ function App() {
             <span class="version">{t.brand.version}</span>
           </div>
         </aside>
+        <Show when={view() === "workspace" && compactRailOpen()}>
+          <div class="compact-rail-scrim" onClick={() => {
+            setCompactRailOpen(false);
+            restoreOverlayFocus(compactRailToggle);
+          }} />
+        </Show>
         <div class="rail-handle">
           <ResizeHandle
             direction="horizontal"
@@ -5711,10 +5745,22 @@ function App() {
           <div class="workspace-shell">
             <header class="topbar">
               <div class="breadcrumbs">
-                <span>{current()?.label ?? t.topbar.workspace}</span>
+                <button
+                  ref={compactRailToggle}
+                  type="button"
+                  class="icon compact-rail-toggle"
+                  title={t.sidebar.toggleRail}
+                  aria-label={t.sidebar.toggleRail}
+                  aria-controls="workspace-rail"
+                  aria-expanded={compactRailOpen()}
+                  onClick={toggleCompactRail}
+                >
+                  <PanelLeft size={16} />
+                </button>
+                <span title={current()?.label}>{current()?.label ?? t.topbar.workspace}</span>
                 <Show when={selectedPath()}>
                   <span class="slash">/</span>
-                  <strong>{projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}</strong>
+                  <strong title={selectedPath()}>{projectAliasFor(selectedHost(), selectedPath()) || basename(selectedPath())}</strong>
                 </Show>
               </div>
               <div class="mode-switcher" role="group" aria-label={t.topbar.modeSwitchLabel}>

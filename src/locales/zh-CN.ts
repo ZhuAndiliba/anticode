@@ -401,6 +401,7 @@ export const messages = {
     confirmDeleteConversation: (title: string) => `确定要删除对话「${title}」吗？此操作无法撤销。`,
     newChatInProject: "在此项目中新建对话",
     resizeRail: "拖动调整侧栏宽度（双击重置）",
+    toggleRail: "切换项目与会话侧栏",
     resizeSplit: "拖动调整面板宽度（双击重置）",
   },
   topbar: {

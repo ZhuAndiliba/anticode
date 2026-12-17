@@ -39,7 +39,7 @@
 .ag-ctx-item {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   width: 100%;
   min-width: 0;
   padding: 6px 9px;
@@ -48,8 +48,8 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--text-sm);
-  font-weight: 450;
-  line-height: 1.35;
+  font-weight: var(--weight-medium);
+  line-height: var(--line-control);
   text-align: left;
   cursor: pointer;
   transition:
@@ -84,8 +84,8 @@
 }
 
 .ag-ctx-item-icon {
-  width: 15px;
-  height: 15px;
+  width: var(--icon-sm);
+  height: var(--icon-sm);
   flex: none;
   display: inline-grid;
   place-items: center;

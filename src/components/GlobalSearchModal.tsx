@@ -19,6 +19,7 @@ import {
   Show,
   type JSX,
 } from "solid-js";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 import { Portal } from "solid-js/web";
 import "./GlobalSearchModal.css";
 import { commonText, globalSearchModalText as zh } from "../locales/zh-CN";
@@ -152,8 +153,13 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
       setSearchError(null);
       return;
     }
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    onCleanup(() => queueMicrotask(() => {
+      if (!props.open && document.activeElement === document.body) restoreOverlayFocus(trigger);
+    }));
     setActiveIndex(0);
     queueMicrotask(() => {
+      if (!props.open) return;
       inputRef?.focus();
       inputRef?.select();
     });

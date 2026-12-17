@@ -101,7 +101,7 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   text-align: left;
   transition:
     background-color var(--dur-fast) var(--ease-out),
@@ -123,7 +123,7 @@
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .settings-nav-count {

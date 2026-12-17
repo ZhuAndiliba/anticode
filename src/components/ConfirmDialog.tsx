@@ -2,6 +2,7 @@ import { AlertTriangle, Info, ShieldAlert, X } from "lucide-solid";
 import { createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import "./ConfirmDialog.css";
 import { commonText, confirmDialogText as zh } from "../locales/zh-CN";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export type ConfirmOptions = {
   title: string;
@@ -14,6 +15,7 @@ export type ConfirmOptions = {
 type PendingConfirm = {
   id: number;
   options: ConfirmOptions;
+  trigger: HTMLElement | null;
   resolve: (confirmed: boolean) => void;
 };
 
@@ -34,6 +36,7 @@ export function askConfirm(options: ConfirmOptions): Promise<boolean> {
     queue.push({
       id: nextConfirmId++,
       options,
+      trigger: document.activeElement instanceof HTMLElement ? document.activeElement : null,
       resolve,
     });
     pumpQueue();
@@ -43,11 +46,14 @@ export function askConfirm(options: ConfirmOptions): Promise<boolean> {
 export function ConfirmDialogHost(): JSX.Element {
   let cancelBtnRef: HTMLButtonElement | undefined;
   let confirmBtnRef: HTMLButtonElement | undefined;
+  let dialogRef: HTMLDialogElement | undefined;
 
   function settle(confirmed: boolean): void {
     const current = activeConfirm();
     if (!current) return;
+    dialogRef?.close();
     setActiveConfirm(null);
+    restoreOverlayFocus(current.trigger);
     current.resolve(confirmed);
     queueMicrotask(pumpQueue);
   }
@@ -82,6 +88,7 @@ export function ConfirmDialogHost(): JSX.Element {
             aria-labelledby={titleId}
             aria-describedby={descId}
             ref={(el) => {
+              dialogRef = el;
               queueMicrotask(() => {
                 if (!el.isConnected) return;
                 if (!el.open) el.showModal();

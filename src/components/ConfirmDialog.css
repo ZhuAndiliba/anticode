@@ -95,7 +95,7 @@
 .ag-confirm-title {
   margin: 0;
   font-size: var(--text-lg);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   letter-spacing: -0.015em;
   line-height: 1.35;
   color: var(--text-primary);
@@ -126,7 +126,7 @@
   padding: 0 14px;
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: var(--weight-semibold);
   cursor: pointer;
   border: 1px solid transparent;
   transition: background-color var(--dur-fast) var(--ease-out),

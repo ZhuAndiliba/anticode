@@ -3,6 +3,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX 
 import { FileTypeIcon } from "./FileTypeIcon";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { parseFileLocation } from "../lib/paths";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 import { createFileCandidateLookup, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import "./QuickOpenModal.css";
 import { commonText, quickOpenModalText as zh } from "../locales/zh-CN";
@@ -93,11 +94,18 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
 
   createEffect(() => {
     if (!props.open) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIndex(0);
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       inputRef?.focus();
       inputRef?.select();
+    });
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      queueMicrotask(() => {
+        if (!props.open && document.activeElement === document.body) restoreOverlayFocus(trigger);
+      });
     });
   });
 

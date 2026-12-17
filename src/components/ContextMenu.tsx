@@ -11,6 +11,7 @@ import {
 import { Portal } from "solid-js/web";
 import "./ContextMenu.css";
 import { contextMenuText as zh } from "../locales/zh-CN";
+import { restoreOverlayFocus } from "../lib/overlayFocus";
 
 export type ContextMenuDivider = {
   type: "divider";
@@ -35,6 +36,7 @@ export type ContextMenuEntry = ContextMenuDivider | ContextMenuAction;
 export type ContextMenuAnchor = {
   x: number;
   y: number;
+  trigger?: HTMLElement;
 };
 
 export type ContextMenuProps = {
@@ -133,6 +135,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
   let rootMenuRef: HTMLDivElement | undefined;
   let subMenuRef: HTMLDivElement | undefined;
   let closeSubTimer: number | undefined;
+  let trigger: HTMLElement | undefined;
 
   const isVisible = createMemo(() => props.open && props.anchor !== null && props.items.length > 0);
 
@@ -230,12 +233,14 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
       return;
     }
     props.onClose();
+    restoreOverlayFocus(trigger);
     entry.onSelect?.();
   }
 
   function triggerSubAction(entry: ContextMenuAction): void {
     if (entry.disabled) return;
     props.onClose();
+    restoreOverlayFocus(trigger);
     entry.onSelect?.();
   }
 
@@ -248,6 +253,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
     }
 
     const anchor = props.anchor;
+    trigger = anchor?.trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : undefined);
     if (anchor) {
       setPos({ left: anchor.x, top: anchor.y });
     }
@@ -286,6 +292,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
           rootMenuRef?.focus({ preventScroll: true });
         } else {
           props.onClose();
+          restoreOverlayFocus(trigger);
         }
       }
     };
@@ -320,6 +327,11 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
   });
 
   function handleMenuKeyDown(event: KeyboardEvent): void {
+    if (event.key === "Tab") {
+      props.onClose();
+      restoreOverlayFocus(trigger);
+      return;
+    }
     const sub = submenu();
     if (sub && subActiveIndex() >= 0) {
       switch (event.key) {
@@ -434,6 +446,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   data-menu-index={index()}
                   disabled={entry.disabled}
                   aria-disabled={entry.disabled ? "true" : undefined}
@@ -503,6 +516,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
                     <button
                       type="button"
                       role="menuitem"
+                      tabIndex={-1}
                       disabled={entry.disabled}
                       aria-disabled={entry.disabled ? "true" : undefined}
                       class="ag-ctx-item"
