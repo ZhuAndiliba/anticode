@@ -1383,6 +1383,18 @@ pub fn latest_version() -> &'static str {
     ls::latest_verified_version()
 }
 
+fn normalize_unix_script(script: &str) -> String {
+    script.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn install_script() -> String {
+    normalize_unix_script(include_str!("install.sh"))
+}
+
+fn supervise_script() -> String {
+    normalize_unix_script(include_str!("supervise.py"))
+}
+
 fn setup_args(
     action: &str,
     version: &str,
@@ -1393,9 +1405,9 @@ fn setup_args(
     let mut command = vec![
         "sh".to_owned(),
         "-c".to_owned(),
-        include_str!("install.sh").to_owned(),
+        install_script(),
         "antigravity-desktop".to_owned(),
-        include_str!("supervise.py").to_owned(),
+        supervise_script(),
         csrf.to_owned(),
         action.to_owned(),
         version.to_owned(),
@@ -3185,11 +3197,12 @@ mod tests {
         std::fs::write(&artifact, "bad").unwrap();
         let url = Url::from_file_path(&artifact).unwrap();
         let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let script = install_script();
         let run = |action: &str, version: &str, custom_path: &str| {
             std::process::Command::new("sh")
                 .args([
                     "-c",
-                    include_str!("install.sh"),
+                    script.as_str(),
                     "antigravity-desktop",
                     "import sys; print(*sys.argv[1:])",
                     "fake-csrf",
@@ -3282,11 +3295,12 @@ mod tests {
         let orig_path = std::env::var("PATH").unwrap_or_default();
         let test_path = format!("{}:{orig_path}", fake_bin.display());
 
+        let script = install_script();
         let run_arm64 = |custom_path: &str| {
             std::process::Command::new("sh")
                 .args([
                     "-c",
-                    include_str!("install.sh"),
+                    script.as_str(),
                     "antigravity-desktop",
                     "import sys; print(*sys.argv[1:])",
                     "fake-csrf",
@@ -3718,5 +3732,38 @@ RssAnon:\t 200000 kB
         assert_eq!(pid, self_pid);
         assert!(rss_bytes > 0, "expected non-zero RSS for current process");
         assert!(!name.is_empty(), "expected non-empty process name");
+    }
+
+    #[test]
+    fn setup_args_normalizes_embedded_unix_scripts_to_lf() {
+        assert_eq!(
+            normalize_unix_script("set -eu\r\necho ok\r\n"),
+            "set -eu\necho ok\n"
+        );
+        assert_eq!(
+            normalize_unix_script("set -eu\recho ok\r"),
+            "set -eu\necho ok\n"
+        );
+        let args = setup_args("launch", "", "fake-csrf", "", "antigravity");
+        assert!(!args[2].contains('\r'), "install.sh must use LF line endings");
+        assert!(args[2].starts_with("set -eu\n"));
+        assert!(!args[4].contains('\r'), "supervise.py must use LF line endings");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normalized_crlf_shell_script_executes_under_posix_sh() {
+        let crlf_script = "set -eu\r\nprintf 'ok\\n'\r\n";
+        let normalized = normalize_unix_script(crlf_script);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &normalized, "antigravity-desktop"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "sh failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"ok\n");
     }
 }
