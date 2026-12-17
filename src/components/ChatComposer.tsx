@@ -44,7 +44,7 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import { snapshotComposerDraft, type ComposerDraft, type FailedComposerDraft } from "../lib/composerDraft";
+import { orderedDraftText, sliceDraftParts, snapshotComposerDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
 import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composerHistory";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { formatFileCitation } from "../lib/droppedFiles";
@@ -53,7 +53,6 @@ import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
-  shouldRenderComposerSlashChip,
 } from "../lib/slashCommand";
 
 export type ComposerModel = {
@@ -177,6 +176,7 @@ export type ComposerStallHint = {
 };
 
 export type ComposerSendPayload = {
+  ordered?: OrderedDraft;
   text: string;
   rawText: string;
   images: ComposerImageAttachment[];
@@ -185,7 +185,12 @@ export type ComposerSendPayload = {
   effort: ReasoningEffort;
 };
 
+const COMPOSER_CLIPBOARD_TYPE = "application/x-antigravity-composer";
+let composerClipboard: { id: string; text: string; draft: ComposerDraft; scope?: FileCandidateScope } | undefined;
+
 export type ChatComposerProps = {
+  ordered?: OrderedDraft;
+  onOrderedChange?: (ordered: OrderedDraft | undefined) => void;
   onCancelEdit?: () => void;
   value: string;
   onInput: (val: string) => void;
@@ -235,7 +240,7 @@ export type ChatComposerProps = {
   fileCandidates?: FileCandidateService;
   mentionScope?: FileCandidateScope;
   mentionConversationKey?: string;
-  sentPrompts?: readonly string[];
+  sentPrompts?: readonly (string | ComposerDraft)[];
   mentionConversations?: readonly MentionConversationItem[];
   slashCommands?: readonly SlashCommandItem[];
   onSelectSlashCommand?: (command: SlashCommandItem) => void;
@@ -604,34 +609,25 @@ function composeFinalText(
   raw: string,
   pastes: readonly PastedTextCapsule[],
   quotes: readonly ComposerQuoteAttachment[] = [],
+  ordered?: OrderedDraft,
 ): string {
-  let out = raw;
-  if (quotes.length > 0) {
-    const byIndex = new Map(quotes.map((q) => [q.index, q]));
-    const usedIds = new Set<string>();
-    out = out.replace(/\[Quote #(\d+)\]/g, (full, numStr: string, offset: number, src: string) => {
-      const q = byIndex.get(Number.parseInt(numStr, 10));
-      if (!q) return full;
-      usedIds.add(q.id);
-      const md = quoteToMarkdownBlock(q.text);
-      if (!md) return "";
-      const before = src.slice(0, offset);
-      const after = src.slice(offset + full.length);
-      const prefix = before.trim().length > 0 && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : "";
-      const suffix = after.trim().length > 0 && !after.startsWith("\n\n") ? (after.startsWith("\n") ? "\n" : "\n\n") : "";
-      return `${prefix}${md}${suffix}`;
-    });
-    const unplaced = quotes.filter((q) => !usedIds.has(q.id));
-    if (unplaced.length > 0) {
-      const prefixBlock = unplaced.map((q) => quoteToMarkdownBlock(q.text)).filter(Boolean).join("\n\n");
-      if (prefixBlock) {
-        out = out.trim() ? `${prefixBlock}\n\n${out.trimStart()}` : prefixBlock;
-      }
+  const byId = new Map(quotes.map((q) => [q.id, q]));
+  const pasteLabels = new Map(pastes.map((p, i) => [p.id, `[附件 #${i + 1}]`]));
+  const parts = ordered && orderedDraftText(ordered) === raw ? ordered.parts : [];
+  const referencedQuotes = new Set<string>();
+  let out = parts.length ? parts.map((part) => {
+    const quote = part.kind === "quote" ? byId.get(part.id) : undefined;
+    if (quote) {
+      referencedQuotes.add(quote.id);
+      return `\n\n${quoteToMarkdownBlock(quote.text)}\n\n`;
     }
-  }
+    return part.kind === "paste" ? pasteLabels.get(part.id) ?? part.text : part.text;
+  }).join("") : raw;
+  const prefix = quotes.filter((q) => !referencedQuotes.has(q.id)).map((q) => quoteToMarkdownBlock(q.text)).join("\n\n");
+  if (prefix) out = out.trim() ? `${prefix}\n\n${out.trimStart()}` : prefix;
   if (pastes.length === 0) return out;
   const pasteBody = pastes
-    .map((p) => (p.label ? `[附件文件: ${p.label}]\n${p.text}` : p.text))
+    .map((p) => `${pasteLabels.get(p.id)}${p.label ? ` ${p.label}` : ""}\n${p.text}`)
     .join("\n\n");
   if (!out.trim()) return pasteBody;
   return `${out.trimEnd()}\n\n${pasteBody}`;
@@ -640,6 +636,7 @@ function composeFinalText(
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const modelListboxId = `ag-composer-model-list-${createUniqueId()}`;
   let editorEl: HTMLDivElement | undefined;
+  let autocompleteEl: HTMLDivElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
   let modelRootRef: HTMLDivElement | undefined;
   let modelTriggerRef: HTMLButtonElement | undefined;
@@ -652,6 +649,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let lastSyncedImgSig = "";
   let lastSyncedQuoteSig = "";
   let savedRange: Range | null = null;
+  let lastOrdered: OrderedDraft | undefined;
+  let lastScope: string | undefined;
+  let bypassPasteFold = false;
+  const undo: ComposerDraft[] = [];
+  const redo: ComposerDraft[] = [];
   const historyCursors = new Map<string, ComposerHistoryCursor>();
 
   // Local fallbacks for uncontrolled usage
@@ -931,39 +933,55 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function serializeEditor(root: HTMLElement): {
     text: string;
+    parts: DraftPart[];
     presentImgIds: Set<string>;
     presentQuoteIds: Set<string>;
   } {
     const presentImgIds = new Set<string>();
     const presentQuoteIds = new Set<string>();
+    const parts: DraftPart[] = [];
+    function add(part: DraftPart) {
+      if (!part.text) return "";
+      const previous = parts.at(-1);
+      if (part.kind === "text" && previous?.kind === "text") previous.text += part.text;
+      else parts.push(part);
+      return part.text;
+    }
     const walk = (node: Node): string => {
       if (node.nodeType === Node.TEXT_NODE) {
-        return (node.textContent ?? "").replace(/\u200b/g, "");
+        return add({ kind: "text", text: (node.textContent ?? "").replace(/\u200b/g, "") });
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return "";
       const el = node as HTMLElement;
+      if (el.dataset.inlinePasteId || el.dataset.inlineConversationId) {
+        return add({
+          kind: el.dataset.inlinePasteId ? "paste" : "conversation",
+          id: (el.dataset.inlinePasteId || el.dataset.inlineConversationId)!,
+          text: el.dataset.inlineToken ?? "",
+        });
+      }
       const imgId = el.dataset.inlineImgId;
       if (imgId) {
         presentImgIds.add(imgId);
         const idx = el.dataset.inlineImgIndex || "1";
-        return `[Image #${idx}]`;
+        return add({ kind: "image", id: imgId, text: `[Image #${idx}]` });
       }
       const quoteId = el.dataset.inlineQuoteId;
       if (quoteId) {
         presentQuoteIds.add(quoteId);
         const idx = el.dataset.inlineQuoteIndex || "1";
-        return `[Quote #${idx}]`;
+        return add({ kind: "quote", id: quoteId, text: `[Quote #${idx}]` });
       }
       const fileCitation = el.dataset.inlineFileCitation;
       if (fileCitation) {
-        return fileCitation;
+        return add({ kind: "file", id: el.dataset.draftPartId ||= uid("file-tag"), text: fileCitation });
       }
       const slashCmd = el.dataset.inlineSlashCommand;
       if (slashCmd) {
-        return slashCmd;
+        return add({ kind: "command", id: el.dataset.draftPartId ||= uid("command-tag"), text: slashCmd });
       }
       if (el.tagName === "BR") {
-        return "\n";
+        return add({ kind: "text", text: "\n" });
       }
       let out = "";
       const children = Array.from(el.childNodes);
@@ -973,7 +991,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           child.nodeType === Node.ELEMENT_NODE &&
           (child.nodeName === "DIV" || child.nodeName === "P");
         if (isBlock && out.length > 0 && !out.endsWith("\n")) {
-          out += "\n";
+          out += add({ kind: "text", text: "\n" });
         }
         out += walk(child);
       }
@@ -983,32 +1001,37 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     // Strip single trailing browser sentinel newline when editor otherwise ends on a blank line
     if (text === "\n" && presentImgIds.size === 0 && presentQuoteIds.size === 0) {
       text = "";
+      parts.length = 0;
     }
-    return { text, presentImgIds, presentQuoteIds };
+    return { text, parts, presentImgIds, presentQuoteIds };
   }
 
-  function getEditorCaretOffset(root: HTMLElement): number {
+  function getEditorCaretOffset(root: HTMLElement, start = false): number {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return lastSyncedText.length;
     const range = sel.getRangeAt(0);
-    if (!root.contains(range.endContainer)) return lastSyncedText.length;
+    const container = start ? range.startContainer : range.endContainer;
+    const boundary = start ? range.startOffset : range.endOffset;
+    if (!root.contains(container)) return lastSyncedText.length;
 
     let offset = 0;
     let found = false;
     const visit = (node: Node) => {
       if (found) return;
-      if (node === range.endContainer) {
+      if (node === container) {
         if (node.nodeType === Node.TEXT_NODE) {
-          offset += (node.textContent ?? "").slice(0, range.endOffset).replace(/\u200b/g, "").length;
+          offset += (node.textContent ?? "").slice(0, boundary).replace(/\u200b/g, "").length;
         } else {
           const children = Array.from(node.childNodes);
-          for (let i = 0; i < Math.min(range.endOffset, children.length); i++) {
+          for (let i = 0; i < Math.min(boundary, children.length); i++) {
             const child = children[i];
             if (child.nodeType === Node.TEXT_NODE) {
               offset += (child.textContent ?? "").replace(/\u200b/g, "").length;
             } else if (child.nodeType === Node.ELEMENT_NODE) {
               const el = child as HTMLElement;
-              if (el.dataset.inlineImgId) {
+              if (el.dataset.inlineToken) {
+                offset += el.dataset.inlineToken.length;
+              } else if (el.dataset.inlineImgId) {
                 offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
               } else if (el.dataset.inlineQuoteId) {
                 offset += `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length;
@@ -1033,6 +1056,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
       if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as HTMLElement;
+        if (el.dataset.inlineToken) {
+          offset += el.dataset.inlineToken.length;
+          return;
+        }
         if (el.dataset.inlineImgId) {
           offset += `[Image #${el.dataset.inlineImgIndex || "1"}]`.length;
           return;
@@ -1087,18 +1114,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const el = child as HTMLElement;
           if (
+            el.dataset.inlineToken ||
             el.dataset.inlineImgId ||
             el.dataset.inlineQuoteId ||
             el.dataset.inlineFileCitation ||
             el.dataset.inlineSlashCommand
           ) {
-            const tokenLen = el.dataset.inlineImgId
+            const tokenLen = el.dataset.inlineToken?.length ?? (el.dataset.inlineImgId
               ? `[Image #${el.dataset.inlineImgIndex || "1"}]`.length
               : el.dataset.inlineQuoteId
                 ? `[Quote #${el.dataset.inlineQuoteIndex || "1"}]`.length
                 : el.dataset.inlineFileCitation
                   ? el.dataset.inlineFileCitation.length
-                  : (el.dataset.inlineSlashCommand ?? "").length;
+                  : (el.dataset.inlineSlashCommand ?? "").length);
             if (remaining <= tokenLen) {
               range.setStart(parent, remaining === 0 ? i : i + 1);
               range.collapse(true);
@@ -1140,6 +1168,137 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   }
 
+  function editorSelection(): DraftSelection {
+    const live = window.getSelection();
+    if (editorEl && (!live?.rangeCount || !editorEl.contains(live.getRangeAt(0).commonAncestorContainer)) && lastOrdered) {
+      return lastOrdered.selection;
+    }
+    return editorEl
+      ? { start: getEditorCaretOffset(editorEl, true), end: getEditorCaretOffset(editorEl) }
+      : { start: 0, end: 0 };
+  }
+
+  function restoreEditorSelection(selection: DraftSelection) {
+    if (!editorEl) return;
+    setEditorCaretOffset(editorEl, selection.start);
+    const start = savedRange?.cloneRange();
+    setEditorCaretOffset(editorEl, selection.end);
+    const end = savedRange?.cloneRange();
+    if (!start || !end) return;
+    start.setEnd(end.endContainer, end.endOffset);
+    const current = window.getSelection();
+    current?.removeAllRanges();
+    current?.addRange(start);
+    savedRange = start.cloneRange();
+  }
+
+  function recordOrdered(parts: DraftPart[], selection = editorSelection()) {
+    const previous = lastOrdered;
+    lastOrdered = { version: 1, revision: (previous?.revision ?? 0) + 1, parts, selection };
+    props.onOrderedChange?.(lastOrdered);
+    return lastOrdered;
+  }
+
+  function currentDraft(): ComposerDraft {
+    const serialized = editorEl ? serializeEditor(editorEl) : undefined;
+    const rawText = serialized?.text ?? props.value;
+    return {
+      rawText,
+      ordered: serialized ? {
+        version: 1, revision: lastOrdered?.revision ?? 0,
+        parts: serialized.parts, selection: editorSelection(),
+      } : lastOrdered,
+      images: activeImages(),
+      quotes: activeQuotes(),
+      pastedBlocks: activePastes(),
+    };
+  }
+
+  function applyDraft(draft: ComposerDraft, selection = draft.ordered?.selection) {
+    batch(() => {
+      props.onInput(draft.rawText);
+      lastOrdered = draft.ordered;
+      props.onOrderedChange?.(draft.ordered);
+      updateImages([...draft.images]);
+      updateQuotes([...draft.quotes]);
+      updatePastes([...draft.pastedBlocks]);
+      if (editorEl) {
+        renderEditorFromState(editorEl, draft.rawText, draft.images, draft.quotes, draft.ordered);
+        if (selection) restoreEditorSelection(selection);
+        else setEditorCaretOffset(editorEl, lastSyncedText.length);
+        setCaretPos(getEditorCaretOffset(editorEl));
+      }
+    });
+  }
+
+  function rememberEdit() {
+    if (isComposing) return;
+    undo.push(snapshotComposerDraft("undo", currentDraft()));
+    if (undo.length > 50) undo.shift();
+    redo.length = 0;
+  }
+
+  function revisitEdit(isRedo: boolean) {
+    const next = (isRedo ? redo : undo).pop();
+    if (!next) return;
+    (isRedo ? undo : redo).push(snapshotComposerDraft("undo", currentDraft()));
+    applyDraft(next);
+  }
+
+  function replaceDraftSelection(parts: readonly DraftPart[], images: readonly ComposerImageAttachment[] = [], quotes: readonly ComposerQuoteAttachment[] = [], pastes: readonly PastedTextCapsule[] = []) {
+    const draft = currentDraft();
+    const ordered = draft.ordered;
+    if (!ordered) return;
+    rememberEdit();
+    const { start, end } = ordered.selection;
+    const combined = [...sliceDraftParts(ordered.parts, 0, start), ...parts, ...sliceDraftParts(ordered.parts, end, draft.rawText.length)];
+    const byImage = new Map([...draft.images, ...images].map((item) => [item.id, item]));
+    const byQuote = new Map([...draft.quotes, ...quotes].map((item) => [item.id, item]));
+    const nextImages: ComposerImageAttachment[] = [];
+    const nextQuotes: ComposerQuoteAttachment[] = [];
+    let caret = 0;
+    const caretPart = sliceDraftParts(ordered.parts, 0, start).length + parts.length;
+    const nextParts = combined.map((part, i): DraftPart => {
+      if (part.kind === "image") {
+        const item = byImage.get(part.id);
+        if (item) {
+          const index = nextImages.length + 1;
+          nextImages.push({ ...item, index });
+          part = { ...part, text: `[Image #${index}]` };
+        }
+      } else if (part.kind === "quote") {
+        const item = byQuote.get(part.id);
+        if (item) {
+          const index = nextQuotes.length + 1;
+          nextQuotes.push({ ...item, index });
+          part = { ...part, text: `[Quote #${index}]` };
+        }
+      }
+      if (i < caretPart) caret += part.text.length;
+      return part;
+    });
+    const next: OrderedDraft = { version: 1, revision: ordered.revision + 1, parts: nextParts, selection: { start: caret, end: caret } };
+    const removed = new Set(sliceDraftParts(ordered.parts, start, end).flatMap((part) => part.kind === "paste" ? [part.id] : []));
+    const retained = new Set(nextParts.flatMap((part) => part.kind === "paste" ? [part.id] : []));
+    const nextPastes = [...draft.pastedBlocks, ...pastes].filter((part) => !removed.has(part.id) || retained.has(part.id));
+    applyDraft({ ...draft, rawText: orderedDraftText(next), ordered: next, images: nextImages, quotes: nextQuotes, pastedBlocks: nextPastes });
+  }
+
+  function copyDraftSelection(event: ClipboardEvent, cut = false) {
+    const draft = currentDraft();
+    const selected = draft.ordered?.selection;
+    if (!draft.ordered || !selected || selected.start === selected.end || !event.clipboardData) return;
+    const parts = sliceDraftParts(draft.ordered.parts, selected.start, selected.end);
+    const text = parts.map((part) => part.kind === "quote" ? draft.quotes.find((quote) => quote.id === part.id)?.text ?? part.text :
+      part.kind === "paste" ? draft.pastedBlocks.find((paste) => paste.id === part.id)?.text ?? part.text : part.text).join("");
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", text);
+    const id = uid("clipboard");
+    event.clipboardData.setData(COMPOSER_CLIPBOARD_TYPE, id);
+    composerClipboard = { id, text, draft: { ...draft, ordered: { ...draft.ordered, parts } }, scope: props.mentionScope };
+    if (cut && !props.disabled) replaceDraftSelection([]);
+  }
+
   function createInlineImageChipEl(img: ComposerImageAttachment): HTMLSpanElement {
     const chip = document.createElement("span");
     chip.className = "chat-composer-inline-img";
@@ -1171,6 +1330,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       e.preventDefault();
       e.stopPropagation();
       setHoveredInlineImg(null);
+      rememberEdit();
       chip.remove();
       syncFromEditor();
       editorEl?.focus();
@@ -1222,6 +1382,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       e.preventDefault();
       e.stopPropagation();
       setHoveredInlineQuote(null);
+      rememberEdit();
       chip.remove();
       syncFromEditor();
       editorEl?.focus();
@@ -1289,6 +1450,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       e.preventDefault();
       e.stopPropagation();
       const next = chip.nextSibling;
+      rememberEdit();
       if (next && next.nodeType === Node.TEXT_NODE && next.textContent?.startsWith(" ")) {
         next.textContent = next.textContent.slice(1);
       }
@@ -1335,6 +1497,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       e.preventDefault();
       e.stopPropagation();
       const next = chip.nextSibling;
+      rememberEdit();
       if (next && next.nodeType === Node.TEXT_NODE && next.textContent?.startsWith(" ")) {
         next.textContent = next.textContent.slice(1);
       }
@@ -1345,37 +1508,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
     chip.append(prefix, nameEl, del);
     return chip;
-  }
-
-  function insertInlineFileChipAtCaret(citation: string) {
-    if (!editorEl) return;
-    editorEl.focus();
-    const sel = window.getSelection();
-    let range: Range;
-    if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-      range = sel.getRangeAt(0);
-    } else if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
-      range = savedRange.cloneRange();
-    } else {
-      range = document.createRange();
-      range.selectNodeContents(editorEl);
-      range.collapse(false);
-    }
-    range.deleteContents();
-    const frag = document.createDocumentFragment();
-    const chip = createInlineFileChipEl(citation);
-    const spacer = document.createTextNode(" ");
-    frag.append(chip, spacer);
-    range.insertNode(frag);
-    if (sel) {
-      const nextRange = document.createRange();
-      nextRange.setStartAfter(spacer);
-      nextRange.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(nextRange);
-      savedRange = nextRange.cloneRange();
-    }
-    syncFromEditor();
   }
 
   function appendTextNodesWithBreaks(parent: Node, text: string) {
@@ -1395,60 +1527,53 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     text: string,
     images: readonly ComposerImageAttachment[],
     quotes: readonly ComposerQuoteAttachment[] = [],
+    ordered?: OrderedDraft,
   ) {
     const frag = document.createDocumentFragment();
-    const imgByIndex = new Map<number, ComposerImageAttachment>();
-    for (const img of images) {
-      imgByIndex.set(img.index, img);
-    }
-    const quoteByIndex = new Map<number, ComposerQuoteAttachment>();
-    for (const q of quotes) {
-      quoteByIndex.set(q.index, q);
-    }
     const usedImgIds = new Set<string>();
     const usedQuoteIds = new Set<string>();
-    const tokenRe =
-      /\[(Image|Quote) #(\d+)\]|(?:^|(?<=\s))(@(?:"[^"\r\n]+"|(?:\/[^\s]+|[A-Za-z]:[\\/][^\s]+|[^\s@]+\/[^\s]+|[^\s@]+\.[A-Za-z0-9]{1,8})))(?=\s|$)/g;
-    let lastPos = 0;
-    const leadingSlash = shouldRenderComposerSlashChip(text, effectiveSlashCommands());
-    if (leadingSlash) {
-      frag.appendChild(createInlineSlashChipEl(leadingSlash.token));
-      lastPos = leadingSlash.tokenEnd;
-      tokenRe.lastIndex = lastPos;
-    }
-    let match: RegExpExecArray | null;
-    while ((match = tokenRe.exec(text)) !== null) {
-      if (match.index > lastPos) {
-        appendTextNodesWithBreaks(frag, text.slice(lastPos, match.index));
-      }
-      if (match[3]) {
-        frag.appendChild(createInlineFileChipEl(match[3]));
-      } else {
-        const kind = match[1];
-        const num = Number.parseInt(match[2], 10);
-        if (kind === "Image") {
-          const matched = imgByIndex.get(num);
-          if (matched) {
-            usedImgIds.add(matched.id);
-            frag.appendChild(createInlineImageChipEl(matched));
-          } else {
-            appendTextNodesWithBreaks(frag, match[0]);
+    const structured = ordered && orderedDraftText(ordered) === text;
+    if (structured) {
+      for (const part of ordered.parts) {
+        let chip: HTMLElement | undefined;
+        if (part.kind === "image") {
+          const image = images.find((item) => item.id === part.id);
+          if (image) {
+            chip = createInlineImageChipEl(image);
+            usedImgIds.add(image.id);
           }
-        } else {
-          const matchedQ = quoteByIndex.get(num);
-          if (matchedQ) {
-            usedQuoteIds.add(matchedQ.id);
-            frag.appendChild(createInlineQuoteChipEl(matchedQ));
-          } else {
-            appendTextNodesWithBreaks(frag, match[0]);
+        } else if (part.kind === "quote") {
+          const quote = quotes.find((item) => item.id === part.id);
+          if (quote) {
+            chip = createInlineQuoteChipEl(quote);
+            usedQuoteIds.add(quote.id);
           }
+        } else if (part.kind === "file") chip = createInlineFileChipEl(part.text);
+        else if (part.kind === "command") chip = createInlineSlashChipEl(part.text);
+        else if (part.kind === "paste" || part.kind === "conversation") {
+          const token = document.createElement("button");
+          token.type = "button";
+          token.className = "chat-composer-inline-file";
+          token.contentEditable = "false";
+          token.dataset.inlineToken = part.text;
+          token.textContent = part.text;
+          if (part.kind === "conversation") token.dataset.inlineConversationId = part.id;
+          else {
+            token.dataset.inlinePasteId = part.id;
+            token.addEventListener("click", () => {
+              const paste = activePastes().find((item) => item.id === part.id);
+              if (paste) openPasteModal(paste);
+            });
+          }
+          chip = token;
         }
+        if (chip && part.kind !== "text") {
+          chip.dataset.draftPartId = part.id;
+          frag.append(chip);
+        } else appendTextNodesWithBreaks(frag, part.text);
       }
-      lastPos = match.index + match[0].length;
     }
-    if (lastPos < text.length) {
-      appendTextNodesWithBreaks(frag, text.slice(lastPos));
-    }
+    if (!structured) appendTextNodesWithBreaks(frag, text);
 
     // Ensure any externally attached quotes/images without inline markers still appear inside the box
     const unplacedQuotes = quotes.filter((q) => !usedQuoteIds.has(q.id));
@@ -1472,6 +1597,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
 
+    savedRange = null;
     root.replaceChildren(frag);
     const { text: serialized } = serializeEditor(root);
     lastSyncedText = serialized;
@@ -1519,7 +1645,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function syncFromEditor() {
     if (!editorEl) return;
     historyCursors.delete(props.mentionConversationKey ?? "");
-    let { text, presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
+    let { text, parts, presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
     const currentImages = activeImages();
     const survivingImgs = currentImages.filter((img) => presentImgIds.has(img.id));
     let finalImages = currentImages;
@@ -1555,13 +1681,22 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
 
     if (finalImages !== currentImages || finalQuotes !== currentQuotes) {
-      text = serializeEditor(editorEl).text;
+      ({ text, parts } = serializeEditor(editorEl));
     }
+    const previousInlinePastes = new Set(lastOrdered?.parts.flatMap((part) => part.kind === "paste" ? [part.id] : []));
+    const presentPastes = new Set(parts.flatMap((part) => part.kind === "paste" ? [part.id] : []));
+    const survivingPastes = activePastes().filter((paste) => !previousInlinePastes.has(paste.id) || presentPastes.has(paste.id));
+    if (survivingPastes.length !== activePastes().length) updatePastes(survivingPastes);
     if (!editorEl.querySelector("[data-inline-slash-command]")) {
       const typedSlash = parseLeadingSlashCommand(text);
       if (typedSlash && typedSlash.leadingWhitespace.length === 0 && typedSlash.hasTrailingWhitespace) {
         const currentCaret = getEditorCaretOffset(editorEl);
-        renderEditorFromState(editorEl, text, finalImages, finalQuotes);
+        const commandParts: DraftPart[] = [
+          { kind: "command", id: uid("command-tag"), text: typedSlash.token },
+          ...sliceDraftParts(parts, typedSlash.tokenEnd, text.length),
+        ];
+        const ordered = recordOrdered(commandParts, { start: currentCaret, end: currentCaret });
+        renderEditorFromState(editorEl, text, finalImages, finalQuotes, ordered);
         setEditorCaretOffset(editorEl, currentCaret);
         setAcDismissed(false);
         setCaretPos(currentCaret);
@@ -1575,6 +1710,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     setAcDismissed(false);
     setCaretPos(getEditorCaretOffset(editorEl));
     saveCurrentSelection();
+    recordOrdered(parts);
     props.onInput(text);
   }
 
@@ -1610,8 +1746,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   onMount(() => {
     if (editorEl) {
-      renderEditorFromState(editorEl, props.value ?? "", activeImages(), activeQuotes());
+      lastScope = props.mentionConversationKey;
+      lastOrdered = props.ordered;
+      renderEditorFromState(editorEl, props.value ?? "", activeImages(), activeQuotes(), lastOrdered);
     }
+    const onSelection = () => {
+      if (editorEl && document.activeElement === editorEl && !isComposing) syncCaret();
+    };
+    document.addEventListener("selectionchange", onSelection);
+    onCleanup(() => document.removeEventListener("selectionchange", onSelection));
   });
 
   createEffect(() => {
@@ -1620,12 +1763,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const quotes = activeQuotes();
     const imgSig = imageListSignature(imgs);
     const quoteSig = quoteListSignature(quotes);
+    const ordered = props.ordered;
+    const scope = props.mentionConversationKey;
     if (!editorEl || isComposing) return;
-    if (val !== lastSyncedText || imgSig !== lastSyncedImgSig || quoteSig !== lastSyncedQuoteSig) {
+    if (scope !== lastScope || val !== lastSyncedText || imgSig !== lastSyncedImgSig || quoteSig !== lastSyncedQuoteSig) {
       const hadFocus = document.activeElement === editorEl;
-      renderEditorFromState(editorEl, val, imgs, quotes);
+      if (scope !== lastScope) {
+        undo.length = 0;
+        redo.length = 0;
+      }
+      lastScope = scope;
+      lastOrdered = ordered;
+      renderEditorFromState(editorEl, val, imgs, quotes, ordered);
       if (hadFocus) {
-        setEditorCaretOffset(editorEl, lastSyncedText.length);
+        restoreEditorSelection(ordered?.selection ?? { start: lastSyncedText.length, end: lastSyncedText.length });
       }
     }
   });
@@ -1655,6 +1806,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
     if (added.length === 0 || props.mentionConversationKey !== conversation || !editorEl?.isConnected) return;
+    rememberEdit();
 
     const existing = [...activeImages()];
     const nextImages = reindexImages([...existing, ...added]);
@@ -1698,11 +1850,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         setLocalImages(nextImages);
       }
       props.onImagesChange?.(nextImages);
-      const { text } = serializeEditor(editorEl);
-      lastSyncedText = text;
-      setIsEditorEmpty(text.length === 0 && nextImages.length === 0);
-      setCaretPos(getEditorCaretOffset(editorEl));
-      props.onInput(text);
+      syncFromEditor();
       return;
     }
 
@@ -1713,6 +1861,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (props.disabled) return;
     const cd = event.clipboardData;
     if (!cd) return;
+    const bypass = bypassPasteFold;
+    bypassPasteFold = false;
 
     const imgFiles: File[] = [];
     if (cd.items) {
@@ -1739,7 +1889,26 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const pastedText = cd.getData("text/plain");
     event.preventDefault();
     if (!pastedText) return;
-    if (longPasteThreshold() > 0 && pastedText.length > longPasteThreshold()) {
+    const copied = composerClipboard;
+    if (!bypass && copied?.text === pastedText && copied.id === cd.getData(COMPOSER_CLIPBOARD_TYPE) && copied.draft.ordered) {
+      const scope = props.mentionScope;
+      const sameScope = copied.scope?.host === scope?.host && copied.scope?.project === scope?.project;
+      const ids = new Map<string, string>();
+      const parts = copied.draft.ordered.parts.map((part): DraftPart => {
+        if (part.kind === "text" || (!sameScope && part.kind === "file")) return { kind: "text", text: part.text };
+        const id = uid(part.kind);
+        ids.set(part.id, id);
+        return { ...part, id };
+      });
+      replaceDraftSelection(
+        parts,
+        copied.draft.images.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
+        copied.draft.quotes.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
+        copied.draft.pastedBlocks.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
+      );
+      return;
+    }
+    if (!bypass && longPasteThreshold() > 0 && pastedText.length > longPasteThreshold()) {
       const lineCount = pastedText.split(/\r?\n/).length;
       const capsule: PastedTextCapsule = {
         id: uid("paste"),
@@ -1748,9 +1917,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         charCount: pastedText.length,
         lineCount,
       };
-      updatePastes([...activePastes(), capsule]);
+      replaceDraftSelection([{ kind: "paste", id: capsule.id, text: `[附件 #${capsule.index}]` }], [], [], [capsule]);
       return;
     }
+    rememberEdit();
     insertPlainTextAtCaret(pastedText);
   }
 
@@ -1781,7 +1951,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
     if (added.length > 0 && props.mentionConversationKey === conversation && editorEl?.isConnected) {
-      updatePastes([...activePastes(), ...added]);
+      replaceDraftSelection(added.flatMap((item, i): DraftPart[] => [
+        { kind: "paste", id: item.id, text: item.label ?? `[附件 #${activePastes().length + i + 1}]` },
+        { kind: "text", text: " " },
+      ]), [], [], added);
     }
   }
 
@@ -1829,6 +2002,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleDrop(event: DragEvent) {
+    if (props.disabled) return;
+    const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+    if (editorEl && range && editorEl.contains(range.startContainer)) {
+      editorEl.focus();
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      syncCaret();
+    }
     const rawConv = event.dataTransfer?.getData("application/x-antigravity-conversation");
     if (rawConv) {
       event.preventDefault();
@@ -1840,7 +2022,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       try {
         const parsed = JSON.parse(rawConv) as MentionConversationItem;
         if (parsed?.cascadeId) {
-          insertPlainTextAtCaret(formatConversationMention(parsed));
+          replaceDraftSelection([{ kind: "conversation", id: uid("conversation-tag"), text: formatConversationMention(parsed) }]);
           props.onSelectMentionConversation?.(parsed);
         }
       } catch {
@@ -1861,9 +2043,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const parsed = JSON.parse(rawProjFile) as { host?: string; project?: string; paths?: unknown[] };
         const scope = props.mentionScope;
         if (scope && parsed.host === scope.host && parsed.project === scope.project && Array.isArray(parsed.paths)) {
-          for (const path of new Set(parsed.paths)) {
-            const citation = typeof path === "string" ? formatFileCitation(path) : "";
-            if (citation) insertInlineFileChipAtCaret(citation);
+          const parts = [...new Set(parsed.paths)].flatMap((path): DraftPart[] =>
+            typeof path === "string" && path.trim() ? [
+              { kind: "file", id: uid("file-tag"), text: formatFileCitation(path) }, { kind: "text", text: " " },
+            ] : []);
+          if (parts.length) {
+            editorEl?.focus();
+            replaceDraftSelection(parts);
           }
         }
       } catch {
@@ -1926,6 +2112,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           }
         : p,
     );
+    rememberEdit();
     updatePastes(nextList);
     closePasteModal();
   }
@@ -1934,24 +2121,42 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const target = activePastes().find((p) => p.id === id);
     if (!target) return;
     const textToInsert = editingPasteId() === id ? pasteModalDraft() : target.text;
-    const current = props.value;
-    const merged = current
-      ? `${current}${current.endsWith("\n") ? "" : "\n"}${textToInsert}`
-      : textToInsert;
-    props.onInput(merged);
-    removePaste(id);
     closePasteModal();
-    requestAnimationFrame(() => {
-      if (editorEl) {
-        editorEl.focus();
-        setEditorCaretOffset(editorEl, merged.length);
-      }
-    });
+    const selection = pasteSelection(id);
+    if (selection) {
+      editorEl?.focus();
+      restoreEditorSelection(selection);
+      replaceDraftSelection([{ kind: "text", text: textToInsert }]);
+    } else {
+      rememberEdit();
+      const offset = lastSyncedText.length;
+      editorEl?.focus();
+      restoreEditorSelection({ start: offset, end: offset });
+      insertPlainTextAtCaret(offset ? `\n${textToInsert}` : textToInsert);
+      updatePastes(activePastes().filter((paste) => paste.id !== id));
+    }
+  }
+
+  function pasteSelection(id: string): DraftSelection | undefined {
+    let start = 0;
+    for (const part of currentDraft().ordered?.parts ?? []) {
+      const end = start + part.text.length;
+      if (part.kind === "paste" && part.id === id) return { start, end };
+      start = end;
+    }
   }
 
   function removePaste(id: string) {
-    updatePastes(activePastes().filter((p) => p.id !== id));
     if (editingPasteId() === id) closePasteModal();
+    const selection = pasteSelection(id);
+    if (selection) {
+      editorEl?.focus();
+      restoreEditorSelection(selection);
+      replaceDraftSelection([]);
+    } else {
+      rememberEdit();
+      updatePastes(activePastes().filter((p) => p.id !== id));
+    }
   }
 
   // Close paste modal on Escape
@@ -2090,6 +2295,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (conversation && !shortlist.some(({ opt }) => opt.kind === "conversation")) {
       shortlist[shortlist.length - 1] = conversation;
     }
+    const file = scored.find(({ opt }) => opt.kind === "mention");
+    if (file && !shortlist.some(({ opt }) => opt.kind === "mention")) {
+      shortlist[shortlist.length - 1] = file;
+    }
     return shortlist.map((s) => s.opt);
   });
 
@@ -2098,6 +2307,45 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   );
   const autocompleteMenuOpen = () =>
     autocompleteVisible() || (autocompleteState()?.kind === "mention" && !!props.mentionScope);
+  createEffect(() => {
+    const state = autocompleteState();
+    const active = acIndex();
+    if (!state || !autocompleteMenuOpen()) return;
+    const frame = requestAnimationFrame(() => {
+      const popup = autocompleteEl;
+      if (!popup || !editorEl) return;
+      const selection = editorSelection();
+      let textOffset = state.replaceStart;
+      const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT, {
+        acceptNode: (node) => node.parentElement?.closest('[contenteditable="false"]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+      });
+      let anchor = editorEl.getBoundingClientRect().left;
+      if (!lastOrdered?.parts.some((part) => part.kind !== "text") && selection.start === selection.end) {
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const length = node.textContent?.length ?? 0;
+          if (textOffset < length) {
+            const range = document.createRange();
+            range.setStart(node, textOffset);
+            range.collapse(true);
+            anchor = range.getBoundingClientRect().left;
+            break;
+          }
+          textOffset -= length;
+        }
+      }
+      const left = popup.offsetParent?.getBoundingClientRect().left ?? 0;
+      popup.style.left = `${Math.max(4, Math.min(anchor, window.innerWidth - popup.offsetWidth - 8) - left)}px`;
+      const list = popup.querySelector<HTMLElement>(".chat-composer-ac-list");
+      const item = list?.children[active] as HTMLElement | undefined;
+      if (list && item) {
+        const bounds = list.getBoundingClientRect();
+        const row = item.getBoundingClientRect();
+        if (row.top < bounds.top) list.scrollTop -= bounds.top - row.top;
+        else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+      }
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
 
   function refreshMentionFiles() {
     const scope = props.mentionScope;
@@ -2113,23 +2361,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   });
 
-  function replaceAutocompleteToken(state: AutocompleteState, insertion: string, dismiss: boolean) {
-    const text = props.value ?? "";
-    const nextVal =
-      text.slice(0, state.replaceStart) + insertion + text.slice(state.replaceEnd);
-    const nextCaret = state.replaceStart + insertion.length;
-    const conversation = props.mentionConversationKey;
-
-    props.onInput(nextVal);
-    setCaretPos(nextCaret);
+  function replaceAutocompleteToken(state: AutocompleteState, insertion: DraftPart[], dismiss: boolean) {
+    editorEl?.focus();
+    restoreEditorSelection({ start: state.replaceStart, end: state.replaceEnd });
+    replaceDraftSelection(insertion);
     setAcIndex(0);
     setAcDismissed(dismiss);
-    requestAnimationFrame(() => {
-      if (editorEl && props.mentionConversationKey === conversation) {
-        editorEl.focus();
-        setEditorCaretOffset(editorEl, nextCaret);
-      }
-    });
   }
 
   function applyAutocompleteOption(option: AutocompleteOption, enterDirectory = false) {
@@ -2138,7 +2375,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (option.kind === "mention" && fileLookup().retained) return;
 
     if (enterDirectory && option.kind === "mention" && option.isDir) {
-      replaceAutocompleteToken(state, fileMentionFolder(option.path), false);
+      replaceAutocompleteToken(state, [{ kind: "text", text: fileMentionFolder(option.path) }], false);
       return;
     }
 
@@ -2150,7 +2387,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           : option.isDir
             ? `@"${option.path}/" `
             : `${formatFileCitation(option.path)} `;
-    replaceAutocompleteToken(state, insertion, true);
+    const kind = option.kind === "slash" ? "command" : option.kind === "conversation" ? "conversation" : "file";
+    const text = insertion.trimEnd();
+    replaceAutocompleteToken(state, [{ kind, id: uid(kind), text }, { kind: "text", text: insertion.slice(text.length) }], true);
 
     if (option.kind === "slash") {
       props.onSelectSlashCommand?.(option.item);
@@ -2165,6 +2404,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (!editorEl) return;
     saveCurrentSelection();
     setCaretPos(getEditorCaretOffset(editorEl));
+    const selection = editorSelection();
+    if (lastOrdered && (lastOrdered.selection.start !== selection.start || lastOrdered.selection.end !== selection.end)) {
+      lastOrdered = { ...lastOrdered, selection };
+      props.onOrderedChange?.(lastOrdered);
+    }
   }
 
   // Grouped Model Dropdown positioning, keyboard navigation & outside-click
@@ -2423,7 +2667,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // Send & Queue actions
   function enqueueCurrentDraft() {
     if (!canQueueNow()) return;
-    const finalText = composeFinalText(props.value, activePastes(), activeQuotes()).trim();
+    const draft = currentDraft();
+    const finalText = composeFinalText(draft.rawText, draft.pastedBlocks, draft.quotes, draft.ordered).trim();
     const imgs = [...activeImages()];
     if (!finalText && imgs.length === 0) return;
 
@@ -2431,7 +2676,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       id: uid("queue"),
       text: finalText,
       images: imgs.length > 0 ? imgs : undefined,
-      draft: snapshotComposerDraft("queued", { rawText: props.value, images: imgs, quotes: activeQuotes(), pastedBlocks: activePastes() }),
+      draft: snapshotComposerDraft("queued", draft),
       createdAt: Date.now(),
     };
 
@@ -2439,10 +2684,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setLocalQueue((prev) => [...prev, item]);
     }
     props.onEnqueueMessage?.(item);
-    props.onInput("");
-    if (activeImages().length > 0) updateImages([]);
-    if (activeQuotes().length > 0) updateQuotes([]);
-    if (activePastes().length > 0) updatePastes([]);
+    applyDraft({ rawText: "", images: [], quotes: [], pastedBlocks: [] });
     setAcDismissed(false);
   }
 
@@ -2456,16 +2698,17 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (!effectiveCanSend()) return;
     historyCursors.delete(props.mentionConversationKey ?? "");
 
-    const rawText = props.value;
+    const { rawText, ordered } = currentDraft();
     const pastes = [...activePastes()];
     const images = [...activeImages()];
     const quotes = [...activeQuotes()];
-    const mergedText = composeFinalText(rawText, pastes, quotes);
+    const mergedText = composeFinalText(rawText, pastes, quotes, ordered);
 
     if (props.onSendPayload) {
       props.onSendPayload({
         text: mergedText,
         rawText,
+        ordered,
         images,
         quotes,
         pastedBlocks: pastes,
@@ -2505,31 +2748,25 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (offset !== boundary) return;
     const key = props.mentionConversationKey ?? "";
     const move = moveComposerHistory(props.sentPrompts, historyCursors.get(key),
-      snapshotComposerDraft("history", {
-        rawText: props.value,
-        images: activeImages(),
-        quotes: activeQuotes(),
-        pastedBlocks: activePastes(),
-      }), direction);
+      snapshotComposerDraft("history", currentDraft()), direction);
     if (!move) return;
     event.preventDefault();
     if (move.cursor) historyCursors.set(key, move.cursor);
     else historyCursors.delete(key);
     const { draft } = move;
-    batch(() => {
-      props.onInput(draft.rawText);
-      updateImages([...draft.images]);
-      updateQuotes([...draft.quotes]);
-      updatePastes([...draft.pastedBlocks]);
-      renderEditorFromState(editorEl!, draft.rawText, draft.images, draft.quotes);
-      setEditorCaretOffset(editorEl!, move.cursor && direction === -1 ? 0 : lastSyncedText.length);
-      syncCaret();
-    });
+    const restoredOffset = direction === -1 ? 0 : draft.rawText.length;
+    applyDraft(draft, move.cursor ? { start: restoredOffset, end: restoredOffset } : draft.ordered?.selection);
   }
 
   function handleKeyDown(event: KeyboardEvent) {
     if (isCompositionKey(event, isComposing)) {
       event.stopPropagation();
+      return;
+    }
+    bypassPasteFold = (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v";
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && ["y", "z"].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      revisitEdit(event.shiftKey || event.key.toLowerCase() === "y");
       return;
     }
 
@@ -2593,7 +2830,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         node.dataset.inlineImgId ||
           node.dataset.inlineQuoteId ||
           node.dataset.inlineFileCitation ||
-          node.dataset.inlineSlashCommand,
+          node.dataset.inlineSlashCommand || node.dataset.inlineToken,
       );
 
     if ((event.key === "Backspace" || event.key === "Delete") && editorEl) {
@@ -2626,6 +2863,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         }
         if (targetChip) {
           event.preventDefault();
+          rememberEdit();
           targetChip.remove();
           syncFromEditor();
           return;
@@ -2642,11 +2880,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           return;
         }
         event.preventDefault();
+        rememberEdit();
         insertPlainTextAtCaret("\n");
         return;
       }
       if (event.shiftKey) {
         event.preventDefault();
+        rememberEdit();
         insertPlainTextAtCaret("\n");
         return;
       }
@@ -2699,13 +2939,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function restoreQueueItem(item: QueuedMessage) {
     if (!isDraftEmpty() || isComposing) return;
-    batch(() => {
-      props.onInput(item.draft?.rawText ?? item.text);
-      updateImages([...(item.draft?.images ?? item.images ?? [])]);
-      updateQuotes([...(item.draft?.quotes ?? [])]);
-      updatePastes([...(item.draft?.pastedBlocks ?? [])]);
-      removeQueueItem(item.id);
-    });
+    editorEl?.focus();
+    applyDraft(item.draft ?? { rawText: item.text, images: item.images ?? [], quotes: [], pastedBlocks: [] });
+    removeQueueItem(item.id);
     setHoveredQueueItem(null);
     editorEl?.focus();
   }
@@ -3177,6 +3413,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         {/* @ Mention & / Slash command autocomplete popup */}
         <Show when={autocompleteMenuOpen()}>
           <div
+            ref={autocompleteEl}
             class="chat-composer-ac-popup"
             role="listbox"
             aria-label={
@@ -3341,6 +3578,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 : props.placeholder
           }
           onCompositionStart={() => {
+            rememberEdit();
             isComposing = true;
             setIsEditorEmpty(false);
           }}
@@ -3355,12 +3593,23 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             if (isComposing) return;
             syncFromEditor();
           }}
+          onBeforeInput={(event) => {
+            if (event.inputType === "historyUndo" || event.inputType === "historyRedo") {
+              event.preventDefault();
+              revisitEdit(event.inputType === "historyRedo");
+            } else if (!event.isComposing) rememberEdit();
+          }}
+          onCopy={(event) => copyDraftSelection(event)}
+          onCut={(event) => copyDraftSelection(event, true)}
           onClick={syncCaret}
-          onFocus={() => setEditorFocused(true)}
+          onFocus={() => {
+            setEditorFocused(true);
+            if (!savedRange && lastOrdered) restoreEditorSelection(lastOrdered.selection);
+          }}
           onBlur={() => {
             isComposing = false;
             setEditorFocused(false);
-            saveCurrentSelection();
+            syncCaret();
           }}
           onKeyUp={(e) => {
             if (isCompositionKey(e, isComposing)) return;

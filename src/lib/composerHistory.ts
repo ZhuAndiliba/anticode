@@ -6,7 +6,7 @@ export type ComposerHistoryCursor = {
 };
 
 export function moveComposerHistory(
-  prompts: readonly string[],
+  prompts: readonly (string | ComposerDraft)[],
   cursor: ComposerHistoryCursor | undefined,
   current: ComposerDraft,
   direction: -1 | 1,
@@ -14,10 +14,10 @@ export function moveComposerHistory(
   const index = (cursor?.index ?? prompts.length) + direction;
   if (index < 0 || index > prompts.length || (!cursor && direction === 1)) return;
   if (index === prompts.length && cursor) return { draft: cursor.original };
-  const rawText = prompts[index];
-  if (rawText === undefined) return;
+  const prompt = prompts[index];
+  if (prompt === undefined) return;
   return {
-    draft: { rawText, images: [], quotes: [], pastedBlocks: [] },
+    draft: typeof prompt === "string" ? { rawText: prompt, images: [], quotes: [], pastedBlocks: [] } : prompt,
     cursor: { index, original: cursor?.original ?? current },
   };
 }

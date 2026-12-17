@@ -96,6 +96,7 @@ pub struct AppSettings {
     pub show_reply_suggestions: bool,
     pub approval_policy: String,
     pub paste_collapse_threshold: u32,
+    pub persist_composer_drafts: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_keybindings: BTreeMap<String, String>,
 }
@@ -431,6 +432,7 @@ impl Default for AppSettings {
             show_reply_suggestions: true,
             approval_policy: "ask".to_owned(),
             paste_collapse_threshold: 600,
+            persist_composer_drafts: false,
             custom_keybindings: BTreeMap::new(),
         }
     }
@@ -2045,6 +2047,7 @@ mod tests {
             show_reply_suggestions: false,
             approval_policy: "auto_safe".into(),
             paste_collapse_threshold: 1200,
+            persist_composer_drafts: true,
             custom_keybindings: BTreeMap::from([("openBtw".into(), "Ctrl+Shift+B".into())]),
         };
         let value = serde_json::to_value(&full).unwrap();

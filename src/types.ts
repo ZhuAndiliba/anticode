@@ -45,6 +45,7 @@ export type AppSettings = {
   showReplySuggestions?: boolean;
   approvalPolicy?: ApprovalPolicy | string;
   pasteCollapseThreshold?: number;
+  persistComposerDrafts?: boolean;
   customKeybindings?: Record<string, string>;
 };
 

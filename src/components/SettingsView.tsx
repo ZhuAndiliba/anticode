@@ -284,6 +284,7 @@ export type SettingsViewProps = {
   onEditSshHost: (host: Host) => void;
   onDeletedHost: (alias: string) => Promise<void>;
   onSettingsSaved: (settings: ExtendedAppSettings) => void;
+  onClearComposerDrafts: () => Promise<void>;
   runWithHostKeyRetry: <T>(action: () => Promise<T>) => Promise<T>;
   onUnhideProject?: (host: string, projectPath: string) => Promise<void> | void;
   quotaForHost?: (alias: string) => UserQuotaSummary | null;
@@ -2391,6 +2392,19 @@ export function SettingsView(props: SettingsViewProps) {
                       </For>
                     </div>
                   </div>
+                </div>
+                <div class="general-divider" />
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.draftStorage}</strong>
+                    <p>{zh.draftStorageHint}</p>
+                  </div>
+                  <input type="checkbox" aria-label={zh.draftStorage} checked={props.settings.persistComposerDrafts === true}
+                    disabled={savingSettings()}
+                    onChange={(event) => void updateSettings({ persistComposerDrafts: event.currentTarget.checked })} />
+                  <button type="button" class="secondary compact" onClick={() => void props.onClearComposerDrafts()}>
+                    {zh.clearComposerDrafts}
+                  </button>
                 </div>
               </div>
 

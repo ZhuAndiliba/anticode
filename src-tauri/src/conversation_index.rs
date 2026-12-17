@@ -79,6 +79,23 @@ mod tests {
         index.retain(&[]);
         assert!(index.search("changed").is_empty());
     }
+
+    #[test]
+    fn indexes_body_activities_and_segments_together() {
+        let mut index = ConversationIndex::default();
+        let mut turn = message("body content");
+        turn.activities.push(crate::chat::HistoryActivityItem {
+            kind: "event".into(),
+            text: "activity content".into(),
+        });
+        turn.segments.push(HistorySegment::Text {
+            text: "segment content".into(),
+        });
+        index.insert(summary("id", 9), vec![turn]);
+        for query in ["body content", "activity content", "segment content"] {
+            assert_eq!(index.search(query)[0].message_id, "assistant:9");
+        }
+    }
 }
 
 type Gram = [char; 3];
@@ -186,15 +203,11 @@ impl ConversationIndex {
                 ordinal += 1;
                 id
             };
-            let texts = if message.segments.is_empty() {
-                std::iter::once(message.text)
-                    .chain(message.activities.into_iter().map(|item| item.text))
-                    .collect()
-            } else {
-                message
-                    .segments
-                    .into_iter()
-                    .flat_map(|segment| match segment {
+            let mut seen = HashSet::new();
+            let texts = std::iter::once(message.text)
+                .chain(message.activities.into_iter().map(|item| item.text))
+                .chain(message.segments.into_iter().flat_map(|segment| {
+                    match segment {
                         HistorySegment::Text { text } => vec![text],
                         HistorySegment::Tools { summary, items } => {
                             std::iter::once(summary).chain(items).collect()
@@ -211,13 +224,12 @@ impl ConversationIndex {
                             .chain(command)
                             .chain(output)
                             .collect(),
-                    })
-                    .collect::<Vec<_>>()
-            };
+                    }
+                }));
             parts.extend(
                 texts
                     .into_iter()
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.is_empty() && seen.insert(text.clone()))
                     .map(|text| Part {
                         id: message_id.clone(),
                         folded: text.to_lowercase(),

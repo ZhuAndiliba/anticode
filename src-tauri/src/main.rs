@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, chat_ops, conversation_index, diagnostics, file_candidates, files, git_ops, logging, ls, plugins,
+    chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, usage_analytics,
 };
@@ -117,6 +117,7 @@ struct AppState {
     projects: Mutex<Projects>,
     file_candidates: file_candidates::FileCandidateCache,
     conversations: Mutex<ConversationCache>,
+    draft_storage: Mutex<()>,
     terminals: terminal::TerminalManager,
     active_streams: Arc<AtomicUsize>,
     active_subscription: Mutex<Option<ActiveSubscription>>,
@@ -440,6 +441,7 @@ async fn save_app_settings(
     state: State<'_, AppState>,
     settings: ssh::AppSettings,
 ) -> CommandResult<ssh::AppSettings> {
+    let _guard = state.draft_storage.lock().await;
     let saved = state.ssh.save_settings(settings).await.map_err(error)?;
     state
         .minimize_to_tray
@@ -2197,11 +2199,9 @@ async fn search_conversation_bodies(
         let session = session(&state, &host).await?;
         let mut index = session.conversation_index.lock().await;
         let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
-        let cached = state.conversations.lock().await.get(&cache_key).cloned();
-        let catalog = match cached {
-            Some(items) => items,
-            None => chat::list_conversations(&session.remote, None).await?,
-        };
+        let cached = state.conversations.lock().await.get(&cache_key).cloned().unwrap_or_default();
+        let live = chat::list_conversations(&session.remote, None).await?;
+        let catalog = chat::merge_conversation_summaries(live, &cached);
         index.retain(&catalog);
         let stale: Vec<_> = catalog.into_iter().filter(|summary| index.needs_refresh(summary)).collect();
         for batch in stale.chunks(4) {
@@ -3700,6 +3700,37 @@ async fn probe_mcp_server(
 }
 
 #[tauri::command]
+async fn load_composer_drafts(app: AppHandle, state: State<'_, AppState>) -> CommandResult<Option<draft_storage::DraftStore>> {
+    let _guard = state.draft_storage.lock().await;
+    if !state.ssh.get_settings().await.map_err(error)?.persist_composer_drafts {
+        return Ok(None);
+    }
+    let path = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?.join("composer-drafts.sqlite");
+    tokio::task::spawn_blocking(move || draft_storage::load(&path)).await
+        .map_err(|_| "Unable to load drafts".to_owned())?.map_err(|_| "Unable to load drafts".to_owned())
+}
+
+#[tauri::command]
+async fn save_composer_drafts(app: AppHandle, state: State<'_, AppState>, store: draft_storage::DraftStore) -> CommandResult<()> {
+    let _guard = state.draft_storage.lock().await;
+    if !state.ssh.get_settings().await.map_err(error)?.persist_composer_drafts {
+        return Ok(());
+    }
+    let dir = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?;
+    fs::create_dir_all(&dir).await.map_err(|_| "Unable to open draft storage".to_owned())?;
+    let path = dir.join("composer-drafts.sqlite");
+    tokio::task::spawn_blocking(move || draft_storage::save(&path, store)).await
+        .map_err(|_| "Unable to save drafts".to_owned())?.map_err(|_| "Unable to save drafts".to_owned())
+}
+
+#[tauri::command]
+async fn clear_composer_drafts(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
+    let _guard = state.draft_storage.lock().await;
+    let path = app.path().app_data_dir().map_err(|_| "Unable to open draft storage")?.join("composer-drafts.sqlite");
+    draft_storage::clear(&path).map_err(|_| "Unable to clear drafts".to_owned())
+}
+
+#[tauri::command]
 async fn get_storage_stats(app: AppHandle) -> CommandResult<diagnostics::StorageStats> {
     Box::pin(async {
         let app_data_dir = app.path().app_data_dir()?;
@@ -4152,7 +4183,7 @@ fn show_main_window(app: &AppHandle) {
 fn request_app_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         let active_streams = state.active_streams.load(Ordering::SeqCst);
-        if active_streams > 0 {
+        if app.get_webview_window("main").is_some() {
             show_main_window(app);
             let _ = app.emit(
                 "app:close-requested",
@@ -4261,6 +4292,7 @@ fn main() {
                 projects: Mutex::new(projects),
                 file_candidates: file_candidates::FileCandidateCache::default(),
                 conversations: Mutex::new(conversations),
+                draft_storage: Mutex::new(()),
                 terminals: terminal::TerminalManager::default(),
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 active_subscription: Mutex::new(None),
@@ -4304,7 +4336,7 @@ fn main() {
                     return;
                 }
                 let active_streams = state.active_streams.load(Ordering::SeqCst);
-                if active_streams > 0 {
+                {
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
@@ -4442,6 +4474,9 @@ fn main() {
             create_customization_item,
             probe_mcp_server,
             get_storage_stats,
+            load_composer_drafts,
+            save_composer_drafts,
+            clear_composer_drafts,
             clear_app_caches,
             scan_orphan_conversations,
             snapshot_conversation_index,

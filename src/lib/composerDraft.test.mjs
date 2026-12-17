@@ -1,8 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { appendDraftPart, orderedDraftText, sliceDraftParts } from "./composerDraft.ts";
 import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
+
+test("only an explicitly inserted part binds an attachment and snapshots own their selection", () => {
+  const raw = "literal [Image #1]";
+  const tag = { kind: "image", id: "image", text: "[Image #1]" };
+  const ordered = appendDraftPart(undefined, raw, tag);
+  assert.deepEqual(sliceDraftParts(ordered.parts, 0, raw.length), [{ kind: "text", text: raw }]);
+  assert.deepEqual(sliceDraftParts(ordered.parts, raw.length + 2, raw.length + 3), [tag]);
+  const saved = snapshotComposerDraft("draft", { ...emptyDraft, rawText: orderedDraftText(ordered), ordered });
+  ordered.selection.start = 0;
+  assert.equal(saved.ordered.selection.start, saved.rawText.length);
+});
 
 test("failed sends retain the original editable content rather than the wire text", () => {
   const draft = {

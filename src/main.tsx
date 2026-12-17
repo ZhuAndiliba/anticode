@@ -5,6 +5,11 @@ import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFile
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
+  appendDraftPart,
+  hasComposerDraftContent,
+  orderedDraftText,
+  type DraftPart,
+  type OrderedDraft,
   removeFailedComposerDraft,
   snapshotComposerDraft,
   takeFailedComposerDraft,
@@ -13,6 +18,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
+import { draftArchive, unpackDraftArchive } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
@@ -51,7 +57,7 @@ import {
   X,
   ChevronLeft,
 } from "lucide-solid";
-import { For, Show, batch, createEffect, createMemo, createSelector, createSignal, createUniqueId, lazy, onCleanup, onMount, untrack } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSelector, createSignal, createUniqueId, lazy, on, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { AccountAuthModal } from "./components/AccountAuthModal";
@@ -820,11 +826,16 @@ function App() {
   const [importError, setImportError] = createSignal("");
   const [callback, setCallback] = createSignal("");
   const [drafts, setDrafts] = createStore<Record<string, string>>({});
+  const [orderedDrafts, setOrderedDrafts] = createStore<Record<string, OrderedDraft | undefined>>({});
   const [composerImages, setComposerImages] = createStore<Record<string, ComposerImageAttachment[]>>({});
   const [composerQuotes, setComposerQuotes] = createStore<Record<string, ComposerQuoteAttachment[]>>({});
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
   const [failedComposerDrafts, setFailedComposerDrafts] = createStore<Record<string, FailedComposerDraft[] | undefined>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
+  const heldRestoredQueue = new Set<string>();
+  const [draftStorageReady, setDraftStorageReady] = createSignal(false);
+  let draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let draftSaveChain = Promise.resolve();
   const [pendingUserEcho, setPendingUserEcho] = createStore<
     Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
   >({});
@@ -1748,7 +1759,7 @@ function App() {
     window.addEventListener("error", onWindowError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
 
-    void refresh();
+    void refresh().then(restoreStoredDrafts);
 
     setPluginNoticeHandler((message, level) => {
       const toastKind = level === "error" || level === "warn" ? "error" : level === "success" ? "success" : "info";
@@ -1846,6 +1857,7 @@ function App() {
       }
 
       if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        if (/Mac/i.test(navigator.platform) && isTextNavigationTarget(event.target)) return;
         if (!event.defaultPrevented && isConversationNavigationTarget(event.target)) {
           navigateConversation(event.key === "ArrowLeft" ? -1 : 1);
         }
@@ -1902,14 +1914,15 @@ function App() {
 
     void listen<{ activeStreams?: number }>("app:close-requested", async (event) => {
       if (closeGuardBusy) return;
+      closeGuardBusy = true;
       const reportedCount =
         typeof event.payload?.activeStreams === "number" ? event.payload.activeStreams : activeStreamCount();
-      if (reportedCount <= 0 && activeStreamCount() <= 0) {
-        await invoke("confirm_force_close").catch(() => {});
-        return;
-      }
-      closeGuardBusy = true;
       try {
+        if (reportedCount <= 0 && activeStreamCount() <= 0) {
+          await flushStoredDrafts();
+          await invoke("confirm_force_close").catch(() => {});
+          return;
+        }
         const count = Math.max(reportedCount, activeStreamCount(), 1);
         const confirmed = await askConfirm({
           title: closeGuard.title,
@@ -1919,6 +1932,7 @@ function App() {
           tone: "warn",
         });
         if (confirmed) {
+          await flushStoredDrafts();
           await invoke("confirm_force_close").catch(() => {});
         }
       } finally {
@@ -1972,12 +1986,6 @@ function App() {
       truncated: boolean;
     };
 
-    const appendDraftToken = (key: string, token: string) => {
-      const prev = drafts[key] ?? "";
-      const needsSpace = prev.length > 0 && !/\s$/.test(prev);
-      setDrafts(key, `${prev}${needsSpace ? " " : ""}${token} `);
-    };
-
     const handleNativeDroppedFiles = async (paths: readonly string[]) => {
       if (view() !== "workspace" || !canChat() || paths.length === 0) return;
       const hostObj = current();
@@ -2011,8 +2019,10 @@ function App() {
                 base64: res.base64,
                 previewUrl: res.dataUrl,
               };
-              setComposerImages(key, [...prevImgs, nextImg]);
-              appendDraftToken(key, `[Image #${nextIndex}]`);
+              batch(() => {
+                setComposerImages(key, [...prevImgs, nextImg]);
+                appendComposerPart(key, { kind: "image", id: nextImg.id, text: `[Image #${nextIndex}]` });
+              });
               imgCount += 1;
             } else {
               skippedCount += 1;
@@ -2026,7 +2036,7 @@ function App() {
 
         const resolved = resolveDroppedPathForHost(rawPath, hostKind, wslDistro, project);
         if (resolved.kind === "citation") {
-          appendDraftToken(key, resolved.citation);
+          appendComposerPart(key, { kind: "file", id: makeUid("file-tag"), text: resolved.citation });
           citeCount += 1;
           continue;
         }
@@ -2044,6 +2054,7 @@ function App() {
               lineCount: res.text.split(/\r?\n/).length,
             };
             setComposerPastes(key, [...prevPastes, nextCapsule]);
+            appendComposerPart(key, { kind: "paste", id: nextCapsule.id, text: `[附件 #${nextCapsule.index}]` });
             attachCount += 1;
           } else {
             skippedCount += 1;
@@ -2545,6 +2556,7 @@ function App() {
   }
 
   function resetHostChats(host: string) {
+    resetHostReadingTail(host);
     for (const key of Object.keys(chats)) {
       if ((JSON.parse(key) as string[])[0] === host) {
         setChats(key, {
@@ -2563,6 +2575,7 @@ function App() {
   }
 
   function finishDisconnect(host: string) {
+    resetHostReadingTail(host);
     clearPoll(host);
     pendingResume.delete(host);
     epochs.set(host, (epochs.get(host) ?? 0) + 1);
@@ -3449,11 +3462,16 @@ function App() {
   }
 
   function appendCitationToDraft(citation: string) {
-    const key = chatKey();
-    const currentText = drafts[key] ?? "";
-    const sep = currentText && !/\s$/.test(currentText) ? " " : "";
-    setDrafts(key, `${currentText}${sep}${citation} `);
+    appendComposerPart(chatKey(), { kind: "file", id: makeUid("file-tag"), text: citation });
     queueMicrotask(() => composerInputRef?.focus());
+  }
+
+  function appendComposerPart(key: string, part: DraftPart) {
+    const next = appendDraftPart(orderedDrafts[key], drafts[key] ?? "", part);
+    batch(() => {
+      setDrafts(key, orderedDraftText(next));
+      setOrderedDrafts(key, next);
+    });
   }
 
   function openFileLinkMenu(info: FileLinkInfo, event: MouseEvent) {
@@ -3579,6 +3597,11 @@ function App() {
 
     const fromChatKey = makeChatKey(host, project, fromCascade);
     const toChatKey = makeChatKey(host, project, toCascade);
+    const pendingDraft = readComposerDraft(fromChatKey);
+    if (hasComposerDraftContent(pendingDraft) && !hasComposerDraftContent(readComposerDraft(toChatKey))) {
+      writeComposerDraft(toChatKey, pendingDraft);
+      writeComposerDraft(fromChatKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+    }
     const queued = queues[fromChatKey];
     if (queued?.length) {
       setQueues(toChatKey, [...(queues[toChatKey] ?? []), ...queued]);
@@ -3632,15 +3655,10 @@ function App() {
       index: nextIndex,
       text: cleaned,
     };
-    setComposerQuotes(key, [...existingQuotes, newQuote]);
-    const existingDraft = drafts[key] ?? "";
-    const token = `[Quote #${nextIndex}] `;
-    const nextDraft = existingDraft
-      ? existingDraft.endsWith(" ") || existingDraft.endsWith("\n")
-        ? `${existingDraft}${token}`
-        : `${existingDraft} ${token}`
-      : token;
-    setDrafts(key, nextDraft);
+    batch(() => {
+      setComposerQuotes(key, [...existingQuotes, newQuote]);
+      appendComposerPart(key, { kind: "quote", id: newQuote.id, text: `[Quote #${nextIndex}]` });
+    });
     queueMicrotask(() => composerInputRef?.focus());
   }
 
@@ -3975,9 +3993,13 @@ function App() {
   const [conversationNavigation, setConversationNavigation] = createSignal<{ locations: ConversationLocation[]; index: number }>({
     locations: [], index: -1,
   });
+  function isTextNavigationTarget(target: EventTarget | null) {
+    return target instanceof Element &&
+      Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .xterm'));
+  }
   function isConversationNavigationTarget(target: EventTarget | null) {
     return view() === "workspace" && !globalSearchOpen() && !quickOpenVisible() &&
-      !(target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .xterm, [role="dialog"]'));
+      !isTextNavigationTarget(target) && !(target instanceof Element && target.closest('[role="dialog"]'));
   }
   function navigateConversation(direction: -1 | 1) {
     const { locations, index } = conversationNavigation();
@@ -4010,6 +4032,13 @@ function App() {
   let scrollFrame = 0;
   let lastReadingViewport: ReadingViewport = { top: 0, max: 0 };
   let explicitReadingId: string | undefined;
+
+  function resetHostReadingTail(host: string) {
+    for (const key of readingTail.keys()) {
+      if ((JSON.parse(key) as string[])[0] === host) readingTail.delete(key);
+    }
+    if (selectedHost() === host) setNewReadingActivity(false);
+  }
 
   function clearDeletedReadingState(host: string, deleted: ReadonlySet<string>) {
     for (const cascade of deleted) {
@@ -4200,6 +4229,10 @@ function App() {
     const key = readingKey();
     const stamp = readingTailStamp(chat()?.messages ?? []);
     const previous = readingTail.get(key);
+    if (stamp[0] === 0) {
+      readingTail.delete(key);
+      return;
+    }
     readingTail.set(key, stamp);
     if (previous?.some((part, index) => part !== stamp[index]) && untrack(readingPaused)) setNewReadingActivity(true);
   });
@@ -4406,15 +4439,88 @@ function App() {
   function readComposerDraft(key: string): ComposerDraft {
     return {
       rawText: drafts[key] ?? "",
+      ordered: orderedDrafts[key],
       images: composerImages[key] ?? [],
       quotes: composerQuotes[key] ?? [],
       pastedBlocks: composerPastes[key] ?? [],
     };
   }
 
+  function storedDraftScopes() {
+    const keys = new Set([...Object.keys(drafts), ...Object.keys(composerImages), ...Object.keys(composerQuotes),
+      ...Object.keys(composerPastes), ...Object.keys(failedComposerDrafts), ...Object.keys(queues)]);
+    return Object.fromEntries([...keys].flatMap((key) => {
+      const draft = readComposerDraft(key);
+      const failed = failedComposerDrafts[key];
+      const queue = queues[key];
+      return hasComposerDraftContent(draft) || failed?.length || queue?.length ? [[key, { draft, failed, queue }]] : [];
+    }));
+  }
+
+  async function restoreStoredDrafts() {
+    try {
+      if (settings().persistComposerDrafts) {
+        const archive = await invoke<ReturnType<typeof draftArchive> | null>("load_composer_drafts");
+        if (archive && settings().persistComposerDrafts) batch(() => {
+          for (const [key, entry] of Object.entries(unpackDraftArchive(archive))) {
+            if (!hasComposerDraftContent(readComposerDraft(key))) writeComposerDraft(key, entry.draft);
+            if (entry.failed?.length) setFailedComposerDrafts(key, [...(failedComposerDrafts[key] ?? []), ...entry.failed]);
+            if (entry.queue?.length) {
+              for (const item of entry.queue) heldRestoredQueue.add(item.id);
+              setQueues(key, [...(queues[key] ?? []), ...entry.queue]);
+            }
+          }
+        });
+      }
+      setDraftStorageReady(true);
+    } catch {
+      showToast(zh.draftRestoreFailed, "error");
+    }
+  }
+
+  function flushStoredDrafts() {
+    clearTimeout(draftSaveTimer);
+    if (!settings().persistComposerDrafts || !draftStorageReady()) return draftSaveChain;
+    const store = draftArchive(storedDraftScopes());
+    draftSaveChain = draftSaveChain.then(async () => {
+      if (settings().persistComposerDrafts) await invoke("save_composer_drafts", { store });
+    }).catch(() => { showToast(zh.draftSaveFailed, "error"); });
+    return draftSaveChain;
+  }
+
+  createEffect(() => {
+    if (!draftStorageReady() || !settings().persistComposerDrafts) return;
+    // Subscribe to nested draft state without encoding the archive on each keystroke.
+    JSON.stringify(storedDraftScopes(), (key, value) => key === "base64" || key === "previewUrl" ? undefined : value);
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(() => void flushStoredDrafts(), 500);
+  });
+  createEffect(on(chatKey, () => void untrack(flushStoredDrafts), { defer: true }));
+  onCleanup(() => clearTimeout(draftSaveTimer));
+
+  async function clearSavedComposerDrafts() {
+    clearTimeout(draftSaveTimer);
+    await draftSaveChain;
+    try {
+      await invoke("clear_composer_drafts");
+      batch(() => {
+        for (const key of Object.keys(storedDraftScopes())) {
+          writeComposerDraft(key, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+          setQueues(key, []);
+          setFailedComposerDrafts(key, undefined);
+        }
+      });
+      heldRestoredQueue.clear();
+      setDraftStorageReady(true);
+    } catch {
+      showToast(zh.draftSaveFailed, "error");
+    }
+  }
+
   function writeComposerDraft(key: string, draft: ComposerDraft) {
     batch(() => {
       setDrafts(key, draft.rawText);
+      setOrderedDrafts(key, draft.ordered);
       setComposerImages(key, [...draft.images]);
       setComposerQuotes(key, [...draft.quotes]);
       setComposerPastes(key, [...draft.pastedBlocks]);
@@ -4432,12 +4538,16 @@ function App() {
   }
 
   function clearDeletedConversationDrafts(host: string, deleted: ReadonlySet<string>) {
-    for (const key of Object.keys(failedComposerDrafts)) {
-      const [draftHost, , conversation] = JSON.parse(key) as [string, string, string];
-      if (draftHost === host && deleted.has(conversation)) {
+    batch(() => {
+      for (const key of Object.keys(storedDraftScopes())) {
+        const [draftHost, , conversation] = JSON.parse(key) as [string, string, string];
+        if (draftHost !== host || !deleted.has(conversation)) continue;
+        writeComposerDraft(key, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+        for (const item of queues[key] ?? []) heldRestoredQueue.delete(item.id);
+        setQueues(key, []);
         setFailedComposerDrafts(key, undefined);
       }
-    }
+    });
   }
 
   function restoreFailedComposerDraft(id: string) {
@@ -4483,10 +4593,7 @@ function App() {
     // Local /goal handling
     if (/^\/goal(?:\s|$)/i.test(trimmed)) {
       const arg = trimmed.replace(/^\/goal\s*/i, "").trim();
-      setDrafts(key, "");
-      setComposerImages(key, []);
-      setComposerQuotes(key, []);
-      setComposerPastes(key, []);
+      writeComposerDraft(key, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
       if (!arg || arg.toLowerCase() === "clear" || arg === commonText.clear) {
         updateCurrentGoal(null);
         showToast(zh.handleComposerPayload2, "info");
@@ -4583,6 +4690,7 @@ function App() {
   }
 
   function dispatchQueuedMessage(key: string, host: string, project: string, initialCascade: string, revealPrompt = false) {
+    if (heldRestoredQueue.has(queues[key]?.[0]?.id ?? "")) return;
     return dispatchQueueHead(key, (item) =>
       sendMessageInternal({
         host,
@@ -4617,6 +4725,8 @@ function App() {
     if (!ok) {
       setQueues(key, (prev) => [{ ...item, dispatchFailed: true }, ...(prev ?? [])]);
       showToast(zh.sendQueuedMessageFailed, "error");
+    } else {
+      heldRestoredQueue.delete(item.id);
     }
   }
 
@@ -5521,6 +5631,7 @@ function App() {
                       setSelectedEffort(eff);
                     }
                   }}
+                  onClearComposerDrafts={clearSavedComposerDrafts}
                   onUnhideProject={(host, projectPath) => unhideProject(host, projectPath)}
                   quotaForHost={(alias) => quotaByHost[hostKey(alias)] ?? null}
                   onAccountLogin={(alias) => openAccountLogin(alias)}
@@ -6442,6 +6553,8 @@ function App() {
                             <SlotHost slotId="composer.status" />
                             <ChatComposer
                               value={drafts[chatKey()] ?? ""}
+                              ordered={orderedDrafts[chatKey()]}
+                              onOrderedChange={(next) => setOrderedDrafts(chatKey(), next)}
                               onInput={(val) => setDrafts(chatKey(), val)}
                               onSend={() => void send()}
                               onSendPayload={(payload) => void handleComposerPayload(payload)}

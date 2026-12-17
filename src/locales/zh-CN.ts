@@ -673,6 +673,8 @@ export const typesText = {
 };
 
 export const mainViewText = {
+  draftRestoreFailed: "无法读取本机草稿，原始存档未覆盖。",
+  draftSaveFailed: "无法更新本机草稿。当前草稿仍保留在输入框中。",
   workbenchTabsLabel: "文件",
   workbenchTabsLabel2: "搜索",
   workbenchTabsLabel3: "变更",
@@ -1303,6 +1305,9 @@ export const hostKeyModalText = {
 };
 
 export const settingsViewText = {
+  draftStorage: "在本机保存聊天草稿",
+  draftStorageHint: "保存正文、附件、选区和待确认队列。关闭后停止写入；可手动清除已有草稿。",
+  clearComposerDrafts: "清空草稿及队列",
   settingsSearchIndexTitle: "客户端与语言服务器版本管理",
   settingsSearchIndexKeywords: "本机 wsl ssh language server ls 版本 安装 导入 目录",
   settingsSearchIndexTitle2: "SSH 密钥与主机指纹",

@@ -10,7 +10,48 @@ export type ComposerDraft = {
   images: readonly ComposerImageAttachment[];
   quotes: readonly ComposerQuoteAttachment[];
   pastedBlocks: readonly PastedTextCapsule[];
+  ordered?: OrderedDraft;
 };
+
+export type DraftSelection = { start: number; end: number };
+export type DraftPart =
+  | { kind: "text"; text: string }
+  | { kind: "image" | "quote" | "file" | "command" | "conversation" | "paste"; id: string; text: string };
+export type OrderedDraft = {
+  version: 1;
+  revision: number;
+  parts: readonly DraftPart[];
+  selection: DraftSelection;
+};
+
+export function orderedDraftText(ordered: OrderedDraft): string {
+  return ordered.parts.map((part) => part.text).join("");
+}
+
+export function sliceDraftParts(parts: readonly DraftPart[], start: number, end: number): DraftPart[] {
+  let offset = 0;
+  const selected: DraftPart[] = [];
+  for (const part of parts) {
+    const from = Math.max(start - offset, 0);
+    const to = Math.min(end - offset, part.text.length);
+    if (from < to) {
+      selected.push(part.kind === "text" ? { kind: "text", text: part.text.slice(from, to) } : part);
+    }
+    offset += part.text.length;
+  }
+  return selected;
+}
+
+export function appendDraftPart(ordered: OrderedDraft | undefined, raw: string, part: DraftPart): OrderedDraft {
+  const parts = ordered && orderedDraftText(ordered) === raw ? ordered.parts : [{ kind: "text", text: raw } as const];
+  const sep = raw && !/\s$/.test(raw) ? " " : "";
+  const end = raw.length + sep.length + part.text.length + 1;
+  return {
+    version: 1, revision: (ordered?.revision ?? 0) + 1,
+    parts: [...parts, { kind: "text", text: sep }, part, { kind: "text", text: " " }],
+    selection: { start: end, end },
+  };
+}
 
 export type FailedComposerDraft = ComposerDraft & { id: string };
 
@@ -21,6 +62,11 @@ export function snapshotComposerDraft(id: string, draft: ComposerDraft): FailedC
     images: draft.images.map((image) => ({ ...image })),
     quotes: draft.quotes.map((quote) => ({ ...quote })),
     pastedBlocks: draft.pastedBlocks.map((block) => ({ ...block })),
+    ...(draft.ordered ? { ordered: {
+      ...draft.ordered,
+      parts: draft.ordered.parts.map((part) => ({ ...part })),
+      selection: { ...draft.ordered.selection },
+    } } : {}),
   };
 }
 
