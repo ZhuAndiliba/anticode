@@ -33,7 +33,7 @@ import "./project-files.css";
 import { projectFilesText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
 import { formatFileCitation } from "./lib/droppedFiles";
-import { selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
+import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -265,6 +265,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const [treeSelection, setTreeSelection] = createSignal<TreeItem[]>([]);
   let treeAnchor: string | undefined;
   const [tabs, setTabs] = createSignal<Tab[]>([]);
+  let draggedTab: Tab | undefined;
+  const [tabDrop, setTabDrop] = createSignal<{ tab: Tab; after: boolean }>();
   const [active, setActive] = createSignal<Tab>();
   const [dirty, setDirty] = createSignal(new Set<Tab>());
   const [busy, setBusy] = createSignal(new Set<string>());
@@ -1089,12 +1091,49 @@ export default function ProjectFiles(props: ProjectFilesProps) {
           <div class="remote-tabstrip" role="tablist" aria-label={t.editor}>
             <For each={tabs()}>
               {(tab) => (
-                <div class="remote-tab" classList={{ selected: active() === tab }}>
+                <div class="remote-tab" classList={{
+                  selected: active() === tab,
+                  "drop-before": tabDrop()?.tab === tab && !tabDrop()?.after,
+                  "drop-after": tabDrop()?.tab === tab && Boolean(tabDrop()?.after),
+                }}
+                  onDragOver={(event) => {
+                    if (!draggedTab || !event.dataTransfer) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    setTabDrop(draggedTab === tab ? undefined : { tab, after: event.clientX >= bounds.left + bounds.width / 2 });
+                  }}
+                  onDragLeave={(event) => {
+                    if (tabDrop()?.tab === tab && !(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+                      setTabDrop(undefined);
+                    }
+                  }}
+                  onDrop={(event) => {
+                    const source = draggedTab;
+                    const target = tabDrop();
+                    if (!source) return;
+                    event.preventDefault();
+                    draggedTab = undefined;
+                    setTabDrop(undefined);
+                    if (target?.tab === tab) setTabs((old) => reorderTabs(old, source, tab, target.after));
+                  }}
+                >
                   <button
                     type="button"
                     class="remote-entry"
                     title={tab.path}
                     aria-pressed={active() === tab}
+                    draggable
+                    onDragStart={(event) => {
+                      if (!event.dataTransfer) return;
+                      draggedTab = tab;
+                      event.dataTransfer.setData("application/x-antigravity-editor-tab", "tab");
+                      event.dataTransfer.effectAllowed = "move";
+                    }}
+                    onDragEnd={() => {
+                      draggedTab = undefined;
+                      setTabDrop(undefined);
+                    }}
                     onClick={() => activate(tab)}
                   >
                     <FileTypeIcon name={filename(tab.path)} size={14} />

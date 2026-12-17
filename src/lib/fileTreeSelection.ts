@@ -1,3 +1,14 @@
+export function reorderTabs<T>(tabs: T[], source: T, target: T, after: boolean): T[] {
+  const from = tabs.indexOf(source);
+  const to = tabs.indexOf(target);
+  if (source === target || from < 0 || to < 0) return tabs;
+  const insertion = to + Number(after) - Number(from < to);
+  if (insertion === from) return tabs;
+  const next = tabs.slice();
+  next.splice(from, 1);
+  next.splice(insertion, 0, source);
+  return next;
+}
 export type TreeItem = { path: string; directory: boolean };
 
 export function selectTreeItems(

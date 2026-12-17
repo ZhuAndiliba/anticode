@@ -303,6 +303,14 @@
   box-shadow: var(--shadow-xs);
 }
 
+.remote-tab.drop-before {
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.remote-tab.drop-after {
+  box-shadow: inset -2px 0 var(--accent);
+}
+
 .remote-tab.selected::after {
   content: "";
   position: absolute;
