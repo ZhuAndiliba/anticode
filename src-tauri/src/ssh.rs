@@ -74,7 +74,7 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub auto_connect: bool,
@@ -105,6 +105,16 @@ pub struct AppSettings {
     pub custom_keybindings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub keybindings_version: u8,
+    pub code_font_family: String,
+    pub code_font_size: f64,
+    pub code_line_height: f64,
+    pub code_font_ligatures: bool,
+    pub terminal_font_family: String,
+    pub terminal_font_size: f64,
+    pub terminal_line_height: f64,
+    pub terminal_cursor_style: String,
+    pub terminal_cursor_blink: bool,
+    pub terminal_scrollback: u32,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -300,6 +310,52 @@ fn sanitize_external_editor(editor: &str) -> String {
     }
 }
 
+fn sanitize_font_family(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(256));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let unsafe_char = matches!(ch, ';' | '{' | '}' | '<' | '>' | '\\') || ch.is_control();
+        let mapped = if unsafe_char || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= 256 {
+            break;
+        }
+        cleaned.push(mapped);
+        count += 1;
+    }
+    cleaned.trim().to_owned()
+}
+
+fn sanitize_clamped_f64(value: f64, default: f64, min: f64, max: f64, decimals: i32) -> f64 {
+    if !value.is_finite() {
+        return default;
+    }
+    let clamped = value.clamp(min, max);
+    let factor = 10_f64.powi(decimals);
+    (clamped * factor).round() / factor
+}
+
+fn sanitize_terminal_cursor_style(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if matches!(lowered.as_str(), "block" | "underline" | "bar") {
+        lowered
+    } else {
+        "block".to_owned()
+    }
+}
+
 impl AppSettings {
     pub fn effective_data_dir_mode(&self, host: &str) -> DataDirMode {
         self.host_data_dir_modes
@@ -410,6 +466,16 @@ impl AppSettings {
                     .then(|| (k.to_owned(), v.to_owned()))
             })
             .collect();
+        self.code_font_family = sanitize_font_family(&self.code_font_family);
+        self.code_font_size = sanitize_clamped_f64(self.code_font_size, 13.0, 10.0, 24.0, 1);
+        self.code_line_height = sanitize_clamped_f64(self.code_line_height, 1.5, 1.1, 2.2, 2);
+        self.terminal_font_family = sanitize_font_family(&self.terminal_font_family);
+        self.terminal_font_size =
+            sanitize_clamped_f64(self.terminal_font_size, 12.5, 10.0, 24.0, 1);
+        self.terminal_line_height =
+            sanitize_clamped_f64(self.terminal_line_height, 1.38, 1.0, 2.2, 2);
+        self.terminal_cursor_style = sanitize_terminal_cursor_style(&self.terminal_cursor_style);
+        self.terminal_scrollback = self.terminal_scrollback.clamp(500, 50_000);
     }
 }
 
@@ -441,6 +507,16 @@ impl Default for AppSettings {
             persist_composer_drafts: false,
             custom_keybindings: BTreeMap::new(),
             keybindings_version: 0,
+            code_font_family: String::new(),
+            code_font_size: 13.0,
+            code_line_height: 1.5,
+            code_font_ligatures: false,
+            terminal_font_family: String::new(),
+            terminal_font_size: 12.5,
+            terminal_line_height: 1.38,
+            terminal_cursor_style: "block".to_owned(),
+            terminal_cursor_blink: true,
+            terminal_scrollback: 5000,
         }
     }
 }
@@ -2017,6 +2093,16 @@ mod tests {
         assert_eq!(legacy.low_quota_alert_percent, 15);
         assert_eq!(legacy.stall_hint_minutes, 5);
         assert_eq!(legacy.theme_preset, "default");
+        assert_eq!(legacy.code_font_family, "");
+        assert_eq!(legacy.code_font_size, 13.0);
+        assert_eq!(legacy.code_line_height, 1.5);
+        assert!(!legacy.code_font_ligatures);
+        assert_eq!(legacy.terminal_font_family, "");
+        assert_eq!(legacy.terminal_font_size, 12.5);
+        assert_eq!(legacy.terminal_line_height, 1.38);
+        assert_eq!(legacy.terminal_cursor_style, "block");
+        assert!(legacy.terminal_cursor_blink);
+        assert_eq!(legacy.terminal_scrollback, 5000);
 
         // Full settings round-trip with camelCase JSON keys
         let mut full = AppSettings {
@@ -2057,6 +2143,16 @@ mod tests {
             persist_composer_drafts: true,
             custom_keybindings: BTreeMap::from([("openBtw".into(), "Ctrl+Shift+B".into())]),
             keybindings_version: 2,
+            code_font_family: "Fira Code, JetBrains Mono".into(),
+            code_font_size: 14.5,
+            code_line_height: 1.65,
+            code_font_ligatures: true,
+            terminal_font_family: "MesloLGS NF".into(),
+            terminal_font_size: 13.0,
+            terminal_line_height: 1.25,
+            terminal_cursor_style: "bar".into(),
+            terminal_cursor_blink: false,
+            terminal_scrollback: 12_000,
         };
         let value = serde_json::to_value(&full).unwrap();
         assert_eq!(value["sendShortcut"], "ctrl_enter");
@@ -2066,6 +2162,16 @@ mod tests {
         assert_eq!(value["pasteCollapseThreshold"], 1200);
         assert_eq!(value["customKeybindings"]["openBtw"], "Ctrl+Shift+B");
         assert_eq!(value["keybindingsVersion"], 2);
+        assert_eq!(value["codeFontFamily"], "Fira Code, JetBrains Mono");
+        assert_eq!(value["codeFontSize"], 14.5);
+        assert_eq!(value["codeLineHeight"], 1.65);
+        assert_eq!(value["codeFontLigatures"], true);
+        assert_eq!(value["terminalFontFamily"], "MesloLGS NF");
+        assert_eq!(value["terminalFontSize"], 13.0);
+        assert_eq!(value["terminalLineHeight"], 1.25);
+        assert_eq!(value["terminalCursorStyle"], "bar");
+        assert_eq!(value["terminalCursorBlink"], false);
+        assert_eq!(value["terminalScrollback"], 12_000);
         assert_eq!(value["externalEditor"], "cursor");
         assert_eq!(value["notificationsEnabled"], false);
         assert_eq!(value["minimizeToTray"], true);
@@ -2094,6 +2200,42 @@ mod tests {
         let decoded: AppSettings = serde_json::from_value(value).unwrap();
         full.sanitize();
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn app_settings_sanitizes_code_font_and_terminal_bounds() {
+        let mut s = AppSettings {
+            code_font_family: "  JetBrains Mono; } body { \n".into(),
+            code_font_size: 42.0,
+            code_line_height: f64::NAN,
+            code_font_ligatures: true,
+            terminal_font_family: "MesloLGS NF\t<script>".into(),
+            terminal_font_size: 3.0,
+            terminal_line_height: 9.5,
+            terminal_cursor_style: "  UNDERLINE ".into(),
+            terminal_cursor_blink: false,
+            terminal_scrollback: 100,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.code_font_family, "JetBrains Mono body");
+        assert_eq!(s.code_font_size, 24.0);
+        assert_eq!(s.code_line_height, 1.5);
+        assert!(s.code_font_ligatures);
+        assert_eq!(s.terminal_font_family, "MesloLGS NF script");
+        assert_eq!(s.terminal_font_size, 10.0);
+        assert_eq!(s.terminal_line_height, 2.2);
+        assert_eq!(s.terminal_cursor_style, "underline");
+        assert!(!s.terminal_cursor_blink);
+        assert_eq!(s.terminal_scrollback, 500);
+
+        s.terminal_cursor_style = "invalid".into();
+        s.terminal_scrollback = 999_999;
+        s.code_font_size = f64::INFINITY;
+        s.sanitize();
+        assert_eq!(s.terminal_cursor_style, "block");
+        assert_eq!(s.terminal_scrollback, 50_000);
+        assert_eq!(s.code_font_size, 13.0);
     }
 
     #[test]

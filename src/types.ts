@@ -1,5 +1,11 @@
 import { commonText, typesText as zh } from "./locales/zh-CN";
 import { CURRENT_KEYBINDINGS_VERSION, migrateLegacyCustomKeybindings } from "./lib/hotkeys";
+import {
+  DEFAULT_EDITOR_TERMINAL_SETTINGS,
+  normalizeEditorTerminalSettings,
+  type TerminalCursorStyle,
+} from "./lib/editorTerminalSettings";
+export type { TerminalCursorStyle };
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -49,6 +55,16 @@ export type AppSettings = {
   persistComposerDrafts?: boolean;
   customKeybindings?: Record<string, string>;
   keybindingsVersion?: number;
+  codeFontFamily?: string;
+  codeFontSize?: number;
+  codeLineHeight?: number;
+  codeFontLigatures?: boolean;
+  terminalFontFamily?: string;
+  terminalFontSize?: number;
+  terminalLineHeight?: number;
+  terminalCursorStyle?: TerminalCursorStyle | string;
+  terminalCursorBlink?: boolean;
+  terminalScrollback?: number;
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -76,6 +92,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   pasteCollapseThreshold: 600,
   customKeybindings: {},
   keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
+  ...DEFAULT_EDITOR_TERMINAL_SETTINGS,
 };
 
 export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
@@ -83,6 +100,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
   return {
     ...DEFAULT_APP_SETTINGS,
     ...(raw ?? {}),
+    ...normalizeEditorTerminalSettings(raw),
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
     hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },

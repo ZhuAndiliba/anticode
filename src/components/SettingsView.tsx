@@ -66,6 +66,7 @@ import { AppUpdater } from "./AppUpdater";
 import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
+import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
@@ -103,6 +104,8 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "ssh", tab: "ssh", title: zh.settingsSearchIndexTitle2, keywords: zh.settingsSearchIndexKeywords2 },
   { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
   { id: "workflow-theme", tab: "workflow", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
+  { id: "workflow-code-font", tab: "workflow", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
+  { id: "workflow-terminal", tab: "workflow", title: zh.settingsSearchIndexTitleTerminal, keywords: zh.settingsSearchIndexKeywordsTerminal },
   { id: "workflow-startup", tab: "workflow", title: zh.settingsSearchIndexTitle5, keywords: zh.settingsSearchIndexKeywords5 },
   { id: "workflow-editor", tab: "workflow", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
   { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
@@ -2529,6 +2532,13 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
 
               </div>
+
+              {/* 代码字体与终端配置 */}
+              <SettingsEditorTerminalCards
+                settings={props.settings}
+                savingSettings={savingSettings()}
+                onUpdateSettings={updateSettings}
+              />
 
               {/* 启动、连接与数据目录 */}
               <div class="settings-card">

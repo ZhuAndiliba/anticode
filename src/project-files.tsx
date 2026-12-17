@@ -37,6 +37,7 @@ import { formatFileCitation } from "./lib/droppedFiles";
 import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
 import { workspaceSearchColumns } from "./lib/workspaceSearch";
 import { toProjectRelativePath } from "./lib/paths";
+import { buildMonacoEditorOptions, type CodeFontSettings } from "./lib/editorTerminalSettings";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -95,6 +96,7 @@ export type ProjectFilesProps = {
   onRevealInExplorer?: (path: string) => void;
   onOpenInExternalEditor?: (path: string, line?: number) => void;
   onPreviewHtml?: (path: string) => void;
+  codeFont?: Partial<CodeFontSettings>;
 };
 
 const EXPLORER_WIDTH_KEY = "ag-explorer-width";
@@ -448,20 +450,25 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
+  const monacoTypography = createMemo(() => buildMonacoEditorOptions(props.codeFont));
+
   async function startEditor() {
     const { monaco } = await editorModule();
     ensureMonacoThemes(monaco);
     loadedMonaco = monaco;
     if (alive && !instance) {
       const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
+      const typography = untrack(monacoTypography);
       instance = monaco.editor.create(container, {
         model: null,
         theme: themeName,
         automaticLayout: true,
         minimap: { enabled: false },
         scrollBeyondLastLine: false,
-        fontSize: 13,
-        lineHeight: 20,
+        fontFamily: typography.fontFamily,
+        fontSize: typography.fontSize,
+        lineHeight: typography.lineHeight,
+        fontLigatures: typography.fontLigatures,
         tabSize: 2,
         padding: { top: 8, bottom: 8 },
         smoothScrolling: true,
@@ -494,6 +501,17 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     const themeName = resolvedTheme() === "dark" ? "ag-dark" : "ag-light";
     if (editorReady() && loadedMonaco) {
       loadedMonaco.editor.setTheme(themeName);
+    }
+  });
+
+  createEffect(() => {
+    const typography = monacoTypography();
+    if (!editorReady() || !instance || !loadedMonaco) return;
+    instance.updateOptions(typography);
+    try {
+      loadedMonaco.editor.remeasureFonts();
+    } catch {
+      // Ignore font measurement errors in headless environments
     }
   });
 

@@ -16,6 +16,7 @@ import type { editor } from "monaco-editor";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { t } from "../i18n";
 import { BINARY_DIFF_PLACEHOLDER, diffQuestion, isBinaryDiff, type DiffLineChange } from "../lib/diffQuestion";
+import { buildMonacoEditorOptions, type CodeFontSettings } from "../lib/editorTerminalSettings";
 import { ensureMonacoThemes, type MonacoApi } from "../project-files";
 import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
@@ -43,6 +44,7 @@ export type DiffReviewProps = {
   onOpenInEditor?: (path: string) => void;
   onAskAboutChange?: (text: string) => void;
   onKeepFile?: (uri: string) => void;
+  codeFont?: Partial<CodeFontSettings>;
 };
 
 type DiffLine = { kind: "context" | "added" | "removed"; text: string };
@@ -346,6 +348,8 @@ export function DiffReview(props: DiffReviewProps) {
     });
   });
 
+  const monacoTypography = createMemo(() => buildMonacoEditorOptions(props.codeFont));
+
   async function ensureDiffEditor() {
     const host = monacoHost();
     if (diffEditor || monacoFailed() || !host) return;
@@ -360,6 +364,7 @@ export function DiffReview(props: DiffReviewProps) {
         ensureMonacoThemes(monaco);
         loadedMonaco = monaco;
         const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
+        const typography = untrack(monacoTypography);
         diffEditor = monaco.editor.createDiffEditor(host, {
           theme: themeName,
           readOnly: true,
@@ -368,8 +373,10 @@ export function DiffReview(props: DiffReviewProps) {
           renderSideBySide: untrack(viewMode) === "split",
           minimap: { enabled: false },
           scrollBeyondLastLine: false,
-          fontSize: 12.5,
-          lineHeight: 20,
+          fontFamily: typography.fontFamily,
+          fontSize: typography.fontSize,
+          lineHeight: typography.lineHeight,
+          fontLigatures: typography.fontLigatures,
           renderIndicators: true,
           renderMarginRevertIcon: false,
           ignoreTrimWhitespace: false,
@@ -392,6 +399,22 @@ export function DiffReview(props: DiffReviewProps) {
     if (monacoReady() && loadedMonaco) {
       loadedMonaco.editor.setTheme(themeName);
     }
+  });
+
+  // Sync live code typography settings on Monaco DiffEditor
+  createEffect(() => {
+    const typography = monacoTypography();
+    if (!monacoReady() || !diffEditor || !loadedMonaco) return;
+    diffEditor.updateOptions(typography);
+    try {
+      loadedMonaco.editor.remeasureFonts();
+    } catch {
+      // Ignore font measurement errors in headless environments
+    }
+    const rafId = requestAnimationFrame(() => {
+      if (alive) diffEditor?.layout();
+    });
+    onCleanup(() => cancelAnimationFrame(rafId));
   });
 
   // Sync Side-by-Side vs Inline option
@@ -461,12 +484,14 @@ export function DiffReview(props: DiffReviewProps) {
   onCleanup(() => {
     alive = false;
     diffListener?.dispose();
+    diffListener = undefined;
     try {
       diffEditor?.setModel(null);
       diffEditor?.dispose();
     } catch {
       // Ignore cleanup errors
     }
+    diffEditor = undefined;
     currentOrigModel?.dispose();
     currentModModel?.dispose();
     currentOrigModel = undefined;

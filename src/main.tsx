@@ -159,7 +159,16 @@ import type { OpenFileRequest, ProjectCodeSelection } from "./project-files";
 import { pluginEventBus } from "./plugins/events";
 import { pluginHost, setPluginNoticeHandler, setPluginViewOpenHandler } from "./plugins/host";
 import { PluginViewHost, SlotHost } from "./plugins/SlotHost";
-import { initTheme } from "./theme";
+import { applyHostThemeTokens, initTheme } from "./theme";
+import {
+  buildCodeCssTokens,
+  DEFAULT_CODE_FONT_SETTINGS,
+  DEFAULT_EDITOR_TERMINAL_SETTINGS,
+  normalizeCodeFontSettings,
+  normalizeEditorTerminalSettings,
+  type CodeFontSettings,
+  type EditorTerminalSettings,
+} from "./lib/editorTerminalSettings";
 import {
   DEFAULT_APP_SETTINGS,
   formatBytes,
@@ -806,6 +815,34 @@ function App() {
   const [hosts, setHosts] = createSignal<Host[]>([]);
   const [projects, setProjects] = createSignal<Record<string, string[]>>({});
   const [settings, setSettings] = createSignal<AppSettings>(normalizeAppSettings(DEFAULT_APP_SETTINGS));
+  const codeFontSettings = createMemo<CodeFontSettings>(
+    () => normalizeCodeFontSettings(settings()),
+    DEFAULT_CODE_FONT_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.codeFontFamily === b.codeFontFamily &&
+        a.codeFontSize === b.codeFontSize &&
+        a.codeLineHeight === b.codeLineHeight &&
+        a.codeFontLigatures === b.codeFontLigatures,
+    },
+  );
+  const terminalRuntimeSettings = createMemo<EditorTerminalSettings>(
+    () => normalizeEditorTerminalSettings(settings()),
+    DEFAULT_EDITOR_TERMINAL_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.codeFontFamily === b.codeFontFamily &&
+        a.terminalFontFamily === b.terminalFontFamily &&
+        a.terminalFontSize === b.terminalFontSize &&
+        a.terminalLineHeight === b.terminalLineHeight &&
+        a.terminalCursorStyle === b.terminalCursorStyle &&
+        a.terminalCursorBlink === b.terminalCursorBlink &&
+        a.terminalScrollback === b.terminalScrollback,
+    },
+  );
+  createEffect(() => {
+    applyHostThemeTokens(buildCodeCssTokens(codeFontSettings()));
+  });
   const [stoppingConflictHost, setStoppingConflictHost] = createSignal("");
   const pendingResume = new Map<string, { projectPath: string; conv: ConversationSummary }>();
   const [selectedHost, selectHost] = createSignal("");
@@ -7318,6 +7355,7 @@ function App() {
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
+                      codeFont={codeFontSettings()}
                     />
                   )}
                 </For>
@@ -7393,6 +7431,7 @@ function App() {
                           }
                         }}
                         onClose={() => setInspector(false)}
+                        codeFont={codeFontSettings()}
                       />
                     );
                   }}
@@ -7411,6 +7450,7 @@ function App() {
                     if (host !== selectedHost() || project !== selectedPath() || !isConfiguredProject()) return;
                     openFileInEditor(location);
                   }}
+                  terminalSettings={terminalRuntimeSettings()}
                 />
 
                 {/* Usage & Overview */}
