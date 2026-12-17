@@ -13,14 +13,29 @@ import {
   type ManualUpdateInfo,
 } from "../lib/updaterFallback";
 
+const [sharedUpdate, setSharedUpdate] = createSignal<Update>();
+const [sharedManualUpdate, setSharedManualUpdate] = createSignal<ManualUpdateInfo>();
+const [sharedStage, setSharedStage] = createSignal<"checking" | "downloading" | "installing">();
+const [sharedMessage, setSharedMessage] = createSignal("");
+const [sharedCheckFailed, setSharedCheckFailed] = createSignal(false);
+const [sharedPercent, setSharedPercent] = createSignal<number>();
+let autoCheckStarted = false;
+
 export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
   let dialog!: HTMLDialogElement;
   let dialogTrigger: HTMLElement | null = null;
-  const [update, setUpdate] = createSignal<Update>();
-  const [manualUpdate, setManualUpdate] = createSignal<ManualUpdateInfo>();
-  const [stage, setStage] = createSignal<"checking" | "downloading" | "installing">();
-  const [message, setMessage] = createSignal("");
-  const [percent, setPercent] = createSignal<number>();
+  const update = sharedUpdate;
+  const setUpdate = setSharedUpdate;
+  const manualUpdate = sharedManualUpdate;
+  const setManualUpdate = setSharedManualUpdate;
+  const stage = sharedStage;
+  const setStage = setSharedStage;
+  const message = sharedMessage;
+  const setMessage = setSharedMessage;
+  const checkFailed = sharedCheckFailed;
+  const setCheckFailed = setSharedCheckFailed;
+  const percent = sharedPercent;
+  const setPercent = setSharedPercent;
 
   const isPanel = () => props.variant === "panel";
 
@@ -44,6 +59,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     if (stage()) return;
     if (!force && (update() || manualUpdate())) return;
     setMessage("");
+    setCheckFailed(false);
     if (force) {
       setUpdate(undefined);
       setManualUpdate(undefined);
@@ -51,7 +67,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     setStage("checking");
     try {
       const outcome = await resolveUpdateCheck({
-        checkSigned: () => check({ timeout: 15_000 }),
+        checkSigned: () => check({ timeout: 8_000 }),
         checkFallback: () => invoke<FallbackUpdateCheck>("check_github_release_fallback"),
         currentVersion: messages.brand.version,
       });
@@ -70,7 +86,8 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
         setManualUpdate(undefined);
         if (surface) setMessage(t.currentVersion(outcome.version));
       } else if (surface) {
-        setMessage(t.checkError);
+        setCheckFailed(true);
+        setMessage(outcome.detail || t.checkError);
       }
     } finally {
       setStage(undefined);
@@ -114,7 +131,8 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
   };
 
   onMount(() => {
-    if (props.autoCheck !== false) {
+    if (props.autoCheck !== false && !autoCheckStarted) {
+      autoCheckStarted = true;
       void checkForUpdate(false);
     }
   });
@@ -168,15 +186,31 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                   <Show
                     when={manualUpdate()}
                     fallback={
-                      <button
-                        type="button"
-                        class="secondary"
-                        disabled={!!stage()}
-                        onClick={() => void checkForUpdate(true)}
-                      >
-                        <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
-                        {stage() === "checking" ? t.checking : t.check}
-                      </button>
+                      <>
+                        <Show when={checkFailed()}>
+                          <button
+                            type="button"
+                            class="secondary"
+                            onClick={() => void openReleasePage()}
+                          >
+                            <ExternalLink size={13} />
+                            {t.openReleases}
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="secondary"
+                          disabled={!!stage()}
+                          onClick={() => void checkForUpdate(true, true)}
+                        >
+                          <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                          {stage() === "checking"
+                            ? t.checking
+                            : checkFailed()
+                              ? t.recheck
+                              : t.check}
+                        </button>
+                      </>
                     }
                   >
                     {(manual) => (
@@ -278,6 +312,27 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             <button type="button" class="secondary" disabled={installing()} onClick={() => dialog.close()}>
               {t.close}
             </button>
+            <Show when={!installing()}>
+              <button
+                type="button"
+                class="secondary"
+                disabled={stage() === "checking"}
+                onClick={() => void checkForUpdate(true, true)}
+              >
+                <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                {stage() === "checking" ? t.checking : t.recheck}
+              </button>
+            </Show>
+            <Show when={!update() && !manualUpdate() && checkFailed()}>
+              <button
+                type="button"
+                class="primary"
+                onClick={() => void openReleasePage()}
+              >
+                <ExternalLink size={13} />
+                {t.openReleases}
+              </button>
+            </Show>
             <Show when={update()}>
               {(candidate) => (
                 <button type="button" class="primary" disabled={installing()} onClick={() => void install(candidate())}>

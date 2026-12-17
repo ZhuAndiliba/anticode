@@ -9,6 +9,8 @@ pub const GITHUB_REPO_OWNER: &str = "ZhuAndiliba";
 pub const GITHUB_REPO_NAME: &str = "antigravity-desktop";
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ZhuAndiliba/antigravity-desktop/releases/latest";
+pub const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest";
 pub const GITHUB_RELEASES_URL: &str =
     "https://github.com/ZhuAndiliba/antigravity-desktop/releases";
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -260,11 +262,98 @@ pub fn parse_github_release_response(
     })
 }
 
+pub fn parse_release_tag_from_redirect_location(
+    location: &str,
+    current_version: &str,
+) -> Result<FallbackUpdateCheck> {
+    let resolved = Url::parse(location)
+        .or_else(|_| Url::parse(GITHUB_RELEASES_URL).and_then(|base| base.join(location)))
+        .context("解析 GitHub Release 重定向地址失败")?;
+    let host_ok = resolved.scheme() == "https"
+        && matches!(
+            resolved.host_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("github.com") | Some("www.github.com")
+        );
+    if !host_ok {
+        bail!("GitHub Release 重定向目标不受信任");
+    }
+    let safe_url = sanitize_release_url(Some(resolved.as_str()));
+    let prefix = format!(
+        "/{}/{}/releases/tag/",
+        GITHUB_REPO_OWNER.to_ascii_lowercase(),
+        GITHUB_REPO_NAME.to_ascii_lowercase()
+    );
+    let path_lower = resolved.path().to_ascii_lowercase();
+    let Some(suffix) = path_lower.strip_prefix(&prefix) else {
+        bail!("GitHub Release 重定向未指向版本标签");
+    };
+    let tag_len = suffix.split('/').next().unwrap_or_default().len();
+    let original_after_prefix = &resolved.path()[prefix.len()..];
+    let raw_tag = original_after_prefix[..tag_len].trim();
+    if raw_tag.is_empty() {
+        bail!("GitHub Release 标签为空");
+    }
+
+    let current = normalize_version_str(current_version).to_owned();
+    let latest_norm = normalize_version_str(raw_tag).to_owned();
+    let Some(newer) = is_newer_version(&current, &latest_norm) else {
+        bail!("无法比较版本号：current={current_version}, latest={raw_tag}");
+    };
+
+    Ok(FallbackUpdateCheck {
+        status: if newer {
+            FallbackUpdateStatus::UpdateAvailable
+        } else {
+            FallbackUpdateStatus::UpToDate
+        },
+        current_version: current,
+        latest_version: Some(latest_norm),
+        release_url: safe_url,
+        notes: None,
+        published_at: None,
+    })
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> anyhow::Error {
+    if err.is_timeout() {
+        anyhow::anyhow!("连接 GitHub 超时，请检查网络或代理设置后重试。")
+    } else if err.is_connect() {
+        anyhow::anyhow!("无法连接 GitHub，请检查网络或代理设置后重试。")
+    } else {
+        anyhow::anyhow!("请求 GitHub Releases 失败，请检查网络后重试。")
+    }
+}
+
+async fn check_github_latest_release_via_redirect(user_agent: &str) -> Result<FallbackUpdateCheck> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("初始化更新检查 HTTP 客户端失败")?;
+    let response = client
+        .get(GITHUB_LATEST_RELEASE_URL)
+        .send()
+        .await
+        .map_err(|err| format_reqwest_error(&err))?;
+
+    if response.status().is_redirection()
+        && let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+    {
+        return parse_release_tag_from_redirect_location(location, CURRENT_APP_VERSION);
+    }
+
+    bail!("GitHub API 已达速率限制，请稍后重试或直接前往 GitHub Releases 查看。")
+}
+
 pub async fn check_github_latest_release() -> Result<FallbackUpdateCheck> {
     let user_agent = format!("anticode/{CURRENT_APP_VERSION}");
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(user_agent)
+        .timeout(Duration::from_secs(12))
+        .user_agent(user_agent.clone())
         .build()
         .context("初始化更新检查 HTTP 客户端失败")?;
 
@@ -274,7 +363,7 @@ pub async fn check_github_latest_release() -> Result<FallbackUpdateCheck> {
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
-        .context("请求 GitHub Releases 接口失败")?;
+        .map_err(|err| format_reqwest_error(&err))?;
 
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(FallbackUpdateCheck {
@@ -287,9 +376,17 @@ pub async fn check_github_latest_release() -> Result<FallbackUpdateCheck> {
         });
     }
 
-    let response = response
-        .error_for_status()
-        .context("GitHub Releases 接口返回错误状态")?;
+    let status = response.status();
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        return check_github_latest_release_via_redirect(&user_agent).await;
+    }
+
+    if !status.is_success() {
+        bail!(
+            "GitHub Releases 接口返回 HTTP {}，请稍后重试。",
+            status.as_u16()
+        );
+    }
     let body = response
         .text()
         .await
@@ -440,5 +537,36 @@ mod tests {
         assert!(parse_github_release_response("not json", "0.3.4").is_err());
         assert!(parse_github_release_response(r#"{"tag_name": "latest"}"#, "0.3.4").is_err());
         assert!(parse_github_release_response(r#"{}"#, "0.3.4").is_err());
+    }
+
+    #[test]
+    fn parse_redirect_location_handles_newer_same_and_invalid_targets() {
+        let newer = parse_release_tag_from_redirect_location(
+            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5",
+            "0.3.4",
+        )
+        .expect("should parse newer redirect");
+        assert_eq!(newer.status, FallbackUpdateStatus::UpdateAvailable);
+        assert_eq!(newer.latest_version.as_deref(), Some("0.3.5"));
+        assert_eq!(
+            newer.release_url,
+            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5"
+        );
+
+        let same = parse_release_tag_from_redirect_location(
+            "/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.4",
+            "0.3.4",
+        )
+        .expect("should parse relative redirect");
+        assert_eq!(same.status, FallbackUpdateStatus::UpToDate);
+        assert_eq!(same.latest_version.as_deref(), Some("0.3.4"));
+
+        assert!(
+            parse_release_tag_from_redirect_location(
+                "https://github.com/ZhuAndiliba/antigravity-desktop/releases",
+                "0.3.4",
+            )
+            .is_err()
+        );
     }
 }

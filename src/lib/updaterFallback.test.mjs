@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveUpdateCheck, shouldSurfaceUpdaterStatus } from "./updaterFallback.ts";
+import {
+  extractUpdaterErrorDetail,
+  resolveUpdateCheck,
+  shouldSurfaceUpdaterStatus,
+} from "./updaterFallback.ts";
 
 test("resolveUpdateCheck returns signed update when plugin-updater succeeds with candidate", async () => {
   let fallbackCalled = false;
@@ -76,18 +80,33 @@ test("resolveUpdateCheck returns upToDate when fallback confirms current version
   assert.deepEqual(outcome, { kind: "upToDate", version: "0.3.4" });
 });
 
-test("resolveUpdateCheck returns error only when both signed updater and GitHub fallback fail", async () => {
+test("resolveUpdateCheck returns error with detail when both signed updater and GitHub fallback fail", async () => {
   const outcome = await resolveUpdateCheck({
     checkSigned: async () => {
       throw new Error("404");
     },
     checkFallback: async () => {
-      throw new Error("network unreachable");
+      throw new Error("连接 GitHub 超时，请检查网络或代理设置后重试。");
     },
     currentVersion: "0.3.4",
   });
 
-  assert.deepEqual(outcome, { kind: "error" });
+  assert.deepEqual(outcome, {
+    kind: "error",
+    detail: "连接 GitHub 超时，请检查网络或代理设置后重试。",
+  });
+
+  const blankErrOutcome = await resolveUpdateCheck({
+    checkSigned: async () => {
+      throw new Error("404");
+    },
+    checkFallback: async () => {
+      throw "";
+    },
+    currentVersion: "0.3.4",
+  });
+  assert.deepEqual(blankErrOutcome, { kind: "error" });
+  assert.equal(extractUpdaterErrorDetail("  HTTP 503  \n  retry  "), "HTTP 503 retry");
 });
 
 test("shouldSurfaceUpdaterStatus stays silent on background auto-check", () => {

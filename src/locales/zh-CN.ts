@@ -50,6 +50,7 @@ export const commonText = {
 
 export const appUpdate = {
   check: "检查更新",
+  recheck: "重新检查",
   checking: "正在检查更新…",
   available: (version: string) => `发现新版本 v${version.replace(/^v/i, "")}`,
   manualAvailable: (version: string) =>
@@ -59,6 +60,7 @@ export const appUpdate = {
   checkError: "无法检查更新。请稍后重试，或前往 GitHub 发布页面查看。",
   install: "安装并重启",
   downloadRelease: "前往 GitHub Releases 下载",
+  openReleases: "前往 GitHub Releases",
   openReleaseError: "无法打开浏览器，请手动前往 GitHub Releases 页面下载。",
   downloading: "正在下载更新…",
   installing: "正在安装更新…",

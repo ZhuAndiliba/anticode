@@ -17,7 +17,19 @@ export type ResolvedUpdateOutcome<TSigned> =
   | { kind: "signed"; update: TSigned }
   | { kind: "manual"; update: ManualUpdateInfo }
   | { kind: "upToDate"; version: string }
-  | { kind: "error" };
+  | { kind: "error"; detail?: string };
+
+export function extractUpdaterErrorDetail(err: unknown): string | undefined {
+  let raw = "";
+  if (typeof err === "string") {
+    raw = err;
+  } else if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+    raw = (err as { message: string }).message;
+  }
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 180 ? `${cleaned.slice(0, 179)}…` : cleaned;
+}
 
 export async function resolveUpdateCheck<TSigned>(deps: {
   checkSigned: () => Promise<TSigned | null | undefined>;
@@ -47,8 +59,9 @@ export async function resolveUpdateCheck<TSigned>(deps: {
         kind: "upToDate",
         version: fallback.currentVersion || deps.currentVersion,
       };
-    } catch {
-      return { kind: "error" };
+    } catch (fallbackErr) {
+      const detail = extractUpdaterErrorDetail(fallbackErr);
+      return detail ? { kind: "error", detail } : { kind: "error" };
     }
   }
 }
