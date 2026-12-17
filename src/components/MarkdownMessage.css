@@ -801,11 +801,16 @@
   margin-bottom: 0;
 }
 
+.md-user-skills + * {
+  margin-top: 0;
+}
+
 .md-slash-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 24px;
+  max-width: 100%;
   padding: 0 10px 0 4px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 11%, var(--bg-surface));
@@ -815,6 +820,22 @@
   font-size: 12px;
   font-weight: 600;
   line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
+
+[data-theme="dark"] .md-slash-chip {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-default));
+  color: var(--accent-hover);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .md-slash-chip {
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--border-default));
+    color: var(--accent-hover);
+  }
 }
 
 .md-slash-chip-slash {
@@ -825,7 +846,7 @@
   height: 16px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--accent);
+  color: inherit;
   font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
@@ -833,6 +854,8 @@
 
 .md-slash-chip-name {
   letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .md-skill-chip {

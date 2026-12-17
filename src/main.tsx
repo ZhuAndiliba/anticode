@@ -6856,6 +6856,7 @@ function App() {
                                                 role="user"
                                                 text={echo().text}
                                                 images={echo().images}
+                                                slashCommands={activeSlashCommands()}
                                                 showSuggestions={false}
                                                 showActions={false}
                                               />

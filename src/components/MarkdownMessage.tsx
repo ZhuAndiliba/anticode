@@ -17,8 +17,10 @@ import {
 import { ChatComposer, type ChatComposerProps, type ComposerSendPayload } from "./ChatComposer";
 import { composerDraftFromMessageEdit, type ComposerDraft } from "../lib/composerDraft";
 import {
+  extractUserDirectives,
   lookupSlashCommandDescription,
-  parseLeadingSlashCommand,
+  type ExtractedSkillTag,
+  type ExtractedSlashCommand,
   type SlashCommandMeta,
 } from "../lib/slashCommand";
 
@@ -91,74 +93,6 @@ function parseActionHref(raw: string, label = ""): ParsedActionLink | null {
     if (id) return { kind: "conversation", target: id, rawUrl: trimmed };
   }
   return null;
-}
-
-type ExtractedSkillTag = {
-  name: string;
-  path?: string;
-};
-
-function extractSkillTags(raw: string): {
-  skills: ExtractedSkillTag[];
-  cleanBody: string;
-  plainCopy: string;
-} {
-  if (!raw || !/<SKILL>/i.test(raw)) {
-    return { skills: [], cleanBody: raw, plainCopy: raw };
-  }
-  const skills: ExtractedSkillTag[] = [];
-  const seen = new Set<string>();
-  const cleanBody = raw
-    .replace(
-      /(?:^|\s)(\/[a-zA-Z0-9_-]+)?\s*<SKILL>([\s\S]*?)<\/SKILL>/gi,
-      (_match, slashPrefix: string | undefined, inner: string) => {
-        const quotedName = inner.match(/use the\s+"([^"]+)"\s+skill/i)?.[1]?.trim();
-        const pathMatch = inner.match(/path to the skill file is:\s*([^\s<]+)/i)?.[1]?.trim();
-        const folderFallback = pathMatch
-          ? pathMatch.replace(/\/SKILL\.md$/i, "").split(/[\\/]/).filter(Boolean).pop()
-          : undefined;
-        const slashName = slashPrefix ? slashPrefix.slice(1) : undefined;
-        const name = (slashName || quotedName || folderFallback || "skill").trim();
-        if (!seen.has(name.toLowerCase())) {
-          seen.add(name.toLowerCase());
-          skills.push({ name, path: pathMatch });
-        }
-        return "\n";
-      },
-    )
-    .replace(/^\s*\n+/, "")
-    .trim();
-
-  const prefixText = skills.map((s) => `/${s.name}`).join(" ");
-  const plainCopy = [prefixText, cleanBody].filter(Boolean).join(" ").trim();
-  return { skills, cleanBody, plainCopy };
-}
-
-type ExtractedSlashCommand = {
-  token: string;
-  name: string;
-};
-
-function extractUserDirectives(raw: string): {
-  slashCommand: ExtractedSlashCommand | null;
-  skills: ExtractedSkillTag[];
-  cleanBody: string;
-  plainCopy: string;
-} {
-  const { skills, cleanBody: afterSkills, plainCopy } = extractSkillTags(raw);
-  const leading = parseLeadingSlashCommand(afterSkills);
-  if (!leading) {
-    return { slashCommand: null, skills, cleanBody: afterSkills, plainCopy };
-  }
-  const duplicatedBySkill = skills.some(
-    (s) => s.name.toLowerCase() === leading.name.toLowerCase(),
-  );
-  return {
-    slashCommand: duplicatedBySkill ? null : { token: leading.token, name: leading.name },
-    skills,
-    cleanBody: leading.rest,
-    plainCopy,
-  };
 }
 
 function normalizeActionDirectives(raw: string): string {
