@@ -759,25 +759,252 @@ fn user_input_images(step: &Value) -> Vec<HistoryImage> {
     images
 }
 
-fn user_input_text(step: &Value) -> Option<String> {
-    let input = step.get("userInput")?;
-    if let Some(items) = input["items"].as_array() {
-        let joined = items
+const STRUCTURED_SLASH_POINTERS: [&str; 22] = [
+    "/item/slashCommand/info/name",
+    "/item/slashCommand/name",
+    "/item/slashCommand/command",
+    "/slashCommand/info/name",
+    "/slashCommand/name",
+    "/slashCommand/command",
+    "/item/slash_command/info/name",
+    "/item/slash_command/name",
+    "/item/slash_command/command",
+    "/slash_command/info/name",
+    "/slash_command/name",
+    "/slash_command/command",
+    "/item/workflow/info/name",
+    "/item/workflow/name",
+    "/workflow/info/name",
+    "/workflow/name",
+    "/item/skill/info/name",
+    "/item/skill/name",
+    "/item/skill/skillName",
+    "/skill/info/name",
+    "/skill/name",
+    "/skill/skillName",
+];
+
+fn normalize_structured_slash_token(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_start_matches('/').trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some(format!("/{name}"))
+}
+
+fn extract_structured_slash_token(value: &Value) -> Option<String> {
+    STRUCTURED_SLASH_POINTERS
+        .iter()
+        .find_map(|ptr| value.pointer(ptr).and_then(Value::as_str))
+        .and_then(normalize_structured_slash_token)
+}
+
+fn extract_skill_tag_names(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut names = Vec::new();
+    let mut cursor = 0;
+    while let Some(open_rel) = lower[cursor..].find("<skill>") {
+        let content_start = cursor + open_rel + "<skill>".len();
+        let Some(close_rel) = lower[content_start..].find("</skill>") else {
+            break;
+        };
+        let inner = &text[content_start..content_start + close_rel];
+        let inner_lower = &lower[content_start..content_start + close_rel];
+
+        let quoted = inner_lower.find("use the").and_then(|idx| {
+            let after = &inner[idx + "use the".len()..];
+            if !after.chars().next().is_some_and(char::is_whitespace) {
+                return None;
+            }
+            let rest = after.trim_start().strip_prefix('"')?;
+            let q2 = rest.find('"')?;
+            let tail = rest[q2 + 1..].trim_start().to_ascii_lowercase();
+            if tail.starts_with("skill") {
+                let name = rest[..q2].trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            } else {
+                None
+            }
+        });
+
+        let folder = inner_lower
+            .find("path to the skill file is:")
+            .and_then(|idx| {
+                let after = inner[idx + "path to the skill file is:".len()..].trim_start();
+                let path = after
+                    .split(|c: char| c.is_whitespace() || c == '<')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let mut prev = None;
+                let mut last = None;
+                for seg in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    prev = last;
+                    last = Some(seg);
+                }
+                match last {
+                    Some(seg) if seg.eq_ignore_ascii_case("skill.md") => prev,
+                    other => other,
+                }
+                .map(str::to_owned)
+            });
+
+        if let Some(name) = quoted.or(folder) {
+            names.push(name);
+        }
+        cursor = content_start + close_rel + "</skill>".len();
+    }
+    names
+}
+
+fn has_inline_at_slash_mention(text: &str, cmd_key: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix("@[") else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    rest[..end]
+        .trim()
+        .strip_prefix('/')
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case(cmd_key))
+}
+
+fn prepend_slash_if_missing(token: &str, text: &str) -> String {
+    let key = token.trim_start_matches('/').to_ascii_lowercase();
+    let already_in_text = chat_ops::parse_leading_slash_command(text)
+        .is_some_and(|(cmd, _)| cmd == key)
+        || extract_skill_tag_names(text)
             .iter()
-            .filter_map(|item| item["text"].as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("");
-        if !joined.trim().is_empty() {
-            return Some(joined);
+            .any(|name| name.eq_ignore_ascii_case(&key))
+        || has_inline_at_slash_mention(text, &key);
+    if already_in_text {
+        return text.trim_start_matches([' ', '\t']).to_owned();
+    }
+    let trimmed_leading = text.trim_start_matches([' ', '\t']);
+    if trimmed_leading.is_empty() {
+        token.to_owned()
+    } else if trimmed_leading.starts_with(['\n', '\r']) {
+        format!("{token}{trimmed_leading}")
+    } else {
+        format!("{token} {trimmed_leading}")
+    }
+}
+
+fn join_user_input_items(items: &[Value]) -> Option<(String, bool)> {
+    let plain_text: String = items
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let leading_plain_cmd =
+        chat_ops::parse_leading_slash_command(&plain_text).map(|(cmd, _)| cmd);
+    let skill_tag_names: HashSet<String> = extract_skill_tag_names(&plain_text)
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut out = String::new();
+    let mut seen_structured = HashSet::new();
+    let mut saw_structured = false;
+    let mut last_was_structured = false;
+    let mut skipped_leading_structured = false;
+
+    for item in items {
+        if let Some(token) = extract_structured_slash_token(item) {
+            saw_structured = true;
+            let key = token.trim_start_matches('/').to_ascii_lowercase();
+            let already_in_text = leading_plain_cmd.as_deref() == Some(key.as_str())
+                || skill_tag_names.contains(&key)
+                || has_inline_at_slash_mention(&plain_text, &key);
+            if already_in_text || !seen_structured.insert(key) {
+                if out.trim().is_empty() {
+                    out.clear();
+                    skipped_leading_structured = true;
+                }
+            } else {
+                if out.trim().is_empty() {
+                    out.clear();
+                } else if !out.chars().last().is_some_and(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(&token);
+                last_was_structured = true;
+            }
+        }
+        if let Some(text) = item["text"].as_str().filter(|text| !text.is_empty()) {
+            if out.is_empty() && skipped_leading_structured {
+                let trimmed = text.trim_start();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                    skipped_leading_structured = false;
+                }
+            } else if last_was_structured {
+                if text.starts_with(['\n', '\r']) {
+                    out.push_str(text);
+                    last_was_structured = false;
+                } else {
+                    let trimmed = text.trim_start_matches([' ', '\t']);
+                    if trimmed.starts_with(['\n', '\r']) {
+                        out.push_str(trimmed);
+                        last_was_structured = false;
+                    } else if !trimmed.is_empty() {
+                        out.push(' ');
+                        out.push_str(trimmed);
+                        last_was_structured = false;
+                    }
+                }
+            } else {
+                out.push_str(text);
+            }
         }
     }
+
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some((out, saw_structured))
+    }
+}
+
+fn user_input_text(step: &Value) -> Option<String> {
+    let input = step.get("userInput")?;
+    if let Some(items) = input["items"].as_array()
+        && let Some((reconstructed, saw_structured_slash)) = join_user_input_items(items)
+    {
+        if !saw_structured_slash
+            && chat_ops::parse_leading_slash_command(&reconstructed).is_none()
+            && let Some(resp) = input["userResponse"].as_str()
+            && let Some((resp_cmd, resp_trailing)) = chat_ops::parse_leading_slash_command(resp)
+            && !resp_trailing.is_empty()
+            && resp_trailing == reconstructed.trim()
+        {
+            let raw_token = resp
+                .split_whitespace()
+                .next()
+                .filter(|t| t.starts_with('/'))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/{resp_cmd}"));
+            return Some(format!("{raw_token} {}", reconstructed.trim()));
+        }
+        return Some(reconstructed);
+    }
+
+    let top_level_slash = extract_structured_slash_token(input);
     for field in ["userResponse", "query"] {
         if let Some(text) = input[field].as_str().filter(|text| !text.trim().is_empty()) {
+            if let Some(token) = top_level_slash {
+                return Some(prepend_slash_if_missing(&token, text));
+            }
             return Some(text.to_owned());
         }
     }
-    None
+    top_level_slash
 }
 
 fn assistant_step_text(step: &Value) -> Option<&str> {
@@ -4451,12 +4678,18 @@ async fn resolve_slash_command_dispatch(
 
     let matched_entry = commands_resp
         .as_ref()
-        .and_then(|resp| resp["commands"].as_array().or_else(|| resp.as_array()))
+        .and_then(|resp| {
+            resp["commands"]
+                .as_array()
+                .or_else(|| resp["slashCommands"].as_array())
+                .or_else(|| resp.as_array())
+        })
         .into_iter()
         .flatten()
         .find(|entry| {
             entry
                 .pointer("/info/name")
+                .or_else(|| entry.get("name"))
                 .and_then(Value::as_str)
                 .map(|n| n.trim().trim_start_matches('/').to_ascii_lowercase())
                 .as_deref()
@@ -7191,5 +7424,265 @@ mod tests {
         let finished = parse_swarm_summary_badge(&finished_doc, &live).unwrap();
         assert_eq!(finished.state, "finished");
         assert_eq!(finished.standby_count, 0);
+    }
+
+    #[test]
+    fn preserves_structured_slash_commands_in_user_input_history_and_live_stream() {
+        let trailing = "处理pr 和3个BUG 4个功能。一起做。自己安排如何协作。";
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm", "type": 2}}}},
+                        {"text": format!(" {trailing}")}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "/grill-me"}}}},
+                        {"text": "帮我梳理登录方案"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "plan"}}}},
+                        {"text": "\n拆解迁移步骤"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"workflow": {"name": "deploy"}}},
+                        {"text": " staging"}
+                    ]
+                }
+            }),
+        ];
+
+        let history = parse_history_steps(&steps);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, "you");
+        assert_eq!(history[0].text, format!("/swarm {trailing}"));
+        assert_eq!(history[1].text, "/grill-me 帮我梳理登录方案");
+        assert_eq!(history[2].text, "/plan\n拆解迁移步骤");
+        assert_eq!(history[3].text, "/deploy staging");
+
+        // Verify live snapshot and turn delta paths use the exact same reconstruction.
+        let mut live_steps = BTreeMap::new();
+        live_steps.insert(0, steps[0].clone());
+        let cache = BTreeMap::new();
+        let approvals = BTreeMap::new();
+        let diffs = BTreeMap::new();
+        let telemetry = StreamTelemetry::default();
+        let snapshot = build_conversation_snapshot(
+            "11111111-1111-4111-8111-111111111111",
+            &live_steps,
+            &cache,
+            true,
+            &approvals,
+            &diffs,
+            &telemetry,
+            None,
+            &[],
+        );
+        match snapshot {
+            ConversationStreamEvent::Snapshot { messages, .. } => {
+                assert_eq!(messages[0].role, "you");
+                assert_eq!(messages[0].text, format!("/swarm {trailing}"));
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+        let delta = build_turn_delta(
+            "11111111-1111-4111-8111-111111111111",
+            &live_steps,
+            &cache,
+            0,
+            0,
+            true,
+            true,
+            &approvals,
+            None,
+            &telemetry,
+            None,
+        );
+        match delta {
+            ConversationStreamEvent::TurnDelta { tail_messages, .. } => {
+                assert_eq!(tail_messages[0].role, "you");
+                assert_eq!(tail_messages[0].text, format!("/swarm {trailing}"));
+            }
+            other => panic!("expected TurnDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preserves_standalone_structured_slash_commands_without_falling_back_to_prompt() {
+        let steps = vec![
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "compact", "type": 1}}}}
+                    ],
+                    "userResponse": "Expanded internal compaction instructions"
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"slashCommand": {"name": "learn"}},
+                        {"text": "   "}
+                    ]
+                }
+            }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "code-review"}}}},
+                        {"text": " [Image #1]"}
+                    ],
+                    "media": [{
+                        "mimeType": "image/png",
+                        "inlineData": "iVBORw0KGgo=",
+                        "description": "[Image #1] diff.png"
+                    }]
+                }
+            }),
+        ];
+
+        let parsed = parse_history_steps(&steps);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].text, "/compact");
+        assert_eq!(parsed[1].text, "/learn");
+        assert_eq!(parsed[2].text, "/code-review [Image #1]");
+        assert_eq!(parsed[2].images.len(), 1);
+    }
+
+    #[test]
+    fn deduplicates_slash_commands_and_handles_slash_skill_combinations() {
+        let steps = vec![
+            // Text already starts with /swarm (dedup case-insensitively, strip stray leading space)
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "SWARM"}}}},
+                        {"text": " /swarm 处理pr"}
+                    ]
+                }
+            }),
+            // Prefix name mismatch (/swarm vs /swarm-extra) must NOT falsely dedup
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " /swarm-extra 任务"}
+                    ]
+                }
+            }),
+            // Same-name inline <SKILL> block avoids duplicating /swarm
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " <SKILL>You are requested to use the \"swarm\" skill. The path to the skill file is: /skills/swarm/SKILL.md</SKILL>\n处理pr"}
+                    ]
+                }
+            }),
+            // Aliased native_swarm <SKILL> preserves /swarm prefix so frontend renders /swarm
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " <SKILL>You are requested to use the \"native_swarm\" skill. The path to the skill file is: /builtin/native_swarm/SKILL.md</SKILL>\n处理pr"}
+                    ]
+                }
+            }),
+            // Slash command + DIFFERENT <SKILL> preserves both
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "plan"}}}},
+                        {"text": " <SKILL>You are requested to use the \"plugin-first\" skill. The path to the skill file is: /repo/.agents/skills/plugin-first/SKILL.md</SKILL>\n重构菜单"}
+                    ]
+                }
+            }),
+            // Structured slashCommand + structured skill + trailing text
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"item": {"skill": {"info": {"name": "plugin-first"}}}},
+                        {"text": " 一起做"}
+                    ]
+                }
+            }),
+            // Inline @[/swarm] avoids duplicate prefix
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"slashCommand": {"info": {"name": "swarm"}}}},
+                        {"text": " @[/swarm] 一起做"}
+                    ]
+                }
+            }),
+            // Non-slash scope item (file) must not become a /command
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"item": {"file": {"name": "chat.rs"}}},
+                        {"text": "检查这个文件"}
+                    ]
+                }
+            }),
+            // Recover leading /command from userResponse when LS dropped slashCommand from items
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {
+                    "items": [
+                        {"text": " 处理pr"}
+                    ],
+                    "userResponse": "/swarm 处理pr"
+                }
+            }),
+        ];
+
+        let parsed = parse_history_steps(&steps);
+        assert_eq!(parsed.len(), 9);
+        assert_eq!(parsed[0].text, "/swarm 处理pr");
+        assert_eq!(parsed[1].text, "/swarm /swarm-extra 任务");
+        assert_eq!(
+            parsed[2].text,
+            "<SKILL>You are requested to use the \"swarm\" skill. The path to the skill file is: /skills/swarm/SKILL.md</SKILL>\n处理pr"
+        );
+        assert_eq!(
+            parsed[3].text,
+            "/swarm <SKILL>You are requested to use the \"native_swarm\" skill. The path to the skill file is: /builtin/native_swarm/SKILL.md</SKILL>\n处理pr"
+        );
+        assert_eq!(
+            parsed[4].text,
+            "/plan <SKILL>You are requested to use the \"plugin-first\" skill. The path to the skill file is: /repo/.agents/skills/plugin-first/SKILL.md</SKILL>\n重构菜单"
+        );
+        assert_eq!(parsed[5].text, "/swarm /plugin-first 一起做");
+        assert_eq!(parsed[6].text, "@[/swarm] 一起做");
+        assert_eq!(parsed[7].text, "检查这个文件");
+        assert_eq!(parsed[8].text, "/swarm 处理pr");
     }
 }
