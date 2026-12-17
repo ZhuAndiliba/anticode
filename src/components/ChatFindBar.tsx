@@ -84,7 +84,7 @@ export function highlightChatMatches(
       const parent = node.parentElement;
       if (!parent) return NodeFilter.FILTER_REJECT;
       if (SKIP_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
-      if (parent.closest(`[${IGNORE_ATTR}="true"]`)) return NodeFilter.FILTER_REJECT;
+      if (parent.closest(`[${IGNORE_ATTR}="true"], button, [hidden], [aria-hidden="true"]`)) return NodeFilter.FILTER_REJECT;
       if (parent.closest(`mark[${MARK_ATTR}="true"]`)) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     },

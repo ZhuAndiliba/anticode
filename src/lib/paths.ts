@@ -14,6 +14,18 @@ export function splitFilePath(raw: string): { name: string; dir: string } {
   return { name: norm.slice(slash + 1), dir: norm.slice(0, slash) };
 }
 
+export function parseFileLocation(input: string): { path: string; startLine?: number; endLine?: number; column?: number } {
+  const path = input.trim();
+  const range = /^(.+)#L([1-9]\d*)(?:-L([1-9]\d*))?$/i.exec(path);
+  const colon = range ? null : /^(.*?):([1-9]\d*)(?::([1-9]\d*))?$/.exec(path);
+  const match = range ?? colon;
+  if (!match || !match[1] || (colon && /^[a-z]$/i.test(match[1]))) return { path };
+  const startLine = Number(match[2]);
+  const last = match[3] ? Number(match[3]) : undefined;
+  if (!Number.isSafeInteger(startLine) || (last !== undefined && !Number.isSafeInteger(last))) return { path };
+  return { path: match[1], startLine, ...(range ? { endLine: last } : { column: last }) };
+}
+
 export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

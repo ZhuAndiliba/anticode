@@ -16,6 +16,54 @@ type SelectionPopover = {
   top: number;
 };
 
+const NON_CONTENT = "button, [role='button'], [aria-hidden='true'], [hidden], .md-message-actions, .message-head, .avatar, .md-code-head, .md-inline-editor, .chat-composer";
+const TEXT_BLOCK = "p, li, pre, h1, h2, h3, h4, h5, h6, td, blockquote, .activity-commentary, .activity-tool, .ag-tl-event-detail, .ag-tl-rail-item";
+
+export function selectedTranscriptText(root: HTMLElement, range: Range) {
+  if (!root.contains(range.commonAncestorContainer)) return "";
+  const endpointMessage = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest(".message");
+  if (!endpointMessage(range.startContainer) || !endpointMessage(range.endContainer)) return "";
+  const walker = document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+  const pieces: string[] = [];
+  let lastMessage: Element | null = null;
+  let lastBlock: Element | null = null;
+  const measure = document.createRange();
+  for (let node = walker.currentNode.nodeType === Node.TEXT_NODE ? walker.currentNode : walker.nextNode(); node; node = walker.nextNode()) {
+    const el = node.parentElement;
+    const message = el?.closest(".message");
+    if (!el || !message || el.closest(NON_CONTENT) || !range.intersectsNode(node) || getComputedStyle(el).visibility !== "visible") continue;
+    const text = node.textContent ?? "";
+    const start = range.startContainer === node ? range.startOffset : 0;
+    let end = range.endContainer === node ? range.endOffset : text.length;
+    if (end <= start) continue;
+    measure.setStart(node, start);
+    measure.setEnd(node, end);
+    if (!measure.getClientRects().length) continue;
+    const collapsed = el.closest(".md-code-body.is-collapsed");
+    if (collapsed) {
+      const bottom = collapsed.getBoundingClientRect().bottom;
+      let lo = start;
+      let hi = end;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        measure.setStart(node, mid);
+        measure.setEnd(node, mid + 1);
+        if (measure.getBoundingClientRect().bottom <= bottom + 1) lo = mid + 1;
+        else hi = mid;
+      }
+      end = lo;
+    }
+    if (end <= start) continue;
+    const block = el.closest(TEXT_BLOCK);
+    if (lastMessage && lastMessage !== message) pieces.push("\n\n");
+    else if (lastBlock && block && lastBlock !== block) pieces.push("\n");
+    pieces.push(text.slice(start, end));
+    lastMessage = message;
+    lastBlock = block;
+  }
+  return pieces.join("");
+}
+
 export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
   const [popover, setPopover] = createSignal<SelectionPopover | null>(null);
 
@@ -34,29 +82,12 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
       clearPopover();
       return;
     }
-    const text = sel.toString().trim();
-    if (!text) {
-      clearPopover();
-      return;
-    }
     const range = sel.getRangeAt(0);
-    const common = range.commonAncestorContainer;
-    const anchorEl = common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement;
-    if (!anchorEl || !root.contains(anchorEl)) {
+    const text = selectedTranscriptText(root, range);
+    if (!text.trim()) {
       clearPopover();
       return;
     }
-    // Ignore selections inside inputs, textareas, contenteditable boxes, or btw composers
-    if (anchorEl.closest("input, textarea, [contenteditable='true'], .btw-composer, .chat-find-bar")) {
-      clearPopover();
-      return;
-    }
-    // Only show for actual message content inside the conversation
-    if (!anchorEl.closest(".message")) {
-      clearPopover();
-      return;
-    }
-
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
       clearPopover();
@@ -90,6 +121,14 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
     };
 
     const handleScroll = () => clearPopover();
+    const handleCopy = (event: ClipboardEvent) => {
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount || !event.clipboardData) return;
+      const text = selectedTranscriptText(root, selection.getRangeAt(0));
+      if (!text) return;
+      event.clipboardData.setData("text/plain", text);
+      event.preventDefault();
+    };
     const handleMouseDown = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest(".selection-quote-bar")) return;
@@ -99,6 +138,7 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
     document.addEventListener("mouseup", scheduleInspect);
     document.addEventListener("keyup", handleKeyUp);
     document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("copy", handleCopy);
     root.addEventListener("scroll", handleScroll, { passive: true });
     window.addEventListener("resize", handleScroll);
 
@@ -107,6 +147,7 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
       document.removeEventListener("mouseup", scheduleInspect);
       document.removeEventListener("keyup", handleKeyUp);
       document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("copy", handleCopy);
       root.removeEventListener("scroll", handleScroll);
       window.removeEventListener("resize", handleScroll);
     });
@@ -116,7 +157,6 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
     const current = popover();
     if (!current) return;
     const text = current.text;
-    window.getSelection()?.removeAllRanges();
     clearPopover();
     if (kind === "quote") {
       props.onQuote(text);

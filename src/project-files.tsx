@@ -71,6 +71,7 @@ export type ProjectFilesProps = {
   connected: boolean;
   openFileRequest?: OpenFileRequest | null;
   onCiteSelection?: (citation: string) => void;
+  onCiteSelectedCode?: (snippets: { path: string; startLine: number; endLine: number; text: string; unsaved: boolean }[]) => void;
   onRevealInExplorer?: (path: string) => void;
   onOpenInExternalEditor?: (path: string, line?: number) => void;
   onPreviewHtml?: (path: string) => void;
@@ -400,6 +401,26 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
+  function citeSelectedCode() {
+    const tab = active();
+    const model = instance?.getModel();
+    if (!tab || !model || !props.onCiteSelectedCode) return;
+    const selections = (instance?.getSelections() ?? []).filter((selection) => !selection.isEmpty())
+      .sort((a, b) => a.startLineNumber - b.startLineNumber || a.startColumn - b.startColumn);
+    if (!selections.length) {
+      citeCurrentEditorSelection();
+      return;
+    }
+    props.onCiteSelectedCode(selections.map((selection) => ({
+      path: tab.path,
+      startLine: selection.startLineNumber,
+      endLine: selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber
+        ? selection.endLineNumber - 1 : selection.endLineNumber,
+      text: model.getValueInRange(selection),
+      unsaved: dirty().has(tab),
+    })));
+  }
+
   async function revealPath(relPath: string) {
     const full = toFullProjectPath(props.project, relPath);
     if (props.onRevealInExplorer) {
@@ -461,6 +482,13 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         run: () => {
           citeCurrentEditorSelection();
         },
+      });
+      if (props.onCiteSelectedCode) instance.addAction({
+        id: "ag.citeSelectedCode",
+        label: zh.citeSelectedCode,
+        contextMenuGroupId: "navigation",
+        contextMenuOrder: 1.6,
+        run: citeSelectedCode,
       });
       setEditorReady(true);
     }

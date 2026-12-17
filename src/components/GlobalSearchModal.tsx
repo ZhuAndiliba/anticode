@@ -24,6 +24,7 @@ import "./GlobalSearchModal.css";
 import { commonText, globalSearchModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { escapeRegExp, pathBasename } from "../lib/paths";
+import type { ConversationBodyHit } from "../lib/conversationSearch";
 
 export type SearchableConversationItem = {
   cascadeId: string;
@@ -46,6 +47,7 @@ export type GlobalSearchResultItem = {
   title: string;
   snippet?: string;
   codeSnippet?: string;
+  bodyHit?: ConversationBodyHit;
   updatedAt?: string | null;
   source?: "local" | "remote";
 };
@@ -218,6 +220,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
     const currentSeq = ++requestSeq;
     const controller = new AbortController();
     const delay = Math.max(0, props.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+    setRemoteResults([]);
     setSearching(true);
     setSearchError(null);
 

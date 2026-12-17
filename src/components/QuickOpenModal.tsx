@@ -2,6 +2,7 @@ import { Folder, RefreshCw, Search, X } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { isCompositionKey } from "../lib/composerKeyboard";
+import { parseFileLocation } from "../lib/paths";
 import { createFileCandidateLookup, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import "./QuickOpenModal.css";
 import { commonText, quickOpenModalText as zh } from "../locales/zh-CN";
@@ -11,7 +12,7 @@ export type QuickOpenModalProps = {
   scope?: FileCandidateScope;
   fileCandidates: FileCandidateService;
   recentFiles?: readonly string[];
-  onSelectFile: (path: string) => void;
+  onSelectFile: (location: ReturnType<typeof parseFileLocation>) => void;
   onClose: () => void;
 };
 
@@ -77,9 +78,10 @@ function renderHighlightedSegment(text: string, offset: number, matchedSet: Read
 export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
   const [query, setQuery] = createSignal("");
   const [activeIndex, setActiveIndex] = createSignal(0);
+  const location = createMemo(() => parseFileLocation(query()));
   const lookup = createFileCandidateLookup(
     () => props.fileCandidates,
-    () => props.open && props.scope ? { ...props.scope, query: query() } : undefined,
+    () => props.open && props.scope ? { ...props.scope, query: location().path } : undefined,
   );
 
   let inputRef: HTMLInputElement | undefined;
@@ -113,7 +115,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
   });
 
   const results = createMemo<QuickOpenResult[]>(() => {
-    const q = query().trim();
+    const q = location().path;
     const out: QuickOpenResult[] = [];
     const seen = new Set<string>();
     if (!q) {
@@ -170,7 +172,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
       });
       return;
     }
-    props.onSelectFile(item.path);
+    props.onSelectFile({ ...location(), path: item.path });
     props.onClose();
   }
 

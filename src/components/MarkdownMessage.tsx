@@ -1,11 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Send, Sparkles, X } from "lucide-solid";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { ChatComposer, type ChatComposerProps, type ComposerSendPayload } from "./ChatComposer";
+import { composerDraftFromMessageEdit } from "../lib/composerDraft";
 import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
@@ -50,7 +52,8 @@ export type MarkdownMessageProps = {
   onQuote?: (text: string) => void;
   onAskBtw?: (text: string) => void;
   onForkHere?: () => void;
-  onEditResend?: (nextText: string, images?: MessageImage[]) => void;
+  onEditResend?: (payload: ComposerSendPayload) => void;
+  editComposerContext?: Pick<ChatComposerProps, "slashCommands" | "fileCandidates" | "mentionScope" | "mentionConversationKey" | "mentionConversations" | "longPasteThreshold">;
 };
 
 const DEFAULT_CODE_COLLAPSE_LINES = 25;
@@ -2253,7 +2256,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const [copiedMd, setCopiedMd] = createSignal(false);
   const [editing, setEditing] = createSignal(false);
   const [editDraft, setEditDraft] = createSignal("");
-  const [editImages, setEditImages] = createSignal<MessageImage[]>([]);
+  const [editImages, setEditImages] = createSignal<ReturnType<typeof composerDraftFromMessageEdit>["images"]>([]);
   const [lightboxImg, setLightboxImg] = createSignal<MessageImage | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2339,13 +2342,10 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   }
 
   function startInlineEdit() {
-    setEditDraft(skillExtract().plainCopy);
-    setEditImages(
-      (props.images ?? []).map((img, i) => ({
-        ...img,
-        index: img.index || i + 1,
-      })),
-    );
+    let nextId = 0;
+    const draft = composerDraftFromMessageEdit(skillExtract().plainCopy, props.images ?? [], () => `history-image-${++nextId}`);
+    setEditDraft(draft.rawText);
+    setEditImages(draft.images);
     setEditing(true);
   }
 
@@ -2355,79 +2355,10 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     setEditImages([]);
   }
 
-  function removeEditImage(removeIdx: number) {
-    const current = editImages();
-    const removed = current[removeIdx];
-    const remaining = current
-      .filter((_, i) => i !== removeIdx)
-      .map((img, i) => ({ ...img, index: i + 1 }));
-    setEditImages(remaining);
-    if (removed) {
-      const oldIdxMap = new Map<number, number>();
-      current.forEach((img, i) => {
-        if (i === removeIdx) return;
-        const nextNum = i < removeIdx ? i + 1 : i;
-        oldIdxMap.set(img.index || i + 1, nextNum);
-      });
-      setEditDraft((prev) =>
-        prev
-          .replace(/\[Image #(\d+)(?::[^\]\r\n]+)?\]/g, (_full, numStr: string) => {
-            const oldNum = Number.parseInt(numStr, 10);
-            if (oldNum === (removed.index || removeIdx + 1)) return "";
-            const mapped = oldIdxMap.get(oldNum);
-            return mapped ? `[Image #${mapped}]` : "";
-          })
-          .replace(/[ \t]{2,}/g, " ")
-          .trimStart(),
-      );
-    }
-  }
-
-  function handleInlineEditPaste(event: ClipboardEvent) {
-    const items = event.clipboardData?.items;
-    if (!items) return;
-    const files: File[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.kind === "file" && it.type.startsWith("image/")) {
-        const file = it.getAsFile();
-        if (file) files.push(file);
-      }
-    }
-    if (files.length === 0) return;
-    event.preventDefault();
-    for (const file of files) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result !== "string") return;
-        const dataUrl = reader.result;
-        const nextNum = editImages().length + 1;
-        setEditImages((prev) => [
-          ...prev,
-          {
-            index: prev.length + 1,
-            name: file.name || `image-${nextNum}.png`,
-            mimeType: file.type || "image/png",
-            dataUrl,
-          },
-        ]);
-        setEditDraft((prev) => {
-          const token = `[Image #${nextNum}]`;
-          if (!prev.trim()) return `${token} `;
-          return `${prev.trimEnd()} ${token}`;
-        });
-      };
-      reader.readAsDataURL(file);
-    }
-  }
-
-  function submitInlineEdit() {
-    const rawText = editDraft();
-    const kept = editImages().map((img, i) => ({ ...img, index: i + 1 }));
-    if (!rawText.trim() && kept.length === 0) return;
-    setEditing(false);
-    setEditImages([]);
-    props.onEditResend?.(rawText, kept);
+  function submitInlineEdit(payload: ComposerSendPayload) {
+    if (!payload.text.trim() && !payload.images.length) return;
+    cancelInlineEdit();
+    props.onEditResend?.(payload);
   }
 
   return (
@@ -2445,75 +2376,43 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
         when={!editing()}
         fallback={
           <div class="md-inline-editor">
-            <Show when={editImages().length > 0}>
-              <div class="md-inline-editor-images">
-                <For each={editImages()}>
-                  {(img, idx) => (
-                    <span class="md-inline-editor-img-chip" title={img.name}>
-                      <Show
-                        when={img.dataUrl}
-                        fallback={<ImageIcon size={12} />}
-                      >
-                        <img
-                          class="md-inline-editor-img-thumb"
-                          src={img.dataUrl}
-                          alt={img.name || `图片 ${img.index}`}
-                        />
-                      </Show>
-                      <span>{`图片 ${img.index}`}</span>
-                      <button
-                        type="button"
-                        class="md-inline-editor-img-remove"
-                        aria-label={`移除图片 ${img.index}`}
-                        title={`移除图片 ${img.index}`}
-                        onClick={() => removeEditImage(idx())}
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <textarea
-              class="md-inline-editor-input"
-              rows={Math.min(10, Math.max(3, editDraft().split("\n").length + 1))}
+            <p class="md-inline-editor-hint">{zh.editResendImpact}</p>
+            <ChatComposer
               value={editDraft()}
-              onInput={(e) => setEditDraft(e.currentTarget.value)}
-              onPaste={handleInlineEditPaste}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  submitInlineEdit();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  cancelInlineEdit();
-                }
-              }}
-              autofocus
+              onInput={setEditDraft}
+              images={editImages()}
+              onImagesChange={setEditImages}
+              onSend={() => {}}
+              onSendPayload={submitInlineEdit}
+              onCancelEdit={cancelInlineEdit}
+              onStop={() => {}}
+              disabled={!props.onEditResend}
+              canSend={Boolean(editDraft().trim() || editImages().length)}
+              pending={false}
+              stopping={false}
+              models={[]}
+              selectedModel=""
+              onSelectModel={() => {}}
+              slashCommands={props.editComposerContext?.slashCommands}
+              fileCandidates={props.editComposerContext?.fileCandidates}
+              mentionScope={props.editComposerContext?.mentionScope}
+              mentionConversationKey={props.editComposerContext?.mentionConversationKey}
+              mentionConversations={props.editComposerContext?.mentionConversations}
+              longPasteThreshold={props.editComposerContext?.longPasteThreshold}
+              sendShortcut="ctrl_enter"
+              placeholder={zh.span8}
+              inputAriaLabel={zh.span8}
+              modelAriaLabel=""
+              loadingModelsLabel=""
+              sendLabel={zh.span8}
+              stopLabel=""
+              stoppingLabel=""
+              connectionModeLabel=""
+              enterHintLabel={zh.mdInlineEditorHint}
+              inputRef={(el) => queueMicrotask(() => {
+                if (el.isConnected) el.focus();
+              })}
             />
-            <div class="md-inline-editor-bar">
-              <span class="md-inline-editor-hint">{zh.mdInlineEditorHint}</span>
-              <div class="md-inline-editor-btns">
-                <button
-                  type="button"
-                  class="md-inline-editor-btn"
-                  onClick={cancelInlineEdit}
-                >
-                  <X size={12} />
-                  <span>{commonText.cancel}</span>
-                </button>
-                <button
-                  type="button"
-                  class="md-inline-editor-btn is-primary"
-                  disabled={!editDraft().trim() && editImages().length === 0}
-                  onClick={submitInlineEdit}
-                >
-                  <Send size={12} />
-                  <span>{zh.span8}</span>
-                </button>
-              </div>
-            </div>
           </div>
         }
       >

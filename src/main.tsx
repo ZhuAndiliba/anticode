@@ -5,7 +5,6 @@ import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFile
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
 import {
-  composerDraftFromMessageEdit,
   removeFailedComposerDraft,
   snapshotComposerDraft,
   takeFailedComposerDraft,
@@ -14,6 +13,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
+import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
@@ -82,7 +82,7 @@ import {
   type QueuedMessage,
   type ReasoningEffort,
 } from "./components/ChatComposer";
-import { ChatFindBar } from "./components/ChatFindBar";
+import { ChatFindBar, clearChatFindHighlights, focusChatFindMatch, highlightChatMatches } from "./components/ChatFindBar";
 import { ChatMinimap, type MinimapItem } from "./components/ChatMinimap";
 import { ConfirmDialogHost, askConfirm } from "./components/ConfirmDialog";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./components/ContextMenu";
@@ -1617,40 +1617,64 @@ function App() {
     const results: GlobalSearchResultItem[] = [];
     const seen = new Set<string>();
 
+    function add(conv: ConversationSummary, host: Host, hit?: ConversationBodyHit) {
+      const key = makeUnreadKey(host.alias, conv.cascadeId);
+      if (seen.has(key)) return;
+      const p = conv.workspacePaths[0] ?? "";
+      const result: GlobalSearchResultItem = {
+        id: `remote:${key}`, cascadeId: conv.cascadeId, hostAlias: host.alias, hostLabel: host.label,
+        projectPath: p, projectName: p ? projectAliasFor(host.alias, p) || basename(p) : "",
+        title: conv.title || t.sidebar.untitledConversation,
+        snippet: hit?.snippet || p || undefined, bodyHit: hit,
+        updatedAt: conv.updatedAt ?? conv.createdAt, source: "remote",
+      };
+      seen.add(key);
+      results.push(result);
+    }
+
     await Promise.all(
       orderedHosts.map(async (host) => {
         if (signal.aborted) return;
+        const cached = new Map<string, Message[]>();
+        for (const key of Object.keys(chats)) {
+          const [alias, , cascadeId] = JSON.parse(key) as [string, string, string];
+          if (alias === host.alias && cascadeId !== NEW_CHAT_KEY && chats[key]?.messages.length) {
+            cached.set(cascadeId, chats[key].messages);
+          }
+        }
+        for (const conv of hostHistory(host.alias).items) {
+          const messages = cached.get(conv.cascadeId);
+          const hit = messages && findConversationBodyHit(messages, messageReadingIds(messages), trimmed);
+          if (hit) add(conv, host, hit);
+        }
         try {
           const matchesList = await invoke<ConversationSummary[]>("search_conversations", {
             host: host.alias,
             query: trimmed,
           });
           if (signal.aborted) return;
-          for (const conv of matchesList) {
-            const key = `${host.alias}::${conv.cascadeId}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            const p = conv.workspacePaths[0] ?? "";
-            results.push({
-              id: `remote:${key}`,
-              cascadeId: conv.cascadeId,
-              hostAlias: host.alias,
-              hostLabel: host.label,
-              projectPath: p,
-              projectName: p ? projectAliasFor(host.alias, p) || basename(p) : "",
-              title: conv.title || t.sidebar.untitledConversation,
-              snippet: p || undefined,
-              updatedAt: conv.updatedAt ?? conv.createdAt,
-              source: "remote",
-            });
+          let next = 0;
+          async function scanCandidates() {
+            while (!signal.aborted && next < matchesList.length) {
+              const index = next++;
+              const conv = matchesList[index];
+              if (seen.has(makeUnreadKey(host.alias, conv.cascadeId))) continue;
+              let messages = cached.get(conv.cascadeId);
+              if (index < 12 && sessions[hostKey(host.alias)]?.phase === "online" && !messages) {
+                const loaded = await invoke<LoadedConversation>("load_conversation", { host: host.alias, cascadeId: conv.cascadeId }).catch(() => undefined);
+                messages = loaded?.messages;
+              }
+              if (!signal.aborted) add(conv, host, messages && findConversationBodyHit(messages, messageReadingIds(messages), trimmed));
+            }
           }
+          await Promise.all(Array.from({ length: 3 }, scanCandidates));
         } catch {
           // Ignore per-host remote search error
         }
       }),
     );
 
-    return results;
+    return results.sort((a, b) => Number(!!b.bodyHit) - Number(!!a.bodyHit));
   }
 
   function openSearchResult(result: GlobalSearchResultItem) {
@@ -1666,7 +1690,14 @@ function App() {
       archived: false,
       pinned: false,
     };
-    void resumeConversation(result.hostAlias, result.projectPath || conv.workspacePaths[0] || "", conv);
+    batch(() => {
+      clearGlobalSearchHit();
+      setChatFindOpen(false);
+      void resumeConversation(result.hostAlias, result.projectPath || conv.workspacePaths[0] || "", conv);
+      if (result.bodyHit) {
+        setPendingGlobalHit({ key: readingKeyFor(result.hostAlias, "", result.cascadeId), hit: result.bodyHit });
+      }
+    });
   }
 
   async function refresh() {
@@ -3602,27 +3633,25 @@ function App() {
     }
   }
 
-  function formatQuotedBlock(rawText: string, maxChars = 1200): string {
+  function formatQuotedBlock(rawText: string): string {
     const cleaned = extractNextButtons(rawText).body.trim();
     if (!cleaned) return "";
-    const clipped = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars).trimEnd()}…` : cleaned;
-    return clipped
+    return cleaned
       .split(/\r?\n/)
       .map((line) => `> ${line}`)
       .join("\n");
   }
 
-  function quoteTextToComposer(rawText: string) {
-    const cleaned = extractNextButtons(rawText).body.trim();
-    if (!cleaned) return;
-    const clipped = cleaned.length > 1600 ? `${cleaned.slice(0, 1600).trimEnd()}…` : cleaned;
+  function quoteTextToComposer(rawText: string, preserve = false) {
+    const cleaned = preserve ? rawText : extractNextButtons(rawText).body.trim();
+    if (!cleaned.trim()) return;
     const key = chatKey();
     const existingQuotes = [...(composerQuotes[key] ?? [])];
     const nextIndex = existingQuotes.length + 1;
     const newQuote: ComposerQuoteAttachment = {
       id: makeUid("quote"),
       index: nextIndex,
-      text: clipped,
+      text: cleaned,
     };
     setComposerQuotes(key, [...existingQuotes, newQuote]);
     const existingDraft = drafts[key] ?? "";
@@ -3991,6 +4020,9 @@ function App() {
   const [readingPaused, setReadingPaused] = createSignal(false);
   const [newReadingActivity, setNewReadingActivity] = createSignal(false);
   const [messageContentEl, setMessageContentEl] = createSignal<HTMLDivElement>();
+  const [pendingGlobalHit, setPendingGlobalHit] = createSignal<{ key: string; hit: ConversationBodyHit }>();
+  const [expandedGlobalHit, setExpandedGlobalHit] = createSignal<{ key: string; id: string }>();
+  let highlightedGlobalRow: HTMLElement | undefined;
   const readingIds = createMemo(() => messageReadingIds(chat()?.messages ?? []));
   const readingKeyFor = (host: string, project: string, cascade: string) =>
     makeChatKey(host, cascade ? "" : project, cascade);
@@ -4017,15 +4049,46 @@ function App() {
 
   function messageFolds(id: () => string): ReadingFolds {
     return {
-      read: (part) => readingFolds[readingKey()]?.[`${id()}/${part}`] === true,
+      read: (part) => {
+        const key = readingKey();
+        const target = expandedGlobalHit();
+        return (target?.key === key && target.id === id()) || readingFolds[key]?.[`${id()}/${part}`] === true;
+      },
       write: (part, open) => {
         const key = readingKey();
         const entry = `${id()}/${part}`;
+        const target = expandedGlobalHit();
+        if (target?.key === key && target.id === id()) clearGlobalSearchHit();
         if (!readingFolds[key]) setReadingFolds(key, {});
         setReadingFolds(key, entry, open);
       },
     };
   }
+
+  function clearGlobalSearchHit() {
+    setPendingGlobalHit(undefined);
+    setExpandedGlobalHit(undefined);
+    clearChatFindHighlights(highlightedGlobalRow);
+    highlightedGlobalRow = undefined;
+  }
+
+  createEffect(() => {
+    const key = readingKey();
+    const pending = untrack(pendingGlobalHit);
+    const expanded = untrack(expandedGlobalHit);
+    if ((pending && pending.key !== key) || (expanded && expanded.key !== key)) clearGlobalSearchHit();
+  });
+
+  createEffect(() => {
+    const pending = pendingGlobalHit();
+    if (!pending) return;
+    const timeout = window.setTimeout(() => {
+      if (untrack(pendingGlobalHit) !== pending) return;
+      clearGlobalSearchHit();
+      showToast(zh.globalBodyHitUnavailable, "error");
+    }, 12_000);
+    onCleanup(() => window.clearTimeout(timeout));
+  });
 
   function captureReadingAnchor(el: HTMLElement) {
     const top = el.getBoundingClientRect().top;
@@ -4249,6 +4312,38 @@ function App() {
     lastReadingViewport = readViewport(el);
     pauseReading(el);
   }
+
+  createEffect(() => {
+    const pending = pendingGlobalHit();
+    const el = messageListEl();
+    if (!pending || !el || pending.key !== readingKey() || chat()?.loading || chatHydrating()) return;
+    const hit = findConversationBodyHit(chat()?.messages ?? [], readingIds(), pending.hit.query, pending.hit.messageId);
+    if (!hit) {
+      if (chat()?.messages.length || chat()?.error) {
+        clearGlobalSearchHit();
+        showToast(zh.globalBodyHitUnavailable, "error");
+      }
+      return;
+    }
+    setExpandedGlobalHit({ key: pending.key, id: hit.messageId });
+    untrack(() => {
+      if (renderFloor() > hit.index) setRenderFloor(Math.max(0, hit.index - INITIAL_RENDERED_MESSAGES));
+    });
+    const frame = requestAnimationFrame(() => {
+      if (untrack(pendingGlobalHit) !== pending || readingKey() !== pending.key) return;
+      const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(hit.messageId)}"]`);
+      const marks = highlightChatMatches(row, hit.query).marks;
+      if (row && marks.length) {
+        highlightedGlobalRow = row;
+        focusChatFindMatch(marks, 0, jumpToChatFindMatch);
+        setPendingGlobalHit(undefined);
+      } else {
+        clearGlobalSearchHit();
+        showToast(zh.globalBodyHitUnavailable, "error");
+      }
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
 
   // Error Diagnosis & Notifications
   async function diagnoseAndStoreError(activeKey: string, rawError: string) {
@@ -4693,8 +4788,7 @@ function App() {
   async function editAndResendMessage(
     msgIndex: number,
     stepIndex: number | undefined,
-    nextText: string,
-    nextImages?: MessageImage[],
+    payload: ComposerSendPayload,
   ) {
     const host = selectedHost();
     const project = selectedPath();
@@ -4702,21 +4796,20 @@ function App() {
     const model = session().model;
     let activeKey = makeChatKey(host, project, cascadeId);
     const prevMessages = chats[activeKey]?.messages ?? [];
-    const keptImages = (nextImages !== undefined ? nextImages : (prevMessages[msgIndex]?.images ?? [])).map(
-      (img, i) => ({ ...img, index: img.index || i + 1 }),
-    );
+    const keptImages = payload.images.map((img) => ({
+      index: img.index, name: img.name, mimeType: img.mimeType, dataUrl: img.previewUrl,
+    }));
     const trimmed =
-      nextText.trim() ||
+      payload.text.trim() ||
       (keptImages.length > 0 ? keptImages.map((img) => `[Image #${img.index}]`).join(" ") : "");
     if (!host || !cascadeId || (!trimmed && keptImages.length === 0)) return;
-    const editedDraft = composerDraftFromMessageEdit(nextText, keptImages, () => makeUid("img"));
-    const failedEdit = snapshotComposerDraft(makeUid("failed-draft"), editedDraft);
+    const failedEdit = snapshotComposerDraft(makeUid("failed-draft"), payload);
     if (!model || stepIndex == null || chats[activeKey]?.pending) {
       retainFailedComposerDraft(activeKey, failedEdit);
       return;
     }
 
-    const imagePayload = editedDraft.images
+    const imagePayload = payload.images
       .filter((img) => img.base64.length > 0)
       .map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }));
 
@@ -6036,15 +6129,22 @@ function App() {
                                                         }
                                                         onEditResend={
                                                           selectedCascade() && !chat()?.pending && ready() && message.stepIndex != null
-                                                            ? (nextText, nextImages) =>
+                                                            ? (payload) =>
                                                                 void editAndResendMessage(
                                                                   index(),
                                                                   message.stepIndex,
-                                                                  nextText,
-                                                                  nextImages,
+                                                                  payload,
                                                                 )
                                                             : undefined
                                                         }
+                                                        editComposerContext={{
+                                                          slashCommands: activeSlashCommands(),
+                                                          fileCandidates,
+                                                          mentionScope: canBrowse() ? activeFileCandidateScope() : undefined,
+                                                          mentionConversationKey: chatKey(),
+                                                          mentionConversations: activeMentionConversations(),
+                                                          longPasteThreshold: settings().pasteCollapseThreshold ?? 600,
+                                                        }}
                                                         onQuote={(txt) => quoteTextToComposer(txt)}
                                                         onAskBtw={(txt) => openBtwCard(txt)}
                                                       />
@@ -6272,7 +6372,7 @@ function App() {
                               </Show>
                               <SelectionQuoteBar
                                 container={messageListEl}
-                                onQuote={(selectedText) => quoteTextToComposer(selectedText)}
+                                onQuote={(selectedText) => quoteTextToComposer(selectedText, true)}
                                 onAskBtw={(selectedText) => openBtwCard(selectedText)}
                               />
                               <Show when={activeBtwThreads().length > 0}>
@@ -6409,7 +6509,7 @@ function App() {
                               onReorderQueue={(next) => setQueues(chatKey(), next)}
                               onUpdateQueuedMessage={(id, nextText) =>
                                 setQueues(chatKey(), (prev) =>
-                                  (prev ?? []).map((item) => (item.id === id ? { ...item, text: nextText } : item)),
+                                  (prev ?? []).map((item) => (item.id === id ? { ...item, text: nextText, draft: undefined } : item)),
                                 )
                               }
                               onRemoveQueuedMessage={(id) =>
@@ -6556,7 +6656,20 @@ function App() {
                           ? openFileRequest()
                           : null
                       }
-                      onCiteSelection={(citation) => appendCitationToDraft(citation)}
+                      onCiteSelection={(citation) => {
+                        if (selectedHost() === item.host && selectedPath() === item.project) appendCitationToDraft(citation);
+                      }}
+                      onCiteSelectedCode={(snippets) => batch(() => {
+                        if (selectedHost() !== item.host || selectedPath() !== item.project) return;
+                        for (const snippet of snippets) {
+                          const lines = snippet.startLine === snippet.endLine
+                            ? `#L${snippet.startLine}` : `#L${snippet.startLine}-L${snippet.endLine}`;
+                          quoteTextToComposer(
+                            `${snippet.path}${lines}${snippet.unsaved ? zh.unsavedCodeCitation : ""}\n${snippet.text}`,
+                            true,
+                          );
+                        }
+                      })}
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
@@ -6912,9 +7025,9 @@ function App() {
           fileCandidates={fileCandidates}
           scope={activeFileCandidateScope()}
           recentFiles={activeRecentFiles()}
-          onSelectFile={(path) => {
+          onSelectFile={(location) => {
             setQuickOpenVisible(false);
-            openFileAtLine({ path });
+            openFileAtLine(location);
           }}
           onClose={() => setQuickOpenVisible(false)}
         />

@@ -44,7 +44,7 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import type { FailedComposerDraft } from "../lib/composerDraft";
+import { snapshotComposerDraft, type ComposerDraft, type FailedComposerDraft } from "../lib/composerDraft";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { formatFileCitation } from "../lib/droppedFiles";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
@@ -115,6 +115,7 @@ export type QueuedMessage = {
   id: string;
   text: string;
   images?: ComposerImageAttachment[];
+  draft?: ComposerDraft;
   createdAt?: number;
   dispatchFailed?: boolean;
 };
@@ -184,6 +185,7 @@ export type ComposerSendPayload = {
 };
 
 export type ChatComposerProps = {
+  onCancelEdit?: () => void;
   value: string;
   onInput: (val: string) => void;
   onSend: () => void;
@@ -1629,7 +1631,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     const imageFiles = files.filter((f) => f.type.startsWith("image/"));
     if (imageFiles.length === 0) return;
 
-    const existing = [...activeImages()];
+    const conversation = props.mentionConversationKey;
     const added: ComposerImageAttachment[] = [];
     for (const file of imageFiles) {
       try {
@@ -1638,7 +1640,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
         added.push({
           id: uid("img"),
-          index: existing.length + added.length + 1,
+          index: 0,
           name: file.name || `image-${Date.now()}.png`,
           mimeType: file.type || "image/png",
           base64,
@@ -1648,8 +1650,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         // Ignore unreadable image file
       }
     }
-    if (added.length === 0) return;
+    if (added.length === 0 || props.mentionConversationKey !== conversation || !editorEl?.isConnected) return;
 
+    const existing = [...activeImages()];
     const nextImages = reindexImages([...existing, ...added]);
     const addedReindexed = nextImages.slice(existing.length);
 
@@ -1754,7 +1757,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   async function ingestDroppedTextFiles(files: readonly File[]) {
     const MAX_TEXT_BYTES = 512 * 1024;
-    const existing = [...activePastes()];
+    const conversation = props.mentionConversationKey;
     const added: PastedTextCapsule[] = [];
     for (const file of files) {
       if (file.size <= 0 || file.size > MAX_TEXT_BYTES) continue;
@@ -1763,7 +1766,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         if (!text || text.slice(0, 8192).includes("\0")) continue;
         added.push({
           id: uid("file"),
-          index: existing.length + added.length + 1,
+          index: 0,
           label: file.name || "file.txt",
           text,
           charCount: text.length,
@@ -1773,8 +1776,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         // Ignore unreadable dropped file
       }
     }
-    if (added.length > 0) {
-      updatePastes([...existing, ...added]);
+    if (added.length > 0 && props.mentionConversationKey === conversation && editorEl?.isConnected) {
+      updatePastes([...activePastes(), ...added]);
     }
   }
 
@@ -2421,6 +2424,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       id: uid("queue"),
       text: finalText,
       images: imgs.length > 0 ? imgs : undefined,
+      draft: snapshotComposerDraft("queued", { rawText: props.value, images: imgs, quotes: activeQuotes(), pastedBlocks: activePastes() }),
       createdAt: Date.now(),
     };
 
@@ -2492,6 +2496,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setAcDismissed(true);
       return;
     }
+    if (event.key === "Escape" && props.onCancelEdit) {
+      event.preventDefault();
+      event.stopPropagation();
+      props.onCancelEdit();
+      return;
+    }
     if (autocompleteState()?.kind === "mention" && props.mentionScope &&
         (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r") {
       event.preventDefault();
@@ -2518,6 +2528,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           applyAutocompleteOption(chosen, event.key === "Tab");
           return;
         }
+      }
+    }
+
+    if (!props.disabled && !props.pending && event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        props.onSelectReplySuggestion && isDraftEmpty()) {
+      const first = props.replySuggestions?.[0];
+      if (first) {
+        event.preventDefault();
+        props.onSelectReplySuggestion(first, "fill");
+        return;
       }
     }
 
@@ -2615,7 +2635,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
     if (props.queuedMessages === undefined) {
-      setLocalQueue((prev) => prev.map((it) => (it.id === id ? { ...it, text: nextText } : it)));
+      setLocalQueue((prev) => prev.map((it) => (it.id === id ? { ...it, text: nextText, draft: undefined } : it)));
     }
     props.onUpdateQueuedMessage?.(id, nextText);
   }
@@ -2634,11 +2654,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function restoreQueueItem(item: QueuedMessage) {
     if (!isDraftEmpty() || isComposing) return;
     batch(() => {
-      props.onInput(item.text);
-      updateImages(item.images ?? []);
+      props.onInput(item.draft?.rawText ?? item.text);
+      updateImages([...(item.draft?.images ?? item.images ?? [])]);
+      updateQuotes([...(item.draft?.quotes ?? [])]);
+      updatePastes([...(item.draft?.pastedBlocks ?? [])]);
       removeQueueItem(item.id);
     });
     setHoveredQueueItem(null);
+    editorEl?.focus();
   }
 
   function clearAllQueue() {
@@ -2968,7 +2991,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                           <ArrowUp size={12} />
                         </button>
                       </Show>
-                      <Show when={item.dispatchFailed && !isEditing()}>
+                      <Show when={!isEditing()}>
                         <button
                           type="button"
                           class="chat-composer-queue-icon-btn"
@@ -3515,6 +3538,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           </div>
 
           <div class="chat-composer-right">
+            <Show when={props.onCancelEdit}>
+              <button type="button" class="md-inline-editor-btn" onClick={props.onCancelEdit}>{commonText.cancel}</button>
+            </Show>
             <Show
               when={props.pending}
               fallback={
@@ -3820,7 +3846,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       </Show>
 
       {/* Clean footer row below card (existing metadata + optional Phase 2 telemetry pills) */}
-      <div class="chat-composer-footer">
+      <div class="chat-composer-footer" style={props.onCancelEdit ? { display: "none" } : undefined}>
         <div class="chat-composer-footer-meta">
           <span
             class="chat-composer-host"
