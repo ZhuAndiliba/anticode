@@ -34,7 +34,7 @@ struct HostSession {
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
-    conversation_index: Mutex<conversation_index::ConversationIndex>,
+    conversation_index: conversation_index::BodyIndex,
 }
 
 impl HostSession {
@@ -47,7 +47,7 @@ impl HostSession {
             project_cascades: Mutex::new(HashMap::new()),
             active_cascades: Mutex::new(HashMap::new()),
             file_mutations: Mutex::new(()),
-            conversation_index: Mutex::new(conversation_index::ConversationIndex::default()),
+            conversation_index: conversation_index::BodyIndex::default(),
         }
     }
 }
@@ -2187,6 +2187,7 @@ async fn search_conversations(
 struct BodySearchResult {
     hits: Vec<conversation_index::BodyHit>,
     unavailable_count: usize,
+    refreshing: bool,
 }
 
 #[tauri::command]
@@ -2197,36 +2198,52 @@ async fn search_conversation_bodies(
 ) -> CommandResult<BodySearchResult> {
     Box::pin(async {
         let session = session(&state, &host).await?;
-        let mut index = session.conversation_index.lock().await;
-        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
-        let cached = state.conversations.lock().await.get(&cache_key).cloned().unwrap_or_default();
-        let live = chat::list_conversations(&session.remote, None).await?;
-        let catalog = chat::merge_conversation_summaries(live, &cached);
-        index.retain(&catalog);
-        let stale: Vec<_> = catalog.into_iter().filter(|summary| index.needs_refresh(summary)).collect();
-        for batch in stale.chunks(4) {
-            let mut jobs = tokio::task::JoinSet::new();
-            for summary in batch.iter().cloned() {
-                let session = session.clone();
-                jobs.spawn(async move {
-                    let result = tokio::time::timeout(
-                        Duration::from_secs(12),
-                        chat::load_conversation(&session.remote, &summary.cascade_id),
-                    ).await;
-                    (summary, result)
-                });
-            }
-            while let Some(result) = jobs.join_next().await {
-                let (summary, result) = result?;
-                match result {
-                    Ok(Ok(loaded)) if !loaded.messages.is_empty() || summary.step_count == 0 => {
-                        index.insert(summary, loaded.messages);
+        let body = &session.conversation_index;
+        let refreshed = body.try_refresh(async {
+            let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+            let cached = state.conversations.lock().await.get(&cache_key).cloned().unwrap_or_default();
+            let live = chat::list_conversations(&session.remote, None).await?;
+            let catalog = chat::merge_conversation_summaries(live, &cached);
+            let stale: Vec<_> = {
+                let mut index = body.index.lock().await;
+                index.retain(&catalog);
+                catalog.into_iter().filter(|summary| index.needs_refresh(summary)).collect()
+            };
+            for batch in stale.chunks(4) {
+                let mut jobs = tokio::task::JoinSet::new();
+                for summary in batch.iter().cloned() {
+                    let session = session.clone();
+                    jobs.spawn(async move {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(12),
+                            chat::load_conversation(&session.remote, &summary.cascade_id),
+                        ).await;
+                        (summary, result)
+                    });
+                }
+                while let Some(result) = jobs.join_next().await {
+                    let (summary, result) = result?;
+                    let mut index = body.index.lock().await;
+                    match result {
+                        Ok(Ok(loaded)) if !loaded.messages.is_empty() || summary.step_count == 0 => {
+                            index.insert(summary, loaded.messages);
+                        }
+                        _ => index.failed(summary.cascade_id),
                     }
-                    _ => index.failed(summary.cascade_id),
                 }
             }
+            Ok::<(), anyhow::Error>(())
+        }).await;
+        let refreshing = refreshed.is_none();
+        if let Some(result) = refreshed {
+            result?;
         }
-        Ok(BodySearchResult { hits: index.search(&query), unavailable_count: index.failure_count() })
+        let index = body.index.lock().await;
+        Ok(BodySearchResult {
+            hits: index.search(&query),
+            unavailable_count: index.failure_count(),
+            refreshing,
+        })
     })
     .await
     .map_err(error)

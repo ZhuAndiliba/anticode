@@ -764,7 +764,7 @@ export const mainViewText = {
   readingBottom: "回到底部",
   readingNewBottom: "有新内容 · 回到底部",
   globalBodyHitUnavailable: "无法定位正文命中：消息已变更，或会话尚未加载。请重新搜索。",
-  globalBodyIndexIncomplete: "部分会话正文暂不可检索；请连接对应宿主后重试。",
+  globalBodyIndexIncomplete: "部分会话正文尚不可检索；请确认对应宿主已连接，稍后重试。",
   unsavedCodeCitation: "（未保存的编辑器内容）",
   text: "已复制项目路径",
   text2: "已复制会话 ID",

@@ -3,6 +3,19 @@ import type { ComposerDraft, FailedComposerDraft } from "./composerDraft";
 
 type ScopeDrafts = { draft: ComposerDraft; failed?: FailedComposerDraft[]; queue?: QueuedMessage[] };
 
+export function createDraftRestoreGate(restore: () => Promise<void>): () => Promise<void> {
+  let restored = false;
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (restored) return Promise.resolve();
+    return pending ??= Promise.resolve().then(restore).then(() => {
+      restored = true;
+    }).finally(() => {
+      pending = undefined;
+    });
+  };
+}
+
 export function draftArchive(scopes: Record<string, ScopeDrafts>) {
   const images: Record<string, string> = Object.create(null);
   const entries = JSON.parse(JSON.stringify(scopes, (_key, value) => {

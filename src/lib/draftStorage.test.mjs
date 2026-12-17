@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { draftArchive, unpackDraftArchive } from "./draftStorage.ts";
+import { createDraftRestoreGate, draftArchive, unpackDraftArchive } from "./draftStorage.ts";
+
+test("a failed archive read blocks writes until a shared retry restores the archive", async () => {
+  let attempts = 0;
+  const events = [];
+  const restore = createDraftRestoreGate(async () => {
+    if (++attempts === 1) throw new Error("temporarily unavailable");
+    events.push("restored");
+  });
+  const save = () => restore().then(() => events.push("saved"));
+  await assert.rejects(save(), /temporarily unavailable/);
+  assert.deepEqual(events, []);
+  await Promise.all([save(), save()]);
+  assert.deepEqual(events, ["restored", "saved", "saved"]);
+  assert.equal(attempts, 2);
+});
 
 test("scoped draft archives separate and restore attachment bytes in all three draft lanes", () => {
   const image = { id: "i", index: 1, name: "a.png", mimeType: "image/png", base64: "AA==", previewUrl: "data:image/png;base64,AA==" };

@@ -1,9 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendDraftPart, moveDraftTag, orderedDraftText, sliceDraftParts } from "./composerDraft.ts";
+import { appendDraftPart, moveDraftTag, orderedDraftText, sliceDraftParts, updateDraftText } from "./composerDraft.ts";
 import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
+
+test("programmatic prompt edits preserve every inline chip and its attachment data", () => {
+  const chips = [
+    { kind: "file", id: "f", text: "@file" },
+    { kind: "image", id: "i", text: "[Image #1]" },
+    { kind: "quote", id: "q", text: "[Quote #1]" },
+    { kind: "paste", id: "p", text: "[Paste #1]" },
+  ];
+  const original = { version: 1, revision: 2, parts: [
+    { kind: "text", text: "old text " }, ...chips, { kind: "text", text: "  " },
+  ], selection: { start: 0, end: 0 } };
+  const draft = { ...emptyDraft, rawText: orderedDraftText(original), ordered: original,
+    images: [{ id: "i" }], quotes: [{ id: "q" }], pastedBlocks: [{ id: "p" }] };
+  const appended = updateDraftText(draft, draft.rawText.trimEnd() + "\n\nnew text", "append");
+  const replaced = updateDraftText(draft, "new prompt", "replace");
+  for (const updated of [appended, replaced]) {
+    assert.deepEqual(updated.ordered.parts.filter(part => part.kind !== "text"), chips);
+    assert.equal(updated.rawText, orderedDraftText(updated.ordered));
+    assert.deepEqual(updated.ordered.selection, { start: updated.rawText.length, end: updated.rawText.length });
+    assert.equal(updated.ordered.revision, 3);
+    for (const field of ["images", "quotes", "pastedBlocks"]) assert.equal(updated[field], draft[field]);
+  }
+  assert.equal(appended.rawText, draft.rawText.trimEnd() + "\n\nnew text");
+  assert.equal(replaced.rawText, "@file [Image #1] [Quote #1] [Paste #1] new prompt");
+});
 
 test("moving a tag preserves attachment identity and does not split adjacent tags", () => {
   const image = { kind: "image", id: "image", text: "[Image #1]" };

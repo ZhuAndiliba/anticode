@@ -10,6 +10,21 @@ const EMPTY: CandidateList = [];
 const CACHE_SIZE = 128;
 const QUERY_DELAY_MS = 120;
 
+export function shortlistMentions<T extends { opt: { kind: string }; score: number }>(
+  scored: T[], limit: number,
+): T["opt"][] {
+  scored.sort((a, b) => b.score - a.score);
+  const minimum = Math.min(2, Math.floor(limit / 2));
+  const reserved = new Set(["conversation", "mention"].flatMap(kind =>
+    scored.filter(({ opt }) => opt.kind === kind).slice(0, minimum)
+  ));
+  for (const candidate of scored) {
+    if (reserved.size >= limit) break;
+    reserved.add(candidate);
+  }
+  return scored.filter(candidate => reserved.has(candidate)).map(({ opt }) => opt);
+}
+
 const scopeKey = ({ host, project }: FileCandidateScope) => JSON.stringify([host, project]);
 const queryKey = (request: FileCandidateRequest) => JSON.stringify([
   scopeKey(request), request.query.trim().replace(/\\/g, "/"),

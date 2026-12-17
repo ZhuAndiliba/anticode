@@ -28,6 +28,30 @@ export function orderedDraftText(ordered: OrderedDraft): string {
   return ordered.parts.map((part) => part.text).join("");
 }
 
+export function updateDraftText(draft: ComposerDraft, text: string, mode: "replace" | "append"): ComposerDraft {
+  const previous = draft.ordered;
+  const raw = draft.rawText;
+  const parts = previous && orderedDraftText(previous) === raw
+    ? previous.parts
+    : [{ kind: "text", text: raw } as const];
+  let nextParts: DraftPart[];
+  if (mode === "append") {
+    let prefix = 0;
+    while (prefix < raw.length && raw[prefix] === text[prefix]) prefix++;
+    const kept = sliceDraftParts(parts, 0, prefix);
+    const keptLength = kept.reduce((length, part) => length + part.text.length, 0);
+    nextParts = [...kept, { kind: "text", text: text.slice(Math.max(prefix, keptLength)) }];
+  } else {
+    nextParts = parts.flatMap((part): DraftPart[] => part.kind === "text" ? [] : [part, { kind: "text", text: " " }]);
+    nextParts.push({ kind: "text", text });
+  }
+  const end = nextParts.reduce((length, part) => length + part.text.length, 0);
+  const ordered: OrderedDraft = {
+    version: 1, revision: (previous?.revision ?? 0) + 1, parts: nextParts, selection: { start: end, end },
+  };
+  return { ...draft, rawText: orderedDraftText(ordered), ordered };
+}
+
 export function sliceDraftParts(parts: readonly DraftPart[], start: number, end: number): DraftPart[] {
   let offset = 0;
   const selected: DraftPart[] = [];

@@ -13,12 +13,13 @@ import {
   removeFailedComposerDraft,
   snapshotComposerDraft,
   takeFailedComposerDraft,
+  updateDraftText,
   withComposerDraftRecovery,
   type ComposerDraft,
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
-import { draftArchive, unpackDraftArchive } from "./lib/draftStorage";
+import { createDraftRestoreGate, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
@@ -1648,11 +1649,11 @@ function App() {
         const [titles, bodies] = await Promise.all([
           invoke<ConversationSummary[]>("search_conversations", args).catch(() => []),
           online
-            ? invoke<{ hits: { conversation: ConversationSummary; messageId: string; snippet: string }[]; unavailableCount: number }>("search_conversation_bodies", args).catch(() => undefined)
+            ? invoke<{ hits: { conversation: ConversationSummary; messageId: string; snippet: string }[]; unavailableCount: number; refreshing: boolean }>("search_conversation_bodies", args).catch(() => undefined)
             : undefined,
         ]);
         if (signal.aborted) return;
-        if ((!bodies && (online || hostHistory(host.alias).items.length > 0)) || bodies?.unavailableCount) incomplete = true;
+        if ((!bodies && (online || hostHistory(host.alias).items.length > 0)) || bodies?.unavailableCount || bodies?.refreshing) incomplete = true;
         for (const { conversation, messageId, snippet } of bodies?.hits ?? []) {
           add(conversation, host, { messageId, snippet, query: trimmed });
         }
@@ -3579,7 +3580,8 @@ function App() {
 
   function draftCommitMessageInComposer(diffSummary: string): string {
     const prompt = zh.prompt(diffSummary);
-    setDrafts(chatKey(), prompt);
+    const key = chatKey();
+    writeComposerDraft(key, updateDraftText(readComposerDraft(key), prompt, "replace"));
     setView("workspace");
     queueMicrotask(() => composerInputRef?.focus());
     showToast(zh.draftCommitMessageInComposer, "info");
@@ -4476,33 +4478,41 @@ function App() {
     }));
   }
 
+  const ensureDraftsRestored = createDraftRestoreGate(async () => {
+    if (!settings().persistComposerDrafts) return;
+    const archive = await invoke<ReturnType<typeof draftArchive> | null>("load_composer_drafts");
+    if (archive && settings().persistComposerDrafts) batch(() => {
+      for (const [key, entry] of Object.entries(unpackDraftArchive(archive))) {
+        if (!hasComposerDraftContent(readComposerDraft(key))) writeComposerDraft(key, entry.draft);
+        if (entry.failed?.length) setFailedComposerDrafts(key, [...(failedComposerDrafts[key] ?? []), ...entry.failed]);
+        if (entry.queue?.length) {
+          for (const item of entry.queue) heldRestoredQueue.add(item.id);
+          setQueues(key, [...(queues[key] ?? []), ...entry.queue]);
+        }
+      }
+    });
+  });
+
   async function restoreStoredDrafts() {
     try {
-      if (settings().persistComposerDrafts) {
-        const archive = await invoke<ReturnType<typeof draftArchive> | null>("load_composer_drafts");
-        if (archive && settings().persistComposerDrafts) batch(() => {
-          for (const [key, entry] of Object.entries(unpackDraftArchive(archive))) {
-            if (!hasComposerDraftContent(readComposerDraft(key))) writeComposerDraft(key, entry.draft);
-            if (entry.failed?.length) setFailedComposerDrafts(key, [...(failedComposerDrafts[key] ?? []), ...entry.failed]);
-            if (entry.queue?.length) {
-              for (const item of entry.queue) heldRestoredQueue.add(item.id);
-              setQueues(key, [...(queues[key] ?? []), ...entry.queue]);
-            }
-          }
-        });
-      }
-      setDraftStorageReady(true);
+      await ensureDraftsRestored();
     } catch {
       showToast(zh.draftRestoreFailed, "error");
+    } finally {
+      setDraftStorageReady(true);
     }
   }
 
   function flushStoredDrafts() {
     clearTimeout(draftSaveTimer);
     if (!settings().persistComposerDrafts || !draftStorageReady()) return draftSaveChain;
-    const store = draftArchive(storedDraftScopes());
     draftSaveChain = draftSaveChain.then(async () => {
-      if (settings().persistComposerDrafts) await invoke("save_composer_drafts", { store });
+      if (settings().persistComposerDrafts) {
+        await ensureDraftsRestored();
+        if (settings().persistComposerDrafts) {
+          await invoke("save_composer_drafts", { store: draftArchive(storedDraftScopes()) });
+        }
+      }
     }).catch(() => { showToast(zh.draftSaveFailed, "error"); });
     return draftSaveChain;
   }
@@ -6161,7 +6171,8 @@ function App() {
                                               type="button"
                                               class="prompt-card"
                                               onClick={() => {
-                                                setDrafts(chatKey(), card.prompt);
+                                                const key = chatKey();
+                                                writeComposerDraft(key, updateDraftText(readComposerDraft(key), card.prompt, "replace"));
                                                 queueMicrotask(() => composerInputRef?.focus());
                                               }}
                                             >
@@ -6492,11 +6503,12 @@ function App() {
                                     onStop={(threadId) => void stopBtwThread(threadId)}
                                     onSendSummaryToMain={(summaryMd) => {
                                       const key = chatKey();
-                                      const existing = drafts[key] ?? "";
+                                      const draft = readComposerDraft(key);
+                                      const existing = draft.rawText;
                                       const joined = existing.trim()
                                         ? `${existing.trimEnd()}\n\n${summaryMd}`
                                         : summaryMd;
-                                      setDrafts(key, joined);
+                                      writeComposerDraft(key, updateDraftText(draft, joined, "append"));
                                       queueMicrotask(() => composerInputRef?.focus());
                                       showToast(zh.text5, "success");
                                     }}
@@ -6663,10 +6675,10 @@ function App() {
                               })()}
                               onSelectReplySuggestion={(suggestion) => {
                                 const key = chatKey();
-                                const existing = drafts[key] ?? "";
-                                const { nextDraft, added } = appendReplySuggestion(existing, suggestion);
+                                const draft = readComposerDraft(key);
+                                const { nextDraft, added } = appendReplySuggestion(draft.rawText, suggestion);
                                 if (added) {
-                                  setDrafts(key, nextDraft);
+                                  writeComposerDraft(key, updateDraftText(draft, nextDraft, "append"));
                                 }
                                 queueMicrotask(() => composerInputRef?.focus());
                               }}

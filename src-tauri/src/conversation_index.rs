@@ -2,8 +2,23 @@ use crate::chat::{ConversationSummary, HistoryMessage, HistorySegment};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     time::{Duration, Instant},
 };
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+pub struct BodyIndex {
+    pub index: Mutex<ConversationIndex>,
+    refresh: Mutex<()>,
+}
+
+impl BodyIndex {
+    pub async fn try_refresh<T>(&self, refresh: impl Future<Output = T>) -> Option<T> {
+        let _refresh = self.refresh.try_lock().ok()?;
+        Some(refresh.await)
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +110,29 @@ mod tests {
         for query in ["body content", "activity content", "segment content"] {
             assert_eq!(index.search(query)[0].message_id, "assistant:9");
         }
+    }
+
+    #[tokio::test]
+    async fn search_can_read_existing_hits_while_refresh_is_waiting() {
+        let body = BodyIndex::default();
+        body.index.lock().await.insert(summary("id", 1), vec![message("existing hit")]);
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (unblock, blocked) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(
+            body.try_refresh(async {
+                started.send(()).unwrap();
+                blocked.await.unwrap();
+                body.index.lock().await.insert(summary("id", 2), vec![message("new hit")]);
+            }),
+            async {
+                waiting.await.unwrap();
+                assert!(body.try_refresh(async { panic!("duplicate refresh") }).await.is_none());
+                assert_eq!(body.index.try_lock().unwrap().search("existing").len(), 1);
+                unblock.send(()).unwrap();
+            }
+        );
+        assert_eq!(result, Some(()));
+        assert_eq!(body.index.lock().await.search("new").len(), 1);
     }
 }
 

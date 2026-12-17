@@ -60,6 +60,16 @@ impl std::fmt::Display for TransientScanError {
 }
 impl std::error::Error for TransientScanError {}
 
+#[derive(Debug)]
+struct IndexTimeout;
+
+impl std::fmt::Display for IndexTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Timed out indexing project files")
+    }
+}
+impl std::error::Error for IndexTimeout {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileCandidate {
@@ -104,6 +114,18 @@ impl FileCandidateCache {
         refresh: bool,
         target: impl Future<Output = Result<ResolvedTarget>>,
     ) -> Result<Vec<FileCandidate>> {
+        self.search_with_timeout(host, project, query, refresh, target, INDEX_TIMEOUT).await
+    }
+
+    async fn search_with_timeout(
+        &self,
+        host: &str,
+        project: &str,
+        query: String,
+        refresh: bool,
+        target: impl Future<Output = Result<ResolvedTarget>>,
+        scan_timeout: Duration,
+    ) -> Result<Vec<FileCandidate>> {
         let root = normalize_project_root(project)?;
         let started = Instant::now();
         let slot = self.slot(host, &root).await;
@@ -123,16 +145,16 @@ impl FileCandidateCache {
             {
                 index.clone()
             } else {
-                let result = timeout(INDEX_TIMEOUT, async {
+                let result = timeout(scan_timeout, async {
                     let target = target.await.context(TransientScanError)?;
                     scan(&target, root).await
                 })
                 .await
-                .context("Timed out indexing project files")
+                .map_err(|_| IndexTimeout.into())
                 .and_then(|result| result);
                 let cacheable = !result
                     .as_ref()
-                    .is_err_and(|err| err.is::<TransientScanError>());
+                    .is_err_and(|err| err.is::<TransientScanError>() || err.is::<IndexTimeout>());
                 let index = result
                     .map(Arc::new)
                     .map_err(|err| Arc::<str>::from(format!("{err:#}")));
@@ -285,20 +307,14 @@ fn scan_local(
     let mut bytes = 0;
     let mut queue = vec![(root.to_owned(), String::new())];
     while let Some((path, parent)) = queue.pop() {
-        ensure!(
-            Instant::now() < deadline,
-            "Timed out indexing project files"
-        );
+        ensure!(Instant::now() < deadline, IndexTimeout);
         let children = match std::fs::read_dir(path) {
             Ok(children) => children,
             Err(err) if parent.is_empty() => return Err(err).context("Opening project directory"),
             Err(_) => continue,
         };
         for child in children.flatten() {
-            ensure!(
-                Instant::now() < deadline,
-                "Timed out indexing project files"
-            );
+            ensure!(Instant::now() < deadline, IndexTimeout);
             let name = child.file_name();
             let Some(name) = name.to_str().filter(|name| valid_name(name)) else {
                 continue;
@@ -649,7 +665,7 @@ mod tests {
     fn local_index_obeys_expired_deadline() {
         let root = Fixture::new();
         let result = scan_local(&root.0, &HashSet::new(), None, Instant::now());
-        assert!(matches!(result, Err(err) if err.to_string().contains("Timed out")));
+        assert!(matches!(result, Err(err) if err.is::<IndexTimeout>() && err.to_string().contains("Timed out")));
     }
 
     #[tokio::test]
@@ -720,6 +736,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results[0].path, "b.txt");
+    }
+
+    #[tokio::test]
+    async fn candidate_index_retries_immediately_after_timeout() {
+        let cache = FileCandidateCache::default();
+        let root = Fixture::new();
+        root.write("retry.txt");
+        let project = root.0.to_str().unwrap();
+        let error = cache.search_with_timeout(
+            "host", project, "retry".into(), false, std::future::pending(), Duration::ZERO,
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("Timed out indexing project files"));
+        let results = cache.search("host", project, "retry".into(), false, async {
+            Ok(ResolvedTarget {
+                transport: TargetTransport::Local,
+                host: ssh::local_host(),
+            })
+        }).await.unwrap();
+        assert_eq!(results[0].path, "retry.txt");
     }
 
     #[tokio::test]

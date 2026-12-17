@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFileCandidateService, fileMentionAtCaret, fileMentionFolder, scheduleFileCandidateRequest } from "./fileCandidates.ts";
+import { createFileCandidateService, fileMentionAtCaret, fileMentionFolder, scheduleFileCandidateRequest, shortlistMentions } from "./fileCandidates.ts";
 
 const scope = { host: "ssh", project: "/workspace" };
 const candidate = (path) => ({ path, directory: false });
+
+test("mention ranking reserves two slots for either result kind without sacrificing order", () => {
+  const group = (kind, highScore) => Array.from({ length: 12 }, (_, i) => ({
+    opt: { kind, i }, score: highScore - i,
+  }));
+  for (const [dominant, other] of [["conversation", "mention"], ["mention", "conversation"]]) {
+    const top = group(dominant, 100);
+    const low = group(other, 60);
+    assert.deepEqual(shortlistMentions([...low, ...top], 12), [...top.slice(0, 10), ...low.slice(0, 2)].map(item => item.opt));
+    assert.deepEqual(shortlistMentions([...top], 12), top.map(item => item.opt));
+  }
+});
 
 function deferred() {
   let resolve;

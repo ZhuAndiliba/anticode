@@ -51,7 +51,7 @@ import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composer
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { parseFileLocation } from "../lib/paths";
-import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
+import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
@@ -2371,17 +2371,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         },
       });
     }
-    scored.sort((a, b) => b.score - a.score);
-    const shortlist = scored.slice(0, MAX_AUTOCOMPLETE_ITEMS);
-    const conversation = scored.find(({ opt }) => opt.kind === "conversation");
-    if (conversation && !shortlist.some(({ opt }) => opt.kind === "conversation")) {
-      shortlist[shortlist.length - 1] = conversation;
-    }
-    const file = scored.find(({ opt }) => opt.kind === "mention");
-    if (file && !shortlist.some(({ opt }) => opt.kind === "mention")) {
-      shortlist[shortlist.length - 1] = file;
-    }
-    return shortlist.map((s) => s.opt);
+    return shortlistMentions(scored, MAX_AUTOCOMPLETE_ITEMS);
   });
 
   const autocompleteVisible = createMemo(
