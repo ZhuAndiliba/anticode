@@ -42,6 +42,8 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import type { FailedComposerDraft } from "../lib/composerDraft";
+import { isCompositionKey } from "../lib/composerKeyboard";
 import { formatFileCitation } from "../lib/droppedFiles";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
@@ -220,6 +222,8 @@ export type ChatComposerProps = {
   sendShortcut?: "enter" | "ctrl_enter";
   externalDraggingFiles?: boolean;
   onSendPayload?: (payload: ComposerSendPayload) => void;
+  failedDrafts?: readonly FailedComposerDraft[];
+  onRestoreFailedDraft?: (id: string) => void;
 
   mentionFiles?: readonly string[];
   mentionConversations?: readonly MentionConversationItem[];
@@ -1937,6 +1941,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   createEffect(() => {
     if (!editingPasteId() || typeof window === "undefined") return;
     const onKey = (e: KeyboardEvent) => {
+      if (isCompositionKey(e, isComposing)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         closePasteModal();
@@ -2209,7 +2214,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleModelTriggerKeyDown(event: KeyboardEvent) {
-    if (props.models.length === 0) return;
+    if (props.models.length === 0 || isCompositionKey(event, isComposing)) return;
     switch (event.key) {
       case "ArrowDown": {
         event.preventDefault();
@@ -2305,6 +2310,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       closeModelMenu(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isCompositionKey(e, isComposing)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -2363,6 +2369,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setPowerOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isCompositionKey(e, isComposing)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setPowerOpen(false);
@@ -2406,7 +2413,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function performSend() {
-    if (props.disabled) return;
+    if (props.disabled || isComposing) return;
     if (props.pending) {
       enqueueCurrentDraft();
       return;
@@ -2451,6 +2458,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   function handleKeyDown(event: KeyboardEvent) {
+    if (isCompositionKey(event, isComposing)) {
+      event.stopPropagation();
+      return;
+    }
+
     if (autocompleteVisible()) {
       const opts = autocompleteOptions();
       if (event.key === "ArrowDown") {
@@ -2522,7 +2534,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
 
-    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    if (event.key === "Enter") {
       const ctrlSend = props.sendShortcut === "ctrl_enter";
       if (ctrlSend) {
         if (event.ctrlKey || event.metaKey) {
@@ -2583,11 +2595,11 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     props.onRemoveQueuedMessage?.(id);
   }
 
-  const canRestoreQueueItem = () =>
+  const isDraftEmpty = () =>
     !props.value && !activeImages().length && !activeQuotes().length && !activePastes().length;
 
   function restoreQueueItem(item: QueuedMessage) {
-    if (!canRestoreQueueItem()) return;
+    if (!isDraftEmpty() || isComposing) return;
     batch(() => {
       props.onInput(item.text);
       updateImages(item.images ?? []);
@@ -2717,6 +2729,43 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             </button>
           </div>
         )}
+      </Show>
+
+      <Show when={props.failedDrafts?.length}>
+        <div class="chat-composer-queue" role="group" aria-label={copy.failedDraftTitle}>
+          <div class="chat-composer-queue-header" role="status">
+            <span class="chat-composer-queue-title">
+              <AlertTriangle size={12} aria-hidden="true" />
+              {copy.failedDraftTitle}
+            </span>
+            <span>{isDraftEmpty() ? copy.failedDraftHint : copy.failedDraftOccupied}</span>
+          </div>
+          <div class="chat-composer-queue-list">
+            <For each={props.failedDrafts}>
+              {(draft, index) => (
+                <div class="chat-composer-queue-item">
+                  <div class="chat-composer-queue-content">
+                    <span class="chat-composer-queue-text">
+                      {draft.rawText.trim() || draft.quotes[0]?.text || draft.pastedBlocks[0]?.text || copy.imagesOnly}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="chat-composer-queue-icon-btn"
+                    disabled={!isDraftEmpty()}
+                    title={copy.restoreFailedDraft}
+                    aria-label={copy.restoreFailedDraftAt(index() + 1)}
+                    onClick={() => {
+                      if (!isComposing) props.onRestoreFailedDraft?.(draft.id);
+                    }}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+        </div>
       </Show>
 
       {/* Send queue strip */}
@@ -2850,6 +2899,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         value={editingQueueText()}
                         onInput={(e) => setEditingQueueText(e.currentTarget.value)}
                         onKeyDown={(e) => {
+                          if (isCompositionKey(e)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
                             commitEditQueueItem(item.id);
@@ -2880,9 +2930,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                         <button
                           type="button"
                           class="chat-composer-queue-icon-btn"
-                          title={canRestoreQueueItem() ? copy.restoreQueued : copy.restoreQueuedNeedsEmptyDraft}
+                          title={isDraftEmpty() ? copy.restoreQueued : copy.restoreQueuedNeedsEmptyDraft}
                           aria-label={copy.restoreQueued}
-                          disabled={!canRestoreQueueItem()}
+                          disabled={!isDraftEmpty()}
                           onClick={() => restoreQueueItem(item)}
                         >
                           <CornerDownRight size={12} />
@@ -3180,6 +3230,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           onClick={syncCaret}
           onBlur={saveCurrentSelection}
           onKeyUp={(e) => {
+            if (isCompositionKey(e, isComposing)) return;
             if (
               e.key !== "ArrowUp" &&
               e.key !== "ArrowDown" &&

@@ -4,6 +4,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
+import { snapshotComposerDraft, takeFailedComposerDraft, type ComposerDraft, type FailedComposerDraft } from "./lib/composerDraft";
+import { isCompositionKey } from "./lib/composerKeyboard";
 import {
   AlertTriangle,
   ArrowRight,
@@ -815,6 +817,7 @@ function App() {
   const [composerImages, setComposerImages] = createStore<Record<string, ComposerImageAttachment[]>>({});
   const [composerQuotes, setComposerQuotes] = createStore<Record<string, ComposerQuoteAttachment[]>>({});
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
+  const [failedComposerDrafts, setFailedComposerDrafts] = createStore<Record<string, FailedComposerDraft[]>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
   const [pendingUserEcho, setPendingUserEcho] = createStore<
     Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
@@ -1756,6 +1759,7 @@ function App() {
     void pluginHost.init();
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isCompositionKey(event)) return;
       const mod = event.ctrlKey || event.metaKey;
       const lowerKey = event.key.toLowerCase();
       const comboFor = shortcutCombo;
@@ -3559,6 +3563,12 @@ function App() {
       setQueues(fromChatKey, []);
     }
 
+    const failed = failedComposerDrafts[fromChatKey];
+    if (failed?.length) {
+      setFailedComposerDrafts(toChatKey, [...(failedComposerDrafts[toChatKey] ?? []), ...failed]);
+      setFailedComposerDrafts(fromChatKey, []);
+    }
+
     const existingBtw = btwThreads[fromChatKey];
     if (existingBtw?.length) {
       const migrated = existingBtw.map((th) => ({ ...th, parentCascadeId: toCascade }));
@@ -4118,6 +4128,35 @@ function App() {
   }
 
   // Streaming Event Handling, Send Payload, Queue Auto-Dispatch & Edit-Resend
+  function readComposerDraft(key: string): ComposerDraft {
+    return {
+      rawText: drafts[key] ?? "",
+      images: composerImages[key] ?? [],
+      quotes: composerQuotes[key] ?? [],
+      pastedBlocks: composerPastes[key] ?? [],
+    };
+  }
+
+  function writeComposerDraft(key: string, draft: ComposerDraft) {
+    batch(() => {
+      setDrafts(key, draft.rawText);
+      setComposerImages(key, [...draft.images]);
+      setComposerQuotes(key, [...draft.quotes]);
+      setComposerPastes(key, [...draft.pastedBlocks]);
+    });
+  }
+
+  function restoreFailedComposerDraft(id: string) {
+    const key = chatKey();
+    const recovery = takeFailedComposerDraft(failedComposerDrafts[key] ?? [], id, readComposerDraft(key));
+    if (!recovery) return;
+    batch(() => {
+      writeComposerDraft(key, recovery.draft);
+      setFailedComposerDrafts(key, recovery.remaining);
+    });
+    composerInputRef?.focus();
+  }
+
   function applyTelemetryEvent(activeKey: string, incoming: StreamTelemetry) {
     const prevSpeeds = chats[activeKey]?.speedHistory ?? [];
     const nextSpeeds =
@@ -4205,7 +4244,7 @@ function App() {
       text: payload.text,
       images: payload.images,
       effort: payload.effort,
-      clearDraft: true,
+      draftToClear: payload,
     });
   }
 
@@ -4220,7 +4259,7 @@ function App() {
       text,
       images: override ? [] : [...(composerImages[activeKey] ?? [])],
       effort: selectedEffort(),
-      clearDraft: !override,
+      draftToClear: override ? undefined : readComposerDraft(activeKey),
     });
   }
 
@@ -4258,7 +4297,6 @@ function App() {
         text: item.text,
         images: item.images,
         effort: selectedEffort(),
-        clearDraft: false,
       }),
     );
   }
@@ -4279,12 +4317,11 @@ function App() {
       text: item.text,
       images: item.images,
       effort: selectedEffort(),
-      clearDraft: false,
       allowWhilePending: true,
     });
     if (!ok) {
       setQueues(key, (prev) => [{ ...item, dispatchFailed: true }, ...(prev ?? [])]);
-      showToast("插队发送失败，消息已保留在队列顶部", "error");
+      showToast(zh.sendQueuedMessageFailed, "error");
     }
   }
 
@@ -4295,7 +4332,7 @@ function App() {
     text: string;
     images?: readonly ComposerImageAttachment[];
     effort?: ReasoningEffort;
-    clearDraft?: boolean;
+    draftToClear?: ComposerDraft;
     allowWhilePending?: boolean;
   }): Promise<boolean> {
     const { host, project, initialCascade } = params;
@@ -4356,11 +4393,9 @@ function App() {
       speedHistory: chats[activeKey]?.speedHistory ?? [],
       lastActivityAt: Date.now(),
     });
-    if (params.clearDraft) {
-      setDrafts(activeKey, "");
-      setComposerImages(activeKey, []);
-      setComposerQuotes(activeKey, []);
-      setComposerPastes(activeKey, []);
+    const failedDraft = params.draftToClear && snapshotComposerDraft(makeUid("failed-draft"), params.draftToClear);
+    if (failedDraft) {
+      writeComposerDraft(activeKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
     }
     if (initialCascade) clearUnread(host, initialCascade);
     scroll(true);
@@ -4403,6 +4438,9 @@ function App() {
       return true;
     } catch (error) {
       const errStr = String(error);
+      if (failedDraft) {
+        setFailedComposerDrafts(activeKey, (prev) => [...(prev ?? []), failedDraft]);
+      }
       setPendingUserEcho(activeKey, null);
       if (epochs.get(host) === epoch) {
         if (!params.allowWhilePending) {
@@ -6043,6 +6081,8 @@ function App() {
                               onInput={(val) => setDrafts(chatKey(), val)}
                               onSend={() => void send()}
                               onSendPayload={(payload) => void handleComposerPayload(payload)}
+                              failedDrafts={failedComposerDrafts[chatKey()] ?? []}
+                              onRestoreFailedDraft={restoreFailedComposerDraft}
                               onStop={() => void stopChat()}
                               disabled={!canChat()}
                               canSend={
