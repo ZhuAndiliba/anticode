@@ -105,3 +105,39 @@ test("mentions preserve the query and replace just the active token when browsin
   assert.equal(fileMentionAtCaret('compare @"含 空格/" '), undefined);
   assert.equal(fileMentionAtCaret("a@b"), undefined);
 });
+
+test("a new query retains the previous results until its own results arrive, preferring an exact cache entry", async () => {
+  const initial = [candidate("src/previous.ts")];
+  const fresh = [candidate("src/current.ts")];
+  const result = deferred();
+  const request = { ...scope, query: "current" };
+  const service = createFileCandidateService(() => result.promise);
+  const published = [];
+  const done = deferred();
+  scheduleFileCandidateRequest(service, request, (state) => {
+    published.push(state.items);
+    if (!state.loading) done.resolve();
+  }, 0, initial);
+  assert.deepEqual(published, [initial]);
+  result.resolve(fresh);
+  await done.promise;
+  assert.deepEqual(published, [initial, fresh]);
+  const cancel = scheduleFileCandidateRequest(service, request, ({ items }) => {
+    assert.deepEqual(items, fresh);
+  }, 0, initial);
+  cancel();
+});
+
+test("a failed explicit refresh does not force a new index on every query", async () => {
+  const flags = [];
+  const service = createFileCandidateService(async (_request, refresh) => {
+    flags.push(refresh);
+    throw new Error("scan timed out");
+  });
+  service.invalidate(scope);
+  await assert.rejects(service.load({ ...scope, query: "first" }), /timed out/);
+  await assert.rejects(service.load({ ...scope, query: "second" }), /timed out/);
+  service.invalidate(scope);
+  await assert.rejects(service.load({ ...scope, query: "third" }), /timed out/);
+  assert.deepEqual(flags, [true, false, true]);
+});

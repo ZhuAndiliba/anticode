@@ -2064,7 +2064,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     for (const [index, file] of files.slice(0, MAX_AUTOCOMPLETE_ITEMS).entries()) {
       const slashIdx = file.path.lastIndexOf("/");
       scored.push({
-        score: (q ? 99 : 20) - index,
+        score: (q ? 79 : 20) - index,
         opt: {
           kind: "mention",
           path: file.path,
@@ -2075,7 +2075,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       });
     }
     scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, MAX_AUTOCOMPLETE_ITEMS).map((s) => s.opt);
+    const shortlist = scored.slice(0, MAX_AUTOCOMPLETE_ITEMS);
+    const conversation = scored.find(({ opt }) => opt.kind === "conversation");
+    if (conversation && !shortlist.some(({ opt }) => opt.kind === "conversation")) {
+      shortlist[shortlist.length - 1] = conversation;
+    }
+    return shortlist.map((s) => s.opt);
   });
 
   const autocompleteVisible = createMemo(
@@ -2493,11 +2498,6 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       refreshMentionFiles();
       return;
     }
-    if (!autocompleteVisible() && fileLookup().loading && event.key === "Enter") {
-      event.preventDefault();
-      return;
-    }
-
     if (autocompleteVisible()) {
       const opts = autocompleteOptions();
       if (event.key === "ArrowDown") {

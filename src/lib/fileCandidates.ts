@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 
 export type FileCandidate = { path: string; directory: boolean };
 export type FileCandidateScope = { host: string; project: string };
@@ -61,11 +61,13 @@ export function createFileCandidateService(fetch: FetchCandidates) {
       if (scope.revision() !== revision) return EMPTY;
       const force = scope.refreshNeeded;
       const response = fetch(request, force);
-      if (force) scope.refreshing = response;
+      if (force) {
+        scope.refreshNeeded = false;
+        scope.refreshing = response;
+      }
       try {
         const items = await response;
         if (scope.revision() !== revision) return EMPTY;
-        if (force) scope.refreshNeeded = false;
         cache.delete(key);
         cache.set(key, { scope: scopeKey(request), items });
         if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
@@ -83,6 +85,7 @@ export function createFileCandidateService(fetch: FetchCandidates) {
 
   return {
     peek, invalidate, load,
+    cached: (request: FileCandidateRequest) => cache.get(queryKey(request))?.items,
     revision: (request: FileCandidateScope) => getScope(request).revision(),
   };
 }
@@ -97,9 +100,10 @@ export function scheduleFileCandidateRequest(
   request: FileCandidateRequest,
   publish: (state: LookupState) => void,
   delay = QUERY_DELAY_MS,
+  previous: CandidateList = EMPTY,
 ): () => void {
   const revision = service.revision(request);
-  const items = service.peek(request);
+  const items = service.cached(request) ?? previous;
   let cancelled = false;
   const current = () => !cancelled && revision === service.revision(request);
   publish({ items, loading: true });
@@ -107,7 +111,7 @@ export function scheduleFileCandidateRequest(
     if (!current()) return;
     void service.load(request).then(
       (results) => { if (current()) publish({ items: results, loading: false }); },
-      (error) => { if (current()) publish({ items, loading: false, error: String(error) }); },
+      (error) => { if (current()) publish({ items: service.peek(request), loading: false, error: String(error) }); },
     );
   }, delay);
   return () => {
@@ -124,19 +128,27 @@ export function createFileCandidateLookup(
     const service = getService();
     const request = getRequest();
     if (!service || !request?.host || !request.project) return;
-    const key = JSON.stringify([queryKey(request), service.revision(request), request.consumer ?? ""]);
-    return { service, request, key };
+    const scope = JSON.stringify([scopeKey(request), service.revision(request), request.consumer ?? ""]);
+    const key = JSON.stringify([queryKey(request), scope]);
+    return { service, request, key, scope };
   }, undefined, { equals: (a, b) => a?.service === b?.service && a?.key === b?.key });
   const [snapshot, setSnapshot] = createSignal<{
     target: NonNullable<ReturnType<typeof active>>;
     state: LookupState;
   }>();
+  const retained = (target: NonNullable<ReturnType<typeof active>>, previous = snapshot()) =>
+    previous?.target.service === target.service && previous.target.scope === target.scope
+      ? previous.state.items : EMPTY;
   createEffect(() => {
     const target = active();
-    if (!target) return;
+    if (!target) {
+      setSnapshot(undefined);
+      return;
+    }
+    const previous = untrack(() => retained(target));
     onCleanup(scheduleFileCandidateRequest(target.service, target.request, (state) => {
       setSnapshot({ target, state });
-    }));
+    }, QUERY_DELAY_MS, previous));
   });
   return () => {
     const target = active();
@@ -144,7 +156,7 @@ export function createFileCandidateLookup(
     const result = snapshot();
     return result?.target === target
       ? result.state
-      : { items: target.service.peek(target.request), loading: true };
+      : { items: target.service.cached(target.request) ?? retained(target, result), loading: true };
   };
 }
 

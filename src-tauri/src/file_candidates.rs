@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::Path,
     process::Stdio,
     sync::Arc,
@@ -15,20 +15,36 @@ use tokio::{io::AsyncReadExt, sync::Mutex, time::timeout};
 
 const MAX_SCOPES: usize = 4;
 const INDEX_TTL: Duration = Duration::from_secs(120);
+const INDEX_FAILURE_TTL: Duration = Duration::from_secs(30);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESULTS: usize = 80;
 
 const FIND_CANDIDATES: &str = r#"
 cd -- "$1" || exit 2
+[ -r . ] && [ -x . ] || exit 2
 find . \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name .next -o -name __pycache__ -o -name .venv \) -prune \) -o \
   \( -type d -o -type f \) -exec sh -c '
     for path do
       [ "$path" = . ] && continue
-      if [ -d "$path" ]; then kind=d; else kind=f; fi
+      if [ -d "$path" ]; then kind=d; elif [ -f "$path" ]; then kind=f; else continue; fi
       printf "%s%s\000" "$kind" "${path#./}"
     done
-  ' sh {} +
+  ' sh {} + 2>/dev/null
+status=$?
+[ "$status" -le 1 ] || exit "$status"
+if command -v git >/dev/null 2>&1; then
+  {
+    git ls-files --others --ignored --exclude-standard --directory -z 2>/dev/null
+    git ls-files --cached --ignored --exclude-standard -z 2>/dev/null
+  } | xargs -0 sh -c 'for path do printf "i%s\000" "$path"; done' sh
+fi
+if command -v rg >/dev/null 2>&1; then
+  printf "r\000"
+  rg --files --hidden --no-messages --null \
+    -g '!.git' -g '!node_modules' -g '!target' -g '!dist' -g '!.next' -g '!__pycache__' -g '!.venv' \
+    . 2>/dev/null | xargs -0 sh -c 'for path do printf "r%s\000" "${path#./}"; done' sh
+fi
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -44,7 +60,8 @@ struct IndexedCandidate {
 }
 
 struct FileIndex(Vec<IndexedCandidate>);
-type Slot = Arc<Mutex<Option<(Instant, Arc<FileIndex>)>>>;
+type CachedIndex = Result<Arc<FileIndex>, Arc<str>>;
+type Slot = Arc<Mutex<Option<(Instant, CachedIndex)>>>;
 
 #[derive(Default)]
 pub struct FileCandidateCache {
@@ -80,16 +97,31 @@ impl FileCandidateCache {
         let index = {
             let mut cached = slot.lock().await;
             if let Some((built, index)) = cached.as_ref()
-                && built.elapsed() < INDEX_TTL
-                && (!refresh || *built >= started)
+                && (if refresh {
+                    *built >= started
+                } else {
+                    built.elapsed()
+                        < if index.is_ok() {
+                            INDEX_TTL
+                        } else {
+                            INDEX_FAILURE_TTL
+                        }
+                })
             {
                 index.clone()
             } else {
-                let index = Arc::new(scan(&target.await?, root).await?);
+                let result = timeout(INDEX_TIMEOUT, async { scan(&target.await?, root).await })
+                    .await
+                    .context("Timed out indexing project files")
+                    .and_then(|result| result);
+                let index = result
+                    .map(Arc::new)
+                    .map_err(|err| Arc::<str>::from(format!("{err:#}")));
                 *cached = Some((Instant::now(), index.clone()));
                 index
             }
-        };
+        }
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
         tokio::task::spawn_blocking(move || index.search(&query))
             .await
             .context("File search worker panicked")
@@ -125,6 +157,9 @@ impl FileIndex {
         };
         let lowered = term.to_lowercase();
         let term = lowered.as_str();
+        let lower_folder = folder
+            .filter(|folder| !folder.is_empty())
+            .map(|folder| format!("{}/", folder.to_lowercase()));
         let mut matches = self
             .0
             .iter()
@@ -136,10 +171,19 @@ impl FileIndex {
                     .map_or("", |(parent, _)| parent);
                 if let Some(folder) = folder
                     && folder != parent
+                    && (term.is_empty()
+                        || (!folder.is_empty()
+                            && !parent
+                                .strip_prefix(folder)
+                                .is_some_and(|p| p.starts_with('/'))))
                 {
                     return None;
                 }
-                let base = entry.lower.rsplit('/').next().unwrap_or_default();
+                let path = lower_folder
+                    .as_deref()
+                    .and_then(|folder| entry.lower.strip_prefix(folder))
+                    .unwrap_or(&entry.lower);
+                let base = path.rsplit('/').next().unwrap_or_default();
                 let score = if term.is_empty() {
                     i64::from(entry.item.directory)
                 } else if base == term {
@@ -148,12 +192,12 @@ impl FileIndex {
                     700
                 } else if let Some(offset) = base.find(term) {
                     600 - offset.min(100) as i64
-                } else if let Some(offset) = entry.lower.find(term) {
+                } else if let Some(offset) = path.find(term) {
                     450 - offset.min(100) as i64
                 } else if let Some(span) = subsequence_span(base, term) {
                     300 - span.min(150) as i64
                 } else {
-                    150 - subsequence_span(&entry.lower, term)?.min(150) as i64
+                    150 - subsequence_span(path, term)?.min(150) as i64
                 };
                 Some((score, &entry.item))
             })
@@ -212,17 +256,30 @@ fn subsequence_span(text: &str, query: &str) -> Option<usize> {
     None
 }
 
-fn scan_local(root: &Path) -> Result<FileIndex> {
+fn scan_local(
+    root: &Path,
+    ignores: &HashSet<String>,
+    visible: Option<&HashSet<String>>,
+    deadline: Instant,
+) -> Result<FileIndex> {
     let mut entries = Vec::new();
     let mut bytes = 0;
     let mut queue = vec![(root.to_owned(), String::new())];
     while let Some((path, parent)) = queue.pop() {
+        ensure!(
+            Instant::now() < deadline,
+            "Timed out indexing project files"
+        );
         let children = match std::fs::read_dir(path) {
             Ok(children) => children,
             Err(err) if parent.is_empty() => return Err(err).context("Opening project directory"),
             Err(_) => continue,
         };
         for child in children.flatten() {
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out indexing project files"
+            );
             let name = child.file_name();
             let Some(name) = name.to_str().filter(|name| valid_name(name)) else {
                 continue;
@@ -238,6 +295,12 @@ fn scan_local(root: &Path) -> Result<FileIndex> {
             } else {
                 format!("{parent}/{name}")
             };
+            if ignores.contains(&path) {
+                continue;
+            }
+            if kind.is_file() && visible.is_some_and(|files| !files.contains(&path)) {
+                continue;
+            }
             bytes += path.len() + 2;
             ensure!(
                 bytes <= MAX_INDEX_BYTES,
@@ -256,13 +319,31 @@ fn scan_local(root: &Path) -> Result<FileIndex> {
 }
 
 fn parse_candidates(output: &[u8]) -> FileIndex {
+    let ignores = ignored_paths(
+        output
+            .split(|b| *b == 0)
+            .filter_map(|r| r.strip_prefix(b"i")),
+    );
+    let visible = output.split(|b| *b == 0).any(|r| r == b"r").then(|| {
+        ignored_paths(
+            output
+                .split(|b| *b == 0)
+                .filter_map(|r| r.strip_prefix(b"r")),
+        )
+    });
     FileIndex::new(
         output
             .split(|b| *b == 0)
             .filter_map(|record| {
                 let (&kind, path) = record.split_first()?;
                 let path = std::str::from_utf8(path).ok()?;
-                if !matches!(kind, b'd' | b'f') || !path.split('/').all(valid_name) {
+                if !matches!(kind, b'd' | b'f')
+                    || !path.split('/').all(valid_name)
+                    || is_ignored(path, &ignores)
+                {
+                    return None;
+                }
+                if kind == b'f' && visible.as_ref().is_some_and(|files| !files.contains(path)) {
                     return None;
                 }
                 Some(FileCandidate {
@@ -274,14 +355,142 @@ fn parse_candidates(output: &[u8]) -> FileIndex {
     )
 }
 
+fn ignored_paths<'a>(records: impl Iterator<Item = &'a [u8]>) -> HashSet<String> {
+    records
+        .filter_map(|bytes| {
+            let path = std::str::from_utf8(bytes).ok()?.trim_end_matches('/');
+            (!path.is_empty()).then(|| path.to_owned())
+        })
+        .collect()
+}
+
+fn is_ignored(mut path: &str, ignores: &HashSet<String>) -> bool {
+    loop {
+        if ignores.contains(path) {
+            return true;
+        }
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return false;
+        };
+        path = parent;
+    }
+}
+
+async fn local_ignores(root: &Path) -> Result<HashSet<String>> {
+    let mut ignores = HashSet::new();
+    for args in [
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ][..],
+        &[
+            "ls-files",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ][..],
+    ] {
+        let Ok(mut child) = hidden_command("git")
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            break;
+        };
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("Missing git stdout")?
+            .take((MAX_INDEX_BYTES + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() <= MAX_INDEX_BYTES,
+            "Project file index exceeds the size limit"
+        );
+        if !child.wait().await?.success() {
+            break;
+        }
+        ignores.extend(ignored_paths(output.split(|b| *b == 0)));
+    }
+    Ok(ignores)
+}
+
+async fn local_visible_files(root: &Path) -> Result<Option<HashSet<String>>> {
+    let mut command = hidden_command("rg");
+    command.args(["--files", "--hidden", "--no-messages", "--null"]);
+    for dir in IGNORED_DIRS {
+        command.arg("-g").arg(format!("!{dir}"));
+    }
+    let Ok(mut child) = command
+        .arg(".")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let mut output = Vec::new();
+    child
+        .stdout
+        .take()
+        .context("Missing rg stdout")?
+        .take((MAX_INDEX_BYTES + 1) as u64)
+        .read_to_end(&mut output)
+        .await?;
+    ensure!(
+        output.len() <= MAX_INDEX_BYTES,
+        "Project file index exceeds the size limit"
+    );
+    if !matches!(child.wait().await?.code(), Some(0..=2)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        ignored_paths(output.split(|b| *b == 0).map(|path| {
+            path.strip_prefix(b"./")
+                .or_else(|| path.strip_prefix(b".\\"))
+                .unwrap_or(path)
+        }))
+        .into_iter()
+        .map(|path| {
+            if cfg!(windows) {
+                path.replace('\\', "/")
+            } else {
+                path
+            }
+        })
+        .collect(),
+    ))
+}
+
 async fn scan(target: &ResolvedTarget, root: String) -> Result<FileIndex> {
     let output = match &target.transport {
         TargetTransport::Local => {
-            return tokio::task::spawn_blocking(move || scan_local(Path::new(&root)))
-                .await
-                .context("File index worker panicked")?;
+            let deadline = Instant::now() + INDEX_TIMEOUT;
+            let (ignores, visible) = tokio::try_join!(
+                local_ignores(Path::new(&root)),
+                local_visible_files(Path::new(&root))
+            )?;
+            return tokio::task::spawn_blocking(move || {
+                scan_local(Path::new(&root), &ignores, visible.as_ref(), deadline)
+            })
+            .await
+            .context("File index worker panicked")?;
         }
-        TargetTransport::Wsl { distro } => timeout(INDEX_TIMEOUT, async {
+        TargetTransport::Wsl { distro } => {
             let mut child = hidden_command("wsl.exe")
                 .args([
                     "-d",
@@ -312,11 +521,9 @@ async fn scan(target: &ResolvedTarget, root: String) -> Result<FileIndex> {
                 "Project file index exceeds the size limit"
             );
             ensure!(child.wait().await?.success(), "WSL file indexing failed");
-            Ok::<_, anyhow::Error>(output)
-        })
-        .await
-        .context("Timed out indexing WSL project")??,
-        TargetTransport::Ssh(settings) => timeout(INDEX_TIMEOUT, async {
+            output
+        }
+        TargetTransport::Ssh(settings) => {
             let mut pooled = ssh::open_pooled_session(settings).await?;
             let channel = &mut pooled.channel;
             channel
@@ -339,10 +546,8 @@ async fn scan(target: &ResolvedTarget, root: String) -> Result<FileIndex> {
                 }
             }
             ensure!(status == Some(0), "SSH file indexing failed");
-            Ok::<_, anyhow::Error>(output)
-        })
-        .await
-        .context("Timed out indexing SSH project")??,
+            output
+        }
     };
     tokio::task::spawn_blocking(move || parse_candidates(&output))
         .await
@@ -385,7 +590,13 @@ mod tests {
         root.write("z 中文/目标 unique-target.ts");
         root.write("z 中文/sub/another-target.ts");
         std::fs::create_dir(root.0.join("z 中文/empty")).unwrap();
-        let index = scan_local(&root.0).unwrap();
+        let index = scan_local(
+            &root.0,
+            &HashSet::new(),
+            None,
+            Instant::now() + INDEX_TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(index.0.len(), 2206);
         assert_eq!(index.search("filler").len(), MAX_RESULTS);
         assert_eq!(
@@ -404,6 +615,48 @@ mod tests {
         assert!(children[0].directory);
         assert!(index.search("z 中文/empty/").is_empty());
         assert!(index.search("missing/").is_empty());
+        assert_eq!(
+            index.search("z 中文/another-target")[0].path,
+            "z 中文/sub/another-target.ts"
+        );
+        assert!(index.search("z 中文/filler").is_empty());
+    }
+
+    #[test]
+    fn local_index_obeys_expired_deadline() {
+        let root = Fixture::new();
+        let result = scan_local(&root.0, &HashSet::new(), None, Instant::now());
+        assert!(matches!(result, Err(err) if err.to_string().contains("Timed out")));
+    }
+
+    #[tokio::test]
+    async fn candidate_index_caches_failure_until_refresh() {
+        let cache = FileCandidateCache::default();
+        let root = Fixture::new();
+        let project = root.0.to_str().unwrap();
+        let result = cache
+            .search("host", project, "a".into(), false, async {
+                anyhow::bail!("Project file index exceeds the size limit")
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("size limit"));
+        let result = cache
+            .search("host", project, "b".into(), false, async {
+                panic!("cached failure should prevent a rescan")
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("size limit"));
+        root.write("b.txt");
+        let refreshed = cache
+            .search("host", project, "b".into(), true, async {
+                Ok(ResolvedTarget {
+                    transport: TargetTransport::Local,
+                    host: ssh::local_host(),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed[0].path, "b.txt");
     }
 
     #[tokio::test]
@@ -479,12 +732,23 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn remote_file_candidates_use_same_names_and_ignores_as_local() {
+    #[tokio::test]
+    async fn remote_file_candidates_use_same_names_and_ignores_as_local() {
         let root = Fixture::new();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root.0)
+                .status()
+                .unwrap()
+                .success()
+        );
         root.write(".gitignore");
         std::fs::write(root.0.join(".gitignore"), "ignored.txt\n").unwrap();
         root.write("ignored.txt");
+        root.write(".ignore");
+        std::fs::write(root.0.join(".ignore"), "rg-ignored.txt\n").unwrap();
+        root.write("rg-ignored.txt");
         root.write("含 空格/子文件.txt");
         root.write("node_modules/package/index.ts");
         std::fs::create_dir(root.0.join("empty")).unwrap();
@@ -496,7 +760,24 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         let remote = parse_candidates(&output.stdout);
-        let local = scan_local(&root.0).unwrap();
+        let ignores = local_ignores(&root.0).await.unwrap();
+        let visible = local_visible_files(&root.0).await.unwrap();
+        let local = scan_local(
+            &root.0,
+            &ignores,
+            visible.as_ref(),
+            Instant::now() + INDEX_TIMEOUT,
+        )
+        .unwrap();
+        assert!(
+            local
+                .search("ignored.txt")
+                .iter()
+                .all(|file| file.path != "ignored.txt")
+        );
+        if visible.is_some() {
+            assert!(local.search("rg-ignored.txt").is_empty());
+        }
         let items = |index: FileIndex| {
             index
                 .0
@@ -505,5 +786,34 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(items(remote), items(local));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_index_preserves_results_when_find_hits_unreadable_subdirectory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = Fixture::new();
+        root.write("accessible.txt");
+        root.write("unreadable/hidden.txt");
+        let unreadable = root.0.join("unreadable");
+        if std::fs::metadata(&unreadable).unwrap().uid() == 0 {
+            return;
+        }
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let raw = std::process::Command::new("find")
+            .arg(&root.0)
+            .output()
+            .unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", FIND_CANDIDATES, "agd"])
+            .arg(&root.0)
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(raw.status.code(), Some(1));
+        assert!(output.status.success());
+        let index = parse_candidates(&output.stdout);
+        assert_eq!(index.search("accessible")[0].path, "accessible.txt");
+        assert!(index.search("hidden").is_empty());
     }
 }
