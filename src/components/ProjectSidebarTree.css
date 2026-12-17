@@ -568,11 +568,19 @@
   margin-top: 6px;
 }
 
+.ag-tree-unmapped-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
 .ag-tree-unmapped-head {
   display: flex;
   align-items: center;
   gap: 5px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 5px 6px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -586,6 +594,18 @@
 .ag-tree-unmapped-head:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.ag-tree-unmapped-add {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.ag-tree-unmapped-row:hover .ag-tree-unmapped-add,
+.ag-tree-unmapped-row:focus-within .ag-tree-unmapped-add {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* Bottom collapsible archived drawer */

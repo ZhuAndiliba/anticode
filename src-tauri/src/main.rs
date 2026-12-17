@@ -2211,9 +2211,14 @@ async fn list_conversations(
             !*hydrated || force_refresh.unwrap_or(false)
         };
 
+        let project_filter = project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let mut live = chat::list_conversations_hydrated(
             &session.remote,
-            project.as_deref(),
+            project_filter,
             &known_ids,
             should_hydrate,
         )
@@ -2237,7 +2242,7 @@ async fn list_conversations(
             live.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
         }
 
-        if project.is_some() {
+        if project_filter.is_some() {
             return Ok(live);
         }
 
@@ -2610,6 +2615,35 @@ async fn delete_conversation(
     .map_err(error)
 }
 
+fn resolve_dispatch_workspace_paths(
+    store: &workspaces::WorkspaceStore,
+    host: &str,
+    existing_cascade: Option<&str>,
+    workspace_id: Option<&str>,
+    project: &str,
+    workspace_paths: Option<&[String]>,
+) -> Result<Vec<String>> {
+    let project_trimmed = project.trim();
+    let has_ws_id = workspace_id.is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_paths =
+        workspace_paths.is_some_and(|paths| paths.iter().any(|p| !p.trim().is_empty()));
+    if existing_cascade.is_none() {
+        if project_trimmed.is_empty() && !has_ws_id && !has_explicit_paths {
+            return Ok(Vec::new());
+        }
+        return store.resolve_workspace_paths(host, workspace_id, project_trimmed, workspace_paths);
+    }
+    Ok(store
+        .resolve_workspace_paths(host, workspace_id, project_trimmed, workspace_paths)
+        .unwrap_or_else(|_| {
+            if project_trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![project_trimmed.to_owned()]
+            }
+        }))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_message(
@@ -2631,31 +2665,16 @@ async fn dispatch_message(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let project_trimmed = project.trim().to_owned();
-        let effective_paths = if existing_cascade.is_none() {
-            state.workspaces.lock().await.resolve_workspace_paths(
+        let effective_paths = {
+            let store = state.workspaces.lock().await;
+            resolve_dispatch_workspace_paths(
+                &store,
                 &host,
+                existing_cascade,
                 workspace_id.as_deref(),
                 &project_trimmed,
                 workspace_paths.as_deref(),
             )?
-        } else {
-            state
-                .workspaces
-                .lock()
-                .await
-                .resolve_workspace_paths(
-                    &host,
-                    workspace_id.as_deref(),
-                    &project_trimmed,
-                    workspace_paths.as_deref(),
-                )
-                .unwrap_or_else(|_| {
-                    if project_trimmed.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![project_trimmed.clone()]
-                    }
-                })
         };
         let primary_project = effective_paths
             .first()
@@ -2853,31 +2872,16 @@ async fn send_message(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let project_trimmed = project.trim().to_owned();
-        let effective_paths = if existing_cascade.is_none() {
-            state.workspaces.lock().await.resolve_workspace_paths(
+        let effective_paths = {
+            let store = state.workspaces.lock().await;
+            resolve_dispatch_workspace_paths(
+                &store,
                 &host,
+                existing_cascade,
                 workspace_id.as_deref(),
                 &project_trimmed,
                 workspace_paths.as_deref(),
             )?
-        } else {
-            state
-                .workspaces
-                .lock()
-                .await
-                .resolve_workspace_paths(
-                    &host,
-                    workspace_id.as_deref(),
-                    &project_trimmed,
-                    workspace_paths.as_deref(),
-                )
-                .unwrap_or_else(|_| {
-                    if project_trimmed.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![project_trimmed.clone()]
-                    }
-                })
         };
         let primary_project = effective_paths
             .first()
@@ -5342,5 +5346,42 @@ mod tests {
             extract_oauth_auth_code("https://antigravity.google/oauth-callback?state=xyz").is_err()
         );
         assert!(extract_oauth_auth_code("4/0Ab extra").is_err());
+    }
+
+    #[test]
+    fn ensure_project_still_rejects_empty_and_unregistered_paths() {
+        let mut store = workspaces::WorkspaceStore::default();
+        store
+            .create_workspace(
+                "local",
+                vec!["/home/me/app".to_owned(), "/home/me/shared".to_owned()],
+                Some("App".to_owned()),
+                None,
+            )
+            .unwrap();
+        assert!(store.contains_path("local", "/home/me/app"));
+        assert!(store.contains_path("local", "/home/me/shared"));
+        assert!(!store.contains_path("local", ""));
+        assert!(!store.contains_path("local", "/home/me/other"));
+        assert!(!store.contains_path("missing", ""));
+
+        // Standalone project-less chat is allowed on dispatch while unconfigured non-empty paths are rejected
+        assert_eq!(
+            resolve_dispatch_workspace_paths(&store, "local", None, None, "", None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            resolve_dispatch_workspace_paths(&store, "missing", None, None, "   ", None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            resolve_dispatch_workspace_paths(&store, "local", None, None, "/home/me/other", None)
+                .is_err()
+        );
+        assert_eq!(
+            resolve_dispatch_workspace_paths(&store, "local", None, None, "/home/me/app", None)
+                .unwrap(),
+            vec!["/home/me/app".to_owned(), "/home/me/shared".to_owned()]
+        );
     }
 }

@@ -136,4 +136,11 @@ test("restored temporary conversation lookup prefers isolated temp IDs and keeps
   assert.equal(findRestoredTemporaryCascadeId([
     JSON.stringify(["ssh", "/proj", "__new__:t9"]),
   ], "local", "/proj"), undefined);
+  assert.equal(findRestoredTemporaryCascadeId([
+    JSON.stringify(["local", "/proj", "__new__:t1"]),
+    JSON.stringify(["local", "", "__new__:standalone"]),
+  ], "local", ""), "__new__:standalone");
+  assert.equal(findRestoredTemporaryCascadeId([
+    JSON.stringify(["local", "", "__new__:standalone"]),
+  ], "", ""), undefined);
 });

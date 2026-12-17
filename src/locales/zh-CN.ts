@@ -486,6 +486,7 @@ export const messages = {
     emptyTitle: "今天想做什么？",
     emptyDescriptionPrefix: "可以询问关于 ",
     emptyDescriptionSuffix: " 的任何问题，或从下方示例开始。",
+    emptyNoProjectDescription: "当前对话未关联项目目录，可直接向 AntiCode 提问或讨论任意主题。",
     starterPrompts: ["总结这个项目的结构", "解释核心代码是如何组织的"],
     starterPromptCards: [
       {
@@ -519,6 +520,7 @@ export const messages = {
     thinking: "思考中…",
     inputAriaLabel: "输入对话消息",
     inputPlaceholder: "询问 Antigravity 关于此项目的问题…",
+    inputPlaceholderNoProject: "直接向 AntiCode 提问…",
     modelAriaLabel: "选择模型",
     loadingModels: "加载模型中…",
     sendMessage: "发送消息",
@@ -1797,6 +1799,7 @@ export const projectSidebarTreeText = {
   span5: "展开其余 ",
   span6: " 条",
   span8: "其他会话",
+  newUnmappedChat: "新建无项目对话",
   agTreeOverflowToggle: (hiddenUnmapped: unknown) => `展开其余 ${hiddenUnmapped} 条`,
   agTreeArchivedLabel: "已归档 (",
   placeholder: "筛选已归档会话...",

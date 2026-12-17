@@ -2489,7 +2489,11 @@ pub async fn list_conversations_hydrated(
     extra_known_ids: &[String],
     hydrate_from_disk: bool,
 ) -> Result<Vec<ConversationSummary>> {
-    let project_uri = project.map(workspace_uri).transpose()?;
+    let project_uri = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(workspace_uri)
+        .transpose()?;
     let (mut response, product_items) = tokio::try_join!(
         remote.unary("GetAllCascadeTrajectories", json!({})),
         async { Ok(fetch_product_conversations(remote).await) },
@@ -3749,6 +3753,15 @@ pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
 }
 
 pub fn build_workspace_uris(paths: &[String]) -> Result<Vec<String>> {
+    let uris = start_cascade_workspace_uris_for_paths(paths)?;
+    ensure!(
+        !uris.is_empty(),
+        "At least one workspace directory path is required"
+    );
+    Ok(uris)
+}
+
+pub fn start_cascade_workspace_uris_for_paths(paths: &[String]) -> Result<Vec<String>> {
     let mut uris = Vec::new();
     for path in paths {
         let trimmed = path.trim();
@@ -3760,15 +3773,38 @@ pub fn build_workspace_uris(paths: &[String]) -> Result<Vec<String>> {
             uris.push(uri);
         }
     }
-    ensure!(
-        !uris.is_empty(),
-        "At least one workspace directory path is required"
-    );
     Ok(uris)
 }
 
+pub fn start_cascade_workspace_uris(path: &str) -> Result<Vec<String>> {
+    start_cascade_workspace_uris_for_paths(&[path.to_owned()])
+}
+
+pub fn start_cascade_payload(path: &str) -> Result<Value> {
+    Ok(json!({
+        "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+        "workspaceUris": start_cascade_workspace_uris(path)?
+    }))
+}
+
+pub fn validate_dispatch_project(
+    configured_projects: Option<&[String]>,
+    existing_cascade: Option<&str>,
+    project: &str,
+) -> Result<String> {
+    let project_trimmed = project.trim().to_owned();
+    if existing_cascade.is_none() && !project_trimmed.is_empty() {
+        let is_configured = configured_projects
+            .is_some_and(|paths| paths.iter().any(|path| path == &project_trimmed));
+        if !is_configured {
+            bail!("This project is not configured for the selected host.");
+        }
+    }
+    Ok(project_trimmed)
+}
+
 pub async fn start_with_paths(remote: &Remote, paths: &[String]) -> Result<String> {
-    let workspace_uris = build_workspace_uris(paths)?;
+    let workspace_uris = start_cascade_workspace_uris_for_paths(paths)?;
     let result = remote
         .unary(
             "StartCascade",
@@ -6064,6 +6100,62 @@ mod tests {
             "file:///tmp/my%20project"
         );
         assert_eq!(workspace_uri("/../tmp/../..").unwrap(), "file:///");
+    }
+
+    #[test]
+    fn start_cascade_workspace_uris_allows_empty_and_validates_non_empty_paths() {
+        assert_eq!(start_cascade_workspace_uris("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            start_cascade_workspace_uris("   \t ").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            start_cascade_payload("").unwrap(),
+            json!({
+                "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+                "workspaceUris": []
+            })
+        );
+        assert_eq!(
+            start_cascade_workspace_uris(" /tmp/my project ").unwrap(),
+            vec!["file:///tmp/my%20project"]
+        );
+        assert_eq!(
+            start_cascade_workspace_uris(r"D:\code\app").unwrap(),
+            vec!["file:///D:/code/app"]
+        );
+        assert!(start_cascade_workspace_uris("relative/path").is_err());
+        assert!(start_cascade_workspace_uris("~/project").is_err());
+        assert!(start_cascade_workspace_uris("/tmp/bad\0path").is_err());
+    }
+
+    #[test]
+    fn validate_dispatch_project_allows_empty_standalone_and_enforces_configured_projects() {
+        let configured = vec!["/home/dev/app".to_owned()];
+        // Standalone project-less new chats succeed even with zero configured projects.
+        assert_eq!(validate_dispatch_project(None, None, "").unwrap(), "");
+        assert_eq!(validate_dispatch_project(Some(&[]), None, "   ").unwrap(), "");
+        assert_eq!(
+            validate_dispatch_project(Some(&configured), None, "").unwrap(),
+            ""
+        );
+        // Configured projects succeed (and trim outer whitespace).
+        assert_eq!(
+            validate_dispatch_project(Some(&configured), None, " /home/dev/app ").unwrap(),
+            "/home/dev/app"
+        );
+        // Unregistered non-empty projects remain blocked for new chats.
+        assert!(validate_dispatch_project(None, None, "/home/dev/other").is_err());
+        assert!(validate_dispatch_project(Some(&configured), None, "/home/dev/other").is_err());
+        // Existing cascades can continue regardless of whether the project is configured.
+        assert_eq!(
+            validate_dispatch_project(None, Some("cid-123"), "/home/dev/other").unwrap(),
+            "/home/dev/other"
+        );
+        assert_eq!(
+            validate_dispatch_project(None, Some("cid-123"), "").unwrap(),
+            ""
+        );
     }
 
     #[test]
