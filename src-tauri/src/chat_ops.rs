@@ -464,26 +464,54 @@ pub async fn move_conversation_project(
     cascade_id: &str,
     project_path: &str,
 ) -> Result<String> {
-    let cascade_id = chat::validate_cascade_id(cascade_id)?;
-    let uri = normalize_project_workspace_uri(project_path)?;
-    let normalized_path =
-        chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
+    let uris = move_conversation_workspace(remote, cascade_id, &[project_path.to_owned()]).await?;
+    uris.into_iter()
+        .next()
+        .context("项目工作区路径不能为空。")
+}
 
-    // Best-effort workspace tracking registration.
-    let _ = timeout(
-        Duration::from_secs(4),
-        remote.unary("AddTrackedWorkspace", json!({"workspace": uri})),
-    )
-    .await;
+pub async fn move_conversation_workspace(
+    remote: &Remote,
+    cascade_id: &str,
+    project_paths: &[String],
+) -> Result<Vec<String>> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let mut uris = Vec::new();
+    for raw_path in project_paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let uri = normalize_project_workspace_uri(trimmed)?;
+        if !uris.iter().any(|existing| existing == &uri) {
+            uris.push(uri);
+        }
+    }
+    if uris.is_empty() {
+        bail!("项目工作区路径不能为空。");
+    }
+
+    let primary_uri = uris[0].clone();
+    let normalized_primary = chat::workspace_path_from_uri(&primary_uri)
+        .unwrap_or_else(|| project_paths[0].trim().to_owned());
+
+    // Best-effort workspace tracking registration for all attached directories.
+    for uri in &uris {
+        let _ = timeout(
+            Duration::from_secs(4),
+            remote.unary("AddTrackedWorkspace", json!({"workspace": uri})),
+        )
+        .await;
+    }
 
     let annotations = json!({
-        "workspaceUri": uri,
-        "projectPath": normalized_path,
+        "workspaceUri": primary_uri,
+        "projectPath": normalized_primary,
     });
     let product_body = json!({
         "conversationId": cascade_id,
         "metadata": {
-            "workspaceUris": [uri],
+            "workspaceUris": uris,
         },
         "annotations": annotations,
     });
@@ -515,7 +543,7 @@ pub async fn move_conversation_project(
         }
     }
 
-    Ok(uri)
+    Ok(uris)
 }
 
 // Export conversation Markdown
@@ -1065,12 +1093,13 @@ async fn prepare_edit_target(
     }
 
     // A failed first-step revert falls back to a new conversation without deleting the source.
-    let project_path = chat::load_conversation(remote, cascade_id)
+    let workspace_paths = chat::load_conversation(remote, cascade_id)
         .await
         .ok()
-        .and_then(|loaded| loaded.workspace_paths.into_iter().next())
+        .map(|loaded| loaded.workspace_paths)
+        .filter(|paths| !paths.is_empty())
         .context("无法从首条消息回退重发：语言服务不支持回退且未解析到会话工作区路径。")?;
-    let fresh_id = chat::start(remote, &project_path).await?;
+    let fresh_id = chat::start_with_paths(remote, &workspace_paths).await?;
     let fresh_id = chat::validate_cascade_id(&fresh_id)?;
     if fresh_id == cascade_id {
         bail!("语言服务返回了原会话 ID，无法在新会话中重发。");

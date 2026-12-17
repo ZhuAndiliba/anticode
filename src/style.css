@@ -1136,6 +1136,26 @@ code {
   white-space: nowrap;
 }
 
+.breadcrumbs .ws-multi-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.breadcrumbs .ws-multi-pill:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
 .slash {
   color: var(--border-strong);
 }

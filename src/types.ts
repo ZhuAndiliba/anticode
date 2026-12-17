@@ -234,9 +234,17 @@ export type UserQuotaSummary = {
   rawQuotaSummary?: unknown;
 };
 
+export type Workspace = {
+  id: string;
+  name: string;
+  primaryPath: string;
+  paths: string[];
+};
+
 export type Sidebar = {
   hosts: Host[];
   projects: Record<string, string[]>;
+  workspaces?: Record<string, Workspace[]>;
   invalidated: string[];
   settings: AppSettings;
   conversations?: Record<string, ConversationSummary[]>;

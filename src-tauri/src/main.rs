@@ -3,7 +3,7 @@
 use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
-    ssh, swarm, terminal, updater, usage_analytics,
+    ssh, swarm, terminal, updater, usage_analytics, workspaces,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -212,7 +212,7 @@ struct AppState {
     ls: ls::LsManager,
     plugins: plugins::PluginHost,
     hosts: Mutex<HashMap<String, Connection>>,
-    projects: Mutex<Projects>,
+    workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
     conversations: Mutex<ConversationCache>,
     draft_storage: Mutex<()>,
@@ -233,6 +233,7 @@ struct AppState {
 struct Sidebar {
     hosts: Vec<ssh::Host>,
     projects: Projects,
+    workspaces: workspaces::HostWorkspacesMap,
     invalidated: Vec<String>,
     settings: ssh::AppSettings,
     conversations: BTreeMap<String, Vec<chat::ConversationSummary>>,
@@ -333,9 +334,9 @@ async fn projects_file(app: &AppHandle) -> Result<PathBuf> {
     Ok(dir.join("projects.json"))
 }
 
-async fn save_projects(path: &Path, projects: &Projects) -> Result<()> {
+async fn save_projects(path: &Path, store: &workspaces::WorkspaceStore) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_vec_pretty(projects)?).await?;
+    fs::write(&tmp, store.to_json_pretty()?).await?;
     if let Err(err) = fs::rename(&tmp, path).await {
         let _ = fs::remove_file(&tmp).await;
         return Err(err.into());
@@ -376,6 +377,7 @@ async fn save_conversations(path: &Path, cache: &ConversationCache) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 fn filter_visible_projects(projects: &Projects, settings: &ssh::AppSettings) -> Projects {
     let mut filtered = Projects::new();
     for (host, paths) in projects {
@@ -536,10 +538,17 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
             }
             per_host
         };
-        let projects = filter_visible_projects(&*state.projects.lock().await, &settings);
+        let (projects, workspaces) = {
+            let store = state.workspaces.lock().await;
+            (
+                store.legacy_visible_projects_map(&settings),
+                store.filter_visible(&settings),
+            )
+        };
         Ok(Sidebar {
             hosts,
             projects,
+            workspaces,
             invalidated,
             settings,
             conversations,
@@ -598,19 +607,13 @@ async fn save_ssh_host(
             && prev != saved.alias
         {
             // Migrate projects.json key when SSH alias is renamed
-            let mut projects = state.projects.lock().await;
-            let mut next = projects.clone();
-            if let Some(old_paths) = next.remove(prev) {
-                let target_paths = next.entry(saved.alias.clone()).or_default();
-                for path in old_paths {
-                    if !target_paths.contains(&path) {
-                        target_paths.push(path);
-                    }
-                }
+            let mut store = state.workspaces.lock().await;
+            let mut next = store.clone();
+            if next.rename_host(prev, &saved.alias) {
                 save_projects(&projects_file(&app).await?, &next).await?;
-                *projects = next;
+                *store = next;
             }
-            drop(projects);
+            drop(store);
 
             let _ = state.ls.rename_host(prev, &saved.alias).await;
             let _ = state
@@ -651,14 +654,13 @@ async fn delete_ssh_host(
         disconnect_host_internal(&state, &alias, true).await?;
         state.ssh.delete_ssh_host(&alias).await?;
 
-        let mut projects = state.projects.lock().await;
-        if projects.contains_key(&alias) {
-            let mut next = projects.clone();
-            next.remove(&alias);
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        if next.remove_host(&alias) {
             save_projects(&projects_file(&app).await?, &next).await?;
-            *projects = next;
+            *store = next;
         }
-        drop(projects);
+        drop(store);
 
         let _ = state.ls.remove_host(&alias).await;
         let _ = state
@@ -1014,6 +1016,44 @@ async fn ls_set_custom_path(
     .map_err(error)
 }
 
+async fn validate_host_directory_path(
+    state: &AppState,
+    host: &str,
+    raw_path: &str,
+) -> Result<String> {
+    let path = raw_path.trim().to_owned();
+    let targets = state.ssh.list_targets().await?;
+    let target = targets
+        .iter()
+        .find(|entry| entry.alias == host)
+        .context("This target client is not configured.")?;
+    match target.kind {
+        ssh::TargetKind::Wsl | ssh::TargetKind::Ssh => {
+            if !path.starts_with('/') {
+                bail!("WSL / SSH 目标请输入 Linux 绝对路径，例如 /home/me/project。");
+            }
+        }
+        ssh::TargetKind::Local => {
+            #[cfg(windows)]
+            if !chat::is_windows_drive_path(&path) {
+                bail!("Windows 本机请输入绝对路径，例如 D:\\code\\antigravity-desktop。");
+            }
+            #[cfg(not(windows))]
+            if !path.starts_with('/') {
+                bail!("本机目标请输入绝对路径，例如 /home/me/project。");
+            }
+        }
+    }
+    if path.is_empty()
+        || path.chars().any(char::is_control)
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        bail!("工作区目录路径无效，不允许包含控制字符或上级目录遍历（..）。");
+    }
+    chat::workspace_uri(&path)?;
+    Ok(ssh::clean_project_path_for_storage(&path))
+}
+
 #[tauri::command]
 async fn add_project(
     app: AppHandle,
@@ -1022,46 +1062,17 @@ async fn add_project(
     path: String,
 ) -> CommandResult<()> {
     Box::pin(async {
-        let path = path.trim().to_owned();
-        let targets = state.ssh.list_targets().await?;
-        let target = targets
-            .iter()
-            .find(|entry| entry.alias == host)
-            .context("This target client is not configured.")?;
-        match target.kind {
-            ssh::TargetKind::Wsl | ssh::TargetKind::Ssh => {
-                if !path.starts_with('/') {
-                    bail!("WSL / SSH 目标请输入 Linux 绝对路径，例如 /home/me/project。");
-                }
-            }
-            ssh::TargetKind::Local => {
-                #[cfg(windows)]
-                if !chat::is_windows_drive_path(&path) {
-                    bail!("Windows 本机请输入绝对路径，例如 D:\\code\\antigravity-desktop。");
-                }
-                #[cfg(not(windows))]
-                if !path.starts_with('/') {
-                    bail!("本机目标请输入绝对路径，例如 /home/me/project。");
-                }
-            }
-        }
-        chat::workspace_uri(&path)?;
+        let path = validate_host_directory_path(&state, &host, &path).await?;
         let mut settings = state.ssh.get_settings().await?;
         if settings.is_project_hidden(&host, &path) {
             settings.unhide_project(&host, &path);
             let _ = state.ssh.save_settings(settings).await?;
         }
-        let target_key = ssh::normalize_project_path_key(&path);
-        let mut projects = state.projects.lock().await;
-        let mut next = projects.clone();
-        let paths = next.entry(host).or_default();
-        if !paths
-            .iter()
-            .any(|existing| ssh::normalize_project_path_key(existing) == target_key)
-        {
-            paths.push(path);
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        if next.ensure_single_project(&host, &path) {
             save_projects(&projects_file(&app).await?, &next).await?;
-            *projects = next;
+            *store = next;
         }
         Ok(())
     })
@@ -1086,22 +1097,11 @@ async fn hide_project(
         settings.hide_project(&host, &path);
         let saved = state.ssh.save_settings(settings).await?;
 
-        let target_key = ssh::normalize_project_path_key(&path);
-        let mut projects = state.projects.lock().await;
-        if let Some(existing_paths) = projects.get(&host)
-            && existing_paths
-                .iter()
-                .any(|entry| ssh::normalize_project_path_key(entry) == target_key)
-        {
-            let mut next = projects.clone();
-            if let Some(list) = next.get_mut(&host) {
-                list.retain(|entry| ssh::normalize_project_path_key(entry) != target_key);
-                if list.is_empty() {
-                    next.remove(&host);
-                }
-            }
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        if next.hide_project_path(&host, &path) {
             save_projects(&projects_file(&app).await?, &next).await?;
-            *projects = next;
+            *store = next;
         }
         Ok(saved)
     })
@@ -1126,19 +1126,197 @@ async fn unhide_project(
         settings.unhide_project(&host, &path);
         let saved = state.ssh.save_settings(settings).await?;
 
-        let target_key = ssh::normalize_project_path_key(&path);
-        let mut projects = state.projects.lock().await;
-        let already_present = projects.get(&host).is_some_and(|list| {
-            list.iter()
-                .any(|entry| ssh::normalize_project_path_key(entry) == target_key)
-        });
-        if !already_present {
-            let mut next = projects.clone();
-            next.entry(host).or_default().push(path);
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        if next.ensure_single_project(&host, &path) {
             save_projects(&projects_file(&app).await?, &next).await?;
-            *projects = next;
+            *store = next;
         }
         Ok(saved)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn list_host_workspaces(
+    state: State<'_, AppState>,
+    host: String,
+) -> CommandResult<Vec<workspaces::Workspace>> {
+    let settings = state.ssh.get_settings().await.map_err(error)?;
+    Ok(state
+        .workspaces
+        .lock()
+        .await
+        .visible_for_host(&host, &settings))
+}
+
+#[tauri::command]
+async fn create_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    paths: Vec<String>,
+    name: Option<String>,
+    primary_path: Option<String>,
+) -> CommandResult<workspaces::Workspace> {
+    Box::pin(async {
+        if paths.is_empty() {
+            bail!("工作区至少需要包含一个目录。");
+        }
+        let mut validated_paths = Vec::with_capacity(paths.len());
+        for raw in paths {
+            validated_paths.push(validate_host_directory_path(&state, &host, &raw).await?);
+        }
+        let validated_primary = match primary_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(validate_host_directory_path(&state, &host, p).await?),
+            None => None,
+        };
+
+        let mut settings = state.ssh.get_settings().await?;
+        let mut settings_dirty = false;
+        for p in validated_paths.iter().chain(validated_primary.iter()) {
+            if settings.is_project_hidden(&host, p) {
+                settings.unhide_project(&host, p);
+                settings_dirty = true;
+            }
+        }
+        if settings_dirty {
+            let _ = state.ssh.save_settings(settings).await?;
+        }
+
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        let created = next.create_workspace(&host, validated_paths, name, validated_primary)?;
+        save_projects(&projects_file(&app).await?, &next).await?;
+        *store = next;
+        Ok(created)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn rename_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    workspace_id: String,
+    name: String,
+) -> CommandResult<workspaces::Workspace> {
+    Box::pin(async {
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        let updated = next.rename_workspace(&host, &workspace_id, &name)?;
+        save_projects(&projects_file(&app).await?, &next).await?;
+        *store = next;
+        Ok(updated)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn add_workspace_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    workspace_id: String,
+    path: String,
+) -> CommandResult<workspaces::Workspace> {
+    Box::pin(async {
+        let validated = validate_host_directory_path(&state, &host, &path).await?;
+        let mut settings = state.ssh.get_settings().await?;
+        if settings.is_project_hidden(&host, &validated) {
+            settings.unhide_project(&host, &validated);
+            let _ = state.ssh.save_settings(settings).await?;
+        }
+
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        let updated = next.add_dir(&host, &workspace_id, &validated)?;
+        save_projects(&projects_file(&app).await?, &next).await?;
+        *store = next;
+        Ok(updated)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn remove_workspace_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    workspace_id: String,
+    path: String,
+) -> CommandResult<workspaces::Workspace> {
+    Box::pin(async {
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        let updated = next.remove_dir(&host, &workspace_id, &path)?;
+        save_projects(&projects_file(&app).await?, &next).await?;
+        *store = next;
+        Ok(updated)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn set_workspace_primary_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    workspace_id: String,
+    path: String,
+) -> CommandResult<workspaces::Workspace> {
+    Box::pin(async {
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        let updated = next.set_primary_dir(&host, &workspace_id, &path)?;
+        save_projects(&projects_file(&app).await?, &next).await?;
+        *store = next;
+        Ok(updated)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn delete_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    workspace_id: String,
+    hide_paths: Option<bool>,
+) -> CommandResult<ssh::AppSettings> {
+    Box::pin(async {
+        let removed = {
+            let mut store = state.workspaces.lock().await;
+            let mut next = store.clone();
+            let removed = next.delete_workspace(&host, &workspace_id)?;
+            save_projects(&projects_file(&app).await?, &next).await?;
+            *store = next;
+            removed
+        };
+
+        let mut settings = state.ssh.get_settings().await?;
+        if hide_paths.unwrap_or(true) {
+            let store = state.workspaces.lock().await;
+            let mut dirty = false;
+            for p in &removed.paths {
+                if !store.contains_path(&host, p) && !settings.is_project_hidden(&host, p) {
+                    settings.hide_project(&host, p);
+                    dirty = true;
+                }
+            }
+            drop(store);
+            if dirty {
+                settings = state.ssh.save_settings(settings).await?;
+            }
+        }
+        Ok(settings)
     })
     .await
     .map_err(error)
@@ -2096,45 +2274,38 @@ async fn list_conversations(
             merged.len()
         ));
 
-        // Auto-sync official projects from LS and conversation workspace paths into the host's project list,
-        // while respecting settings.hidden_projects so hidden projects NEVER resurrect.
+        // Auto-sync official projects from LS and conversation workspace paths into the host's workspaces,
+        // while respecting settings.hidden_projects and never duplicating directories attached to multi-dir workspaces.
         let settings = state.ssh.get_settings().await.unwrap_or_default();
         let mut discovered_paths: Vec<String> = chat::list_discovered_projects(&session.remote)
             .await
             .into_iter()
+            .filter(|p| chat::workspace_uri(&p.path).is_ok())
             .map(|p| p.path)
             .collect();
+        let mut conv_path_groups: Vec<Vec<String>> = Vec::new();
         for item in &merged {
-            for p in &item.workspace_paths {
-                discovered_paths.push(p.clone());
+            let valid_paths: Vec<String> = item
+                .workspace_paths
+                .iter()
+                .filter(|p| chat::workspace_uri(p).is_ok())
+                .cloned()
+                .collect();
+            if valid_paths.len() > 1 {
+                conv_path_groups.push(valid_paths.clone());
+            }
+            for p in valid_paths {
+                discovered_paths.push(p);
             }
         }
-        if !discovered_paths.is_empty() {
-            let mut projects = state.projects.lock().await;
-            let mut next = projects.clone();
-            let entry = next.entry(host.clone()).or_default();
-            let mut existing_keys: std::collections::HashSet<String> = entry
-                .iter()
-                .filter_map(|p| chat::workspace_uri(p).ok())
-                .collect();
-            let mut changed = false;
-            for path in discovered_paths {
-                if settings.is_project_hidden(&host, &path) {
-                    continue;
-                }
-                let Ok(uri) = chat::workspace_uri(&path) else {
-                    continue;
-                };
-                if existing_keys.insert(uri) {
-                    entry.push(path);
-                    changed = true;
-                }
-            }
-            if changed
+        if !discovered_paths.is_empty() || !conv_path_groups.is_empty() {
+            let mut store = state.workspaces.lock().await;
+            let mut next = store.clone();
+            if next.sync_discovered(&host, &discovered_paths, &conv_path_groups, &settings)
                 && let Ok(file) = projects_file(&app).await
                 && save_projects(&file, &next).await.is_ok()
             {
-                *projects = next;
+                *store = next;
             }
         }
 
@@ -2159,15 +2330,10 @@ async fn list_host_projects(
 ) -> CommandResult<Vec<String>> {
     let settings = state.ssh.get_settings().await.map_err(error)?;
     Ok(state
-        .projects
+        .workspaces
         .lock()
         .await
-        .get(&host)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|path| !settings.is_project_hidden(&host, path))
-        .collect())
+        .legacy_visible_host_projects(&host, &settings))
 }
 
 #[tauri::command]
@@ -2456,6 +2622,8 @@ async fn dispatch_message(
     cascade_id: Option<String>,
     images: Option<Vec<chat::ImageAttachment>>,
     effort: Option<String>,
+    workspace_id: Option<String>,
+    workspace_paths: Option<Vec<String>>,
 ) -> CommandResult<String> {
     Box::pin(async {
         let existing_cascade = cascade_id
@@ -2463,50 +2631,76 @@ async fn dispatch_message(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let project_trimmed = project.trim().to_owned();
-        if existing_cascade.is_none()
-            && !state
-                .projects
+        let effective_paths = if existing_cascade.is_none() {
+            state.workspaces.lock().await.resolve_workspace_paths(
+                &host,
+                workspace_id.as_deref(),
+                &project_trimmed,
+                workspace_paths.as_deref(),
+            )?
+        } else {
+            state
+                .workspaces
                 .lock()
                 .await
-                .get(&host)
-                .is_some_and(|paths| paths.contains(&project_trimmed))
-        {
-            bail!("This project is not configured for the selected host.");
-        }
-        let session = session(&state, &host).await?;
-        if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
-            session
-                .remote
-                .unary(
-                    "AddTrackedWorkspace",
-                    json!({"workspace": chat::workspace_uri(&project_trimmed)?}),
+                .resolve_workspace_paths(
+                    &host,
+                    workspace_id.as_deref(),
+                    &project_trimmed,
+                    workspace_paths.as_deref(),
                 )
-                .await?;
+                .unwrap_or_else(|_| {
+                    if project_trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![project_trimmed.clone()]
+                    }
+                })
+        };
+        let primary_project = effective_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| project_trimmed.clone());
+        let session = session(&state, &host).await?;
+        if !effective_paths.is_empty() && text.trim().starts_with("/swarm ") {
+            for uri in chat::build_workspace_uris(&effective_paths)? {
+                session
+                    .remote
+                    .unary("AddTrackedWorkspace", json!({"workspace": uri}))
+                    .await?;
+            }
         }
         let cascade_id = match existing_cascade {
             Some(existing) => chat::validate_cascade_id(existing)?.to_owned(),
-            None => chat::start(&session.remote, &project_trimmed).await?,
+            None => chat::start_with_paths(&session.remote, &effective_paths).await?,
         };
-        if !project_trimmed.is_empty() {
+        if !primary_project.is_empty() {
             session
                 .project_cascades
                 .lock()
                 .await
-                .insert(project_trimmed.clone(), cascade_id.clone());
+                .insert(primary_project.clone(), cascade_id.clone());
         }
 
         let fallback_title = fallback_title_from_input(&text);
         let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
         let now = logging::now_utc_iso8601();
         {
-            let uri_and_path = (!project_trimmed.is_empty())
-                .then(|| chat::workspace_uri(&project_trimmed).ok())
-                .flatten()
-                .map(|uri| {
-                    let norm_path = chat::workspace_path_from_uri(&uri)
-                        .unwrap_or_else(|| project_trimmed.clone());
-                    (uri, norm_path)
-                });
+            let resolved_uris = if !effective_paths.is_empty() {
+                chat::build_workspace_uris(&effective_paths).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let resolved_paths: Vec<String> = resolved_uris
+                .iter()
+                .enumerate()
+                .map(|(idx, uri)| {
+                    chat::workspace_path_from_uri(uri)
+                        .or_else(|| effective_paths.get(idx).cloned())
+                        .unwrap_or_default()
+                })
+                .filter(|p| !p.is_empty())
+                .collect();
             let mut guard = state.conversations.lock().await;
             let list = guard.entry(cache_key.clone()).or_default();
             if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
@@ -2516,10 +2710,6 @@ async fn dispatch_message(
                     existing.title = fallback_title;
                 }
             } else {
-                let (workspace_uris, workspace_paths) = match uri_and_path {
-                    Some((uri, norm_path)) => (vec![uri], vec![norm_path]),
-                    None => (Vec::new(), Vec::new()),
-                };
                 list.insert(
                     0,
                     chat::ConversationSummary {
@@ -2529,8 +2719,8 @@ async fn dispatch_message(
                         status: "running".to_owned(),
                         created_at: Some(now.clone()),
                         updated_at: Some(now),
-                        workspace_uris,
-                        workspace_paths,
+                        workspace_uris: resolved_uris,
+                        workspace_paths: resolved_paths,
                         project_id: None,
                         archived: false,
                         pinned: false,
@@ -2563,11 +2753,27 @@ async fn subscribe_conversation(
     host: String,
     cascade_id: String,
     project: Option<String>,
+    roots: Option<Vec<String>>,
     on_update: Channel<chat::ConversationStreamEvent>,
 ) -> CommandResult<u64> {
     Box::pin(async {
         let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
         let project_trimmed = project.unwrap_or_default().trim().to_owned();
+        let extra_roots: Vec<String> = {
+            let store = state.workspaces.lock().await;
+            if let Some(root_list) = roots.filter(|list| !list.is_empty()) {
+                root_list
+                    .into_iter()
+                    .filter(|r| store.contains_path(&host, r))
+                    .collect()
+            } else if !project_trimmed.is_empty() {
+                store
+                    .resolve_workspace_paths(&host, None, &project_trimmed, None)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
         let session = session(&state, &host).await?;
         if !project_trimmed.is_empty() {
             session
@@ -2589,6 +2795,7 @@ async fn subscribe_conversation(
                 &session.remote,
                 cascade_id,
                 project_trimmed,
+                extra_roots,
                 active_streams,
                 rx,
                 on_update,
@@ -2636,6 +2843,8 @@ async fn send_message(
     images: Option<Vec<chat::ImageAttachment>>,
     effort: Option<String>,
     ephemeral: Option<bool>,
+    workspace_id: Option<String>,
+    workspace_paths: Option<Vec<String>>,
     on_update: Channel<chat::ChatEvent>,
 ) -> CommandResult<String> {
     Box::pin(async {
@@ -2644,29 +2853,48 @@ async fn send_message(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let project_trimmed = project.trim().to_owned();
-        if existing_cascade.is_none()
-            && !state
-                .projects
+        let effective_paths = if existing_cascade.is_none() {
+            state.workspaces.lock().await.resolve_workspace_paths(
+                &host,
+                workspace_id.as_deref(),
+                &project_trimmed,
+                workspace_paths.as_deref(),
+            )?
+        } else {
+            state
+                .workspaces
                 .lock()
                 .await
-                .get(&host)
-                .is_some_and(|paths| paths.contains(&project_trimmed))
-        {
-            bail!("This project is not configured for the selected host.");
-        }
-        let session = session(&state, &host).await?;
-        if !project_trimmed.is_empty() && text.trim().starts_with("/swarm ") {
-            session
-                .remote
-                .unary(
-                    "AddTrackedWorkspace",
-                    json!({"workspace": chat::workspace_uri(&project_trimmed)?}),
+                .resolve_workspace_paths(
+                    &host,
+                    workspace_id.as_deref(),
+                    &project_trimmed,
+                    workspace_paths.as_deref(),
                 )
-                .await?;
+                .unwrap_or_else(|_| {
+                    if project_trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![project_trimmed.clone()]
+                    }
+                })
+        };
+        let primary_project = effective_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| project_trimmed.clone());
+        let session = session(&state, &host).await?;
+        if !effective_paths.is_empty() && text.trim().starts_with("/swarm ") {
+            for uri in chat::build_workspace_uris(&effective_paths)? {
+                session
+                    .remote
+                    .unary("AddTrackedWorkspace", json!({"workspace": uri}))
+                    .await?;
+            }
         }
         let cascade_id = match existing_cascade {
             Some(existing) => chat::validate_cascade_id(existing)?.to_owned(),
-            None => chat::start(&session.remote, &project_trimmed).await?,
+            None => chat::start_with_paths(&session.remote, &effective_paths).await?,
         };
         let lock = session
             .active_cascades
@@ -2680,12 +2908,12 @@ async fn send_message(
             .context("This conversation already has a message in progress")?;
         let _stream_guard = ActiveStreamGuard::acquire(&state.active_streams);
         let is_ephemeral = ephemeral.unwrap_or(false);
-        if !is_ephemeral && !project_trimmed.is_empty() {
+        if !is_ephemeral && !primary_project.is_empty() {
             session
                 .project_cascades
                 .lock()
                 .await
-                .insert(project_trimmed.clone(), cascade_id.clone());
+                .insert(primary_project.clone(), cascade_id.clone());
         }
         let _ = on_update.send(chat::ChatEvent::Started {
             cascade_id: cascade_id.clone(),
@@ -2695,14 +2923,21 @@ async fn send_message(
             let fallback_title = fallback_title_from_input(&text);
             let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
             let now = logging::now_utc_iso8601();
-            let uri_and_path = (!project_trimmed.is_empty())
-                .then(|| chat::workspace_uri(&project_trimmed).ok())
-                .flatten()
-                .map(|uri| {
-                    let norm_path = chat::workspace_path_from_uri(&uri)
-                        .unwrap_or_else(|| project_trimmed.clone());
-                    (uri, norm_path)
-                });
+            let resolved_uris = if !effective_paths.is_empty() {
+                chat::build_workspace_uris(&effective_paths).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let resolved_paths: Vec<String> = resolved_uris
+                .iter()
+                .enumerate()
+                .map(|(idx, uri)| {
+                    chat::workspace_path_from_uri(uri)
+                        .or_else(|| effective_paths.get(idx).cloned())
+                        .unwrap_or_default()
+                })
+                .filter(|p| !p.is_empty())
+                .collect();
             let mut guard = state.conversations.lock().await;
             let list = guard.entry(cache_key.clone()).or_default();
             if let Some(existing) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
@@ -2711,10 +2946,6 @@ async fn send_message(
                     existing.title = fallback_title;
                 }
             } else {
-                let (workspace_uris, workspace_paths) = match uri_and_path {
-                    Some((uri, norm_path)) => (vec![uri], vec![norm_path]),
-                    None => (Vec::new(), Vec::new()),
-                };
                 list.insert(
                     0,
                     chat::ConversationSummary {
@@ -2724,8 +2955,8 @@ async fn send_message(
                         status: "running".to_owned(),
                         created_at: Some(now.clone()),
                         updated_at: Some(now),
-                        workspace_uris,
-                        workspace_paths,
+                        workspace_uris: resolved_uris,
+                        workspace_paths: resolved_paths,
                         project_id: None,
                         archived: false,
                         pinned: false,
@@ -2743,10 +2974,10 @@ async fn send_message(
             effort: normalize_optional_effort(effort),
             images: images.unwrap_or_default(),
         };
-        chat::send_message(
+        chat::send_message_in_roots(
             &session.remote,
             &cascade_id,
-            &project_trimmed,
+            &effective_paths,
             &model,
             text,
             opts,
@@ -2781,14 +3012,37 @@ async fn move_conversation_project(
     host: String,
     cascade_id: String,
     project_path: String,
+    workspace_id: Option<String>,
+    workspace_paths: Option<Vec<String>>,
 ) -> CommandResult<String> {
     Box::pin(async {
         let session = session(&state, &host).await?;
         let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
-        let uri = chat_ops::move_conversation_project(&session.remote, &cascade_id, &project_path)
-            .await?;
-        let norm_path =
-            chat::workspace_path_from_uri(&uri).unwrap_or_else(|| project_path.trim().to_owned());
+        let target_paths = state
+            .workspaces
+            .lock()
+            .await
+            .resolve_workspace_paths(
+                &host,
+                workspace_id.as_deref(),
+                &project_path,
+                workspace_paths.as_deref(),
+            )
+            .unwrap_or_else(|_| vec![project_path.trim().to_owned()]);
+        let uris =
+            chat_ops::move_conversation_workspace(&session.remote, &cascade_id, &target_paths)
+                .await?;
+        let norm_paths: Vec<String> = uris
+            .iter()
+            .enumerate()
+            .map(|(idx, uri)| {
+                chat::workspace_path_from_uri(uri)
+                    .or_else(|| target_paths.get(idx).cloned())
+                    .unwrap_or_default()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        let primary_uri = uris.first().cloned().unwrap_or_default();
 
         session
             .project_cascades
@@ -2801,8 +3055,8 @@ async fn move_conversation_project(
             let mut guard = state.conversations.lock().await;
             let list = guard.entry(cache_key).or_default();
             if let Some(existing) = list.iter_mut().find(|item| item.cascade_id == cascade_id) {
-                existing.workspace_uris = vec![uri.clone()];
-                existing.workspace_paths = vec![norm_path];
+                existing.workspace_uris = uris;
+                existing.workspace_paths = norm_paths;
                 existing.updated_at = Some(logging::now_utc_iso8601());
             }
             let snapshot = list.clone();
@@ -2818,7 +3072,7 @@ async fn move_conversation_project(
                 "conversations": updated_list,
             }),
         );
-        Ok(uri)
+        Ok(primary_uri)
     })
     .await
     .map_err(error)
@@ -3121,14 +3375,7 @@ async fn project_session(state: &AppState, host: &str, project: &str) -> Result<
 }
 
 async fn ensure_registered_project(state: &AppState, host: &str, project: &str) -> Result<()> {
-    ensure_project(&*state.projects.lock().await, host, project)
-}
-
-fn ensure_project(projects: &Projects, host: &str, project: &str) -> Result<()> {
-    if !projects
-        .get(host)
-        .is_some_and(|paths| paths.iter().any(|path| path == project))
-    {
+    if !state.workspaces.lock().await.contains_path(host, project) {
         bail!("unknownProject");
     }
     Ok(())
@@ -3289,11 +3536,23 @@ async fn get_diffs(
     state: State<'_, AppState>,
     host: String,
     project: String,
+    roots: Option<Vec<String>>,
 ) -> CommandResult<Vec<chat::FileDiffItem>> {
     let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
-    chat::get_diffs(&session.remote, &cascade, &project)
+    let effective_roots = match roots {
+        Some(list) if !list.is_empty() => {
+            for r in &list {
+                ensure_registered_project(&state, &host, r)
+                    .await
+                    .map_err(error)?;
+            }
+            list
+        }
+        _ => vec![project],
+    };
+    chat::get_diffs_in_roots(&session.remote, &cascade, &effective_roots)
         .await
         .map_err(error)
 }
@@ -3304,10 +3563,22 @@ async fn discard_diff(
     host: String,
     project: String,
     diffs: Vec<chat::ReviewedDiff>,
+    roots: Option<Vec<String>>,
 ) -> CommandResult<()> {
     let (session, cascade) = require_cascade(&state, &host, &project)
         .await
         .map_err(error)?;
+    let effective_roots = match roots {
+        Some(list) if !list.is_empty() => {
+            for r in &list {
+                ensure_registered_project(&state, &host, r)
+                    .await
+                    .map_err(error)?;
+            }
+            list
+        }
+        _ => vec![project],
+    };
     let lock = session
         .active_cascades
         .lock()
@@ -3319,7 +3590,7 @@ async fn discard_diff(
         .try_lock()
         .map_err(|_| "请等待当前会话完成后再撤销。".to_owned())?;
     let _mutation = session.file_mutations.lock().await;
-    chat::discard_diff(&session.remote, &cascade, &project, diffs)
+    chat::discard_diff_in_roots(&session.remote, &cascade, &effective_roots, diffs)
         .await
         .map_err(error)
 }
@@ -3379,8 +3650,33 @@ async fn search_file_candidates(
     project: String,
     query: String,
     refresh: bool,
+    roots: Option<Vec<String>>,
 ) -> CommandResult<Vec<file_candidates::FileCandidate>> {
     async {
+        if let Some(root_list) = roots
+            && !root_list.is_empty()
+        {
+            for root in &root_list {
+                ensure_registered_project(&state, &host, root).await?;
+            }
+            if root_list.len() > 1 {
+                let target = state.ssh.resolve_target(&host).await?;
+                return state
+                    .file_candidates
+                    .search_multi(&host, &root_list, query, refresh, target)
+                    .await;
+            }
+            return state
+                .file_candidates
+                .search(
+                    &host,
+                    &root_list[0],
+                    query,
+                    refresh,
+                    state.ssh.resolve_target(&host),
+                )
+                .await;
+        }
         ensure_registered_project(&state, &host, &project).await?;
         state
             .file_candidates
@@ -3392,6 +3688,7 @@ async fn search_file_candidates(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn search_workspace(
     state: State<'_, AppState>,
     host: String,
@@ -3400,9 +3697,38 @@ async fn search_workspace(
     case_sensitive: Option<bool>,
     is_regex: Option<bool>,
     max_results: Option<usize>,
+    roots: Option<Vec<String>>,
 ) -> CommandResult<Vec<files::WorkspaceSearchMatch>> {
     Box::pin(async {
         let target = state.ssh.resolve_target(&host).await?;
+        if let Some(root_list) = roots
+            && !root_list.is_empty()
+        {
+            for root in &root_list {
+                ensure_registered_project(&state, &host, root).await?;
+            }
+            if root_list.len() > 1 {
+                return files::search_workspace_multi(
+                    &target,
+                    &root_list,
+                    &query,
+                    case_sensitive.unwrap_or(false),
+                    is_regex.unwrap_or(false),
+                    max_results.unwrap_or(200),
+                )
+                .await;
+            }
+            return files::search_workspace(
+                &target,
+                &root_list[0],
+                &query,
+                case_sensitive.unwrap_or(false),
+                is_regex.unwrap_or(false),
+                max_results.unwrap_or(200),
+            )
+            .await;
+        }
+        ensure_registered_project(&state, &host, &project).await?;
         files::search_workspace(
             &target,
             &project,
@@ -4505,13 +4831,15 @@ fn main() {
                 }
             }
             logging::info(&format!("setup config_dir={}", config_dir.display()));
-            let (projects, conversations) = tauri::async_runtime::block_on(async {
+            let (workspaces_store, conversations) = tauri::async_runtime::block_on(async {
                 fs::create_dir_all(&config_dir).await?;
                 let path = config_dir.join("projects.json");
-                let projects = match fs::read(path).await {
-                    Ok(json) => serde_json::from_slice::<Projects>(&json)
+                let workspaces_store = match fs::read(path).await {
+                    Ok(json) => workspaces::WorkspaceStore::from_json_bytes(&json)
                         .context("Invalid projects.json")?,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Projects::default(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        workspaces::WorkspaceStore::default()
+                    }
                     Err(err) => return Err(anyhow::Error::from(err)),
                 };
                 let conv_path = config_dir.join("conversations.json");
@@ -4521,7 +4849,7 @@ fn main() {
                     }
                     Err(_) => ConversationCache::default(),
                 };
-                Ok((projects, conversations))
+                Ok((workspaces_store, conversations))
             })
             .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
             let ssh_store = ssh::SshStore::new(config_dir.clone());
@@ -4543,7 +4871,7 @@ fn main() {
                 ls: ls::LsManager::new(config_dir),
                 plugins: plugins::PluginHost::new(plugins_dir),
                 hosts: Mutex::new(HashMap::new()),
-                projects: Mutex::new(projects),
+                workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
                 conversations: Mutex::new(conversations),
                 draft_storage: Mutex::new(()),
@@ -4639,6 +4967,13 @@ fn main() {
             hide_project,
             unhide_project,
             list_host_projects,
+            list_host_workspaces,
+            create_workspace,
+            rename_workspace,
+            add_workspace_dir,
+            remove_workspace_dir,
+            set_workspace_primary_dir,
+            delete_workspace,
             connect,
             get_ls_memory_usage,
             restart_ls_smoothly,

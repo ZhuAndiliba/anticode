@@ -1,7 +1,13 @@
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 
-export type FileCandidate = { path: string; directory: boolean };
-export type FileCandidateScope = { host: string; project: string };
+export type FileCandidate = {
+  path: string;
+  directory: boolean;
+  rootPath?: string;
+  rootLabel?: string;
+  relativePath?: string;
+};
+export type FileCandidateScope = { host: string; project: string; roots?: readonly string[] };
 export type FileCandidateRequest = FileCandidateScope & { query: string };
 
 type CandidateList = readonly FileCandidate[];
@@ -25,7 +31,8 @@ export function shortlistMentions<T extends { opt: { kind: string }; score: numb
   return scored.filter(candidate => reserved.has(candidate)).map(({ opt }) => opt);
 }
 
-const scopeKey = ({ host, project }: FileCandidateScope) => JSON.stringify([host, project]);
+const scopeKey = ({ host, project, roots }: FileCandidateScope) =>
+  roots && roots.length > 1 ? JSON.stringify([host, project, ...roots]) : JSON.stringify([host, project]);
 const queryKey = (request: FileCandidateRequest) => JSON.stringify([
   scopeKey(request), request.query.trim().replace(/\\/g, "/"),
 ]);

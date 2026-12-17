@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileCode,
   FilePlus,
+  Folder,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -17,6 +18,7 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  Star,
   Trash2,
   X,
 } from "lucide-solid";
@@ -38,19 +40,27 @@ import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from 
 import { workspaceSearchColumns } from "./lib/workspaceSearch";
 import { toProjectRelativePath } from "./lib/paths";
 import { buildMonacoEditorOptions, type CodeFontSettings } from "./lib/editorTerminalSettings";
+import { buildWorkspaceRootEntries, resolveWorkspaceTargetPath } from "./lib/workspaces";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
 type Tab = {
+  key: string;
+  rootPath: string;
   path: string;
   saved: string;
   model: editor.ITextModel;
   listener: { dispose(): void };
   view?: editor.ICodeEditorViewState | null;
 };
-type Action = { directory: boolean; path: string } & ({ kind: "create" } | { kind: "delete" | "rename"; name: string });
+type Action = { rootPath: string; directory: boolean; path: string } & (
+  | { kind: "create" }
+  | { kind: "delete" | "rename"; name: string }
+);
 type MdViewMode = "code" | "split" | "preview";
 type RowMenuState = ContextMenuAnchor & {
+  key: string;
+  rootPath: string;
   path: string;
   parent: string;
   name: string;
@@ -60,6 +70,7 @@ type RowMenuState = ContextMenuAnchor & {
 type FileLocation = {
   /** The path, separate from any line or column information. */
   path: string;
+  rootPath?: string;
   startLine?: number;
   endLine?: number;
   column?: number;
@@ -88,6 +99,7 @@ export type ProjectCodeSelection = {
 export type ProjectFilesProps = {
   host: string;
   project: string;
+  roots?: readonly string[];
   visible: boolean;
   connected: boolean;
   openFileRequest?: OpenFileRequest | null;
@@ -207,6 +219,12 @@ function readExplorerWidth(): number {
 }
 
 const join = (parent: string, name: string) => (parent ? parent + "/" + name : name);
+const scopedKey = (rootPath: string, relPath: string) => `${rootPath}\0${relPath}`;
+const parseScopedKey = (key: string): { rootPath: string; relPath: string } => {
+  const sep = key.indexOf("\0");
+  if (sep < 0) return { rootPath: "", relPath: key };
+  return { rootPath: key.slice(0, sep), relPath: key.slice(sep + 1) };
+};
 const toMonacoPath = (project: string, filePath: string) => {
   const normalizedProject = project.replace(/\\/g, "/").replace(/\/+$/, "");
   const full = join(normalizedProject, filePath);
@@ -231,8 +249,23 @@ const describeError = (message: string, error: unknown) => `${message}：${t.err
 
 
 export default function ProjectFiles(props: ProjectFilesProps) {
+  const rootEntries = createMemo(() =>
+    buildWorkspaceRootEntries(
+      props.roots && props.roots.length > 0 ? props.roots : props.project ? [props.project] : [],
+    ),
+  );
+  const rootPaths = createMemo(() => rootEntries().map((entry) => entry.path));
+  const rootLabelMap = createMemo(() => new Map(rootEntries().map((entry) => [entry.path, entry.label])));
+  const isMultiRoot = () => rootEntries().length > 1;
+  const labelForRoot = (rootPath: string) => rootLabelMap().get(rootPath) ?? filename(rootPath);
+  const displayRelPath = (rootPath: string, relPath: string) => {
+    if (!isMultiRoot()) return relPath;
+    const label = labelForRoot(rootPath);
+    return relPath ? `${label}/${relPath}` : label;
+  };
+
   const [dirs, setDirs] = createStore<Record<string, Directory | undefined>>({});
-  const [expanded, setExpanded] = createSignal(new Set<string>([""]));
+  const [expanded, setExpanded] = createSignal(new Set<string>());
   const [treeSelection, setTreeSelection] = createSignal<TreeItem[]>([]);
   let treeAnchor: string | undefined;
   const [tabs, setTabs] = createSignal<Tab[]>([]);
@@ -310,43 +343,69 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
-  const call = <T,>(cmd: string, args: object) => invoke<T>(cmd, { host: props.host, project: props.project, ...args });
-  const directoryAt = (path: string) => dirs["/" + path];
-  const children = (path: string) => directoryAt(path)?.entries ?? [];
-  const awaiting = (path: string, value: boolean) =>
+  const callRoot = <T,>(rootPath: string, cmd: string, args: object) =>
+    invoke<T>(cmd, { host: props.host, project: rootPath, ...args });
+  const dirKey = (rootPath: string, relPath: string) => "/" + scopedKey(rootPath, relPath);
+  const directoryAt = (rootPath: string, relPath: string) => dirs[dirKey(rootPath, relPath)];
+  const children = (rootPath: string, relPath: string) => directoryAt(rootPath, relPath)?.entries ?? [];
+  const awaiting = (key: string, value: boolean) =>
     setBusy((old) => {
       const next = new Set(old);
-      if (value) next.add(path);
-      else next.delete(path);
+      if (value) next.add(key);
+      else next.delete(key);
       return next;
     });
 
-  async function list(path: string) {
+  async function list(rootPath: string, relPath: string) {
+    const key = scopedKey(rootPath, relPath);
+    const storeKey = dirKey(rootPath, relPath);
     const token = Symbol();
-    requests.set(path, token);
-    setDirs("/" + path, { entries: directoryAt(path)?.entries, loading: true, error: undefined });
+    requests.set(key, token);
+    setDirs(storeKey, { entries: directoryAt(rootPath, relPath)?.entries, loading: true, error: undefined });
     try {
-      const entries = await call<Entry[]>("list_project_dir", { path });
-      if (requests.get(path) === token) setDirs("/" + path, { entries, loading: false });
+      const entries = await callRoot<Entry[]>(rootPath, "list_project_dir", { path: relPath });
+      if (requests.get(key) === token) setDirs(storeKey, { entries, loading: false });
     } catch (err) {
-      if (requests.get(path) === token) setDirs("/" + path, { loading: false, error: describeError(t.listError, err) });
+      if (requests.get(key) === token) setDirs(storeKey, { loading: false, error: describeError(t.listError, err) });
     } finally {
-      if (requests.get(path) === token) requests.delete(path);
+      if (requests.get(key) === token) requests.delete(key);
     }
   }
 
   function refresh() {
-    for (const path of expanded()) void list(path);
+    const currentExpanded = expanded();
+    for (const key of currentExpanded) {
+      const { rootPath, relPath } = parseScopedKey(key);
+      if (rootPath && rootPaths().includes(rootPath)) {
+        void list(rootPath, relPath);
+      }
+    }
   }
 
   createEffect(() => {
-    if (props.connected) untrack(() => void list(""));
-    else {
+    const roots = rootPaths();
+    if (props.connected) {
+      untrack(() => {
+        const nextExpanded = new Set(expanded());
+        let added = false;
+        for (const rootPath of roots) {
+          const rootKey = scopedKey(rootPath, "");
+          if (!nextExpanded.has(rootKey)) {
+            nextExpanded.add(rootKey);
+            added = true;
+          }
+          if (!directoryAt(rootPath, "")?.entries && !directoryAt(rootPath, "")?.loading) {
+            void list(rootPath, "");
+          }
+        }
+        if (added) setExpanded(nextExpanded);
+      });
+    } else {
       connection++;
       requests.clear();
-      for (const path of reads.keys()) awaiting(path, false);
+      for (const key of reads.keys()) awaiting(key, false);
       reads.clear();
-      setExpanded(new Set([""]));
+      setExpanded(new Set<string>());
       setTreeSelection([]);
       treeAnchor = undefined;
       untrack(() => {
@@ -355,14 +414,17 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   });
 
-  function toggle(path: string, isOpen: boolean) {
+  function toggle(rootPath: string, relPath: string, isOpen: boolean) {
+    const key = scopedKey(rootPath, relPath);
     setExpanded((old) => {
       const next = new Set(old);
-      if (isOpen) next.delete(path);
-      else next.add(path);
+      if (isOpen) next.delete(key);
+      else next.add(key);
       return next;
     });
-    if (!isOpen && !directoryAt(path)?.entries && !directoryAt(path)?.loading) void list(path);
+    if (!isOpen && !directoryAt(rootPath, relPath)?.entries && !directoryAt(rootPath, relPath)?.loading) {
+      void list(rootPath, relPath);
+    }
   }
 
   function emitCitation(citation: string) {
@@ -379,19 +441,20 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   function citeCurrentEditorSelection() {
     const tab = active();
     if (!tab) return;
+    const citedPath = displayRelPath(tab.rootPath, tab.path);
     const sel = instance?.getSelection();
     if (sel && !sel.isEmpty()) {
       const startLine = sel.startLineNumber;
       const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
-      const citation = startLine === endLine ? `@${tab.path}#L${startLine}` : `@${tab.path}#L${startLine}-L${endLine}`;
+      const citation = startLine === endLine ? `@${citedPath}#L${startLine}` : `@${citedPath}#L${startLine}-L${endLine}`;
       emitCitation(citation);
       return;
     }
     const pos = instance?.getPosition();
     if (pos) {
-      emitCitation(`@${tab.path}#L${pos.lineNumber}`);
+      emitCitation(`@${citedPath}#L${pos.lineNumber}`);
     } else {
-      emitCitation(`@${tab.path}`);
+      emitCitation(`@${citedPath}`);
     }
   }
 
@@ -405,8 +468,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       citeCurrentEditorSelection();
       return;
     }
+    const citedPath = displayRelPath(tab.rootPath, tab.path);
     props.onCiteSelectedCode(selections.map((selection) => ({
-      path: tab.path,
+      path: citedPath,
       startLine: selection.startLineNumber,
       endLine: selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber
         ? selection.endLineNumber - 1 : selection.endLineNumber,
@@ -418,8 +482,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     })));
   }
 
-  async function revealPath(relPath: string) {
-    const full = toFullProjectPath(props.project, relPath);
+  async function revealPath(rootPath: string, relPath: string) {
+    const full = toFullProjectPath(rootPath, relPath);
     if (props.onRevealInExplorer) {
       props.onRevealInExplorer(full);
       return;
@@ -431,8 +495,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
-  async function openExternal(relPath: string, line?: number) {
-    const full = toFullProjectPath(props.project, relPath);
+  async function openExternal(rootPath: string, relPath: string, line?: number) {
+    const full = toFullProjectPath(rootPath, relPath);
     if (props.onOpenInExternalEditor) {
       props.onOpenInExternalEditor(full, line);
       return;
@@ -569,18 +633,27 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const editorTextPreference = 0;
   const value = (tab: Tab) => tab.model.getValue(editorTextPreference, true);
 
-  function makeTab(monaco: Awaited<ReturnType<typeof startEditor>>, path: string, content: string, saved = content): Tab {
+  function makeTab(
+    monaco: Awaited<ReturnType<typeof startEditor>>,
+    rootPath: string,
+    path: string,
+    content: string,
+    saved = content,
+  ): Tab {
     const uri = monaco.Uri.from({
       scheme: "ssh",
       authority: encodeURIComponent(props.host),
-      path: toMonacoPath(props.project, path),
+      path: toMonacoPath(rootPath, path),
     });
     const existingModel = monaco.editor.getModel(uri);
     const model = existingModel ?? monaco.editor.createModel(content, undefined, uri);
     if (existingModel && existingModel.getValue() !== content) {
       existingModel.setValue(content);
     }
+    const key = scopedKey(rootPath, path);
     const tab: Tab = {
+      key,
+      rootPath,
       path,
       model,
       saved,
@@ -594,39 +667,40 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     return tab;
   }
 
-  function loadTab(path: string): Promise<Tab | undefined> {
-    const existing = tabs().find((tab) => tab.path === path);
+  function loadTab(rootPath: string, path: string): Promise<Tab | undefined> {
+    const key = scopedKey(rootPath, path);
+    const existing = tabs().find((tab) => tab.key === key);
     if (existing) return Promise.resolve(existing);
-    const inFlight = reads.get(path);
+    const inFlight = reads.get(key);
     if (inFlight) return inFlight;
 
     // Share only the read/model creation, not the caller's navigation intent.
     const sameConnection = captureConnection();
-    awaiting(path, true);
-    const read = call<string>("read_project_file", { path }).then(async (content) => {
+    awaiting(key, true);
+    const read = callRoot<string>(rootPath, "read_project_file", { path }).then(async (content) => {
       if (!sameConnection()) return;
       const monaco = await startEditor();
       if (!sameConnection()) return;
-      const already = tabs().find((tab) => tab.path === path);
+      const already = tabs().find((tab) => tab.key === key);
       if (already) return already;
-      const tab = makeTab(monaco, path, content);
+      const tab = makeTab(monaco, rootPath, path, content);
       setTabs((old) => [...old, tab]);
       return tab;
     }).finally(() => {
-      if (reads.get(path) !== read) return;
-      reads.delete(path);
-      if (alive) awaiting(path, false);
+      if (reads.get(key) !== read) return;
+      reads.delete(key);
+      if (alive) awaiting(key, false);
     });
-    reads.set(path, read);
+    reads.set(key, read);
     return read;
   }
 
-  async function open(location: FileLocation, stillCurrent: () => boolean) {
+  async function open(rootPath: string, location: FileLocation, stillCurrent: () => boolean) {
     if (!stillCurrent()) return;
     setError("");
     let tab: Tab | undefined;
     try {
-      tab = await loadTab(location.path);
+      tab = await loadTab(rootPath, location.path);
     } catch (err) {
       if (stillCurrent()) setError(describeError(t.openError, err));
       return;
@@ -682,16 +756,28 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   function openLocation(location: FileLocation, stillCurrent = startOpenIntent()) {
+    const roots = rootPaths();
     // Search paths are already project-relative; do not trim or reinterpret their filenames.
-    const path = location.searchMatch ? location.path : toProjectRelativePath(props.project, location.path);
-    if (!path) {
+    if (location.searchMatch) {
+      const targetRoot = location.rootPath && roots.includes(location.rootPath) ? location.rootPath : props.project;
+      void open(targetRoot, { ...location, rootPath: targetRoot }, stillCurrent);
+      return;
+    }
+    const resolved =
+      roots.length > 1 || location.rootPath
+        ? resolveWorkspaceTargetPath(roots, location.path, location.rootPath)
+        : (() => {
+            const rel = toProjectRelativePath(props.project, location.path);
+            return rel ? { rootPath: props.project, relativePath: rel, rootLabel: labelForRoot(props.project) } : null;
+          })();
+    if (!resolved) {
       if (stillCurrent()) setError(zh.openByRawPath(location.path));
       return;
     }
-    void open({ ...location, path }, stillCurrent);
+    void open(resolved.rootPath, { ...location, path: resolved.relativePath, rootPath: resolved.rootPath }, stillCurrent);
   }
 
-  async function revealDirectory(relPath: string, stillCurrent: () => boolean) {
+  async function revealDirectory(rootPath: string, relPath: string, stillCurrent: () => boolean) {
     const segments = relPath.split("/").filter(Boolean);
     const ancestors: string[] = [];
     let acc = "";
@@ -700,14 +786,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       ancestors.push(acc);
     }
     setFilter("");
-    setExpanded((old) => new Set([...old, ...ancestors]));
+    setExpanded((old) => new Set([...old, scopedKey(rootPath, ""), ...ancestors.map((a) => scopedKey(rootPath, a))]));
     for (const path of ["", ...ancestors]) {
-      if (!directoryAt(path)?.entries && !directoryAt(path)?.loading) await list(path);
+      if (!directoryAt(rootPath, path)?.entries && !directoryAt(rootPath, path)?.loading) await list(rootPath, path);
       if (!stillCurrent()) return;
     }
-    setTreeSelection([{ path: relPath, directory: true }]);
-    treeAnchor = relPath;
-    setDirectoryRevealPath(relPath);
+    const targetKey = scopedKey(rootPath, relPath);
+    setTreeSelection([{ path: targetKey, directory: true }]);
+    treeAnchor = targetKey;
+    setDirectoryRevealPath(targetKey);
   }
 
   // Handle external openFileRequest (e.g. from chat file chips, QuickOpen, WorkspaceSearch)
@@ -720,26 +807,33 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     lastHandledNonce = req.nonce;
     untrack(() => {
       const stillCurrent = startOpenIntent(req);
-      if (req.directory) void revealDirectory(req.path, stillCurrent);
-      else openLocation(req, stillCurrent);
+      if (req.directory) {
+        const roots = rootPaths();
+        const resolved = resolveWorkspaceTargetPath(roots, req.path, req.rootPath);
+        const targetRoot = resolved?.rootPath ?? req.rootPath ?? props.project;
+        const targetRel = resolved?.relativePath ?? req.path;
+        void revealDirectory(targetRoot, targetRel, stillCurrent);
+      } else {
+        openLocation(req, stillCurrent);
+      }
     });
   });
 
   async function save() {
     const tab = active();
-    if (!tab || !props.connected || !dirty().has(tab) || busy().has(tab.path) || mutating()) return;
+    if (!tab || !props.connected || !dirty().has(tab) || busy().has(tab.key) || mutating()) return;
     const content = value(tab);
     setError("");
-    awaiting(tab.path, true);
+    awaiting(tab.key, true);
     try {
-      await call("save_project_file", { path: tab.path, content, previous: tab.saved });
+      await callRoot(tab.rootPath, "save_project_file", { path: tab.path, content, previous: tab.saved });
       if (!alive) return;
       tab.saved = content;
       updateDirty(tab);
     } catch (err) {
       setError(describeError(t.saveError, err));
     } finally {
-      awaiting(tab.path, false);
+      awaiting(tab.key, false);
     }
   }
 
@@ -754,7 +848,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   async function close(tab: Tab) {
-    if (busy().has(tab.path) || mutating()) return;
+    if (busy().has(tab.key) || mutating()) return;
     startOpenIntent();
     if (dirty().has(tab)) {
       const confirmed = await askConfirm({
@@ -763,7 +857,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         confirmLabel: commonText.close,
         tone: "warn",
       });
-      if (!confirmed || !alive || busy().has(tab.path) || mutating() || !tabs().includes(tab)) return;
+      if (!confirmed || !alive || busy().has(tab.key) || mutating() || !tabs().includes(tab)) return;
     }
     const old = tabs();
     const next = old.filter((item) => item !== tab);
@@ -778,25 +872,35 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     setAction(next);
   }
 
-  function clearDirectories(target: string) {
-    for (const key of Object.keys(dirs).filter((key) => inEntry(key.slice(1), target))) {
-      requests.delete(key.slice(1));
-      setDirs(key, undefined);
+  function clearDirectories(rootPath: string, target: string) {
+    for (const key of Object.keys(dirs)) {
+      const parsed = parseScopedKey(key.slice(1));
+      if (parsed.rootPath === rootPath && inEntry(parsed.relPath, target)) {
+        requests.delete(key.slice(1));
+        setDirs(key, undefined);
+      }
     }
   }
 
   async function renameEntry(next: Action, source: string, target: string, entryName: string) {
     if (source === target) return;
-    if (tabs().some((tab) => inEntry(tab.path, target))) throw "entryOpen";
+    const rootPath = next.rootPath;
+    if (tabs().some((tab) => tab.rootPath === rootPath && inEntry(tab.path, target))) throw "entryOpen";
     const movePath = (path: string) => target + path.slice(source.length);
-    const oldTabs = tabs().filter((tab) => inEntry(tab.path, source));
+    const moveKey = (key: string) => {
+      const parsed = parseScopedKey(key);
+      return parsed.rootPath === rootPath && inEntry(parsed.relPath, source)
+        ? scopedKey(rootPath, movePath(parsed.relPath))
+        : key;
+    };
+    const oldTabs = tabs().filter((tab) => tab.rootPath === rootPath && inEntry(tab.path, source));
     const monaco = oldTabs.length ? (await editorModule()).monaco : undefined;
-    await call("rename_project_entry", { path: source, name: entryName, directory: next.directory });
+    await callRoot(rootPath, "rename_project_entry", { path: source, name: entryName, directory: next.directory });
     if (!alive) return;
     if (monaco) {
       const replacements = new Map(
         oldTabs.map((tab) => {
-          const renamed = makeTab(monaco, movePath(tab.path), value(tab), tab.saved);
+          const renamed = makeTab(monaco, rootPath, movePath(tab.path), value(tab), tab.saved);
           renamed.view = current === tab ? instance?.saveViewState() : tab.view;
           return [tab, renamed] as const;
         }),
@@ -809,27 +913,43 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       });
       oldTabs.forEach(disposeTab);
     }
-    clearDirectories(source);
-    clearDirectories(target);
-    setTreeSelection((items) => items.map((item) => inEntry(item.path, source) ? { ...item, path: movePath(item.path) } : item));
-    if (treeAnchor && inEntry(treeAnchor, source)) treeAnchor = movePath(treeAnchor);
-    const moved = [...expanded()].filter((path) => inEntry(path, source));
-    setExpanded((old) => new Set([...old].map((path) => (inEntry(path, source) ? movePath(path) : path))));
-    for (const path of moved) void list(movePath(path));
+    clearDirectories(rootPath, source);
+    clearDirectories(rootPath, target);
+    setTreeSelection((items) => items.map((item) => ({ ...item, path: moveKey(item.path) })));
+    if (treeAnchor) treeAnchor = moveKey(treeAnchor);
+    const moved = [...expanded()].filter((key) => {
+      const parsed = parseScopedKey(key);
+      return parsed.rootPath === rootPath && inEntry(parsed.relPath, source);
+    });
+    setExpanded((old) => new Set([...old].map(moveKey)));
+    for (const key of moved) {
+      const parsed = parseScopedKey(key);
+      void list(rootPath, movePath(parsed.relPath));
+    }
   }
 
   async function submitAction(event: SubmitEvent) {
     event.preventDefault();
     const next = action();
     if (!next || mutating()) return;
+    const rootPath = next.rootPath;
     const entryName = name();
     const target = join(next.path, next.kind === "create" ? entryName : next.name);
-    const affected = (path: string) => inEntry(path, target);
+    const affectedKey = (key: string) => {
+      const parsed = parseScopedKey(key);
+      return parsed.rootPath === rootPath && inEntry(parsed.relPath, target);
+    };
+    const affectedTab = (tab: Tab) => tab.rootPath === rootPath && inEntry(tab.path, target);
     if (
       next.kind !== "create" &&
-      [...busy()].some(
-        (path) => affected(path) || (next.kind === "rename" && inEntry(path, join(next.path, entryName))),
-      )
+      [...busy()].some((key) => {
+        const parsed = parseScopedKey(key);
+        return (
+          parsed.rootPath === rootPath &&
+          (inEntry(parsed.relPath, target) ||
+            (next.kind === "rename" && inEntry(parsed.relPath, join(next.path, entryName))))
+        );
+      })
     )
       return;
     const openCreatedFile = next.kind === "create" && !next.directory ? startOpenIntent() : undefined;
@@ -839,23 +959,23 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       if (next.kind === "rename") {
         await renameEntry(next, target, join(next.path, entryName), entryName);
       } else if (next.kind === "delete") {
-        await call("delete_project_entry", { path: target, directory: next.directory });
-        const removed = tabs().filter((tab) => affected(tab.path));
-        const remaining = tabs().filter((tab) => !affected(tab.path));
+        await callRoot(rootPath, "delete_project_entry", { path: target, directory: next.directory });
+        const removed = tabs().filter(affectedTab);
+        const remaining = tabs().filter((tab) => !affectedTab(tab));
         setTabs(remaining);
-        if (active() && affected(active()!.path)) setActive(remaining.at(-1));
+        if (active() && affectedTab(active()!)) setActive(remaining.at(-1));
         removed.forEach(disposeTab);
-        clearDirectories(target);
-        setTreeSelection((items) => items.filter((item) => !affected(item.path)));
-        if (treeAnchor && affected(treeAnchor)) treeAnchor = undefined;
-        setExpanded((old) => new Set([...old].filter((path) => !affected(path))));
+        clearDirectories(rootPath, target);
+        setTreeSelection((items) => items.filter((item) => !affectedKey(item.path)));
+        if (treeAnchor && affectedKey(treeAnchor)) treeAnchor = undefined;
+        setExpanded((old) => new Set([...old].filter((key) => !affectedKey(key))));
       } else {
-        await call("create_project_entry", { path: next.path, name: entryName, directory: next.directory });
-        setExpanded((old) => new Set([...old, next.path]));
-        if (openCreatedFile) await open({ path: target }, openCreatedFile);
+        await callRoot(rootPath, "create_project_entry", { path: next.path, name: entryName, directory: next.directory });
+        setExpanded((old) => new Set([...old, scopedKey(rootPath, next.path)]));
+        if (openCreatedFile) await open(rootPath, { path: target, rootPath }, openCreatedFile);
       }
       setAction(undefined);
-      void list(next.path);
+      void list(rootPath, next.path);
     } catch (err) {
       setActionError(describeError(t.actionError, err));
     } finally {
@@ -863,32 +983,42 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
-  function openRowMenu(event: MouseEvent | KeyboardEvent, entry: Entry, parent: string, path: string) {
+  function openRowMenu(event: MouseEvent | KeyboardEvent, rootPath: string, entry: Entry, parent: string, path: string) {
     event.preventDefault();
     event.stopPropagation();
     const element = event.currentTarget as HTMLElement;
     const trigger = element.matches("button") ? element : element.querySelector<HTMLElement>(".remote-entry") ?? element;
     const bounds = trigger.getBoundingClientRect();
     const pointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0);
-    setRowMenu({ x: pointer ? event.clientX : bounds.left, y: pointer ? event.clientY : bounds.bottom,
-      trigger, path, parent, name: entry.name, directory: entry.directory });
+    setRowMenu({
+      x: pointer ? event.clientX : bounds.left,
+      y: pointer ? event.clientY : bounds.bottom,
+      trigger,
+      key: scopedKey(rootPath, path),
+      rootPath,
+      path,
+      parent,
+      name: entry.name,
+      directory: entry.directory,
+    });
   }
 
   const rowMenuItems = createMemo<ContextMenuEntry[]>(() => {
     const target = rowMenu();
     if (!target) return [];
-    const actionTarget = { path: target.parent, directory: target.directory, name: target.name };
+    const actionTarget = { rootPath: target.rootPath, path: target.parent, directory: target.directory, name: target.name };
+    const displayPath = displayRelPath(target.rootPath, target.path);
     const entries: ContextMenuEntry[] = target.directory ? [
-      { id: "new-file", label: t.newFile, icon: <FilePlus size={13} />, onSelect: () => showAction({ kind: "create", path: target.path, directory: false }) },
-      { id: "new-folder", label: t.newFolder, icon: <FolderPlus size={13} />, onSelect: () => showAction({ kind: "create", path: target.path, directory: true }) },
+      { id: "new-file", label: t.newFile, icon: <FilePlus size={13} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: false }) },
+      { id: "new-folder", label: t.newFolder, icon: <FolderPlus size={13} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: true }) },
       { type: "divider" },
     ] : [];
     return [...entries,
-      { id: "cite", label: zh.span4, icon: <AtSign size={13} />, onSelect: () => emitCitations(citationItems(target)) },
-      { id: "external", label: commonText.openInExternalEditor, icon: <ExternalLink size={13} />, onSelect: () => void openExternal(target.path) },
-      { id: "reveal", label: commonText.revealInFileManager, icon: <FolderOpen size={13} />, onSelect: () => void revealPath(target.path) },
-      { id: "copy", label: zh.title7, icon: <Copy size={13} />, onSelect: () => void copyText(target.path).then((ok) => { if (ok) flashHint(zh.text); }) },
-      { id: "copy-full", label: zh.span5, icon: <Copy size={13} />, onSelect: () => void copyText(toFullProjectPath(props.project, target.path)).then((ok) => { if (ok) flashHint(zh.text2); }) },
+      { id: "cite", label: zh.span4, icon: <AtSign size={13} />, onSelect: () => emitCitations(citationItems({ path: target.key, directory: target.directory })) },
+      { id: "external", label: commonText.openInExternalEditor, icon: <ExternalLink size={13} />, onSelect: () => void openExternal(target.rootPath, target.path) },
+      { id: "reveal", label: commonText.revealInFileManager, icon: <FolderOpen size={13} />, onSelect: () => void revealPath(target.rootPath, target.path) },
+      { id: "copy", label: zh.title7, icon: <Copy size={13} />, onSelect: () => void copyText(displayPath).then((ok) => { if (ok) flashHint(zh.text); }) },
+      { id: "copy-full", label: zh.span5, icon: <Copy size={13} />, onSelect: () => void copyText(toFullProjectPath(target.rootPath, target.path)).then((ok) => { if (ok) flashHint(zh.text2); }) },
       { type: "divider" },
       { id: "rename", label: commonText.rename, icon: <Pencil size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "rename" }) },
       { id: "delete", label: commonText.delete, tone: "danger", icon: <Trash2 size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "delete" }) },
@@ -896,22 +1026,36 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   });
   createEffect(() => { if (!props.visible || !props.connected) setRowMenu(null); });
 
-  function matches(parent: string, entry: Entry): boolean {
+  function matches(rootPath: string, parent: string, entry: Entry): boolean {
     const query = filter().trim().toLowerCase();
     return (
       !query ||
       entry.name.toLowerCase().includes(query) ||
-      (entry.directory && children(join(parent, entry.name)).some((child) => matches(join(parent, entry.name), child)))
+      (entry.directory &&
+        children(rootPath, join(parent, entry.name)).some((child) =>
+          matches(rootPath, join(parent, entry.name), child),
+        ))
     );
   }
 
-  function visibleTreeItems(parent = ""): TreeItem[] {
-    return children(parent).flatMap((entry) => {
-      if (!matches(parent, entry)) return [];
-      const path = join(parent, entry.name);
-      const open = entry.directory && (expanded().has(path) ||
-        (!!filter().trim() && children(path).some((child) => matches(path, child))));
-      return [{ path, directory: entry.directory }, ...(open ? visibleTreeItems(path) : [])];
+  function visibleTreeItemsForRoot(rootPath: string, parent = ""): TreeItem[] {
+    return children(rootPath, parent).flatMap((entry) => {
+      if (!matches(rootPath, parent, entry)) return [];
+      const rel = join(parent, entry.name);
+      const key = scopedKey(rootPath, rel);
+      const open =
+        entry.directory &&
+        (expanded().has(key) ||
+          (!!filter().trim() && children(rootPath, rel).some((child) => matches(rootPath, rel, child))));
+      return [{ path: key, directory: entry.directory }, ...(open ? visibleTreeItemsForRoot(rootPath, rel) : [])];
+    });
+  }
+
+  function visibleTreeItems(): TreeItem[] {
+    return rootPaths().flatMap((rootPath) => {
+      const rootKey = scopedKey(rootPath, "");
+      if (isMultiRoot() && !expanded().has(rootKey) && !filter().trim()) return [];
+      return visibleTreeItemsForRoot(rootPath, "");
     });
   }
 
@@ -920,8 +1064,14 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     return uncoveredTreeItems(selected.some((item) => item.path === target.path) ? selected : [target]);
   }
 
+  function citationDisplayForItem(item: TreeItem): string {
+    const parsed = parseScopedKey(item.path);
+    const display = parsed.rootPath ? displayRelPath(parsed.rootPath, parsed.relPath) : item.path;
+    return item.directory ? `${display}/` : display;
+  }
+
   function emitCitations(items: readonly TreeItem[]) {
-    const citations = items.map((item) => formatFileCitation(item.directory ? `${item.path}/` : item.path));
+    const citations = items.map((item) => formatFileCitation(citationDisplayForItem(item)));
     if (props.onCiteSelections) {
       props.onCiteSelections(citations);
       flashHint(zh.emitCitation(citations.join(" ")));
@@ -930,10 +1080,10 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   }
 
-  function Rows(rowProps: { path: string; depth: number }) {
+  function Rows(rowProps: { rootPath: string; path: string; depth: number }) {
     const visible = createMemo(() => {
-      const entries = children(rowProps.path);
-      return filter().trim() ? entries.filter((entry) => matches(rowProps.path, entry)) : entries;
+      const entries = children(rowProps.rootPath, rowProps.path);
+      return filter().trim() ? entries.filter((entry) => matches(rowProps.rootPath, rowProps.path, entry)) : entries;
     });
     const batchSize = 120;
     const [renderCount, setRenderCount] = createSignal(batchSize);
@@ -945,33 +1095,34 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     });
     return (
       <>
-        <Show when={directoryAt(rowProps.path)?.error}>
+        <Show when={directoryAt(rowProps.rootPath, rowProps.path)?.error}>
           <div class="remote-tree-note">
-            {directoryAt(rowProps.path)?.error}{" "}
-            <button type="button" onClick={() => list(rowProps.path)}>
+            {directoryAt(rowProps.rootPath, rowProps.path)?.error}{" "}
+            <button type="button" onClick={() => list(rowProps.rootPath, rowProps.path)}>
               {commonText.retry}
             </button>
           </div>
         </Show>
-        <Show when={directoryAt(rowProps.path)?.loading}>
+        <Show when={directoryAt(rowProps.rootPath, rowProps.path)?.loading}>
           <div class="remote-tree-note">{t.loading}</div>
         </Show>
-        <Show when={directoryAt(rowProps.path)?.entries && !visible().length}>
+        <Show when={directoryAt(rowProps.rootPath, rowProps.path)?.entries && !visible().length}>
           <div class="remote-tree-note">{filter().trim() ? t.noResults : t.emptyDirectory}</div>
         </Show>
         <For each={rendered()}>
           {(entry) => {
             const path = join(rowProps.path, entry.name);
+            const itemKey = scopedKey(rowProps.rootPath, path);
             const isOpen = () =>
-              expanded().has(path) ||
-              (!!filter().trim() && children(path).some((child) => matches(path, child)));
+              expanded().has(itemKey) ||
+              (!!filter().trim() && children(rowProps.rootPath, path).some((child) => matches(rowProps.rootPath, path, child)));
             return (
               <>
                 <div
                   ref={(row) => createEffect(() => {
-                    if (!props.visible || directoryRevealPath() !== path) return;
+                    if (!props.visible || directoryRevealPath() !== itemKey) return;
                     const frame = requestAnimationFrame(() => {
-                      if (row.isConnected && props.visible && directoryRevealPath() === path) {
+                      if (row.isConnected && props.visible && directoryRevealPath() === itemKey) {
                         const viewport = tree?.getBoundingClientRect();
                         if (viewport) tree.scrollTop += row.getBoundingClientRect().top - viewport.top - tree.clientHeight / 2;
                       }
@@ -980,53 +1131,53 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   })}
                   class="remote-tree-row"
                   classList={{
-                    selected: treeSelection().some((item) => item.path === path) || active()?.path === path,
-                    "menu-open": rowMenu()?.path === path,
-                    "is-reveal-target": directoryRevealPath() === path,
+                    selected: treeSelection().some((item) => item.path === itemKey) || active()?.key === itemKey,
+                    "menu-open": rowMenu()?.key === itemKey,
+                    "is-reveal-target": directoryRevealPath() === itemKey,
                   }}
-                  data-tree-path={path}
+                  data-tree-path={displayRelPath(rowProps.rootPath, path)}
                   style={{ "padding-left": `${8 + rowProps.depth * 14}px` }}
                   draggable={true}
                   onDragStart={(e) => {
                     if (!e.dataTransfer) return;
                     e.dataTransfer.effectAllowed = "copy";
-                    const items = citationItems({ path, directory: entry.directory });
-                    const paths = items.map((item) => (item.directory ? `${item.path}/` : item.path));
+                    const items = citationItems({ path: itemKey, directory: entry.directory });
+                    const paths = items.map(citationDisplayForItem);
                     e.dataTransfer.setData(
                       "application/x-antigravity-file",
                       JSON.stringify({
                         host: props.host,
-                        project: props.project,
+                        project: rowProps.rootPath,
                         paths,
                       }),
                     );
                     e.dataTransfer.setData("text/plain", paths.map(formatFileCitation).join(" "));
                   }}
-                  onContextMenu={(e) => openRowMenu(e, entry, rowProps.path, path)}
+                  onContextMenu={(e) => openRowMenu(e, rowProps.rootPath, entry, rowProps.path, path)}
                 >
                   <button
                     type="button"
                     class="remote-entry"
-                    title={path}
+                    title={displayRelPath(rowProps.rootPath, path)}
                     aria-expanded={entry.directory ? isOpen() : undefined}
                     onKeyDown={(event) => {
                       if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                        openRowMenu(event, entry, rowProps.path, path);
+                        openRowMenu(event, rowProps.rootPath, entry, rowProps.path, path);
                       }
                     }}
                     onClick={(event) => {
                       const additive = event.ctrlKey || event.metaKey;
                       const range = event.shiftKey;
                       setTreeSelection(selectTreeItems(
-                        treeSelection(), range ? visibleTreeItems() : [], { path, directory: entry.directory },
+                        treeSelection(), range ? visibleTreeItems() : [], { path: itemKey, directory: entry.directory },
                         treeAnchor, range, additive,
                       ));
-                      if (!range) treeAnchor = path;
+                      if (!range) treeAnchor = itemKey;
                       const stillCurrent = startOpenIntent();
                       setDirectoryRevealPath(undefined);
                       if (range || additive) return;
-                      if (entry.directory) toggle(path, isOpen());
-                      else void open({ path }, stillCurrent);
+                      if (entry.directory) toggle(rowProps.rootPath, path, isOpen());
+                      else void open(rowProps.rootPath, { path, rootPath: rowProps.rootPath }, stillCurrent);
                     }}
                     disabled={!entry.directory && mutating()}
                   >
@@ -1051,7 +1202,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         class="remote-icon"
                         title={t.newFile}
                         aria-label={t.newFile}
-                        onClick={() => showAction({ kind: "create", path, directory: false })}
+                        onClick={() => showAction({ kind: "create", rootPath: rowProps.rootPath, path, directory: false })}
                       >
                         <FilePlus size={13} />
                       </button>
@@ -1060,7 +1211,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         class="remote-icon"
                         title={t.newFolder}
                         aria-label={t.newFolder}
-                        onClick={() => showAction({ kind: "create", path, directory: true })}
+                        onClick={() => showAction({ kind: "create", rootPath: rowProps.rootPath, path, directory: true })}
                       >
                         <FolderPlus size={13} />
                       </button>
@@ -1070,7 +1221,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       class="remote-icon"
                       title={zh.title}
                       aria-label={zh.ariaLabel(entry.name)}
-                      onClick={() => emitCitations([{ path, directory: entry.directory }])}
+                      onClick={() => emitCitations([{ path: itemKey, directory: entry.directory }])}
                     >
                       <AtSign size={13} />
                     </button>
@@ -1079,14 +1230,14 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       class="remote-icon"
                       title={commonText.moreActions}
                       aria-label={zh.ariaLabel2(entry.name)}
-                      onClick={(e) => openRowMenu(e, entry, rowProps.path, path)}
+                      onClick={(e) => openRowMenu(e, rowProps.rootPath, entry, rowProps.path, path)}
                     >
                       <MoreHorizontal size={13} />
                     </button>
                   </div>
                 </div>
                 <Show when={entry.directory && isOpen()}>
-                  <Rows path={path} depth={rowProps.depth + 1} />
+                  <Rows rootPath={rowProps.rootPath} path={path} depth={rowProps.depth + 1} />
                 </Show>
               </>
             );
@@ -1123,7 +1274,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             class="remote-icon"
             title={t.newFile}
             aria-label={t.newFile}
-            onClick={() => showAction({ kind: "create", path: "", directory: false })}
+            onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: false })}
           >
             <FilePlus size={14} />
           </button>
@@ -1132,7 +1283,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             class="remote-icon"
             title={t.newFolder}
             aria-label={t.newFolder}
-            onClick={() => showAction({ kind: "create", path: "", directory: true })}
+            onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: true })}
           >
             <FolderPlus size={14} />
           </button>
@@ -1150,7 +1301,73 @@ export default function ProjectFiles(props: ProjectFilesProps) {
           />
         </div>
         <div class="remote-tree" ref={tree}>
-          <Rows path="" depth={0} />
+          <Show
+            when={isMultiRoot()}
+            fallback={
+              <Show when={rootEntries()[0]}>
+                {(root) => <Rows rootPath={root().path} path="" depth={0} />}
+              </Show>
+            }
+          >
+            <For each={rootEntries()}>
+              {(root) => {
+                const rootKey = scopedKey(root.path, "");
+                const isRootOpen = () => expanded().has(rootKey) || !!filter().trim();
+                return (
+                  <div class="remote-root-section">
+                    <div class="remote-root-header">
+                      <button
+                        type="button"
+                        class="remote-root-toggle"
+                        aria-expanded={isRootOpen()}
+                        title={root.isPrimary ? `${root.path}（主目录）` : root.path}
+                        onClick={() => toggle(root.path, "", isRootOpen())}
+                      >
+                        {isRootOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <Folder size={13} class="remote-root-icon" />
+                        <span class="remote-root-label">{root.label}</span>
+                        <Show when={root.isPrimary}>
+                          <Star size={10} class="remote-root-star" />
+                        </Show>
+                      </button>
+                      <div class="remote-row-actions">
+                        <button
+                          type="button"
+                          class="remote-icon"
+                          title={t.newFile}
+                          aria-label={t.newFile}
+                          onClick={() => showAction({ kind: "create", rootPath: root.path, path: "", directory: false })}
+                        >
+                          <FilePlus size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          class="remote-icon"
+                          title={t.newFolder}
+                          aria-label={t.newFolder}
+                          onClick={() => showAction({ kind: "create", rootPath: root.path, path: "", directory: true })}
+                        >
+                          <FolderPlus size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          class="remote-icon"
+                          title={t.refresh}
+                          aria-label={t.refresh}
+                          onClick={() => void list(root.path, "")}
+                        >
+                          <RefreshCw size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <Show when={isRootOpen()}>
+                      <Rows rootPath={root.path} path="" depth={1} />
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+          </Show>
         </div>
       </aside>
       <ResizeHandle
@@ -1194,7 +1411,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   <button
                     type="button"
                     class="remote-entry"
-                    title={tab.path}
+                    title={displayRelPath(tab.rootPath, tab.path)}
                     aria-pressed={active() === tab}
                     draggable
                     onDragStart={(event) => {
@@ -1210,6 +1427,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     onClick={() => activate(tab, startOpenIntent())}
                   >
                     <FileTypeIcon name={filename(tab.path)} size={14} />
+                    <Show when={isMultiRoot()}>
+                      <span class="remote-tab-root">{labelForRoot(tab.rootPath)}</span>
+                    </Show>
                     <span class="remote-name">{filename(tab.path)}</span>
                   </button>
                   <button
@@ -1217,7 +1437,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     class="remote-icon remote-tab-close"
                     title={dirty().has(tab) ? `${t.unsaved} (${commonText.close})` : commonText.close}
                     aria-label={commonText.close + " " + filename(tab.path)}
-                    disabled={busy().has(tab.path) || mutating()}
+                    disabled={busy().has(tab.key) || mutating()}
                     onClick={() => void close(tab)}
                   >
                     <Show when={dirty().has(tab)} fallback={<X size={13} />}>
@@ -1270,7 +1490,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 title="在内置预览框中查看渲染后的网页"
                 onClick={() => {
                   const tab = active();
-                  if (tab) props.onPreviewHtml?.(tab.path);
+                  if (tab) {
+                    props.onPreviewHtml?.(isMultiRoot() ? toFullProjectPath(tab.rootPath, tab.path) : tab.path);
+                  }
                 }}
               >
                 <Globe size={13} />
@@ -1283,7 +1505,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             class="remote-icon remote-save"
             title={t.save}
             aria-label={t.save}
-            disabled={!active() || !dirty().has(active()!) || busy().has(active()!.path) || mutating()}
+            disabled={!active() || !dirty().has(active()!) || busy().has(active()!.key) || mutating()}
             onClick={save}
           >
             <Save size={15} />
@@ -1291,15 +1513,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         </div>
         <Show when={active()}>
           {(tab) => (
-            <div class="remote-editor-path" title={tab().path}>
-              <span class="remote-editor-path-text">{tab().path}</span>
+            <div class="remote-editor-path" title={toFullProjectPath(tab().rootPath, tab().path)}>
+              <span class="remote-editor-path-text">{displayRelPath(tab().rootPath, tab().path)}</span>
               <div class="remote-editor-path-actions">
                 <Show when={statusHint()}>
                   <span class="remote-status-hint" role="status">
                     {statusHint()}
                   </span>
                 </Show>
-                <Show when={busy().has(tab().path)}>
+                <Show when={busy().has(tab().key)}>
                   <span class="remote-saving">{commonText.saving}</span>
                 </Show>
                 <button
@@ -1317,7 +1539,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   title={zh.title7}
                   aria-label={zh.title7}
                   onClick={() =>
-                    void copyText(tab().path).then((ok) => {
+                    void copyText(displayRelPath(tab().rootPath, tab().path)).then((ok) => {
                       if (ok) flashHint(zh.text);
                     })
                   }
@@ -1329,7 +1551,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   class="remote-icon"
                   title={commonText.openInExternalEditor}
                   aria-label={commonText.openInExternalEditor}
-                  onClick={() => void openExternal(tab().path, instance?.getPosition()?.lineNumber)}
+                  onClick={() => void openExternal(tab().rootPath, tab().path, instance?.getPosition()?.lineNumber)}
                 >
                   <ExternalLink size={13} />
                 </button>
@@ -1338,7 +1560,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   class="remote-icon"
                   title={commonText.revealInFileManager}
                   aria-label={commonText.revealInFileManager}
-                  onClick={() => void revealPath(tab().path)}
+                  onClick={() => void revealPath(tab().rootPath, tab().path)}
                 >
                   <FolderOpen size={13} />
                 </button>
@@ -1381,7 +1603,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               <div class="remote-md-preview-inner">
                 <MarkdownMessage
                   text={mdContent()}
-                  onOpenFileAtLine={(location) => openLocation(location)}
+                  onOpenFileAtLine={(location) => openLocation({ ...location, rootPath: active()?.rootPath })}
                 />
               </div>
             </div>
@@ -1418,7 +1640,10 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     <p>{t.confirmDelete(entry.name, entry.directory)}</p>
                     <Show
                       when={tabs().some(
-                        (tab) => dirty().has(tab) && inEntry(tab.path, join(entry.path, entry.name)),
+                        (tab) =>
+                          tab.rootPath === entry.rootPath &&
+                          dirty().has(tab) &&
+                          inEntry(tab.path, join(entry.path, entry.name)),
                       )}
                     >
                       <p class="remote-action-warn">{t.unsaved}</p>

@@ -345,6 +345,10 @@ pub struct WorkspaceSearchMatch {
     pub line: usize,
     pub column: usize,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -624,6 +628,8 @@ pub(crate) fn parse_rg_json_output(stdout: &str, max_results: usize) -> Vec<Work
                     line: line_number,
                     column: byte_offset_to_column(line_text, start),
                     preview: preview.clone(),
+                    root_path: None,
+                    root_label: None,
                 });
             }
         } else {
@@ -632,6 +638,8 @@ pub(crate) fn parse_rg_json_output(stdout: &str, max_results: usize) -> Vec<Work
                 line: line_number,
                 column: 1,
                 preview,
+                root_path: None,
+                root_label: None,
             });
         }
     }
@@ -677,6 +685,8 @@ pub(crate) fn parse_grep_output(
                         line: line_number.max(1),
                         column: col,
                         preview: preview.clone(),
+                        root_path: None,
+                        root_label: None,
                     });
                 }
                 continue;
@@ -687,6 +697,8 @@ pub(crate) fn parse_grep_output(
             line: line_number.max(1),
             column: 1,
             preview,
+            root_path: None,
+            root_label: None,
         });
     }
     matches
@@ -837,6 +849,8 @@ fn search_local_fallback(
                     line: idx + 1,
                     column: col,
                     preview: preview.clone(),
+                    root_path: None,
+                    root_label: None,
                 });
             }
         }
@@ -1069,6 +1083,60 @@ exit "$rc"
             }
         }
     }
+}
+
+pub async fn search_workspace_multi(
+    target: &ResolvedTarget,
+    roots: &[String],
+    query: &str,
+    case_sensitive: bool,
+    is_regex: bool,
+    max_results: usize,
+) -> Result<Vec<WorkspaceSearchMatch>> {
+    if query.is_empty() || roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = if max_results == 0 {
+        DEFAULT_SEARCH_LIMIT
+    } else {
+        max_results.min(MAX_SEARCH_LIMIT)
+    };
+    if roots.len() == 1 {
+        return search_workspace(target, &roots[0], query, case_sensitive, is_regex, cap).await;
+    }
+
+    let labels = crate::workspaces::build_root_labels(roots);
+    let mut combined = Vec::new();
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut succeeded = 0usize;
+
+    for (root, label) in roots.iter().zip(labels.iter()) {
+        if combined.len() >= cap {
+            break;
+        }
+        let remaining = cap - combined.len();
+        match search_workspace(target, root, query, case_sensitive, is_regex, remaining).await {
+            Ok(mut root_matches) => {
+                succeeded += 1;
+                for item in &mut root_matches {
+                    item.root_path = Some(root.clone());
+                    item.root_label = Some(label.clone());
+                }
+                combined.extend(root_matches);
+            }
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+    }
+
+    if succeeded == 0
+        && let Some(err) = last_error
+    {
+        return Err(err);
+    }
+    combined.truncate(cap);
+    Ok(combined)
 }
 
 fn replace_in_local_files(
@@ -2156,12 +2224,16 @@ mod tests {
                     line: 7,
                     column: 4,
                     preview: "你好 alpha alpha".into(),
+                    root_path: None,
+                    root_label: None,
                 },
                 WorkspaceSearchMatch {
                     path: "src/main.rs".into(),
                     line: 7,
                     column: 10,
                     preview: "你好 alpha alpha".into(),
+                    root_path: None,
+                    root_label: None,
                 },
             ]
         );
