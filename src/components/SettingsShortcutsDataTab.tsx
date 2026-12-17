@@ -19,6 +19,19 @@ import {
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
+import {
+  formatKeyboardEventCombo,
+  formatShortcutDisplay,
+  formatShortcutTokens,
+  matchesShortcutCombo,
+} from "../lib/hotkeys";
+
+export {
+  formatKeyboardEventCombo,
+  formatShortcutDisplay,
+  formatShortcutTokens,
+  matchesShortcutCombo,
+};
 
 export type ShortcutActionId =
   | "globalSearch"
@@ -40,59 +53,39 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     id: "globalSearch",
     label: zh.shortcutDefinitionsLabel,
     description: zh.shortcutDefinitionsDescription,
-    defaultCombo: "Ctrl+K",
+    defaultCombo: "Mod+K",
   },
   {
     id: "quickOpen",
     label: zh.shortcutDefinitionsLabel2,
     description: zh.shortcutDefinitionsDescription2,
-    defaultCombo: "Ctrl+P",
+    defaultCombo: "Mod+P",
   },
   {
     id: "newChat",
     label: commonText.newChat,
     description: zh.shortcutDefinitionsDescription3,
-    defaultCombo: "Ctrl+N",
+    defaultCombo: "Mod+N",
   },
   {
     id: "openBtw",
     label: zh.shortcutDefinitionsLabel4,
     description: zh.shortcutDefinitionsDescription4,
-    defaultCombo: "Ctrl+Shift+B",
+    defaultCombo: "Mod+Shift+B",
   },
   {
     id: "chatFind",
     label: zh.shortcutDefinitionsLabel5,
     description: zh.shortcutDefinitionsDescription5,
-    defaultCombo: "Ctrl+F",
+    defaultCombo: "Mod+F",
   },
   {
     id: "openSettings",
     label: zh.shortcutDefinitionsLabel6,
     description: zh.shortcutDefinitionsDescription6,
-    defaultCombo: "Ctrl+,",
+    defaultCombo: "Mod+,",
   },
 ];
-
-export function formatKeyboardEventCombo(event: KeyboardEvent): string | null {
-  const key = event.key;
-  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
-  const parts: string[] = [];
-  if (event.ctrlKey || event.metaKey) parts.push("Ctrl");
-  if (event.altKey) parts.push("Alt");
-  if (event.shiftKey) parts.push("Shift");
-  if (parts.length === 0) return null;
-  const normalizedKey =
-    key.length === 1 ? key.toUpperCase() : key === " " ? "Space" : key;
-  parts.push(normalizedKey);
-  return parts.join("+");
-}
-
-export function matchesShortcutCombo(event: KeyboardEvent, combo: string): boolean {
-  const actual = formatKeyboardEventCombo(event);
-  if (!actual) return false;
-  return actual.toLowerCase() === combo.trim().toLowerCase();
-}
 
 export type SettingsShortcutsDataTabProps = {
   settings: AppSettings;
@@ -149,7 +142,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       setRecordingId(null);
       const next = { ...(props.settings.customKeybindings ?? {}), [targetId]: combo };
       void props.onUpdateSettings({ customKeybindings: next }).then(() => {
-        showNotice(zh.onKeyDown(combo));
+        showNotice(zh.onKeyDown(formatShortcutDisplay(combo)));
       });
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -246,12 +239,16 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
   const visibleShortcuts = createMemo(() => {
     const q = query();
     if (!q) return SHORTCUT_DEFINITIONS;
-    return SHORTCUT_DEFINITIONS.filter(
-      (def) =>
+    return SHORTCUT_DEFINITIONS.filter((def) => {
+      const combo = effectiveCombo(def);
+      const display = formatShortcutDisplay(combo);
+      return (
         def.label.toLowerCase().includes(q) ||
         def.description.toLowerCase().includes(q) ||
-        effectiveCombo(def).toLowerCase().includes(q),
-    );
+        combo.toLowerCase().includes(q) ||
+        display.toLowerCase().includes(q)
+      );
+    });
   });
 
   const hasCustomShortcuts = () => Object.keys(props.settings.customKeybindings ?? {}).length > 0;
@@ -311,7 +308,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
                   </div>
                   <div class="shortcut-controls">
                     <kbd class="shortcut-kbd" classList={{ custom: isCustom(), recording: isRec() }}>
-                      {isRec() ? zh.shortcutKbd : combo()}
+                      {isRec() ? zh.shortcutKbd : formatShortcutDisplay(combo())}
                     </kbd>
                     <button
                       type="button"
