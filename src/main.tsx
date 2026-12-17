@@ -14,7 +14,7 @@ import {
   type FailedComposerDraft,
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
-import { messageReadingIds, readingScrollPlan, sameConversation, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition } from "./lib/readingPosition";
+import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
   AlertTriangle,
@@ -1756,14 +1756,6 @@ function App() {
       const lowerKey = event.key.toLowerCase();
       const comboFor = shortcutCombo;
 
-      if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-        if (isConversationNavigationTarget(event.target)) {
-          event.preventDefault();
-          navigateConversation(event.key === "ArrowLeft" ? -1 : 1);
-        }
-        return;
-      }
-
       if (matchesShortcutCombo(event, comboFor("globalSearch"))) {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
@@ -1843,7 +1835,15 @@ function App() {
         return;
       }
 
-      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload, history back/forward)
+      if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        if (!event.defaultPrevented && isConversationNavigationTarget(event.target)) {
+          navigateConversation(event.key === "ArrowLeft" ? -1 : 1);
+        }
+        event.preventDefault();
+        return;
+      }
+
+      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload)
       if (
         event.key === "F5" ||
         (mod && !event.altKey && (lowerKey === "r" || lowerKey === "p"))
@@ -3649,7 +3649,7 @@ function App() {
           key,
           currentList.map((th) => (th.id === existingEmpty.id ? { ...th, collapsed: false } : th)),
         );
-        scroll();
+        resumeReadingBottom();
         requestAnimationFrame(() => {
           const input = messageListEl()?.querySelector<HTMLInputElement>(".btw-input");
           input?.focus();
@@ -3673,7 +3673,7 @@ function App() {
       updatedAtIso: nowIso,
     };
     setBtwThreads(key, [...currentList, created]);
-    scroll();
+    resumeReadingBottom();
   }
 
   async function askBtwQuestion(question: string, existingThreadId?: string): Promise<boolean> {
@@ -3746,7 +3746,7 @@ function App() {
     const promptForLs = `${btwGuardHeader}${userQuestionBody}`;
 
     setBtwThreads(key, currentList);
-    scroll();
+    resumeReadingBottom();
 
     if (!model || session().phase !== "online") {
       if (parentCascadeId) void persistBtwThreads(parentCascadeId, currentList);
@@ -3985,7 +3985,7 @@ function App() {
   }
 
   const readingPositions = new Map<string, ReadingPosition>();
-  const readingTail = new Map<string, string>();
+  const readingTail = new Map<string, ReturnType<typeof readingTailStamp>>();
   const [readingFolds, setReadingFolds] = createStore<Record<string, Record<string, boolean> | undefined>>({});
   const [followToPrompt, setFollowToPrompt] = createSignal(readStorage("agd-follow-to-prompt") === "true");
   const [readingPaused, setReadingPaused] = createSignal(false);
@@ -3997,7 +3997,7 @@ function App() {
   const readingKey = () => readingKeyFor(selectedHost(), selectedPath(), selectedCascade());
   let activeReadingKey = "";
   let scrollFrame = 0;
-  let lastScrollTop = 0;
+  let lastReadingViewport: ReadingViewport = { top: 0, max: 0 };
   let explicitReadingId: string | undefined;
 
   function clearDeletedReadingState(host: string, deleted: ReadonlySet<string>) {
@@ -4007,10 +4007,8 @@ function App() {
       readingTail.delete(key);
       setReadingFolds(key, undefined);
     }
-    setConversationNavigation(({ locations, index }) => {
-      const keep = (item: ConversationLocation) => item.host !== host || !deleted.has(item.cascade);
-      return { locations: locations.filter(keep), index: locations.slice(0, index + 1).filter(keep).length - 1 };
-    });
+    setConversationNavigation(({ locations, index }) =>
+      pruneConversationNavigation(locations, index, currentConversationLocation(), host, deleted));
   }
 
   function readStorage(key: string) {
@@ -4018,10 +4016,10 @@ function App() {
   }
 
   function messageFolds(id: () => string): ReadingFolds {
-    const key = readingKey();
     return {
-      read: (part) => readingFolds[key]?.[`${id()}/${part}`] === true,
+      read: (part) => readingFolds[readingKey()]?.[`${id()}/${part}`] === true,
       write: (part, open) => {
+        const key = readingKey();
         const entry = `${id()}/${part}`;
         if (!readingFolds[key]) setReadingFolds(key, {});
         setReadingFolds(key, entry, open);
@@ -4059,22 +4057,29 @@ function App() {
 
   function handleReadingScroll(el: HTMLElement) {
     if (el !== messageListEl() || activeReadingKey !== readingKey()) return;
-    const current = el.scrollTop;
-    if (Math.abs(lastScrollTop - current) < 1) return;
-    if (current < lastScrollTop || el.scrollHeight - current - el.clientHeight > 16) {
+    const current = readViewport(el);
+    const intent = readingScrollIntent(lastReadingViewport, current, readingPaused());
+    lastReadingViewport = current;
+    if (intent === "anchor") {
       explicitReadingId = undefined;
       pauseReading(el);
-    } else {
+    } else if (intent === "bottom") {
       readingPositions.set(activeReadingKey, { kind: "bottom" });
       setReadingPaused(false);
       setNewReadingActivity(false);
     }
-    lastScrollTop = current;
+  }
+
+  function readViewport(el: HTMLElement): ReadingViewport {
+    return { top: el.scrollTop, max: Math.max(0, el.scrollHeight - el.clientHeight) };
   }
 
   function startPromptFollow(key: string) {
-    if (key !== chatKey() || !followToPrompt() || readingPaused()) return;
-    readingPositions.set(readingKey(), { kind: "prompt", id: "pending-prompt" });
+    if (key !== chatKey()) return;
+    explicitReadingId = undefined;
+    readingPositions.set(readingKey(), sentPromptPosition(followToPrompt()));
+    setReadingPaused(false);
+    setNewReadingActivity(false);
   }
 
   onCleanup(() => cancelAnimationFrame(scrollFrame));
@@ -4082,47 +4087,51 @@ function App() {
     if (scrollFrame) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
-      const el = messageListEl();
-      const key = readingKey();
-      if (!el || activeReadingKey !== key || chat()?.loading) return;
-      let position = readingPositions.get(key) ?? { kind: "bottom" };
-      if (
-        ((position.kind === "prompt" && position.id === "pending-prompt") ||
-          (position.kind === "anchor" && position.anchor?.id === "pending-prompt")) &&
-        !pendingUserEcho[chatKey()]
-      ) {
-        const turns = chat()?.messages ?? [];
-        let promptIndex = turns.length - 1;
-        while (promptIndex >= 0 && turns[promptIndex].role !== "you") promptIndex--;
-        if (promptIndex >= 0) {
-          const id = readingIds()[promptIndex];
-          position = position.kind === "prompt" ? { kind: "prompt", id }
-            : { kind: "anchor", anchor: { id, offset: position.anchor!.offset } };
-          readingPositions.set(key, position);
-        }
-      }
-      const containerTop = el.getBoundingClientRect().top;
-      const offsetOf = (id: string) => {
-        const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(id)}"]`);
-        return row ? row.getBoundingClientRect().top - containerTop : undefined;
-      };
-      const bottom = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
-      const plan = readingScrollPlan(position, explicitReadingId, offsetOf, bottom);
-      if (!plan) {
-        if (position.kind === "anchor" && (!position.anchor || !readingIds().includes(position.anchor.id)) &&
-            position.anchor?.id !== "pending-prompt") pauseReading(el);
-        return;
-      }
-      const delta = plan.jumped ? plan.delta - el.clientHeight / 3 : plan.delta;
-      if (Math.abs(delta) >= 1) el.scrollTop += delta;
-      lastScrollTop = el.scrollTop;
-      if (plan.jumped || plan.stopAtPrompt) {
-        explicitReadingId = undefined;
-        pauseReading(el);
-      } else if (position.kind === "prompt" && !chat()?.pending) {
-        readingPositions.set(key, { kind: "bottom" });
-      }
+      restoreReadingPosition();
     });
+  }
+
+  function restoreReadingPosition() {
+    const el = messageListEl();
+    const key = readingKey();
+    if (!el || activeReadingKey !== key || chat()?.loading) return;
+    let position = readingPositions.get(key) ?? { kind: "bottom" };
+    if (
+      ((position.kind === "prompt" && position.id === "pending-prompt") ||
+        (position.kind === "anchor" && position.anchor?.id === "pending-prompt")) &&
+      !pendingUserEcho[chatKey()]
+    ) {
+      const turns = chat()?.messages ?? [];
+      let promptIndex = turns.length - 1;
+      while (promptIndex >= 0 && turns[promptIndex].role !== "you") promptIndex--;
+      if (promptIndex >= 0) {
+        const id = readingIds()[promptIndex];
+        position = position.kind === "prompt" ? { kind: "prompt", id }
+          : { kind: "anchor", anchor: { id, offset: position.anchor!.offset } };
+        readingPositions.set(key, position);
+      }
+    }
+    const containerTop = el.getBoundingClientRect().top;
+    const offsetOf = (id: string) => {
+      const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(id)}"]`);
+      return row ? row.getBoundingClientRect().top - containerTop : undefined;
+    };
+    const bottom = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    const plan = readingScrollPlan(position, explicitReadingId, offsetOf, bottom);
+    if (!plan) {
+      if (position.kind === "anchor" && (!position.anchor || !readingIds().includes(position.anchor.id)) &&
+          position.anchor?.id !== "pending-prompt") pauseReading(el);
+      return;
+    }
+    const delta = plan.jumped ? plan.delta - el.clientHeight / 3 : plan.delta;
+    if (Math.abs(delta) >= 1) el.scrollTop += delta;
+    lastReadingViewport = readViewport(el);
+    if (plan.jumped || plan.stopAtPrompt) {
+      explicitReadingId = undefined;
+      pauseReading(el);
+    } else if (position.kind === "prompt" && !chat()?.pending) {
+      readingPositions.set(key, { kind: "bottom" });
+    }
   }
 
   createEffect(() => {
@@ -4137,8 +4146,8 @@ function App() {
       setNewReadingActivity(false);
     }
     if (!content || !el) return;
-    lastScrollTop = el.scrollTop;
-    const observer = new ResizeObserver(scroll);
+    lastReadingViewport = readViewport(el);
+    const observer = new ResizeObserver(restoreReadingPosition);
     observer.observe(content);
     observer.observe(el);
     scroll();
@@ -4147,13 +4156,10 @@ function App() {
 
   createEffect(() => {
     const key = readingKey();
-    const messages = chat()?.messages ?? [];
-    const tail = messages.at(-1);
-    if (!tail) return;
-    const stamp = JSON.stringify([readingIds().at(-1), tail.text, tail.segments?.length, tail.toolCount]);
+    const stamp = readingTailStamp(chat()?.messages ?? []);
     const previous = readingTail.get(key);
     readingTail.set(key, stamp);
-    if (previous !== undefined && previous !== stamp && untrack(readingPaused)) setNewReadingActivity(true);
+    if (previous?.some((part, index) => part !== stamp[index]) && untrack(readingPaused)) setNewReadingActivity(true);
   });
 
   const minimapItems = createMemo<MinimapItem[]>((prev) => {
@@ -4240,7 +4246,7 @@ function App() {
     if (!el?.contains(target) || activeReadingKey !== readingKey()) return;
     explicitReadingId = undefined;
     el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3;
-    lastScrollTop = el.scrollTop;
+    lastReadingViewport = readViewport(el);
     pauseReading(el);
   }
 
@@ -4442,7 +4448,7 @@ function App() {
         });
         setBtwThreads(key, list);
         showToast(zh.handleComposerPayload4, "info");
-        scroll();
+        resumeReadingBottom();
         return true;
       }
       return withComposerDraftRecovery(
@@ -4502,7 +4508,7 @@ function App() {
     ]);
   }
 
-  function dispatchQueuedMessage(key: string, host: string, project: string, initialCascade: string) {
+  function dispatchQueuedMessage(key: string, host: string, project: string, initialCascade: string, revealPrompt = false) {
     return dispatchQueueHead(key, (item) =>
       sendMessageInternal({
         host,
@@ -4511,6 +4517,7 @@ function App() {
         text: item.text,
         images: item.images,
         effort: selectedEffort(),
+        revealPrompt,
       }),
     );
   }
@@ -4548,6 +4555,7 @@ function App() {
     effort?: ReasoningEffort;
     draftToClear?: ComposerDraft;
     allowWhilePending?: boolean;
+    revealPrompt?: boolean;
   }): Promise<boolean> {
     const { host, project, initialCascade } = params;
     const activeKey = makeChatKey(host, project, initialCascade);
@@ -4612,7 +4620,7 @@ function App() {
       writeComposerDraft(activeKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
     }
     if (initialCascade) clearUnread(host, initialCascade);
-    startPromptFollow(activeKey);
+    if (params.revealPrompt !== false) startPromptFollow(activeKey);
     if (chatKey() === activeKey) scroll();
 
     try {
@@ -4636,9 +4644,16 @@ function App() {
         migrateGoalAndSideState(host, project, initialCascade, returnedCascadeId);
         if (!initialCascade) {
           const draftKey = readingKeyFor(host, project, initialCascade);
+          const nextKey = readingKeyFor(host, project, returnedCascadeId);
           const position = readingPositions.get(draftKey);
-          if (position) readingPositions.set(readingKeyFor(host, project, returnedCascadeId), position);
+          if (position) readingPositions.set(nextKey, position);
           readingPositions.delete(draftKey);
+          const folds = readingFolds[draftKey];
+          if (folds) {
+            setReadingFolds(nextKey, { ...folds, ...readingFolds[nextKey] });
+            setReadingFolds(draftKey, undefined);
+          }
+          readingTail.delete(draftKey);
         }
         setChats(activeKey, {
           messages: [],
@@ -5021,7 +5036,7 @@ function App() {
     }
     const lastMsg = c?.messages?.[c.messages.length - 1];
     if (lastMsg?.cancelled) return;
-    void dispatchQueuedMessage(key, host, project, cid);
+    void dispatchQueuedMessage(key, host, project, cid, true);
   });
 
   const awaitingApproval = createMemo(() => (chat()?.approvals?.length ?? 0) > 0);

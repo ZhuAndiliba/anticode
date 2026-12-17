@@ -4,6 +4,19 @@ export type ReadingPosition =
   | { kind: "anchor"; anchor?: ReadingAnchor }
   | { kind: "prompt"; id: string };
 
+export type ReadingViewport = { top: number; max: number };
+
+export function readingScrollIntent(previous: ReadingViewport, current: ReadingViewport, paused: boolean) {
+  const clampedTop = current.max < previous.max ? Math.min(previous.top, current.max) : previous.top;
+  if (current.top >= current.max - 16 && (!paused || Math.abs(current.top - clampedTop) >= 1)) return "bottom";
+  if (Math.abs(current.top - clampedTop) < 1) return;
+  return "anchor";
+}
+
+export function sentPromptPosition(followToPrompt: boolean): ReadingPosition {
+  return followToPrompt ? { kind: "prompt", id: "pending-prompt" } : { kind: "bottom" };
+}
+
 export function messageReadingIds(messages: readonly { role: string; stepIndex?: number }[]): string[] {
   let step = "start";
   let ordinal = 0;
@@ -54,6 +67,44 @@ export function visitConversation(
   if (!current.host) return { locations: [next], index: 0 };
   const stack = [...locations.slice(0, Math.max(0, index)), current, next].slice(-100);
   return { locations: stack, index: stack.length - 1 };
+}
+
+export function pruneConversationNavigation(
+  locations: readonly ConversationLocation[],
+  index: number,
+  current: ConversationLocation,
+  host: string,
+  deleted: ReadonlySet<string>,
+) {
+  const keep = (item: ConversationLocation) => item.host !== host || !deleted.has(item.cascade);
+  const before = locations.slice(0, Math.max(0, index)).filter(keep);
+  const after = locations.slice(index + 1).filter(keep);
+  const replacement = keep(current) ? current : { ...current, cascade: "" };
+  if (before.length && sameConversation(before[before.length - 1], replacement)) before.pop();
+  if (after.length && sameConversation(after[0], replacement)) after.shift();
+  return { locations: current.host ? [...before, replacement, ...after] : [...before, ...after], index: current.host ? before.length : -1 };
+}
+
+type TailSegment =
+  | { kind: "text"; text: string }
+  | { kind: "tools"; summary: string; items: readonly string[] }
+  | { kind: "event"; label: string; detail?: string | null }
+  | { kind: "task"; output?: string | null; status: string };
+
+export function readingTailStamp(messages: readonly {
+  role: string; stepIndex?: number; text: string; toolCount?: number;
+  cancelled?: boolean; segments?: readonly TailSegment[];
+}[]) {
+  const tail = messages.at(-1);
+  const segment = tail?.segments?.at(-1);
+  return [messages.length, tail?.role ?? "", tail?.stepIndex ?? -1, tail?.text.length ?? 0,
+    tail?.segments?.length ?? 0, tail?.toolCount ?? 0, !!tail?.cancelled, segment?.kind ?? "",
+    segment?.kind === "text" ? segment.text.length
+      : segment?.kind === "tools" ? segment.summary.length + (segment.items.at(-1)?.length ?? 0)
+      : segment?.kind === "event" ? segment.label.length + (segment.detail?.length ?? 0)
+      : segment?.kind === "task" ? segment.output?.length ?? 0 : 0,
+    segment?.kind === "tools" ? segment.items.length : 0,
+    segment?.kind === "task" ? segment.status : ""];
 }
 
 export type ReadingFolds = { read: (key: string) => boolean; write: (key: string, open: boolean) => void };

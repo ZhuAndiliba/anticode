@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { childReadingFolds, messageReadingIds, readingScrollPlan, visitConversation } from "./readingPosition.ts";
+import { childReadingFolds, messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sentPromptPosition, visitConversation } from "./readingPosition.ts";
 
 test("reading IDs survive prepending earlier turns and streaming new text", () => {
   const user = { role: "you", stepIndex: 8, text: "next question" };
@@ -47,4 +47,33 @@ test("recreating fold controls retains state without leaking between blocks", ()
   childReadingFolds(scope, "block:0").write("code", true);
   assert.equal(childReadingFolds(scope, "block:0").read("code"), true);
   assert.equal(childReadingFolds(scope, "block:1").read("code"), false);
+});
+
+test("a browser clamp after shrinking does not pause following or discard an existing anchor", () => {
+  assert.equal(readingScrollIntent({ top: 1300, max: 1300 }, { top: 850, max: 850 }, false), "bottom");
+  assert.equal(readingScrollIntent({ top: 900, max: 1300 }, { top: 850, max: 850 }, true), undefined);
+  assert.equal(readingScrollIntent({ top: 1300, max: 1300 }, { top: 850, max: 1300 }, false), "anchor");
+  assert.equal(readingScrollIntent({ top: 850, max: 1300 }, { top: 1290, max: 1300 }, true), "bottom");
+});
+
+test("a deliberate send replaces the old anchor with the chosen follow mode", () => {
+  assert.deepEqual(sentPromptPosition(false), { kind: "bottom" });
+  assert.deepEqual(sentPromptPosition(true), { kind: "prompt", id: "pending-prompt" });
+});
+
+test("deleting the current conversation keeps the draft between Back and Forward destinations", () => {
+  const location = (cascade) => ({ host: "local", project: "/work", cascade });
+  const [a, b, c, draft] = ["a", "b", "c", ""].map(location);
+  assert.deepEqual(pruneConversationNavigation([a, b, c], 2, c, "local", new Set(["c"])),
+    { locations: [a, b, draft], index: 2 });
+  assert.deepEqual(pruneConversationNavigation([a, b, c], 1, b, "local", new Set(["b"])),
+    { locations: [a, draft, c], index: 1 });
+  assert.deepEqual(pruneConversationNavigation([a, c], 1, c, "local", new Set(["c"])),
+    { locations: [a, draft], index: 1 });
+});
+
+test("streamed segment growth changes the activity stamp even when message text is unchanged", () => {
+  const messages = (text) => [{ role: "assistant", text: "", segments: [{ kind: "text", text }] }];
+  assert.deepEqual(readingTailStamp(messages("one")), readingTailStamp(messages("one")));
+  assert.notDeepEqual(readingTailStamp(messages("one")), readingTailStamp(messages("one two")));
 });
