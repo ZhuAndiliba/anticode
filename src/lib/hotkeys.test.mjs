@@ -8,6 +8,7 @@ import {
   formatShortcutTokens,
   isUnmodifiedFunctionShortcut,
   matchesShortcutCombo,
+  matchesShortcutSearchQuery,
   migrateLegacyCustomKeybindings,
   parseShortcutCombo,
   platformModifierHint,
@@ -230,4 +231,35 @@ test("migrateLegacyCustomKeybindings migrates v0 macOS Ctrl bindings once withou
   // Windows & Linux v0 -> Ctrl stays Ctrl
   assert.deepEqual(migrateLegacyCustomKeybindings(legacy, 0, "windows"), legacy);
   assert.deepEqual(migrateLegacyCustomKeybindings(legacy, 0, "linux"), legacy);
+});
+
+test("matchesShortcutSearchQuery supports macOS modifier aliases without false substring matches", () => {
+  // "cmd" / "command" match Command shortcuts, not Control or bare F-keys
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "cmd", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "command", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Ctrl+`", "cmd", "macos"), false);
+  assert.equal(matchesShortcutSearchQuery("F2", "command", "macos"), false);
+
+  // Compound alias queries narrow to the matching key
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "cmd+k", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "command+k", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "cmd k", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+N", "cmd+k", "macos"), false);
+  assert.equal(matchesShortcutSearchQuery("Mod+Shift+B", "cmd+shift+b", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+Shift+B", "shift+cmd+b", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+Alt+F", "option+cmd+f", "macos"), true);
+
+  // Single letters like "n", "c", "o", "m", "a", "d" must NOT falsely match unrelated ⌘ shortcuts
+  assert.equal(matchesShortcutSearchQuery("Mod+N", "n", "macos"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "n", "macos"), false);
+  for (const ch of ["c", "o", "m", "a", "d"]) {
+    assert.equal(matchesShortcutSearchQuery("Mod+K", ch, "macos"), false, `unexpected match for "${ch}"`);
+  }
+
+  // Windows / Linux queries
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "ctrl+k", "windows"), true);
+  assert.equal(matchesShortcutSearchQuery("Mod+K", "control+k", "linux"), true);
+  assert.equal(matchesShortcutSearchQuery("Meta+K", "win+k", "windows"), true);
+  assert.equal(matchesShortcutSearchQuery("Meta+K", "super+k", "linux"), true);
+  assert.equal(matchesShortcutSearchQuery("Meta+K", "win+k", "linux"), false);
 });

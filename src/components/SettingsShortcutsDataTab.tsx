@@ -21,11 +21,11 @@ import { askConfirm } from "./ConfirmDialog";
 import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
 import {
   CURRENT_KEYBINDINGS_VERSION,
-  detectHostPlatform,
   formatKeyboardEventCombo,
   formatShortcutDisplay,
   formatShortcutTokens,
   matchesShortcutCombo,
+  matchesShortcutSearchQuery,
 } from "../lib/hotkeys";
 
 export {
@@ -256,18 +256,12 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
   const visibleShortcuts = createMemo(() => {
     const q = query();
     if (!q) return SHORTCUT_DEFINITIONS;
-    const isMac = detectHostPlatform() === "macos";
     return SHORTCUT_DEFINITIONS.filter((def) => {
       const combo = effectiveCombo(def);
-      const display = formatShortcutDisplay(combo);
-      const macAliasMatch =
-        isMac && display.includes("⌘") && ("cmd".includes(q) || "command".includes(q));
       return (
         def.label.toLowerCase().includes(q) ||
         def.description.toLowerCase().includes(q) ||
-        combo.toLowerCase().includes(q) ||
-        display.toLowerCase().includes(q) ||
-        macAliasMatch
+        matchesShortcutSearchQuery(combo, q)
       );
     });
   });

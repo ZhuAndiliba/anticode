@@ -893,6 +893,17 @@ pub async fn list_customizations(
     }
 }
 
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
+    if s.len() >= suffix.len()
+        && s.is_char_boundary(s.len() - suffix.len())
+        && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        &s[..s.len() - suffix.len()]
+    } else {
+        s
+    }
+}
+
 pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInventory {
     let mut inv = CustomizationInventory::default();
     let mut seen_mcp = HashSet::new();
@@ -922,21 +933,19 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                 continue;
             }
             let file_name = path.rsplit('/').next().unwrap_or(path);
-            let (effective_name, enabled) = if kind == "skill" && file_name == "SKILL.md" {
-                let parent_name = path.rsplit('/').nth(1).unwrap_or(file_name);
-                (parent_name, !parent_name.ends_with(".disabled"))
+            let effective_name = if kind == "skill" && file_name == "SKILL.md" {
+                path.rsplit('/').nth(1).unwrap_or(file_name)
             } else {
-                (file_name, !file_name.ends_with(".disabled"))
+                file_name
             };
+            let enabled = !effective_name.to_ascii_lowercase().ends_with(".disabled");
             let clean_name = if matches!(effective_name, "GEMINI.md" | "AGENTS.md") {
                 effective_name.to_owned()
             } else {
-                effective_name
-                    .trim_end_matches(".disabled")
-                    .trim_end_matches(".md")
-                    .trim_end_matches(".txt")
-                    .trim_end_matches(".mdc")
-                    .to_owned()
+                let without_disabled = strip_ascii_suffix_ignore_case(effective_name, ".disabled");
+                let without_md = strip_ascii_suffix_ignore_case(without_disabled, ".md");
+                let without_txt = strip_ascii_suffix_ignore_case(without_md, ".txt");
+                strip_ascii_suffix_ignore_case(without_txt, ".mdc").to_owned()
             };
             let item = CustomItem {
                 name: clean_name,
@@ -2479,7 +2488,13 @@ else
       exit 3
     }
   elif command -v readlink >/dev/null 2>&1; then
-    target_real="$(readlink -f "$target" 2>/dev/null)" || exit 3
+    target_real="$(readlink -f "$target" 2>/dev/null)" || {
+      if [ -L "$target" ]; then
+        echo "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)." >&2
+        exit 4
+      fi
+      exit 3
+    }
   else
     if [ -L "$target" ]; then
       echo "Customization editing is restricted to files inside ~/.gemini/ (cannot verify symlink target without python3/realpath)." >&2
@@ -2550,22 +2565,9 @@ PYEOF
 else
   posix_resolve_with_tail() {
     _p="$1"
-    if command -v realpath >/dev/null 2>&1; then
-      _r="$(realpath -m "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
-      _r="$(realpath "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
-    fi
-    if command -v readlink >/dev/null 2>&1; then
-      _r="$(readlink -f "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
-    fi
-    if [ -L "$_p" ]; then
-      return 1
-    fi
     _cur="$_p"
     _tail=""
-    while [ ! -d "$_cur" ]; do
-      if [ -L "$_cur" ]; then
-        return 1
-      fi
+    while [ ! -e "$_cur" ] && [ ! -L "$_cur" ]; do
       _base="${_cur##*/}"
       _parent="${_cur%/*}"
       if [ "$_parent" = "$_cur" ] || [ -z "$_parent" ]; then
@@ -2578,7 +2580,28 @@ else
       fi
       _cur="$_parent"
     done
-    _rcur="$(cd -P -- "$_cur" 2>/dev/null && pwd -P)" || return 1
+    _rcur=""
+    if command -v realpath >/dev/null 2>&1; then
+      _rcur="$(realpath "$_cur" 2>/dev/null)" || return 1
+    elif command -v readlink >/dev/null 2>&1; then
+      _rcur="$(readlink -f "$_cur" 2>/dev/null)" || return 1
+    else
+      if [ -L "$_cur" ]; then
+        return 1
+      fi
+      if [ -d "$_cur" ]; then
+        _rcur="$(cd -P -- "$_cur" 2>/dev/null && pwd -P)" || return 1
+      else
+        _cdir="${_cur%/*}"
+        _cbase="${_cur##*/}"
+        _rdir="$(cd -P -- "$_cdir" 2>/dev/null && pwd -P)" || return 1
+        _rcur="$_rdir/$_cbase"
+      fi
+    fi
+    [ -n "$_rcur" ] || return 1
+    if [ -L "$_rcur" ]; then
+      return 1
+    fi
     if [ -n "$_tail" ]; then
       printf '%s/%s' "$_rcur" "$_tail"
     else
@@ -3609,10 +3632,12 @@ sys.stdin.read()
 
         let fallback2 = "ITEM:rule\t/home/u/.gemini/config/GEMINI.md\n\
                          ITEM:rule\t/home/u/.gemini/config/AGENTS.md\n\
-                         ITEM:rule\t/home/u/.gemini/config/AGENTS.md\n";
+                         ITEM:rule\t/home/u/.gemini/config/AGENTS.md\n\
+                         ITEM:rule\t/home/u/.gemini/config/rules/STYLE.MD.DISABLED\n";
         let inv2 = parse_remote_customization_fallback(fallback2);
         let rule_names: Vec<&str> = inv2.rules.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(rule_names, vec!["GEMINI.md", "AGENTS.md"]);
+        assert_eq!(rule_names, vec!["GEMINI.md", "AGENTS.md", "STYLE"]);
+        assert!(!inv2.rules[2].enabled);
     }
 
     #[cfg(unix)]
@@ -4054,6 +4079,93 @@ sys.stdin.read()
                     "# POSIX preserved\n"
                 );
             }
+
+            // POSIX fallback must reject both file symlink loops and directory symlink loops without clobbering
+            let file_loop_a = cfg_dir.join("rules/loop_a.md");
+            let file_loop_b = cfg_dir.join("rules/loop_b.md");
+            symlink(&file_loop_b, &file_loop_a).unwrap();
+            symlink(&file_loop_a, &file_loop_b).unwrap();
+
+            let dir_loop_a = cfg_dir.join("rules/loop_dir_a");
+            let dir_loop_b = cfg_dir.join("rules/loop_dir_b");
+            symlink(&dir_loop_b, &dir_loop_a).unwrap();
+            symlink(&dir_loop_a, &dir_loop_b).unwrap();
+
+            for loop_spec in [
+                "~/.gemini/config/rules/loop_a.md",
+                "~/.gemini/config/rules/loop_dir_a/new.md",
+            ] {
+                let mut posix_loop_write = hidden_command("/bin/sh")
+                    .args([
+                        "-c",
+                        REMOTE_WRITE_CUSTOMIZATION_SCRIPT,
+                        "sh",
+                        loop_spec,
+                        "antigravity",
+                    ])
+                    .env("HOME", &home)
+                    .env("PATH", &posix_bin)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                {
+                    use tokio::io::AsyncWriteExt;
+                    if let Some(mut stdin) = posix_loop_write.stdin.take() {
+                        stdin
+                            .write_all(STANDARD.encode("# Clobber attempt\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    let out = posix_loop_write.wait_with_output().await.unwrap();
+                    assert_eq!(
+                        out.status.code(),
+                        Some(4),
+                        "POSIX fallback write should reject symlink loop {loop_spec} with exit 4, got {:?}: {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+            assert!(
+                std::fs::symlink_metadata(&file_loop_a)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "file symlink loop must not be clobbered by POSIX write"
+            );
+
+            // Also verify readlink-only POSIX read fallback rejects symlink loops with exit 4 (not 3)
+            let readlink_bin = home.join("_readlink_only_bin");
+            std::fs::create_dir_all(&readlink_bin).unwrap();
+            for tool in ["base64", "readlink"] {
+                for dir in ["/usr/bin", "/bin"] {
+                    let candidate = Path::new(dir).join(tool);
+                    if candidate.exists() {
+                        let _ = symlink(&candidate, readlink_bin.join(tool));
+                        break;
+                    }
+                }
+            }
+            let readlink_loop_read = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_READ_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/loop_a.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .env("PATH", &readlink_bin)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(
+                readlink_loop_read.status.code(),
+                Some(4),
+                "readlink-only POSIX read fallback should reject symlink loop with exit 4"
+            );
         }
 
         std::fs::remove_dir_all(home).unwrap();

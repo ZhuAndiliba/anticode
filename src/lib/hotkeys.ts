@@ -423,3 +423,83 @@ export function platformModifierHint(platform: HostPlatform = detectHostPlatform
   if (platform === "windows") return "Ctrl / Alt / Win";
   return "Ctrl / Alt / Super";
 }
+
+export function matchesShortcutSearchQuery(
+  combo: string,
+  query: string,
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+
+  const display = formatShortcutDisplay(combo, platform).toLowerCase();
+  if (display.includes(q)) return true;
+
+  const parsed = parseShortcutCombo(combo, platform);
+  if (!parsed) return combo.toLowerCase().includes(q);
+
+  const normalizedQuery = q.replace(/\s*\+\s*/g, "+").replace(/\s+/g, "+");
+  const tokens = splitComboTokens(normalizedQuery);
+  if (tokens.length === 0) return false;
+
+  let wantCtrl = false;
+  let wantAlt = false;
+  let wantShift = false;
+  let wantMeta = false;
+  let matchedModifierCount = 0;
+  let wantKey: string | null = null;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === "mod" || lower === "cmdorctrl" || lower === "primary") {
+      if (platform === "macos") {
+        wantMeta = true;
+      } else {
+        wantCtrl = true;
+      }
+      matchedModifierCount += 1;
+      continue;
+    }
+    if (lower === "ctrl" || lower === "control" || token === "⌃") {
+      wantCtrl = true;
+      matchedModifierCount += 1;
+      continue;
+    }
+    if (
+      lower === "meta" ||
+      lower === "cmd" ||
+      lower === "command" ||
+      lower === "win" ||
+      lower === "super" ||
+      token === "⌘"
+    ) {
+      if (lower === "win" && platform !== "windows") return false;
+      if (lower === "super" && platform !== "linux") return false;
+      wantMeta = true;
+      matchedModifierCount += 1;
+      continue;
+    }
+    if (lower === "alt" || lower === "option" || lower === "opt" || token === "⌥") {
+      wantAlt = true;
+      matchedModifierCount += 1;
+      continue;
+    }
+    if (lower === "shift" || token === "⇧") {
+      wantShift = true;
+      matchedModifierCount += 1;
+      continue;
+    }
+    if (wantKey !== null) return false;
+    const normalized = normalizeKeyToken(token);
+    if (!normalized) return false;
+    wantKey = normalized;
+  }
+
+  if (matchedModifierCount === 0) return false;
+  if (wantCtrl && !parsed.ctrl) return false;
+  if (wantAlt && !parsed.alt) return false;
+  if (wantShift && !parsed.shift) return false;
+  if (wantMeta && !parsed.meta) return false;
+  if (wantKey !== null && parsed.key.toLowerCase() !== wantKey.toLowerCase()) return false;
+  return true;
+}
