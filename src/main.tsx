@@ -117,7 +117,12 @@ import {
 } from "./components/MarkdownMessage";
 import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
 import { SelectionQuoteBar } from "./components/SelectionQuoteBar";
-import { matchesShortcutCombo, SHORTCUT_DEFINITIONS } from "./components/SettingsShortcutsDataTab";
+import {
+  formatShortcutDisplay,
+  matchesShortcutCombo,
+  SHORTCUT_DEFINITIONS,
+} from "./components/SettingsShortcutsDataTab";
+import { detectHostPlatform } from "./lib/hotkeys";
 import {
   ProjectSidebarTree,
   type ConversationStatusBadge,
@@ -1928,15 +1933,15 @@ function App() {
         }
       }
 
-      // Ctrl+Alt+F -> GlobalSearchModal (legacy alias)
-      if (mod && event.altKey && !event.shiftKey && lowerKey === "f") {
+      // Mod+Alt+F -> GlobalSearchModal (legacy alias)
+      if (matchesShortcutCombo(event, "Mod+Alt+F")) {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
         return;
       }
 
-      // Ctrl+Shift+F -> Workspace Search panel
-      if (mod && event.shiftKey && !event.altKey && lowerKey === "f") {
+      // Mod+Shift+F -> Workspace Search panel
+      if (matchesShortcutCombo(event, "Mod+Shift+F")) {
         event.preventDefault();
         if (view() !== "workspace") setView("workspace");
         selectPanel("Search");
@@ -1944,7 +1949,7 @@ function App() {
       }
 
       // Ctrl+` -> Toggle Terminal
-      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
+      if (matchesShortcutCombo(event, "Ctrl+`")) {
         event.preventDefault();
         if (view() !== "workspace") {
           setView("workspace");
@@ -1962,7 +1967,7 @@ function App() {
       }
 
       if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-        if (/Mac/i.test(navigator.platform) && isTextNavigationTarget(event.target)) return;
+        if (detectHostPlatform() === "macos" && isTextNavigationTarget(event.target)) return;
         if (!event.defaultPrevented && isConversationNavigationTarget(event.target)) {
           navigateConversation(event.key === "ArrowLeft" ? -1 : 1);
         }
@@ -6197,13 +6202,13 @@ function App() {
                 <button
                   type="button"
                   class="topbar-search-btn"
-                  title={zh.globalSearchTitle(shortcutCombo("globalSearch"))}
+                  title={zh.globalSearchTitle(formatShortcutDisplay(shortcutCombo("globalSearch")))}
                   aria-label={zh.ariaLabel}
                   onClick={() => setGlobalSearchOpen(true)}
                 >
                   <Search size={13} />
                   <span class="topbar-search-label">{zh.workbenchTabsLabel2}</span>
-                  <kbd class="topbar-kbd">{shortcutCombo("globalSearch")}</kbd>
+                  <kbd class="topbar-kbd">{formatShortcutDisplay(shortcutCombo("globalSearch"))}</kbd>
                 </button>
                 <Show
                   when={session().upgrading}
@@ -6531,7 +6536,7 @@ function App() {
                                 type="button"
                                 class="icon"
                                 classList={{ active: chatFindOpen() }}
-                                title={zh.title3}
+                                title={zh.chatFindTitle(formatShortcutDisplay(shortcutCombo("chatFind")))}
                                 aria-label={zh.ariaLabel2}
                                 onClick={() => setChatFindOpen((prev) => !prev)}
                               >
