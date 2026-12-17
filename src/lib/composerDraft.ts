@@ -42,6 +42,29 @@ export function sliceDraftParts(parts: readonly DraftPart[], start: number, end:
   return selected;
 }
 
+export function moveDraftTag(parts: readonly DraftPart[], id: string, offset: number): DraftPart[] | undefined {
+  let boundary = 0;
+  for (const part of parts) {
+    const end = boundary + part.text.length;
+    if (part.kind !== "text" && boundary < offset && offset < end) {
+      offset = offset - boundary < end - offset ? boundary : end;
+      break;
+    }
+    boundary = end;
+  }
+  let start = 0;
+  for (const tag of parts) {
+    const end = start + tag.text.length;
+    if (tag.kind !== "text" && tag.id === id) {
+      if (offset >= start && offset <= end) return;
+      const rest = [...sliceDraftParts(parts, 0, start), ...sliceDraftParts(parts, end, Infinity)];
+      const target = offset > end ? offset - tag.text.length : offset;
+      return [...sliceDraftParts(rest, 0, target), tag, ...sliceDraftParts(rest, target, Infinity)];
+    }
+    start = end;
+  }
+}
+
 export function appendDraftPart(ordered: OrderedDraft | undefined, raw: string, part: DraftPart): OrderedDraft {
   const parts = ordered && orderedDraftText(ordered) === raw ? ordered.parts : [{ kind: "text", text: raw } as const];
   const sep = raw && !/\s$/.test(raw) ? " " : "";

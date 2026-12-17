@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowUp,
@@ -17,6 +18,7 @@ import {
   ListPlus,
   Maximize2,
   MessageSquare,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
   Slash,
@@ -44,10 +46,11 @@ import { commonText, chatComposer as copy } from "../locales/zh-CN";
 import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import { orderedDraftText, sliceDraftParts, snapshotComposerDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
+import { moveDraftTag, orderedDraftText, sliceDraftParts, snapshotComposerDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
 import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composerHistory";
 import { isCompositionKey } from "../lib/composerKeyboard";
-import { formatFileCitation } from "../lib/droppedFiles";
+import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
+import { parseFileLocation } from "../lib/paths";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
@@ -186,6 +189,7 @@ export type ComposerSendPayload = {
 };
 
 const COMPOSER_CLIPBOARD_TYPE = "application/x-antigravity-composer";
+const COMPOSER_TAG_DRAG = "application/x-antigravity-composer-tag";
 let composerClipboard: { id: string; text: string; draft: ComposerDraft; scope?: FileCandidateScope } | undefined;
 
 export type ChatComposerProps = {
@@ -231,7 +235,11 @@ export type ChatComposerProps = {
   onPastedBlocksChange?: (blocks: PastedTextCapsule[]) => void;
   longPasteThreshold?: number;
   sendShortcut?: "enter" | "ctrl_enter";
-  externalDraggingFiles?: boolean;
+  nativeDropPoint?: { x: number; y: number };
+  nativeDropRef?: (handle: {
+    locate: (point: { x: number; y: number }) => DraftSelection | undefined;
+    insert: (selection: DraftSelection | undefined, parts: DraftPart[], images: ComposerImageAttachment[], pastes: PastedTextCapsule[]) => void;
+  } | undefined) => void;
   onSendPayload?: (payload: ComposerSendPayload) => void;
   failedDrafts?: readonly FailedComposerDraft[];
   onRestoreFailedDraft?: (id: string) => void;
@@ -636,6 +644,9 @@ function composeFinalText(
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const modelListboxId = `ag-composer-model-list-${createUniqueId()}`;
   let editorEl: HTMLDivElement | undefined;
+  let draggingTag: string | undefined;
+  const [dragPoint, setDragPoint] = createSignal<{ x: number; y: number }>();
+  const [pasteNotice, setPasteNotice] = createSignal("");
   let autocompleteEl: HTMLDivElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
   let modelRootRef: HTMLDivElement | undefined;
@@ -1006,10 +1017,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     return { text, parts, presentImgIds, presentQuoteIds };
   }
 
-  function getEditorCaretOffset(root: HTMLElement, start = false): number {
+  function getEditorCaretOffset(root: HTMLElement, start = false, at?: Range): number {
     const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return lastSyncedText.length;
-    const range = sel.getRangeAt(0);
+    if (!at && !sel?.rangeCount) return lastSyncedText.length;
+    const range = at ?? sel!.getRangeAt(0);
     const container = start ? range.startContainer : range.endContainer;
     const boundary = start ? range.startOffset : range.endOffset;
     if (!root.contains(container)) return lastSyncedText.length;
@@ -1245,17 +1256,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     applyDraft(next);
   }
 
-  function replaceDraftSelection(parts: readonly DraftPart[], images: readonly ComposerImageAttachment[] = [], quotes: readonly ComposerQuoteAttachment[] = [], pastes: readonly PastedTextCapsule[] = []) {
+  function replaceDraftSelection(parts: readonly DraftPart[], images: readonly ComposerImageAttachment[] = [], quotes: readonly ComposerQuoteAttachment[] = [], pastes: readonly PastedTextCapsule[] = [], selection?: DraftSelection) {
     const draft = currentDraft();
     const ordered = draft.ordered;
     if (!ordered) return;
     rememberEdit();
-    const { start, end } = ordered.selection;
+    const { start, end } = selection ?? ordered.selection;
     const combined = [...sliceDraftParts(ordered.parts, 0, start), ...parts, ...sliceDraftParts(ordered.parts, end, draft.rawText.length)];
     const byImage = new Map([...draft.images, ...images].map((item) => [item.id, item]));
     const byQuote = new Map([...draft.quotes, ...quotes].map((item) => [item.id, item]));
+    const allPastes = [...draft.pastedBlocks, ...pastes];
+    const byPaste = new Map(allPastes.map((item) => [item.id, item]));
     const nextImages: ComposerImageAttachment[] = [];
     const nextQuotes: ComposerQuoteAttachment[] = [];
+    const nextPastes: PastedTextCapsule[] = [];
     let caret = 0;
     const caretPart = sliceDraftParts(ordered.parts, 0, start).length + parts.length;
     const nextParts = combined.map((part, i): DraftPart => {
@@ -1273,14 +1287,22 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
           nextQuotes.push({ ...item, index });
           part = { ...part, text: `[Quote #${index}]` };
         }
+      } else if (part.kind === "paste") {
+        const item = byPaste.get(part.id);
+        if (item) {
+          const index = nextPastes.length + 1;
+          nextPastes.push({ ...item, index });
+          part = { ...part, text: item.label ?? `[附件 #${index}]` };
+        }
       }
       if (i < caretPart) caret += part.text.length;
       return part;
     });
     const next: OrderedDraft = { version: 1, revision: ordered.revision + 1, parts: nextParts, selection: { start: caret, end: caret } };
-    const removed = new Set(sliceDraftParts(ordered.parts, start, end).flatMap((part) => part.kind === "paste" ? [part.id] : []));
-    const retained = new Set(nextParts.flatMap((part) => part.kind === "paste" ? [part.id] : []));
-    const nextPastes = [...draft.pastedBlocks, ...pastes].filter((part) => !removed.has(part.id) || retained.has(part.id));
+    const inline = new Set([...ordered.parts, ...parts].flatMap((part) => part.kind === "paste" ? [part.id] : []));
+    for (const paste of allPastes) {
+      if (!inline.has(paste.id)) nextPastes.push({ ...paste, index: nextPastes.length + 1 });
+    }
     applyDraft({ ...draft, rawText: orderedDraftText(next), ordered: next, images: nextImages, quotes: nextQuotes, pastedBlocks: nextPastes });
   }
 
@@ -1599,6 +1621,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
     savedRange = null;
     root.replaceChildren(frag);
+    for (const chip of root.querySelectorAll<HTMLElement>("[data-draft-part-id], [data-inline-img-id], [data-inline-quote-id]")) {
+      chip.draggable = true;
+      chip.addEventListener("dragstart", (event) => {
+        draggingTag = chip.dataset.draftPartId ?? chip.dataset.inlineImgId ?? chip.dataset.inlineQuoteId;
+        event.dataTransfer?.setData(COMPOSER_TAG_DRAG, draggingTag ?? "");
+        if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+        event.stopPropagation();
+      });
+      chip.addEventListener("dragend", clearTagDrag);
+    }
     const { text: serialized } = serializeEditor(root);
     lastSyncedText = serialized;
     lastSyncedImgSig = imageListSignature(images);
@@ -1745,6 +1777,19 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   }
 
   onMount(() => {
+    props.nativeDropRef?.({
+      locate(point) {
+        const target = locateDrop(point);
+        return target && { start: target.offset, end: target.offset };
+      },
+      insert(selection, parts, images, pastes) {
+        if (!editorEl?.isConnected || props.disabled) return;
+        const at = selection ?? editorSelection();
+        editorEl.focus();
+        replaceDraftSelection(parts, images, [], pastes, at);
+      },
+    });
+    onCleanup(() => props.nativeDropRef?.(undefined));
     if (editorEl) {
       lastScope = props.mentionConversationKey;
       lastOrdered = props.ordered;
@@ -1787,6 +1832,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (imageFiles.length === 0) return;
 
     const conversation = props.mentionConversationKey;
+    const startDraft = lastSyncedText;
+    const selection = editorSelection();
     const added: ComposerImageAttachment[] = [];
     for (const file of imageFiles) {
       try {
@@ -1806,58 +1853,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       }
     }
     if (added.length === 0 || props.mentionConversationKey !== conversation || !editorEl?.isConnected) return;
-    rememberEdit();
-
-    const existing = [...activeImages()];
-    const nextImages = reindexImages([...existing, ...added]);
-    const addedReindexed = nextImages.slice(existing.length);
-
-    if (editorEl) {
-      editorEl.focus();
-      const sel = window.getSelection();
-      let range: Range;
-      if (sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-        range = sel.getRangeAt(0);
-      } else if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
-        range = savedRange.cloneRange();
-      } else {
-        range = document.createRange();
-        range.selectNodeContents(editorEl);
-        range.collapse(false);
-      }
-      range.deleteContents();
-      const frag = document.createDocumentFragment();
-      let lastNode: Node | null = null;
-      for (const img of addedReindexed) {
-        const chip = createInlineImageChipEl(img);
-        const spacer = document.createTextNode(" ");
-        frag.appendChild(chip);
-        frag.appendChild(spacer);
-        lastNode = spacer;
-      }
-      range.insertNode(frag);
-      if (lastNode && sel) {
-        const nextRange = document.createRange();
-        nextRange.setStartAfter(lastNode);
-        nextRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(nextRange);
-        savedRange = nextRange.cloneRange();
-      }
-
-      lastSyncedImgSig = imageListSignature(nextImages);
-      if (props.images === undefined) {
-        setLocalImages(nextImages);
-      }
-      props.onImagesChange?.(nextImages);
-      syncFromEditor();
-      return;
-    }
-
-    updateImages(nextImages);
+    const at = startDraft === lastSyncedText ? selection : editorSelection();
+    editorEl.focus();
+    replaceDraftSelection(added.flatMap((image): DraftPart[] => [
+      { kind: "image", id: image.id, text: "[Image #1]" }, { kind: "text", text: " " },
+    ]), added, [], [], at);
   }
 
-  function handlePaste(event: ClipboardEvent) {
+  async function handlePaste(event: ClipboardEvent) {
+    setPasteNotice("");
     if (props.disabled) return;
     const cd = event.clipboardData;
     if (!cd) return;
@@ -1893,18 +1897,47 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (!bypass && copied?.text === pastedText && copied.id === cd.getData(COMPOSER_CLIPBOARD_TYPE) && copied.draft.ordered) {
       const scope = props.mentionScope;
       const sameScope = copied.scope?.host === scope?.host && copied.scope?.project === scope?.project;
+      const editor = editorEl;
+      const key = props.mentionConversationKey;
+      const revision = lastOrdered?.revision;
+      const value = lastSyncedText;
+      const at = editorSelection();
+      const directories = new Map<string, Promise<{ name: string; directory: boolean }[]>>();
+      let invalidRefs = false;
       const ids = new Map<string, string>();
-      const parts = copied.draft.ordered.parts.map((part): DraftPart => {
-        if (part.kind === "text" || (!sameScope && part.kind === "file")) return { kind: "text", text: part.text };
+      const parts = await Promise.all(copied.draft.ordered.parts.map(async (part): Promise<DraftPart> => {
+        if (part.kind === "text") return part;
         const id = uid(part.kind);
         ids.set(part.id, id);
+        if (part.kind === "file" && !sameScope) {
+          const ref = crossProjectCitation(part.text, copied.scope, scope, parseFileLocation);
+          if (scope && ref) {
+            let entries = directories.get(ref.parent);
+            if (!entries) {
+              entries = invoke<{ name: string; directory: boolean }[]>("list_project_dir", { ...scope, path: ref.parent }).catch(() => []);
+              directories.set(ref.parent, entries);
+            }
+            if ((await entries).some((entry) => entry.name === ref.name && (ref.directory === undefined || ref.directory === entry.directory))) {
+              return { ...part, id, text: ref.citation };
+            }
+          }
+          invalidRefs = true;
+          return { kind: "text", text: part.text.replaceAll("@", "＠") };
+        }
         return { ...part, id };
-      });
+      }));
+      if (!editor?.isConnected || key !== props.mentionConversationKey || props.disabled) return;
+      if (revision !== lastOrdered?.revision || value !== lastSyncedText) {
+        setPasteNotice(copy.pasteDraftChanged);
+        return;
+      }
+      setPasteNotice(invalidRefs ? copy.pasteInvalidFileReference : "");
       replaceDraftSelection(
         parts,
         copied.draft.images.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
         copied.draft.quotes.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
         copied.draft.pastedBlocks.flatMap((item) => ids.has(item.id) ? [{ ...item, id: ids.get(item.id)! }] : []),
+        at,
       );
       return;
     }
@@ -1980,17 +2013,22 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (
       !types.includes("Files") &&
       !types.includes("application/x-antigravity-conversation") &&
-      !types.includes("application/x-antigravity-file")
+      !types.includes("application/x-antigravity-file") &&
+      !types.includes(COMPOSER_TAG_DRAG)
     ) {
       return;
     }
     event.preventDefault();
+    setDragPoint({ x: event.clientX, y: event.clientY });
     if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = "copy";
+      event.dataTransfer.dropEffect = draggingTag ? "move" : "copy";
     }
   }
 
   function handleDragLeave(event: DragEvent) {
+    if (!(event.relatedTarget instanceof Node && event.currentTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+      setDragPoint(undefined);
+    }
     if (!draggingFiles() && !draggingConversation() && !draggingProjectFile()) return;
     event.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
@@ -2001,14 +2039,58 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     }
   }
 
+  function clearTagDrag() {
+    draggingTag = undefined;
+    setDragPoint(undefined);
+  }
+
+  function locateDrop(point: { x: number; y: number }) {
+    const root = editorEl;
+    if (!root) return;
+    const bounds = root.getBoundingClientRect();
+    if (point.x < bounds.left || point.x > bounds.right || point.y < bounds.top || point.y > bounds.bottom) return;
+    const range = document.caretRangeFromPoint?.(point.x, point.y);
+    if (!range || !root.contains(range.startContainer)) return;
+    const chip = document.elementFromPoint(point.x, point.y)?.closest('[contenteditable="false"]');
+    if (chip && root.contains(chip)) {
+      const rect = chip.getBoundingClientRect();
+      const before = point.x < rect.left + rect.width / 2;
+      if (before) range.setStartBefore(chip);
+      else range.setStartAfter(chip);
+      range.collapse(true);
+      return { offset: getEditorCaretOffset(root, false, range), x: before ? rect.left : rect.right, y: rect.top, height: rect.height };
+    }
+    const rect = range.getBoundingClientRect();
+    return { offset: getEditorCaretOffset(root, false, range), x: rect.height ? rect.left : point.x, y: rect.height ? rect.top : point.y, height: rect.height || 18 };
+  }
+
+  const dropTarget = createMemo(() => {
+    const point = props.nativeDropPoint ?? dragPoint();
+    return point && locateDrop(point);
+  });
+
   function handleDrop(event: DragEvent) {
     if (props.disabled) return;
-    const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
-    if (editorEl && range && editorEl.contains(range.startContainer)) {
+    setDragPoint(undefined);
+    const target = locateDrop({ x: event.clientX, y: event.clientY });
+    const tag = event.dataTransfer?.getData(COMPOSER_TAG_DRAG);
+    if (tag) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (tag === draggingTag && target && editorEl) {
+        const draft = currentDraft();
+        const parts = draft.ordered && moveDraftTag(draft.ordered.parts, tag, target.offset);
+        if (parts) {
+          editorEl.focus();
+          replaceDraftSelection(parts, [], [], [], { start: 0, end: draft.rawText.length });
+        }
+      }
+      clearTagDrag();
+      return;
+    }
+    if (target && editorEl) {
       editorEl.focus();
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
+      restoreEditorSelection({ start: target.offset, end: target.offset });
       syncCaret();
     }
     const rawConv = event.dataTransfer?.getData("application/x-antigravity-conversation");
@@ -3372,7 +3454,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             draggingFiles() ||
             draggingConversation() ||
             draggingProjectFile() ||
-            Boolean(props.externalDraggingFiles),
+            Boolean(props.nativeDropPoint),
         }}
         onSubmit={handleSubmit}
         onDragEnter={handleDragEnter}
@@ -3381,15 +3463,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         onDrop={handleDrop}
       >
         {/* Drag-and-drop overlay */}
-        <Show
-          when={
-            draggingFiles() ||
-            draggingConversation() ||
-            draggingProjectFile() ||
-            Boolean(props.externalDraggingFiles)
-          }
-        >
-          <div class="chat-composer-drop-overlay" aria-hidden="true">
+        <Show when={!dropTarget() && (
+          draggingFiles() || draggingConversation() || draggingProjectFile() || props.nativeDropPoint
+        )}>
+          <div class="chat-composer-drop-overlay" role="status">
             <Show
               when={draggingConversation()}
               fallback={
@@ -3401,13 +3478,24 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               <MessageSquare size={18} />
             </Show>
             <span>
-              {draggingConversation()
+              {props.nativeDropPoint ? copy.nativeDropFallback : draggingConversation()
                 ? zh.span
                 : draggingProjectFile()
                   ? "松开以引用文件"
                   : "松开以添加图片或文件"}
             </span>
           </div>
+        </Show>
+        <Show when={dropTarget()}>
+          {(target) => (
+            <Portal>
+              <span class="chat-composer-drop-target" aria-hidden="true"
+                style={{ left: `${target().x}px`, top: `${target().y}px`, height: `${target().height}px` }} />
+            </Portal>
+          )}
+        </Show>
+        <Show when={pasteNotice()}>
+          <div class="chat-composer-paste-notice" role="status">{pasteNotice()}</div>
         </Show>
 
         {/* @ Mention & / Slash command autocomplete popup */}
@@ -4351,7 +4439,20 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
               }}
             </Show>
 
-            {/* Cache heat countdown pill (agy-max style) */}
+            <Show when={props.cacheStatus || props.lsMemoryStatus}>
+              <details class="chat-composer-secondary-status" onKeyDown={(event) => {
+                if (event.key !== "Escape" || !event.currentTarget.open) return;
+                event.preventDefault();
+                event.stopPropagation();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector("summary")?.focus();
+              }}>
+                <summary class="chat-composer-status-pill is-clickable"
+                  classList={{ "is-mem-high": (props.lsMemoryStatus?.rssBytes ?? 0) >= 1.5 * 1024 * 1024 * 1024 }}
+                  title={copy.moreStatus} aria-label={copy.moreStatus}>
+                  <MoreHorizontal size={15} />
+                </summary>
+                <div class="chat-composer-secondary-status-panel">
             <Show when={props.cacheStatus}>
               {(cache) => {
                 const hitLabel = () => formatHitRate(cache().hitRate);
@@ -4469,10 +4570,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                     onClick={() => props.onOpenDiagnostics?.()}
                   >
                     <Cpu size={11} />
-                    <span>{formatMemoryBytes(mem().rssBytes)}</span>
+                    <span>{copy.lsMemory(formatMemoryBytes(mem().rssBytes))}</span>
                   </button>
                 );
               }}
+            </Show>
+                </div>
+              </details>
             </Show>
           </div>
         </Show>

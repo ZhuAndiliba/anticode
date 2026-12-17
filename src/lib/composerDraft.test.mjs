@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendDraftPart, orderedDraftText, sliceDraftParts } from "./composerDraft.ts";
+import { appendDraftPart, moveDraftTag, orderedDraftText, sliceDraftParts } from "./composerDraft.ts";
 import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
+
+test("moving a tag preserves attachment identity and does not split adjacent tags", () => {
+  const image = { kind: "image", id: "image", text: "[Image #1]" };
+  const quote = { kind: "quote", id: "quote", text: "[Quote #1]" };
+  const parts = [{ kind: "text", text: "ab" }, image, { kind: "text", text: "cd" }, quote];
+  assert.deepEqual(moveDraftTag(parts, "image", 1), [
+    { kind: "text", text: "a" }, image, { kind: "text", text: "b" }, parts[2], quote,
+  ]);
+  assert.deepEqual(moveDraftTag(parts, "image", 22), [parts[0], parts[2], quote, image]);
+  assert.equal(moveDraftTag(parts, "image", 3), undefined);
+});
 
 test("only an explicitly inserted part binds an attachment and snapshots own their selection", () => {
   const raw = "literal [Image #1]";

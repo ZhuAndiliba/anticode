@@ -310,6 +310,10 @@ export const chatComposer = {
   followUps: "快捷追问建议",
   followUpHint: (suggestion: string) => `${suggestion}（点击填入输入框，可多选并自动去重）`,
   dropImage: "松开鼠标添加图片附件",
+  nativeDropFallback: "松开后插入当前选区；没有选区时插入末尾",
+  pasteInvalidFileReference: "部分文件引用不在当前项目或无法访问，已作为普通文本粘贴。",
+  pasteDraftChanged: "核对文件引用期间草稿已变化，请重新粘贴。",
+  moreStatus: "更多状态",
   slashCommand: "快捷斜杠命令",
   slashInstructions: "斜杠命令 (↑↓ 选择  Enter / Tab 补全)",
   fileMentionInstructions: "↑↓ 选择 · Enter 插入 · Tab 浏览目录",
@@ -675,6 +679,7 @@ export const typesText = {
 export const mainViewText = {
   draftRestoreFailed: "无法读取本机草稿，原始存档未覆盖。",
   draftSaveFailed: "无法更新本机草稿。当前草稿仍保留在输入框中。",
+  nativeDropScopeChanged: "拖入的附件未添加：输入框已关闭或已切换会话。",
   workbenchTabsLabel: "文件",
   workbenchTabsLabel2: "搜索",
   workbenchTabsLabel3: "变更",

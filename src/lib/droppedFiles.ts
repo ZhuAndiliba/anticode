@@ -1,3 +1,6 @@
+import type { parseFileLocation } from "./paths";
+import type { FileCandidateScope } from "./fileCandidates";
+
 export type DroppedHostKind = "local" | "wsl" | "ssh";
 
 export type ResolvedDroppedPath =
@@ -18,6 +21,26 @@ export function formatFileCitation(path: string): string {
     return `@"${trimmed}"`;
   }
   return `@${trimmed}`;
+}
+
+export function crossProjectCitation(citation: string, source: FileCandidateScope | undefined, target: FileCandidateScope | undefined, parse: typeof parseFileLocation) {
+  if (!source?.project || !target?.project || source.host !== target.host) return;
+  const token = citation.startsWith('@"') && citation.endsWith('"')
+    ? citation.slice(2, -1) : /^@[^\s"]+$/.test(citation) ? citation.slice(1) : "";
+  const { path, startLine } = parse(token);
+  if (!path || /["\u0000-\u001f\u007f]/.test(path)) return;
+  const absolute = /^(?:[a-z]:[\\/]|\/)/i.test(path) ? path : `${source.project}/${path.replace(/^\.\//, "")}`;
+  const relative = toRelativeIfInside(absolute, target.project, /^[a-z]:/i.test(target.project));
+  if (!relative || relative.split("/").some((segment) => !segment || segment === "." || segment === "..")) return;
+  const lastSlash = relative.lastIndexOf("/");
+  const suffix = startLine === undefined ? "" : token.slice(path.length);
+  const directory = /[\\/]$/.test(path);
+  return {
+    parent: relative.slice(0, Math.max(0, lastSlash)),
+    name: relative.slice(lastSlash + 1),
+    citation: formatFileCitation(relative + (directory ? "/" : "") + suffix),
+    directory: directory ? true : startLine !== undefined ? false : undefined,
+  };
 }
 
 function normalizePosixSlashes(p: string): string {

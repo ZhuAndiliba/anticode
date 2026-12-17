@@ -359,6 +359,20 @@
   opacity: 0.96;
 }
 
+.chat-composer-drop-target {
+  position: fixed;
+  z-index: 41;
+  width: 3px;
+  background: var(--accent);
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.chat-composer-paste-notice {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
 .chat-composer-hidden-file {
   display: none;
 }
@@ -1974,16 +1988,42 @@
   margin-left: auto;
 }
 
+.chat-composer-secondary-status {
+  position: relative;
+}
+
+.chat-composer-secondary-status > summary {
+  list-style: none;
+}
+
+.chat-composer-secondary-status > summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-composer-secondary-status-panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 42;
+  display: grid;
+  gap: 6px;
+  width: max-content;
+  padding: 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+}
+
 .status-pill-label {
   font-family: var(--font-sans, inherit);
   color: var(--text-faint);
 }
 
-/* One row always: drop the low-priority pills first, then the text labels. */
+/* Keep the footer on one row. */
 @container (max-width: 760px) {
   .chat-composer-resumed,
-  .chat-composer-footer-meta .chat-composer-sep,
-  .chat-composer-status-pill.is-secondary:not(.is-mem-high) {
+  .chat-composer-footer-meta .chat-composer-sep {
     display: none;
   }
 }

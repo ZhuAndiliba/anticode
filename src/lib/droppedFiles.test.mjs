@@ -1,10 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseFileLocation } from "./paths.ts";
 import {
+  crossProjectCitation,
   formatFileCitation,
   isDroppedImagePath,
   resolveDroppedPathForHost,
 } from "./droppedFiles.ts";
+
+test("cross-project paste only resolves the original reference within the destination root", () => {
+  const source = { host: "local", project: "/work/app" };
+  const parent = { host: "local", project: "/work" };
+  assert.deepEqual(crossProjectCitation('@"src/中 文.ts#L2-L4"', source, parent, parseFileLocation), {
+    parent: "app/src", name: "中 文.ts", citation: '@"app/src/中 文.ts#L2-L4"', directory: false,
+  });
+  assert.equal(crossProjectCitation("@src/index.ts", source, { ...parent, project: "/work/other" }, parseFileLocation), undefined);
+  assert.equal(crossProjectCitation("@src/index.ts", source, { ...parent, host: "ssh" }, parseFileLocation), undefined);
+  assert.equal(crossProjectCitation("@../private", source, parent, parseFileLocation), undefined);
+  assert.equal(crossProjectCitation("@a @b", source, parent, parseFileLocation), undefined);
+  assert.equal(crossProjectCitation("@src/", source, parent, parseFileLocation)?.citation, "@app/src/");
+});
 
 test("detects image extensions cleanly", () => {
   assert.equal(isDroppedImagePath("C:\\Users\\a\\pic.PNG"), true);

@@ -73,6 +73,7 @@ import { AssistantTimeline, type HistorySegment } from "./components/AssistantTi
 import { BtwSideChat, type BtwSideThread as UiBtwSideThread, type BtwTurn } from "./components/BtwSideChat";
 import {
   ChatComposer,
+  type ChatComposerProps,
   type ComposerCacheStatus,
   type ComposerContextStatus,
   type ComposerGitStatus,
@@ -899,7 +900,8 @@ function App() {
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
   const [chatHydrating, setChatHydrating] = createSignal(false);
   const [toast, setToast] = createSignal<ToastMessage | null>(null);
-  const [nativeFileDragging, setNativeFileDragging] = createSignal(false);
+  const [nativeDropPoint, setNativeDropPoint] = createSignal<{ x: number; y: number }>();
+  let nativeComposerDrop: Parameters<NonNullable<ChatComposerProps["nativeDropRef"]>>[0];
 
   const panelOpen = () => workspaceMode() === "ide" || inspector();
   const filesVisible = () => view() === "workspace" && panelOpen() && tab() === "Files";
@@ -1986,8 +1988,9 @@ function App() {
       truncated: boolean;
     };
 
-    const handleNativeDroppedFiles = async (paths: readonly string[]) => {
-      if (view() !== "workspace" || !canChat() || paths.length === 0) return;
+    const handleNativeDroppedFiles = async (paths: readonly string[], point: { x: number; y: number }) => {
+      const editor = nativeComposerDrop;
+      if (!editor || view() !== "workspace" || !canChat() || paths.length === 0) return;
       const hostObj = current();
       const hostKind = hostObj?.kind ?? "local";
       const wslDistro =
@@ -1996,6 +1999,12 @@ function App() {
           : undefined;
       const key = chatKey();
       const project = selectedPath();
+      const selection = editor.locate(point);
+      const draftText = drafts[key];
+      const draftRevision = orderedDrafts[key]?.revision;
+      const droppedParts: DraftPart[] = [];
+      const droppedImages: ComposerImageAttachment[] = [];
+      const droppedPastes: PastedTextCapsule[] = [];
 
       let imgCount = 0;
       let citeCount = 0;
@@ -2010,7 +2019,7 @@ function App() {
             const res = await invoke<LocalDroppedFileData>("read_local_dropped_file", { path: rawPath });
             if (res.kind === "image" && res.base64 && res.dataUrl) {
               const prevImgs = composerImages[key] ?? [];
-              const nextIndex = prevImgs.length + 1;
+              const nextIndex = prevImgs.length + droppedImages.length + 1;
               const nextImg: ComposerImageAttachment = {
                 id: `drop-img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                 index: nextIndex,
@@ -2019,10 +2028,8 @@ function App() {
                 base64: res.base64,
                 previewUrl: res.dataUrl,
               };
-              batch(() => {
-                setComposerImages(key, [...prevImgs, nextImg]);
-                appendComposerPart(key, { kind: "image", id: nextImg.id, text: `[Image #${nextIndex}]` });
-              });
+              droppedImages.push(nextImg);
+              droppedParts.push({ kind: "image", id: nextImg.id, text: `[Image #${nextIndex}]` });
               imgCount += 1;
             } else {
               skippedCount += 1;
@@ -2036,7 +2043,7 @@ function App() {
 
         const resolved = resolveDroppedPathForHost(rawPath, hostKind, wslDistro, project);
         if (resolved.kind === "citation") {
-          appendComposerPart(key, { kind: "file", id: makeUid("file-tag"), text: resolved.citation });
+          droppedParts.push({ kind: "file", id: makeUid("file-tag"), text: resolved.citation });
           citeCount += 1;
           continue;
         }
@@ -2047,14 +2054,14 @@ function App() {
             const prevPastes = composerPastes[key] ?? [];
             const nextCapsule: PastedTextCapsule = {
               id: `drop-file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              index: prevPastes.length + 1,
+              index: prevPastes.length + droppedPastes.length + 1,
               label: res.name || "file.txt",
               text: res.text,
               charCount: res.text.length,
               lineCount: res.text.split(/\r?\n/).length,
             };
-            setComposerPastes(key, [...prevPastes, nextCapsule]);
-            appendComposerPart(key, { kind: "paste", id: nextCapsule.id, text: `[附件 #${nextCapsule.index}]` });
+            droppedPastes.push(nextCapsule);
+            droppedParts.push({ kind: "paste", id: nextCapsule.id, text: `[附件 #${nextCapsule.index}]` });
             attachCount += 1;
           } else {
             skippedCount += 1;
@@ -2066,7 +2073,13 @@ function App() {
       }
 
       if (imgCount > 0 || citeCount > 0 || attachCount > 0) {
-        queueMicrotask(() => composerInputRef?.focus());
+        if (chatKey() !== key || editor !== nativeComposerDrop || !canChat()) {
+          showToast(zh.nativeDropScopeChanged, "info");
+          return;
+        }
+        const unchanged = drafts[key] === draftText && orderedDrafts[key]?.revision === draftRevision;
+        editor.insert(unchanged ? selection : undefined,
+          droppedParts.flatMap((part) => [part, { kind: "text", text: " " }]), droppedImages, droppedPastes);
         const parts: string[] = [];
         if (imgCount > 0) parts.push(`${imgCount} 张图片`);
         if (citeCount > 0) parts.push(`${citeCount} 个文件引用`);
@@ -2086,12 +2099,18 @@ function App() {
         .onDragDropEvent((event) => {
           const payload = event.payload;
           if (payload.type === "enter" || payload.type === "over") {
-            setNativeFileDragging(view() === "workspace" && canChat());
+            setNativeDropPoint(view() === "workspace" && canChat() ? {
+              x: payload.position.x / window.devicePixelRatio,
+              y: payload.position.y / window.devicePixelRatio,
+            } : undefined);
           } else if (payload.type === "leave") {
-            setNativeFileDragging(false);
+            setNativeDropPoint(undefined);
           } else if (payload.type === "drop") {
-            setNativeFileDragging(false);
-            void handleNativeDroppedFiles(payload.paths);
+            setNativeDropPoint(undefined);
+            void handleNativeDroppedFiles(payload.paths, {
+              x: payload.position.x / window.devicePixelRatio,
+              y: payload.position.y / window.devicePixelRatio,
+            });
           }
         })
         .then((fn) => {
@@ -6586,7 +6605,8 @@ function App() {
                               onPastedBlocksChange={(next) => setComposerPastes(chatKey(), next)}
                               longPasteThreshold={settings().pasteCollapseThreshold ?? 600}
                               sendShortcut={settings().sendShortcut === "ctrl_enter" ? "ctrl_enter" : "enter"}
-                              externalDraggingFiles={nativeFileDragging()}
+                              nativeDropPoint={nativeDropPoint()}
+                              nativeDropRef={(handle) => { nativeComposerDrop = handle; }}
                               fileCandidates={fileCandidates}
                               mentionScope={canBrowse() ? activeFileCandidateScope() : undefined}
                               mentionConversationKey={chatKey()}
