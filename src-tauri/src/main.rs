@@ -1160,7 +1160,7 @@ async fn create_workspace(
 
         let mut settings = state.ssh.get_settings().await?;
         let mut settings_dirty = false;
-        for p in &validated_paths {
+        for p in validated_paths.iter().chain(validated_primary.iter()) {
             if settings.is_project_hidden(&host, p) {
                 settings.unhide_project(&host, p);
                 settings_dirty = true;
@@ -2738,11 +2738,27 @@ async fn subscribe_conversation(
     host: String,
     cascade_id: String,
     project: Option<String>,
+    roots: Option<Vec<String>>,
     on_update: Channel<chat::ConversationStreamEvent>,
 ) -> CommandResult<u64> {
     Box::pin(async {
         let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
         let project_trimmed = project.unwrap_or_default().trim().to_owned();
+        let extra_roots: Vec<String> = {
+            let store = state.workspaces.lock().await;
+            if let Some(root_list) = roots.filter(|list| !list.is_empty()) {
+                root_list
+                    .into_iter()
+                    .filter(|r| store.contains_path(&host, r))
+                    .collect()
+            } else if !project_trimmed.is_empty() {
+                store
+                    .resolve_workspace_paths(&host, None, &project_trimmed, None)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
         let session = session(&state, &host).await?;
         if !project_trimmed.is_empty() {
             session
@@ -2764,6 +2780,7 @@ async fn subscribe_conversation(
                 &session.remote,
                 cascade_id,
                 project_trimmed,
+                extra_roots,
                 active_streams,
                 rx,
                 on_update,
@@ -2942,10 +2959,10 @@ async fn send_message(
             effort: normalize_optional_effort(effort),
             images: images.unwrap_or_default(),
         };
-        chat::send_message(
+        chat::send_message_in_roots(
             &session.remote,
             &cascade_id,
-            &primary_project,
+            &effective_paths,
             &model,
             text,
             opts,
@@ -3622,15 +3639,27 @@ async fn search_file_candidates(
 ) -> CommandResult<Vec<file_candidates::FileCandidate>> {
     async {
         if let Some(root_list) = roots
-            && root_list.len() > 1
+            && !root_list.is_empty()
         {
             for root in &root_list {
                 ensure_registered_project(&state, &host, root).await?;
             }
-            let target = state.ssh.resolve_target(&host).await?;
+            if root_list.len() > 1 {
+                let target = state.ssh.resolve_target(&host).await?;
+                return state
+                    .file_candidates
+                    .search_multi(&host, &root_list, query, refresh, target)
+                    .await;
+            }
             return state
                 .file_candidates
-                .search_multi(&host, &root_list, query, refresh, target)
+                .search(
+                    &host,
+                    &root_list[0],
+                    query,
+                    refresh,
+                    state.ssh.resolve_target(&host),
+                )
                 .await;
         }
         ensure_registered_project(&state, &host, &project).await?;
@@ -3644,6 +3673,7 @@ async fn search_file_candidates(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn search_workspace(
     state: State<'_, AppState>,
     host: String,
@@ -3657,14 +3687,25 @@ async fn search_workspace(
     Box::pin(async {
         let target = state.ssh.resolve_target(&host).await?;
         if let Some(root_list) = roots
-            && root_list.len() > 1
+            && !root_list.is_empty()
         {
             for root in &root_list {
                 ensure_registered_project(&state, &host, root).await?;
             }
-            return files::search_workspace_multi(
+            if root_list.len() > 1 {
+                return files::search_workspace_multi(
+                    &target,
+                    &root_list,
+                    &query,
+                    case_sensitive.unwrap_or(false),
+                    is_regex.unwrap_or(false),
+                    max_results.unwrap_or(200),
+                )
+                .await;
+            }
+            return files::search_workspace(
                 &target,
-                &root_list,
+                &root_list[0],
                 &query,
                 case_sensitive.unwrap_or(false),
                 is_regex.unwrap_or(false),

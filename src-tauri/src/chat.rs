@@ -3830,7 +3830,7 @@ pub async fn get_diffs_in_roots(
     }
     ensure!(!root_prefixes.is_empty(), "Invalid project path");
     // Longest prefix first so nested roots resolve to the most specific root.
-    root_prefixes.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    root_prefixes.sort_by_key(|item| std::cmp::Reverse(item.1.len()));
 
     let raw_diffs: Vec<FileDiffItem> = response["diffs"]
         .as_array()
@@ -3920,7 +3920,7 @@ pub async fn discard_diff_in_roots(
         }
     }
     ensure!(!root_prefixes.is_empty(), "invalidProjectPath");
-    root_prefixes.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    root_prefixes.sort_by_key(|item| std::cmp::Reverse(item.1.len()));
 
     let mut seen_targets = HashSet::new();
     let mut edits = Vec::new();
@@ -4772,10 +4772,36 @@ impl Drop for SubscriptionActiveGuard {
     }
 }
 
+fn collect_effective_diff_roots(
+    workspace_paths: &[String],
+    extra_roots: &[String],
+    effective_project: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in workspace_paths
+        .iter()
+        .map(String::as_str)
+        .chain(extra_roots.iter().map(String::as_str))
+        .chain(std::iter::once(effective_project))
+    {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = crate::ssh::normalize_project_path_key(trimmed);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 pub async fn subscribe_conversation(
     remote: &Remote,
     cascade_id: String,
     project: String,
+    extra_roots: Vec<String>,
     active_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     stream: Channel<ConversationStreamEvent>,
@@ -4891,14 +4917,19 @@ pub async fn subscribe_conversation(
         return;
     }
 
+    let effective_roots =
+        collect_effective_diff_roots(&workspace_paths, &extra_roots, &effective_project);
+
     // Fetch workspace diffs asynchronously AFTER delivering initial chat messages so
     // opening a conversation never stalls on per-file disk/WSL/SSH diff verification.
     let mut initial_diffs_fut: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<FileDiffItem>>> + Send + '_>>,
-    > = if !effective_project.is_empty() {
+    > = if !effective_roots.is_empty() {
         let c = cascade.clone();
-        let p = effective_project.clone();
-        Some(Box::pin(async move { get_diffs(remote, &c, &p).await }))
+        let roots = effective_roots.clone();
+        Some(Box::pin(async move {
+            get_diffs_in_roots(remote, &c, &roots).await
+        }))
     } else {
         None
     };
@@ -5052,8 +5083,10 @@ pub async fn subscribe_conversation(
                                         &image_cache,
                                     );
                                 }
-                                let next_diffs = if finished_now && !effective_project.is_empty() {
-                                    get_diffs(remote, &cascade, &effective_project).await.ok()
+                                let next_diffs = if finished_now && !effective_roots.is_empty() {
+                                    get_diffs_in_roots(remote, &cascade, &effective_roots)
+                                        .await
+                                        .ok()
                                 } else {
                                     None
                                 };
@@ -5240,11 +5273,11 @@ pub async fn subscribe_conversation(
                                 count_prefix_messages(&steps, cached_turn_offset, &image_cache);
                         }
                     }
-                    if !effective_project.is_empty() {
+                    if !effective_roots.is_empty() {
                         let fresh_diffs_res = tokio::select! {
                             biased;
                             _ = cancel.changed() => return,
-                            res = get_diffs(remote, &cascade, &effective_project) => res,
+                            res = get_diffs_in_roots(remote, &cascade, &effective_roots) => res,
                         };
                         if let Ok(fresh_diffs) = fresh_diffs_res {
                             diffs.clear();
@@ -5461,6 +5494,23 @@ pub async fn send_message(
     opts: SendOptions,
     stream: Channel<ChatEvent>,
 ) -> Result<()> {
+    let roots = if project.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![project.to_owned()]
+    };
+    send_message_in_roots(remote, cascade, &roots, model, input, opts, stream).await
+}
+
+pub async fn send_message_in_roots(
+    remote: &Remote,
+    cascade: &str,
+    roots: &[String],
+    model: &str,
+    input: String,
+    opts: SendOptions,
+    stream: Channel<ChatEvent>,
+) -> Result<()> {
     let cascade = validate_cascade_id(cascade)?;
     let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
     // Validate input and image attachments before opening the stream.
@@ -5495,7 +5545,7 @@ pub async fn send_message(
         return Ok(());
     }
 
-    let turn = receive_turn(remote, cascade, project, response, offset, &stream).await;
+    let turn = receive_turn(remote, cascade, roots, response, offset, &stream).await;
     let cleared = stream.send(ChatEvent::Approvals { items: Vec::new() });
     let cancelled = turn?;
     cleared?;
@@ -5508,7 +5558,7 @@ pub async fn send_message(
 async fn receive_turn(
     remote: &Remote,
     cascade: &str,
-    project: &str,
+    roots: &[String],
     mut response: reqwest::Response,
     offset: usize,
     stream: &Channel<ChatEvent>,
@@ -5619,7 +5669,8 @@ async fn receive_turn(
                 if (status.ends_with("_IDLE") || run_errored)
                     && (busy || cancelled || run_errored || !replies.is_empty())
                 {
-                    if let Ok(items) = get_diffs(remote, cascade, project).await
+                    if !roots.is_empty()
+                        && let Ok(items) = get_diffs_in_roots(remote, cascade, roots).await
                         && !items.iter().eq(diffs.values())
                     {
                         stream.send(ChatEvent::Diffs { items })?;
@@ -7303,5 +7354,23 @@ mod tests {
         );
         assert!(build_workspace_uris(&[]).is_err());
         assert!(build_workspace_uris(&["  ".into()]).is_err());
+    }
+
+    #[test]
+    fn collect_effective_diff_roots_merges_and_deduplicates_all_sources() {
+        let merged = collect_effective_diff_roots(
+            &["/home/dev/web/".into(), "/home/dev/api".into()],
+            &["/home/dev/web".into(), "/home/dev/shared".into()],
+            "/home/dev/api/",
+        );
+        assert_eq!(
+            merged,
+            vec!["/home/dev/web/", "/home/dev/api", "/home/dev/shared"]
+        );
+        assert!(collect_effective_diff_roots(&[], &[], "   ").is_empty());
+        assert_eq!(
+            collect_effective_diff_roots(&[], &[], "/home/dev/solo"),
+            vec!["/home/dev/solo"]
+        );
     }
 }

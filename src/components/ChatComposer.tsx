@@ -55,6 +55,7 @@ import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
+import { normalizeWorkspacePathKey } from "../lib/workspaces";
 import { draftContainsSuggestion } from "../lib/replySuggestions";
 import {
   lookupSlashCommandDescription,
@@ -2190,7 +2191,14 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       try {
         const parsed = JSON.parse(rawProjFile) as { host?: string; project?: string; paths?: unknown[] };
         const scope = props.mentionScope;
-        if (scope && parsed.host === scope.host && parsed.project === scope.project && Array.isArray(parsed.paths)) {
+        const parsedProjectKey = typeof parsed.project === "string" ? normalizeWorkspacePathKey(parsed.project) : "";
+        const scopeMatchesProject = Boolean(
+          scope &&
+          parsedProjectKey &&
+          (normalizeWorkspacePathKey(scope.project) === parsedProjectKey ||
+            (scope.roots ?? []).some((root) => normalizeWorkspacePathKey(root) === parsedProjectKey)),
+        );
+        if (scope && parsed.host === scope.host && scopeMatchesProject && Array.isArray(parsed.paths)) {
           const parts = [...new Set(parsed.paths)].flatMap((path): DraftPart[] =>
             typeof path === "string" && path.trim() ? [
               { kind: "file", id: uid("file-tag"), text: formatFileCitation(path) }, { kind: "text", text: " " },

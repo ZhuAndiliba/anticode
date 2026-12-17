@@ -462,7 +462,7 @@ export function DiffReview(props: DiffReviewProps) {
     if (!diffEditor || !loadedMonaco) return;
     try {
       const seq = ++diffModelSeq;
-      const rel = displayPath(file.path, props.project);
+      const rel = displayPath(file.path, props.project, effectiveRoots());
       const origUri = loadedMonaco.Uri.from({
         scheme: "ag-diff-orig",
         path: toDiffModelPath(rel, seq),

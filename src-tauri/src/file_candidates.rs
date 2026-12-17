@@ -404,9 +404,8 @@ fn search_multi_indices(
     for (root_idx, (root_path, label, index)) in roots.iter().enumerate() {
         let label_lower = label.to_lowercase();
         let prefix = format!("{label_lower}/");
-        if query_lower.starts_with(&prefix) {
+        if let Some(sub_query) = query_lower.strip_prefix(&prefix) {
             prefix_matched = true;
-            let sub_query = &query[label.len() + 1..];
             for (rank, item) in index.search(sub_query).into_iter().enumerate() {
                 scored.push((
                     1000 - rank as i64,
@@ -1191,5 +1190,31 @@ mod tests {
         assert_eq!(api_src.len(), 1);
         assert_eq!(api_src[0].path, "api/src/main.rs");
         assert_eq!(api_src[0].root_label.as_deref(), Some("api"));
+    }
+
+    #[test]
+    fn multi_root_candidates_handle_unicode_case_fold_byte_length_changes() {
+        // U+0130 'İ' (2 bytes) lowercases to "i\u{0307}" (3 bytes); prefix stripping must never panic.
+        let turkish = Arc::new(FileIndex::new(vec![
+            FileCandidate::single("src".into(), true),
+            FileCandidate::single("src/app.ts".into(), false),
+        ]));
+        let other = Arc::new(FileIndex::new(vec![FileCandidate::single(
+            "readme.md".into(),
+            false,
+        )]));
+        let roots = vec![
+            ("/code/\u{0130}stanbul".to_owned(), "\u{0130}stanbul".to_owned(), turkish),
+            ("/code/docs".to_owned(), "docs".to_owned(), other),
+        ];
+
+        let hits = search_multi_indices(&roots, "\u{0130}stanbul/src/");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "\u{0130}stanbul/src/app.ts");
+
+        // Also when query already contains the 3-byte decomposed lowercase sequence
+        let hits_decomposed = search_multi_indices(&roots, "i\u{0307}stanbul/app");
+        assert_eq!(hits_decomposed.len(), 1);
+        assert_eq!(hits_decomposed[0].path, "\u{0130}stanbul/src/app.ts");
     }
 }

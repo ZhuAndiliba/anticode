@@ -7,7 +7,7 @@ import {
   Trash2,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Index, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, Workspace } from "../types";
 import { messages as t } from "../locales/zh-CN";
 import {
@@ -46,12 +46,14 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
   let firstPathInputRef: HTMLInputElement | undefined;
   let modalGeneration = 0;
   let lastManagedSyncKey = "";
+  let lastManagedWorkspaceId = "";
 
   createEffect(() => {
     const mode = props.mode;
     if (!mode) {
       modalGeneration++;
       lastManagedSyncKey = "";
+      lastManagedWorkspaceId = "";
       setError("");
       setBusy(false);
       return;
@@ -59,6 +61,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     if (mode.kind === "create") {
       modalGeneration++;
       lastManagedSyncKey = "";
+      lastManagedWorkspaceId = "";
       setError("");
       setBusy(false);
       setNameDraft("");
@@ -67,7 +70,12 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       setNewDirInput("");
       queueMicrotask(() => firstPathInputRef?.focus());
     } else {
-      const syncKey = `${mode.host.alias}::${mode.workspace.id}::${mode.workspace.name}`;
+      const wsIdentity = `${mode.host.alias}::${mode.workspace.id}`;
+      const syncKey = `${wsIdentity}::${mode.workspace.name}`;
+      if (wsIdentity !== lastManagedWorkspaceId) {
+        lastManagedWorkspaceId = wsIdentity;
+        setNewDirInput("");
+      }
       if (syncKey !== lastManagedSyncKey) {
         modalGeneration++;
         lastManagedSyncKey = syncKey;
@@ -439,31 +447,32 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                       </button>
                     </div>
                     <div class="ag-ws-create-paths">
-                      <For each={createPaths()}>
+                      <Index each={createPaths()}>
                         {(pathVal, idx) => (
                           <div class="ag-ws-create-row">
                             <Show when={multiCreate()}>
                               <button
                                 type="button"
                                 class="ag-ws-star-btn"
-                                classList={{ "is-primary": primaryIdx() === idx() }}
-                                title={primaryIdx() === idx() ? "当前为主目录" : "设为主目录"}
-                                aria-label={primaryIdx() === idx() ? "当前为主目录" : "设为主目录"}
-                                onClick={() => setPrimaryIdx(idx())}
+                                classList={{ "is-primary": primaryIdx() === idx }}
+                                title={primaryIdx() === idx ? "当前为主目录" : "设为主目录"}
+                                aria-label={primaryIdx() === idx ? "当前为主目录" : "设为主目录"}
+                                disabled={busy()}
+                                onClick={() => setPrimaryIdx(idx)}
                               >
                                 <Star size={13} />
                               </button>
                             </Show>
                             <input
-                              id={idx() === 0 ? "project-path" : undefined}
+                              id={idx === 0 ? "project-path" : undefined}
                               ref={(el) => {
-                                if (idx() === 0) firstPathInputRef = el;
+                                if (idx === 0) firstPathInputRef = el;
                               }}
-                              autofocus={idx() === 0}
+                              autofocus={idx === 0}
                               placeholder={placeholderForHost()}
-                              value={pathVal}
+                              value={pathVal()}
                               disabled={busy()}
-                              onInput={(e) => updateCreatePath(idx(), e.currentTarget.value)}
+                              onInput={(e) => updateCreatePath(idx, e.currentTarget.value)}
                             />
                             <Show when={multiCreate()}>
                               <button
@@ -472,14 +481,14 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                                 title="移除此行"
                                 aria-label="移除此行"
                                 disabled={busy()}
-                                onClick={() => removeCreatePathRow(idx())}
+                                onClick={() => removeCreatePathRow(idx)}
                               >
                                 <X size={13} />
                               </button>
                             </Show>
                           </div>
                         )}
-                      </For>
+                      </Index>
                     </div>
                   </div>
 

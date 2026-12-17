@@ -154,6 +154,7 @@ import {
   setWorkspacePrimaryDir as setWorkspacePrimaryDirApi,
 } from "./lib/workspaceApi";
 import {
+  formatWorkspaceDisplayPath,
   groupConversationsByWorkspace,
   matchConversationWorkspace,
   normalizeWorkspacePathKey,
@@ -2715,10 +2716,12 @@ function App() {
         }
       });
 
+      const activeRoots = activeWorkspacePaths();
       void invoke<number>("subscribe_conversation", {
         host,
         cascadeId,
         project: activeProject || null,
+        roots: activeRoots.length > 1 ? activeRoots : null,
         onUpdate: channel,
       })
         .then((id) => {
@@ -3131,7 +3134,12 @@ function App() {
 
   async function applyUpdatedWorkspace(host: string, updated: Workspace) {
     const previousActive = activeWorkspace();
-    const wasSelected = selectedHost() === host && previousActive?.id === updated.id;
+    const wasSelected =
+      selectedHost() === host &&
+      (previousActive?.id === updated.id || selectedWorkspaceId() === updated.id);
+    const oldPrimary = selectedPath();
+    const oldPaths = previousActive?.paths ?? [];
+    const currentCascade = selectedCascade();
     const synced = await syncHostWorkspaceState(host);
     const fresh = synced.find((w) => w.id === updated.id) ?? updated;
     setWorkspaceModal((prev) =>
@@ -3140,10 +3148,75 @@ function App() {
         : prev,
     );
     if (wasSelected) {
+      const primaryChanged = Boolean(oldPrimary) && oldPrimary !== fresh.primaryPath;
+      const pathsChanged =
+        oldPaths.length !== fresh.paths.length ||
+        oldPaths.some((p, idx) => p !== fresh.paths[idx]);
       batch(() => {
+        if (primaryChanged && currentCascade) {
+          const oldKey = makeChatKey(host, oldPrimary, currentCascade);
+          const newKey = makeChatKey(host, fresh.primaryPath, currentCascade);
+          if (oldKey !== newKey) {
+            if (chats[oldKey]) {
+              setChats(newKey, { ...chats[oldKey] });
+            }
+            const pendingDraft = readComposerDraft(oldKey);
+            if (hasComposerDraftContent(pendingDraft) && !hasComposerDraftContent(readComposerDraft(newKey))) {
+              writeComposerDraft(newKey, pendingDraft);
+              writeComposerDraft(oldKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+            }
+            const queued = queues[oldKey];
+            if (queued?.length) {
+              const edit = queuedEdit();
+              if (edit?.key === oldKey && queued.some((item) => item.id === edit.id)) {
+                setQueuedEdit({ ...edit, key: newKey });
+              }
+              setQueues(newKey, [...(queues[newKey] ?? []), ...queued]);
+              setQueues(oldKey, []);
+            }
+            const failed = failedComposerDrafts[oldKey];
+            if (failed?.length) {
+              setFailedComposerDrafts(newKey, [...(failedComposerDrafts[newKey] ?? []), ...failed]);
+              setFailedComposerDrafts(oldKey, undefined);
+            }
+            if (pendingUserEcho[oldKey]) {
+              setPendingUserEcho(newKey, pendingUserEcho[oldKey]);
+              setPendingUserEcho(oldKey, null);
+            }
+            const existingBtw = btwThreads[oldKey];
+            if (existingBtw?.length) {
+              setBtwThreads(newKey, [...existingBtw]);
+              setBtwThreads(oldKey, []);
+            }
+            if (isTemporaryCascadeId(currentCascade)) {
+              const oldScope = makeProjectScopeKey(host, oldPrimary);
+              const newScope = makeProjectScopeKey(host, fresh.primaryPath);
+              if (activeTempByProject.get(oldScope) === currentCascade) {
+                activeTempByProject.delete(oldScope);
+                activeTempByProject.set(newScope, currentCascade);
+              }
+              const oldPos = readingPositions.get(oldKey);
+              if (oldPos) {
+                readingPositions.set(newKey, oldPos);
+                readingPositions.delete(oldKey);
+              }
+            }
+          }
+        }
+        if (primaryChanged) {
+          const oldScope = makeProjectScopeKey(host, oldPrimary);
+          const newScope = makeProjectScopeKey(host, fresh.primaryPath);
+          const oldRecent = recentFilesByProject[oldScope];
+          if (oldRecent?.length && !(recentFilesByProject[newScope]?.length)) {
+            setRecentFilesByProject(newScope, [...oldRecent]);
+          }
+        }
         selectWorkspaceId(fresh.id);
         if (selectedPath() !== fresh.primaryPath) {
           selectPath(fresh.primaryPath);
+        }
+        if ((primaryChanged || pathsChanged) && persistedCascadeId(currentCascade)) {
+          setConversationRefresh((r) => r + 1);
         }
       });
     }
@@ -3152,6 +3225,13 @@ function App() {
       project: fresh.primaryPath,
       roots: fresh.paths.length > 1 ? fresh.paths : undefined,
     });
+    if (oldPrimary && (oldPrimary !== fresh.primaryPath || oldPaths.length !== fresh.paths.length)) {
+      fileCandidates.invalidate({
+        host,
+        project: oldPrimary,
+        roots: oldPaths.length > 1 ? oldPaths : undefined,
+      });
+    }
   }
 
   async function renameProjectAlias(host: string, projectPath: string, nextAlias: string, workspaceId?: string) {
@@ -3536,11 +3616,16 @@ function App() {
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         const oldKey = makeChatKey(host, selectedPath(), conv.cascadeId);
         const newKey = makeChatKey(host, targetProjectPath, conv.cascadeId);
-        if (oldKey !== newKey && chats[oldKey]) {
-          setChats(newKey, { ...chats[oldKey] });
-        }
-        selectPath(targetProjectPath);
-        if (targetWs) selectWorkspaceId(targetWs.id);
+        batch(() => {
+          if (oldKey !== newKey && chats[oldKey]) {
+            setChats(newKey, { ...chats[oldKey] });
+          }
+          selectPath(targetProjectPath);
+          if (targetWs) selectWorkspaceId(targetWs.id);
+          if (oldKey !== newKey && persistedCascadeId(conv.cascadeId)) {
+            setConversationRefresh((r) => r + 1);
+          }
+        });
       }
       const label = targetWs ? workspaceDisplayName(host, targetWs) : projectAliasFor(host, targetProjectPath) || basename(targetProjectPath);
       showToast(zh.moveConversationProject(label), "success");
@@ -3892,8 +3977,9 @@ function App() {
     });
     if (info.directory) return;
     const scopeKey = makeProjectScopeKey(host, project);
+    const recentPath = formatWorkspaceDisplayPath(activeWorkspacePaths(), info.path, info.rootPath);
     setRecentFilesByProject(scopeKey, (prev) => {
-      const next = [info.path, ...(prev ?? []).filter((p) => p !== info.path)];
+      const next = [recentPath, ...(prev ?? []).filter((p) => p !== recentPath)];
       return next.slice(0, 20);
     });
   }
@@ -3914,7 +4000,15 @@ function App() {
         (Boolean(project) &&
           (isImageFilePath(info.path) || (isHtmlFilePath(info.path) && !info.startLine))))
     ) {
-      const targetPreviewPath = info.rootPath ? resolveFullPath(info.rootPath, info.path) : info.path;
+      const resolved =
+        !isBrainArtifactPath(info.path) && activeWorkspacePaths().length > 1
+          ? resolveWorkspaceTargetPath(activeWorkspacePaths(), info.path, info.rootPath)
+          : null;
+      const targetPreviewPath = resolved
+        ? resolveFullPath(resolved.rootPath, resolved.relativePath)
+        : info.rootPath
+          ? resolveFullPath(info.rootPath, info.path)
+          : info.path;
       setArtifactPreviewPath(targetPreviewPath);
       return;
     }
