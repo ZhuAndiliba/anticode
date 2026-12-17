@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  CURRENT_KEYBINDINGS_VERSION,
   detectHostPlatform,
   formatKeyboardEventCombo,
   formatShortcutDisplay,
   formatShortcutTokens,
+  isUnmodifiedFunctionShortcut,
   matchesShortcutCombo,
+  migrateLegacyCustomKeybindings,
   parseShortcutCombo,
   platformModifierHint,
 } from "./hotkeys.ts";
@@ -19,9 +22,10 @@ const press = (key, modifiers = {}) => ({
   ...modifiers,
 });
 
-test("detectHostPlatform distinguishes macOS, Windows, and Linux", () => {
+test("detectHostPlatform distinguishes macOS, Windows, and Linux in priority order", () => {
   assert.equal(detectHostPlatform({ platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh)" }), "macos");
   assert.equal(detectHostPlatform({ userAgentData: { platform: "macOS" }, platform: "" }), "macos");
+  assert.equal(detectHostPlatform({ userAgentData: { platform: "Linux" }, userAgent: "Mozilla/5.0 (Macintosh)" }), "linux");
   assert.equal(detectHostPlatform({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0)" }), "windows");
   assert.equal(detectHostPlatform({ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" }), "linux");
   assert.equal(detectHostPlatform({ platform: "", userAgent: "" }), "linux");
@@ -131,4 +135,99 @@ test("parseShortcutCombo normalizes legacy aliases and preserves + as a key", ()
     meta: false,
     key: "+",
   });
+
+  // Malformed multi-key or out-of-order combos must be rejected
+  assert.equal(parseShortcutCombo("Ctrl+A+B", "windows"), null);
+  assert.equal(parseShortcutCombo("A+Ctrl", "windows"), null);
+  assert.equal(parseShortcutCombo("Mod+++", "windows"), null);
+  assert.equal(parseShortcutCombo("Ctrl", "windows"), null);
+});
+
+test("AltGr and non-QWERTY layouts are not broken by physical-code fallback", () => {
+  // European AltGr+F typing "[" on QWERTZ (ctrlKey + altKey + AltGraph) must not match Mod+Alt+F
+  const altGrBracket = press("[", {
+    ctrlKey: true,
+    altKey: true,
+    code: "KeyF",
+    getModifierState: (mod) => mod === "AltGraph",
+  });
+  assert.equal(matchesShortcutCombo(altGrBracket, "Mod+Alt+F", "windows"), false);
+  assert.equal(matchesShortcutCombo(altGrBracket, "Mod+Alt+F", "linux"), false);
+  assert.equal(formatKeyboardEventCombo(altGrBracket), null);
+
+  // Even without getModifierState, ASCII "[" on physical KeyF must stay "[" rather than rewriting to "F"
+  const syntheticBracket = press("[", { ctrlKey: true, altKey: true, code: "KeyF" });
+  assert.equal(matchesShortcutCombo(syntheticBracket, "Mod+Alt+F", "windows"), false);
+
+  // Non-QWERTY layouts keep event.key for normal ASCII keys under Alt
+  const azertyAltA = press("a", { altKey: true, code: "KeyQ" });
+  assert.equal(formatKeyboardEventCombo(azertyAltA), "Alt+A");
+  assert.equal(matchesShortcutCombo(azertyAltA, "Alt+A", "linux"), true);
+  assert.equal(matchesShortcutCombo(azertyAltA, "Alt+Q", "linux"), false);
+
+  const qwertzCtrlAltZ = press("z", { ctrlKey: true, altKey: true, code: "KeyY" });
+  assert.equal(formatKeyboardEventCombo(qwertzCtrlAltZ), "Ctrl+Alt+Z");
+
+  // Alt+Shift+= produces "+" and should preserve "+"
+  const altShiftPlus = press("+", { altKey: true, shiftKey: true, code: "Equal" });
+  assert.equal(formatKeyboardEventCombo(altShiftPlus), "Alt+Shift++");
+
+  // macOS Option dead key and Chinese IME punctuation still fall back to physical code
+  const macDeadE = press("Dead", { metaKey: true, altKey: true, code: "KeyE" });
+  assert.equal(matchesShortcutCombo(macDeadE, "Mod+Alt+E", "macos"), true);
+  const zhComma = press("，", { metaKey: true, code: "Comma" });
+  assert.equal(matchesShortcutCombo(zhComma, "Mod+,", "macos"), true);
+  const zhBacktick = press("·", { ctrlKey: true, code: "Backquote" });
+  assert.equal(matchesShortcutCombo(zhBacktick, "Ctrl+`", "windows"), true);
+});
+
+test("macOS Mod+R / Mod+P do not hijack native Ctrl+R / Ctrl+P", () => {
+  const ctrlP = press("p", { ctrlKey: true });
+  const ctrlR = press("r", { ctrlKey: true });
+  const cmdP = press("p", { metaKey: true });
+  const cmdR = press("r", { metaKey: true });
+
+  assert.equal(matchesShortcutCombo(ctrlP, "Mod+P", "macos"), false);
+  assert.equal(matchesShortcutCombo(ctrlR, "Mod+R", "macos"), false);
+  assert.equal(matchesShortcutCombo(cmdP, "Mod+P", "macos"), true);
+  assert.equal(matchesShortcutCombo(cmdR, "Mod+R", "macos"), true);
+  assert.equal(matchesShortcutCombo(ctrlP, "Mod+P", "windows"), true);
+  assert.equal(matchesShortcutCombo(ctrlR, "Mod+R", "linux"), true);
+});
+
+test("isUnmodifiedFunctionShortcut identifies bare and Shift-only F1-F24 bindings", () => {
+  assert.equal(isUnmodifiedFunctionShortcut("F2", "macos"), true);
+  assert.equal(isUnmodifiedFunctionShortcut("Shift+F8", "windows"), true);
+  assert.equal(isUnmodifiedFunctionShortcut("Mod+F2", "macos"), false);
+  assert.equal(isUnmodifiedFunctionShortcut("Alt+F4", "windows"), false);
+  assert.equal(isUnmodifiedFunctionShortcut("Mod+K", "linux"), false);
+});
+
+test("migrateLegacyCustomKeybindings migrates v0 macOS Ctrl bindings once without flipping v2 choices", () => {
+  const legacy = {
+    globalSearch: "Ctrl+J",
+    openBtw: "Ctrl+Shift+B",
+    zoomIn: "Ctrl++",
+    altOnly: "Alt+K",
+    fnOnly: "F2",
+  };
+
+  // macOS v0 -> Ctrl rewritten to Mod so legacy Cmd recordings keep working on Cmd
+  assert.deepEqual(migrateLegacyCustomKeybindings(legacy, 0, "macos"), {
+    globalSearch: "Mod+J",
+    openBtw: "Mod+Shift+B",
+    zoomIn: "Mod++",
+    altOnly: "Alt+K",
+    fnOnly: "F2",
+  });
+
+  // macOS v2 -> explicit Ctrl recordings are preserved untouched
+  assert.deepEqual(
+    migrateLegacyCustomKeybindings({ globalSearch: "Ctrl+K" }, CURRENT_KEYBINDINGS_VERSION, "macos"),
+    { globalSearch: "Ctrl+K" },
+  );
+
+  // Windows & Linux v0 -> Ctrl stays Ctrl
+  assert.deepEqual(migrateLegacyCustomKeybindings(legacy, 0, "windows"), legacy);
+  assert.deepEqual(migrateLegacyCustomKeybindings(legacy, 0, "linux"), legacy);
 });

@@ -20,6 +20,8 @@ import {
 import { askConfirm } from "./ConfirmDialog";
 import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
 import {
+  CURRENT_KEYBINDINGS_VERSION,
+  detectHostPlatform,
   formatKeyboardEventCombo,
   formatShortcutDisplay,
   formatShortcutTokens,
@@ -141,9 +143,14 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       if (!combo) return;
       setRecordingId(null);
       const next = { ...(props.settings.customKeybindings ?? {}), [targetId]: combo };
-      void props.onUpdateSettings({ customKeybindings: next }).then(() => {
-        showNotice(zh.onKeyDown(formatShortcutDisplay(combo)));
-      });
+      void props
+        .onUpdateSettings({
+          customKeybindings: next,
+          keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
+        })
+        .then(() => {
+          showNotice(zh.onKeyDown(formatShortcutDisplay(combo)));
+        });
     };
     window.addEventListener("keydown", onKeyDown, true);
     onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
@@ -156,15 +163,25 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
   function resetShortcut(id: ShortcutActionId) {
     const next = { ...(props.settings.customKeybindings ?? {}) };
     delete next[id];
-    void props.onUpdateSettings({ customKeybindings: next }).then(() => {
-      showNotice(zh.resetShortcut);
-    });
+    void props
+      .onUpdateSettings({
+        customKeybindings: next,
+        keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
+      })
+      .then(() => {
+        showNotice(zh.resetShortcut);
+      });
   }
 
   function resetAllShortcuts() {
-    void props.onUpdateSettings({ customKeybindings: {} }).then(() => {
-      showNotice(zh.resetAllShortcuts);
-    });
+    void props
+      .onUpdateSettings({
+        customKeybindings: {},
+        keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
+      })
+      .then(() => {
+        showNotice(zh.resetAllShortcuts);
+      });
   }
 
   function exportSettingsJson() {
@@ -239,14 +256,18 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
   const visibleShortcuts = createMemo(() => {
     const q = query();
     if (!q) return SHORTCUT_DEFINITIONS;
+    const isMac = detectHostPlatform() === "macos";
     return SHORTCUT_DEFINITIONS.filter((def) => {
       const combo = effectiveCombo(def);
       const display = formatShortcutDisplay(combo);
+      const macAliasMatch =
+        isMac && display.includes("⌘") && ("cmd".includes(q) || "command".includes(q));
       return (
         def.label.toLowerCase().includes(q) ||
         def.description.toLowerCase().includes(q) ||
         combo.toLowerCase().includes(q) ||
-        display.toLowerCase().includes(q)
+        display.toLowerCase().includes(q) ||
+        macAliasMatch
       );
     });
   });

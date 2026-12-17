@@ -1,5 +1,5 @@
 import { version } from "../../package.json";
-import { formatShortcutDisplay, platformModifierHint } from "../lib/hotkeys";
+import { detectHostPlatform, formatShortcutDisplay, platformModifierHint } from "../lib/hotkeys";
 import type { TargetKind } from "../types";
 
 export const commonText = {
@@ -536,8 +536,7 @@ export const messages = {
     projectPathLabel: "项目绝对路径",
     projectPathPlaceholder: (kind?: TargetKind) => {
       if (kind === "local") {
-        const isWin = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-        return isWin ? "D:\\code\\my-app" : "/path/to/my-app";
+        return detectHostPlatform() === "windows" ? "D:\\code\\my-app" : "/path/to/my-app";
       }
       return "/home/user/projects/my-app";
     },
@@ -858,7 +857,7 @@ export const settingsShortcutsDataTabText = {
   h2: "快捷键与数据管理",
   p: "查看与微调全局快捷键，一键导出/导入脱敏配置，以及管理本地日志和缓存空间。",
   h3: "全局快捷键",
-  p2: `点击「录制」后直接按下组合键（需包含 ${platformModifierHint()}）即可替换，按 Esc 取消。`,
+  p2: `点击「录制」后直接按下组合键（需包含 ${platformModifierHint()}，或使用 F1–F24 功能键）即可替换，按 Esc 取消。`,
   secondary: "全部恢复默认",
   shortcutKbd: "请按下组合键...",
   secondary3: "录制",

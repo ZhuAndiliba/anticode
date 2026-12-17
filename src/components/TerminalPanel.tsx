@@ -16,6 +16,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack }
 import { createStore } from "solid-js/store";
 import { terminal as terminalText } from "../locales/zh-CN";
 import { terminalFileLocations } from "../lib/paths";
+import { matchesShortcutCombo } from "../lib/hotkeys";
 import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
@@ -338,7 +339,7 @@ export function TerminalPanel(props: Props) {
     });
 
     term.attachCustomKeyEventHandler((event) => {
-      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "`") {
+      if (matchesShortcutCombo(event, "Ctrl+`")) {
         return false;
       }
       if (

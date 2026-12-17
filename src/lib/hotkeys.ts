@@ -1,9 +1,14 @@
 export type HostPlatform = "macos" | "windows" | "linux";
 
+export const CURRENT_KEYBINDINGS_VERSION = 2;
+
 export type HotkeyEventLike = Pick<
   KeyboardEvent,
   "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey"
-> & { code?: string };
+> & {
+  code?: string;
+  getModifierState?: (keyArg: string) => boolean;
+};
 
 export type ParsedShortcut = {
   ctrl: boolean;
@@ -50,16 +55,29 @@ const FUNCTION_KEY_RE = /^F(?:[1-9]|1\d|2[0-4])$/;
 
 export function detectHostPlatform(nav?: NavigatorLike | null): HostPlatform {
   const source = nav ?? (typeof navigator !== "undefined" ? (navigator as NavigatorLike) : undefined);
-  const hint = [
+  const candidates = [
     source?.userAgentData?.platform,
     source?.platform,
     source?.userAgent,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  if (/mac|darwin|iphone|ipad|ipod/i.test(hint)) return "macos";
-  if (/win/i.test(hint)) return "windows";
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (/mac|darwin|iphone|ipad|ipod/i.test(candidate)) return "macos";
+    if (/win/i.test(candidate)) return "windows";
+    if (/linux|x11|cros/i.test(candidate)) return "linux";
+  }
   return "linux";
+}
+
+function isAltGraphEvent(event: HotkeyEventLike): boolean {
+  try {
+    if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) {
+      return true;
+    }
+  } catch {
+    // Ignore synthetic event stubs whose getModifierState throws
+  }
+  return event.key === "AltGraph";
 }
 
 function keyFromPhysicalCode(code?: string): string | null {
@@ -143,9 +161,12 @@ function extractEventKey(event: HotkeyEventLike): string | null {
   if (!raw) return null;
   if (MODIFIER_ONLY_KEYS.has(raw.toLowerCase())) return null;
 
-  // On macOS, Option/Alt transforms letters into dead keys or diacritic glyphs (e.g. Option+F -> "ƒ").
+  // On macOS, Option/Alt transforms letters into dead keys or non-ASCII diacritic glyphs (e.g. Option+F -> "ƒ");
+  // non-Latin/Chinese IME punctuation can also produce non-ASCII characters (e.g. "，" for Comma, "·" for Backquote).
+  // Avoid overriding normal ASCII keys on Alt so non-QWERTY layouts (AZERTY/QWERTZ/Dvorak), Alt+Shift symbols,
+  // and European AltGr combinations do not get mis-mapped to unrelated US physical keys.
   const isNonAsciiPrintable = raw.length === 1 && raw.charCodeAt(0) > 0x7e;
-  if (event.altKey || raw === "Dead" || isNonAsciiPrintable) {
+  if (raw === "Dead" || raw === "Unidentified" || isNonAsciiPrintable) {
     const physical = keyFromPhysicalCode(event.code);
     if (physical) return physical;
   }
@@ -192,42 +213,40 @@ export function parseShortcutCombo(
   let key: string | null = null;
 
   for (let i = 0; i < tokens.length; i += 1) {
+    if (key !== null) return null;
     const token = tokens[i];
     const lower = token.toLowerCase();
-    const isLast = i === tokens.length - 1;
 
-    if (!isLast || key === null) {
-      if (lower === "mod" || lower === "cmdorctrl" || lower === "primary") {
-        if (platform === "macos") {
-          meta = true;
-        } else {
-          ctrl = true;
-        }
-        continue;
-      }
-      if (lower === "ctrl" || lower === "control" || token === "⌃") {
-        ctrl = true;
-        continue;
-      }
-      if (
-        lower === "meta" ||
-        lower === "cmd" ||
-        lower === "command" ||
-        lower === "win" ||
-        lower === "super" ||
-        token === "⌘"
-      ) {
+    if (lower === "mod" || lower === "cmdorctrl" || lower === "primary") {
+      if (platform === "macos") {
         meta = true;
-        continue;
+      } else {
+        ctrl = true;
       }
-      if (lower === "alt" || lower === "option" || lower === "opt" || token === "⌥") {
-        alt = true;
-        continue;
-      }
-      if (lower === "shift" || token === "⇧") {
-        shift = true;
-        continue;
-      }
+      continue;
+    }
+    if (lower === "ctrl" || lower === "control" || token === "⌃") {
+      ctrl = true;
+      continue;
+    }
+    if (
+      lower === "meta" ||
+      lower === "cmd" ||
+      lower === "command" ||
+      lower === "win" ||
+      lower === "super" ||
+      token === "⌘"
+    ) {
+      meta = true;
+      continue;
+    }
+    if (lower === "alt" || lower === "option" || lower === "opt" || token === "⌥") {
+      alt = true;
+      continue;
+    }
+    if (lower === "shift" || token === "⇧") {
+      shift = true;
+      continue;
     }
 
     const normalized = normalizeKeyToken(token);
@@ -239,7 +258,70 @@ export function parseShortcutCombo(
   return { ctrl, alt, shift, meta, key };
 }
 
+export function isUnmodifiedFunctionShortcut(
+  combo: string,
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  const parsed = parseShortcutCombo(combo, platform);
+  if (!parsed) return false;
+  return !parsed.ctrl && !parsed.alt && !parsed.meta && FUNCTION_KEY_RE.test(parsed.key);
+}
+
+export function migrateLegacyCustomKeybindings(
+  bindings?: Record<string, string> | null,
+  version = 0,
+  platform: HostPlatform = detectHostPlatform(),
+): Record<string, string> {
+  const source = bindings ?? {};
+  const next: Record<string, string> = {};
+  const shouldMigrateMacLegacy =
+    platform === "macos" && version < CURRENT_KEYBINDINGS_VERSION;
+
+  for (const [actionId, rawCombo] of Object.entries(source)) {
+    if (typeof rawCombo !== "string") continue;
+    const trimmed = rawCombo.trim();
+    if (!trimmed) continue;
+    if (!shouldMigrateMacLegacy) {
+      next[actionId] = trimmed;
+      continue;
+    }
+
+    const tokens = splitComboTokens(trimmed);
+    const hasExplicitPlatformMod = tokens.some((tok) => {
+      const low = tok.toLowerCase();
+      return (
+        low === "mod" ||
+        low === "cmdorctrl" ||
+        low === "primary" ||
+        low === "meta" ||
+        low === "cmd" ||
+        low === "command" ||
+        low === "win" ||
+        low === "super" ||
+        tok === "⌘" ||
+        tok === "⌃"
+      );
+    });
+    const hasLegacyCtrl = tokens.some((tok) => {
+      const low = tok.toLowerCase();
+      return low === "ctrl" || low === "control";
+    });
+
+    if (!hasExplicitPlatformMod && hasLegacyCtrl && parseShortcutCombo(trimmed, "macos")) {
+      const rewritten = tokens.map((tok) => {
+        const low = tok.toLowerCase();
+        return low === "ctrl" || low === "control" ? "Mod" : tok;
+      });
+      next[actionId] = rewritten.join("+");
+    } else {
+      next[actionId] = trimmed;
+    }
+  }
+  return next;
+}
+
 export function formatKeyboardEventCombo(event: HotkeyEventLike): string | null {
+  if (isAltGraphEvent(event)) return null;
   const key = extractEventKey(event);
   if (!key) return null;
 
@@ -262,6 +344,7 @@ export function matchesShortcutCombo(
   combo: string,
   platform: HostPlatform = detectHostPlatform(),
 ): boolean {
+  if (isAltGraphEvent(event)) return false;
   const parsed = parseShortcutCombo(combo, platform);
   if (!parsed) return false;
   if (

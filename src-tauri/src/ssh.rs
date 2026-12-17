@@ -70,6 +70,10 @@ impl DataDirMode {
     }
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -99,6 +103,8 @@ pub struct AppSettings {
     pub persist_composer_drafts: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_keybindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub keybindings_version: u8,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -434,6 +440,7 @@ impl Default for AppSettings {
             paste_collapse_threshold: 600,
             persist_composer_drafts: false,
             custom_keybindings: BTreeMap::new(),
+            keybindings_version: 0,
         }
     }
 }
@@ -2049,6 +2056,7 @@ mod tests {
             paste_collapse_threshold: 1200,
             persist_composer_drafts: true,
             custom_keybindings: BTreeMap::from([("openBtw".into(), "Ctrl+Shift+B".into())]),
+            keybindings_version: 2,
         };
         let value = serde_json::to_value(&full).unwrap();
         assert_eq!(value["sendShortcut"], "ctrl_enter");
@@ -2057,6 +2065,7 @@ mod tests {
         assert_eq!(value["approvalPolicy"], "auto_safe");
         assert_eq!(value["pasteCollapseThreshold"], 1200);
         assert_eq!(value["customKeybindings"]["openBtw"], "Ctrl+Shift+B");
+        assert_eq!(value["keybindingsVersion"], 2);
         assert_eq!(value["externalEditor"], "cursor");
         assert_eq!(value["notificationsEnabled"], false);
         assert_eq!(value["minimizeToTray"], true);

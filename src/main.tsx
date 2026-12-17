@@ -122,7 +122,11 @@ import {
   matchesShortcutCombo,
   SHORTCUT_DEFINITIONS,
 } from "./components/SettingsShortcutsDataTab";
-import { detectHostPlatform } from "./lib/hotkeys";
+import {
+  CURRENT_KEYBINDINGS_VERSION,
+  detectHostPlatform,
+  isUnmodifiedFunctionShortcut,
+} from "./lib/hotkeys";
 import {
   ProjectSidebarTree,
   type ConversationStatusBadge,
@@ -1811,7 +1815,20 @@ function App() {
       setHosts(result.hosts);
       setProjects(result.projects);
       if (result.settings) {
-        setSettings(normalizeAppSettings(result.settings));
+        const rawVersion =
+          typeof result.settings.keybindingsVersion === "number"
+            ? result.settings.keybindingsVersion
+            : 0;
+        const normalized = normalizeAppSettings(result.settings);
+        setSettings(normalized);
+        if (
+          rawVersion < CURRENT_KEYBINDINGS_VERSION &&
+          Object.keys(result.settings.customKeybindings ?? {}).length > 0
+        ) {
+          void invoke<AppSettings>("save_app_settings", { settings: normalized })
+            .then((saved) => setSettings(normalizeAppSettings(saved)))
+            .catch(() => {});
+        }
       }
       if (result.conversations) {
         for (const host of result.hosts) {
@@ -1884,16 +1901,23 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isCompositionKey(event)) return;
       const mod = event.ctrlKey || event.metaKey;
-      const lowerKey = event.key.toLowerCase();
       const comboFor = shortcutCombo;
+      const targetEl = event.target instanceof Element ? event.target : null;
+      const inEditorOrTerminal = Boolean(targetEl?.closest(".monaco-editor, .xterm"));
+      const matchesGlobalAction = (combo: string) => {
+        if (isUnmodifiedFunctionShortcut(combo) && (event.defaultPrevented || inEditorOrTerminal)) {
+          return false;
+        }
+        return matchesShortcutCombo(event, combo);
+      };
 
-      if (matchesShortcutCombo(event, comboFor("globalSearch"))) {
+      if (matchesGlobalAction(comboFor("globalSearch"))) {
         event.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
         return;
       }
 
-      if (matchesShortcutCombo(event, comboFor("quickOpen"))) {
+      if (matchesGlobalAction(comboFor("quickOpen"))) {
         if (view() === "workspace" && isConfiguredProject()) {
           event.preventDefault();
           setQuickOpenVisible((prev) => !prev);
@@ -1901,7 +1925,7 @@ function App() {
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("newChat"))) {
+      if (matchesGlobalAction(comboFor("newChat"))) {
         if (view() === "workspace" && ready()) {
           event.preventDefault();
           startNewChat();
@@ -1909,7 +1933,7 @@ function App() {
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("openBtw"))) {
+      if (matchesGlobalAction(comboFor("openBtw"))) {
         if (view() === "workspace") {
           event.preventDefault();
           openBtwCard();
@@ -1917,14 +1941,13 @@ function App() {
         }
       }
 
-      if (matchesShortcutCombo(event, comboFor("openSettings"))) {
+      if (matchesGlobalAction(comboFor("openSettings"))) {
         event.preventDefault();
         setView((prev) => (prev === "settings" ? "workspace" : "settings"));
         return;
       }
 
-      if (matchesShortcutCombo(event, comboFor("chatFind"))) {
-        const targetEl = event.target instanceof Element ? event.target : null;
+      if (matchesGlobalAction(comboFor("chatFind"))) {
         const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
         if (!inMonaco && view() === "workspace" && Boolean(messageListEl())) {
           event.preventDefault();
@@ -1975,10 +1998,13 @@ function App() {
         return;
       }
 
-      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload)
+      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload) without hijacking macOS Ctrl+P / Ctrl+R
       if (
         event.key === "F5" ||
-        (mod && !event.altKey && (lowerKey === "r" || lowerKey === "p"))
+        matchesShortcutCombo(event, "Mod+R") ||
+        matchesShortcutCombo(event, "Mod+Shift+R") ||
+        matchesShortcutCombo(event, "Mod+P") ||
+        matchesShortcutCombo(event, "Mod+Shift+P")
       ) {
         event.preventDefault();
       }

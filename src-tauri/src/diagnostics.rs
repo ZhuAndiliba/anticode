@@ -784,6 +784,24 @@ PYEOF
 fi
 # POSIX fallback when python3 is absent
 printf 'AGD_FALLBACK\n'
+agd_realpath() {
+  _p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    _r="$(realpath "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    _r="$(readlink -f "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
+  fi
+  if [ -d "$_p" ]; then
+    (cd -P -- "$_p" 2>/dev/null && pwd -P) && return 0
+  fi
+  _d="${_p%/*}"
+  _b="${_p##*/}"
+  if [ "$_d" != "$_p" ] && [ -d "$_d" ]; then
+    _rd="$(cd -P -- "$_d" 2>/dev/null && pwd -P)" && [ -n "$_rd" ] && { printf '%s/%s' "$_rd" "$_b"; return 0; }
+  fi
+  printf '%s' "$_p"
+}
 for p in "$HOME/.gemini/$DATA_DIR/mcp_config.json" "$HOME/.gemini/config/mcp_config.json"; do
   if [ -f "$p" ]; then
     printf 'MCP_FILE:%s\n' "$p"
@@ -812,13 +830,30 @@ for pair in \
   if [ -d "$dir" ]; then
     for entry in "$dir"/*; do
       [ -e "$entry" ] || continue
-      printf 'ITEM:%s\t%s\n' "$kind" "$entry"
+      target="$entry"
+      if [ "$kind" = "skill" ] && [ -d "$entry" ]; then
+        if [ -f "$entry/SKILL.md" ]; then
+          target="$entry/SKILL.md"
+        fi
+      elif [ "$kind" = "plugin" ]; then
+        [ -d "$entry" ] || continue
+      elif [ -f "$entry" ]; then
+        case "$entry" in
+          *.md|*.txt|*.mdc|*.md.disabled|*.txt.disabled|*.mdc.disabled|*.MD|*.TXT|*.MDC|*.MD.disabled|*.TXT.disabled|*.MDC.disabled) ;;
+          *) continue ;;
+        esac
+      else
+        continue
+      fi
+      rkey="$(agd_realpath "$target")"
+      printf 'ITEM:%s\t%s\t%s\n' "$kind" "$target" "$rkey"
     done
   fi
 done
 for rfile in "$HOME/.gemini/config/GEMINI.md" "$HOME/.gemini/config/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
   if [ -f "$rfile" ]; then
-    printf 'ITEM:rule\t%s\n' "$rfile"
+    rkey="$(agd_realpath "$rfile")"
+    printf 'ITEM:rule\t%s\t%s\n' "$rfile" "$rkey"
   fi
 done
 "##;
@@ -877,17 +912,26 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                 }
             }
         } else if let Some(rest) = line.strip_prefix("ITEM:")
-            && let Some((kind, path)) = rest.split_once('\t')
+            && let Some((kind, path_and_key)) = rest.split_once('\t')
         {
-            if !seen_items.insert(format!("{kind}\0{path}")) {
+            let (path, dedup_key) = match path_and_key.split_once('\t') {
+                Some((p, k)) if !k.is_empty() => (p, k),
+                _ => (path_and_key, path_and_key),
+            };
+            if !seen_items.insert(format!("{kind}\0{dedup_key}")) {
                 continue;
             }
             let file_name = path.rsplit('/').next().unwrap_or(path);
-            let enabled = !file_name.ends_with(".disabled");
-            let clean_name = if matches!(file_name, "GEMINI.md" | "AGENTS.md") {
-                file_name.to_owned()
+            let (effective_name, enabled) = if kind == "skill" && file_name == "SKILL.md" {
+                let parent_name = path.rsplit('/').nth(1).unwrap_or(file_name);
+                (parent_name, !parent_name.ends_with(".disabled"))
             } else {
-                file_name
+                (file_name, !file_name.ends_with(".disabled"))
+            };
+            let clean_name = if matches!(effective_name, "GEMINI.md" | "AGENTS.md") {
+                effective_name.to_owned()
+            } else {
+                effective_name
                     .trim_end_matches(".disabled")
                     .trim_end_matches(".md")
                     .trim_end_matches(".txt")
@@ -2367,6 +2411,207 @@ pub async fn read_local_dropped_file(local_path: PathBuf) -> Result<LocalDropped
     .context("read_local_dropped_file worker panicked")?
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+const REMOTE_READ_CUSTOMIZATION_SCRIPT: &str = r##"
+spec="$1"
+data_dir="$2"
+case "$spec" in
+  "__MCP__")
+    if [ -f "$HOME/.gemini/$data_dir/mcp_config.json" ] || [ -L "$HOME/.gemini/$data_dir/mcp_config.json" ]; then
+      target="$HOME/.gemini/$data_dir/mcp_config.json"
+    elif [ -f "$HOME/.gemini/config/mcp_config.json" ] || [ -L "$HOME/.gemini/config/mcp_config.json" ]; then
+      target="$HOME/.gemini/config/mcp_config.json"
+    else
+      exit 3
+    fi
+    ;;
+  "__GEMINI_MD__")
+    if [ -f "$HOME/.gemini/config/GEMINI.md" ] || [ -L "$HOME/.gemini/config/GEMINI.md" ]; then
+      target="$HOME/.gemini/config/GEMINI.md"
+    elif [ -f "$HOME/.gemini/GEMINI.md" ] || [ -L "$HOME/.gemini/GEMINI.md" ]; then
+      target="$HOME/.gemini/GEMINI.md"
+    else
+      exit 3
+    fi
+    ;;
+  "~/"*) target="$HOME/${spec#\~/}" ;;
+  *) target="$spec" ;;
+esac
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then exit 3; fi
+if command -v python3 >/dev/null 2>&1; then
+  target_real="$(python3 - "$HOME/.gemini" "$target" <<'PYEOF'
+import errno, os, sys
+gemini_root = os.path.realpath(sys.argv[1])
+raw_target = sys.argv[2]
+try:
+    os.stat(raw_target)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write("Symlink loop in customization path.\n")
+        sys.exit(4)
+    if exc.errno == errno.ENOENT:
+        resolved = os.path.realpath(raw_target)
+        if not resolved.startswith(gemini_root + os.sep):
+            sys.stderr.write("Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed).\n")
+            sys.exit(4)
+        sys.exit(3)
+resolved = os.path.realpath(raw_target)
+if not resolved.startswith(gemini_root + os.sep):
+    sys.stderr.write("Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed).\n")
+    sys.exit(4)
+if not os.path.isfile(resolved):
+    sys.exit(3)
+sys.stdout.write(resolved)
+PYEOF
+)" || exit $?
+else
+  gemini_real="$(cd -P -- "$HOME/.gemini" 2>/dev/null && pwd -P)" || {
+    echo "Customization editing is restricted to files inside ~/.gemini/." >&2
+    exit 4
+  }
+  if command -v realpath >/dev/null 2>&1; then
+    target_real="$(realpath "$target" 2>/dev/null)" || {
+      if [ -L "$target" ]; then
+        echo "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)." >&2
+        exit 4
+      fi
+      exit 3
+    }
+  elif command -v readlink >/dev/null 2>&1; then
+    target_real="$(readlink -f "$target" 2>/dev/null)" || exit 3
+  else
+    if [ -L "$target" ]; then
+      echo "Customization editing is restricted to files inside ~/.gemini/ (cannot verify symlink target without python3/realpath)." >&2
+      exit 4
+    fi
+    tdir="${target%/*}"
+    tbase="${target##*/}"
+    rdir="$(cd -P -- "$tdir" 2>/dev/null && pwd -P)" || exit 3
+    target_real="$rdir/$tbase"
+  fi
+  case "$target_real" in
+    "$gemini_real"/*) ;;
+    *)
+      echo "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)." >&2
+      exit 4
+      ;;
+  esac
+  if [ ! -f "$target_real" ]; then exit 3; fi
+fi
+base64 < "$target_real"
+"##;
+
+const REMOTE_WRITE_CUSTOMIZATION_SCRIPT: &str = r##"
+spec="$1"
+data_dir="$2"
+case "$spec" in
+  "__MCP__")
+    if [ -f "$HOME/.gemini/$data_dir/mcp_config.json" ] || [ -L "$HOME/.gemini/$data_dir/mcp_config.json" ]; then
+      target="$HOME/.gemini/$data_dir/mcp_config.json"
+    elif [ -f "$HOME/.gemini/config/mcp_config.json" ] || [ -L "$HOME/.gemini/config/mcp_config.json" ]; then
+      target="$HOME/.gemini/config/mcp_config.json"
+    else
+      target="$HOME/.gemini/$data_dir/mcp_config.json"
+    fi
+    ;;
+  "__GEMINI_MD__")
+    if [ -f "$HOME/.gemini/config/GEMINI.md" ] || [ -L "$HOME/.gemini/config/GEMINI.md" ]; then
+      target="$HOME/.gemini/config/GEMINI.md"
+    elif [ -f "$HOME/.gemini/GEMINI.md" ] || [ -L "$HOME/.gemini/GEMINI.md" ]; then
+      target="$HOME/.gemini/GEMINI.md"
+    elif [ -d "$HOME/.gemini/config" ]; then
+      target="$HOME/.gemini/config/GEMINI.md"
+    else
+      target="$HOME/.gemini/GEMINI.md"
+    fi
+    ;;
+  "~/"*) target="$HOME/${spec#\~/}" ;;
+  *) target="$spec" ;;
+esac
+if command -v python3 >/dev/null 2>&1; then
+  target_real="$(python3 - "$HOME/.gemini" "$target" <<'PYEOF'
+import errno, os, sys
+gemini_root = os.path.realpath(sys.argv[1])
+raw_target = sys.argv[2]
+try:
+    os.stat(raw_target)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write("Symlink loop in customization path.\n")
+        sys.exit(4)
+resolved = os.path.realpath(raw_target)
+if not resolved.startswith(gemini_root + os.sep):
+    sys.stderr.write("Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed).\n")
+    sys.exit(4)
+sys.stdout.write(resolved)
+PYEOF
+)" || exit $?
+else
+  posix_resolve_with_tail() {
+    _p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+      _r="$(realpath -m "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
+      _r="$(realpath "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+      _r="$(readlink -f "$_p" 2>/dev/null)" && [ -n "$_r" ] && { printf '%s' "$_r"; return 0; }
+    fi
+    if [ -L "$_p" ]; then
+      return 1
+    fi
+    _cur="$_p"
+    _tail=""
+    while [ ! -d "$_cur" ]; do
+      if [ -L "$_cur" ]; then
+        return 1
+      fi
+      _base="${_cur##*/}"
+      _parent="${_cur%/*}"
+      if [ "$_parent" = "$_cur" ] || [ -z "$_parent" ]; then
+        return 1
+      fi
+      if [ -n "$_tail" ]; then
+        _tail="$_base/$_tail"
+      else
+        _tail="$_base"
+      fi
+      _cur="$_parent"
+    done
+    _rcur="$(cd -P -- "$_cur" 2>/dev/null && pwd -P)" || return 1
+    if [ -n "$_tail" ]; then
+      printf '%s/%s' "$_rcur" "$_tail"
+    else
+      printf '%s' "$_rcur"
+    fi
+  }
+  gemini_real="$(posix_resolve_with_tail "$HOME/.gemini")" || {
+    echo "Customization editing is restricted to files inside ~/.gemini/." >&2
+    exit 4
+  }
+  target_real="$(posix_resolve_with_tail "$target")" || {
+    echo "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)." >&2
+    exit 4
+  }
+  case "$target_real" in
+    "$gemini_real"/*) ;;
+    *)
+      echo "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)." >&2
+      exit 4
+      ;;
+  esac
+fi
+dir="$(dirname -- "$target_real")"
+mkdir -p -- "$dir"
+tmp="${target_real}.agd-tmp-$$"
+if base64 -d > "$tmp" && mv -f -- "$tmp" "$target_real"; then
+  printf '%s' "$target_real"
+  exit 0
+fi
+rm -f -- "$tmp"
+exit 1
+"##;
+
 fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(
@@ -2389,26 +2634,108 @@ fn validate_customization_rel_or_abs(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn resolve_canonical_with_tail(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return Ok(canon);
+        }
+        let mut ancestor = current.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let found = loop {
+            match std::fs::symlink_metadata(&ancestor) {
+                Ok(meta) => break Some((ancestor, meta)),
+                Err(_) => {
+                    let Some(name) = ancestor.file_name().map(std::ffi::OsStr::to_os_string) else {
+                        break None;
+                    };
+                    tail.push(name);
+                    if !ancestor.pop() {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some((existing, meta)) = found else {
+            bail!("Unable to resolve customization path: {}", path.display());
+        };
+        if meta.file_type().is_symlink() {
+            let link_target = std::fs::read_link(&existing).with_context(|| {
+                format!("Reading symlink target for {}", existing.display())
+            })?;
+            let mut resolved = if link_target.is_absolute() {
+                link_target
+            } else {
+                existing
+                    .parent()
+                    .map(|p| p.join(&link_target))
+                    .unwrap_or(link_target)
+            };
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            current = resolved;
+            continue;
+        }
+        let mut canon = std::fs::canonicalize(&existing)
+            .with_context(|| format!("Canonicalizing {}", existing.display()))?;
+        for seg in tail.into_iter().rev() {
+            canon.push(seg);
+        }
+        ensure!(
+            !canon
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "Path traversal is not allowed in customization path."
+        );
+        return Ok(canon);
+    }
+    bail!(
+        "Symlink loop or excessive symlink depth in customization path: {}",
+        path.display()
+    )
+}
+
+fn confine_local_customization_path(home: &Path, candidate: &Path) -> Result<PathBuf> {
+    let gemini_root = resolve_canonical_with_tail(&home.join(".gemini"))?;
+    let resolved = resolve_canonical_with_tail(candidate)?;
+    ensure!(
+        resolved.starts_with(&gemini_root) && resolved != gemini_root,
+        "Customization editing is restricted to files inside ~/.gemini/ (symlinks pointing outside ~/.gemini/ are not allowed)."
+    );
+    Ok(resolved)
+}
+
 fn resolve_local_customization_path(home: &Path, data_dir: &str, raw: &str) -> Result<PathBuf> {
     let valid = validate_customization_rel_or_abs(raw)?;
-    if valid == "mcp_config" {
+    let candidate = if valid == "mcp_config" {
         let primary = home.join(".gemini").join(data_dir).join("mcp_config.json");
-        if primary.exists() {
-            return Ok(primary);
-        }
         let fallback = home.join(".gemini").join("config").join("mcp_config.json");
-        if fallback.exists() {
-            return Ok(fallback);
+        if primary.exists() || primary.symlink_metadata().is_ok() {
+            primary
+        } else if fallback.exists() || fallback.symlink_metadata().is_ok() {
+            fallback
+        } else {
+            primary
         }
-        return Ok(primary);
-    }
-    if valid == "gemini_md" {
-        return Ok(home.join(".gemini").join("GEMINI.md"));
-    }
-    if let Some(rest) = valid.strip_prefix("~/") {
-        return Ok(home.join(rest));
-    }
-    Ok(PathBuf::from(valid))
+    } else if valid == "gemini_md" {
+        let config_gemini = home.join(".gemini").join("config").join("GEMINI.md");
+        let legacy_gemini = home.join(".gemini").join("GEMINI.md");
+        if config_gemini.exists() || config_gemini.symlink_metadata().is_ok() {
+            config_gemini
+        } else if legacy_gemini.exists() || legacy_gemini.symlink_metadata().is_ok() {
+            legacy_gemini
+        } else if home.join(".gemini").join("config").is_dir() {
+            config_gemini
+        } else {
+            legacy_gemini
+        }
+    } else if let Some(rest) = valid.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(valid)
+    };
+    confine_local_customization_path(home, &candidate)
 }
 
 fn remote_rel_or_abs_expr(data_dir: &str, raw: &str) -> Result<String> {
@@ -2417,9 +2744,62 @@ fn remote_rel_or_abs_expr(data_dir: &str, raw: &str) -> Result<String> {
         return Ok(format!("~/.gemini/{data_dir}/mcp_config.json"));
     }
     if valid == "gemini_md" {
-        return Ok("~/.gemini/GEMINI.md".to_owned());
+        return Ok("~/.gemini/config/GEMINI.md".to_owned());
     }
     Ok(valid)
+}
+
+pub(crate) async fn read_customization_file_in_home(
+    home: &Path,
+    data_dir_name: &str,
+    path: &str,
+) -> Result<String> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let validated = validate_customization_rel_or_abs(path)?;
+    let resolved = resolve_local_customization_path(home, &data_dir, &validated)?;
+    if !fs::try_exists(&resolved).await.unwrap_or(false) {
+        if validated == "mcp_config" {
+            return Ok("{\n  \"mcpServers\": {}\n}\n".to_owned());
+        }
+        if validated == "gemini_md" {
+            return Ok(String::new());
+        }
+        bail!("File does not exist: {}", resolved.display());
+    }
+    let meta = fs::metadata(&resolved).await?;
+    ensure!(
+        meta.is_file(),
+        "Customization path is not a regular file: {}",
+        resolved.display()
+    );
+    ensure!(
+        meta.len() <= MAX_CONFIG_BYTES,
+        "Customization file exceeds 4 MiB safety limit."
+    );
+    fs::read_to_string(&resolved)
+        .await
+        .with_context(|| format!("Reading {}", resolved.display()))
+}
+
+pub(crate) async fn write_customization_file_in_home(
+    home: &Path,
+    data_dir_name: &str,
+    path: &str,
+    content: &str,
+) -> Result<String> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let validated = validate_customization_rel_or_abs(path)?;
+    ensure!(
+        content.len() as u64 <= MAX_CONFIG_BYTES,
+        "Customization content exceeds 4 MiB safety limit."
+    );
+    if validated == "mcp_config" || validated.to_ascii_lowercase().ends_with(".json") {
+        let _: Value =
+            serde_json::from_str(content).context("JSON 语法校验失败，请检查括号与逗号")?;
+    }
+    let resolved = resolve_local_customization_path(home, &data_dir, &validated)?;
+    write_atomic_local(&resolved, content).await?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 pub async fn read_customization_file(
@@ -2433,53 +2813,20 @@ pub async fn read_customization_file(
     match &target.transport {
         TargetTransport::Local => {
             let home = std::env::home_dir().context("Could not find home directory")?;
-            let resolved = resolve_local_customization_path(&home, &data_dir, &validated)?;
-            if !fs::try_exists(&resolved).await.unwrap_or(false) {
-                if validated == "mcp_config" {
-                    return Ok("{\n  \"mcpServers\": {}\n}\n".to_owned());
-                }
-                if validated == "gemini_md" {
-                    return Ok(String::new());
-                }
-                bail!("File does not exist: {}", resolved.display());
-            }
-            let meta = fs::metadata(&resolved).await?;
-            ensure!(
-                meta.len() <= MAX_CONFIG_BYTES,
-                "Customization file exceeds 4 MiB safety limit."
-            );
-            fs::read_to_string(&resolved)
-                .await
-                .with_context(|| format!("Reading {}", resolved.display()))
+            read_customization_file_in_home(&home, &data_dir, &validated).await
         }
         TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
             let spec = remote_rel_or_abs_expr(&data_dir, &validated)?;
-            let script = r#"
-spec="$1"
-case "$spec" in
-  "~/"*) target="$HOME/${spec#~/}" ;;
-  *) target="$spec" ;;
-esac
-if [ "$spec" = "__MCP__" ]; then
-  if [ -f "$HOME/.gemini/$2/mcp_config.json" ]; then
-    target="$HOME/.gemini/$2/mcp_config.json"
-  elif [ -f "$HOME/.gemini/config/mcp_config.json" ]; then
-    target="$HOME/.gemini/config/mcp_config.json"
-  else
-    exit 3
-  fi
-fi
-if [ ! -f "$target" ]; then exit 3; fi
-base64 < "$target"
-"#;
             let arg0 = if validated == "mcp_config" {
                 "__MCP__".to_owned()
+            } else if validated == "gemini_md" {
+                "__GEMINI_MD__".to_owned()
             } else {
                 spec
             };
             let (rc, out, err) = run_remote_shell(
                 &target.transport,
-                script,
+                REMOTE_READ_CUSTOMIZATION_SCRIPT,
                 &[arg0.as_str(), data_dir.as_str()],
                 None,
                 DIAG_TIMEOUT,
@@ -2530,46 +2877,21 @@ pub async fn write_customization_file(
     match &target.transport {
         TargetTransport::Local => {
             let home = std::env::home_dir().context("Could not find home directory")?;
-            let resolved = resolve_local_customization_path(&home, &data_dir, &validated)?;
-            write_atomic_local(&resolved, content).await?;
-            Ok(resolved.to_string_lossy().into_owned())
+            write_customization_file_in_home(&home, &data_dir, &validated, content).await
         }
         TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
             let spec = remote_rel_or_abs_expr(&data_dir, &validated)?;
-            let script = r#"
-spec="$1"
-case "$spec" in
-  "~/"*) target="$HOME/${spec#~/}" ;;
-  *) target="$spec" ;;
-esac
-if [ "$spec" = "__MCP__" ]; then
-  if [ -f "$HOME/.gemini/$2/mcp_config.json" ]; then
-    target="$HOME/.gemini/$2/mcp_config.json"
-  elif [ -f "$HOME/.gemini/config/mcp_config.json" ]; then
-    target="$HOME/.gemini/config/mcp_config.json"
-  else
-    target="$HOME/.gemini/$2/mcp_config.json"
-  fi
-fi
-dir="$(dirname -- "$target")"
-mkdir -p -- "$dir"
-tmp="${target}.agd-tmp-$$"
-if base64 -d > "$tmp" && mv -f -- "$tmp" "$target"; then
-  printf '%s' "$target"
-  exit 0
-fi
-rm -f -- "$tmp"
-exit 1
-"#;
             let arg0 = if validated == "mcp_config" {
                 "__MCP__".to_owned()
+            } else if validated == "gemini_md" {
+                "__GEMINI_MD__".to_owned()
             } else {
                 spec
             };
             let encoded = STANDARD.encode(content.as_bytes());
             let (rc, out, err) = run_remote_shell(
                 &target.transport,
-                script,
+                REMOTE_WRITE_CUSTOMIZATION_SCRIPT,
                 &[arg0.as_str(), data_dir.as_str()],
                 Some(encoded.as_bytes()),
                 DIAG_TIMEOUT,
@@ -3099,6 +3421,10 @@ mod tests {
             );
             assert!(validate_customization_rel_or_abs(&linked.path).is_ok());
             assert!(
+                resolve_local_customization_path(&home, "antigravity", &linked.path).is_err(),
+                "symlink pointing outside ~/.gemini/ should be discovered but rejected by editor path confinement"
+            );
+            assert!(
                 !skill_names.contains(&"missing-skill"),
                 "broken symlink should be ignored: {skill_names:?}"
             );
@@ -3367,10 +3693,14 @@ sys.stdin.read()
         assert!(wf_names.contains(&"deploy"));
 
         // Also exercise the POSIX shell fallback path when python3 is absent from PATH.
+        // Use an empty temporary bin directory instead of `/bin`, because on usr-merged Linux
+        // distros `/bin` symlinks to `/usr/bin` where `python3` is installed.
+        let empty_bin = home.join("_no_python_bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
         let fallback_out = hidden_command("/bin/sh")
             .args(["-c", REMOTE_CUSTOMIZATIONS_SCRIPT, "sh", "antigravity"])
             .env("HOME", &home)
-            .env("PATH", "/bin")
+            .env("PATH", &empty_bin)
             .output()
             .await
             .unwrap();
@@ -3384,9 +3714,347 @@ sys.stdin.read()
             .strip_prefix("AGD_FALLBACK\n")
             .expect("expected AGD_FALLBACK header when python3 is unavailable");
         let fallback_inv = parse_remote_customization_fallback(fallback_body);
-        assert!(fallback_inv.skills.iter().any(|s| s.name == "config-skill"));
+        let fb_config_skill = fallback_inv
+            .skills
+            .iter()
+            .find(|s| s.name == "config-skill")
+            .expect("expected config-skill in POSIX fallback");
+        assert!(
+            fb_config_skill.path.ends_with("/config-skill/SKILL.md"),
+            "POSIX fallback should resolve SKILL.md path for editable skills, got: {}",
+            fb_config_skill.path
+        );
+        assert_eq!(
+            fallback_inv
+                .skills
+                .iter()
+                .filter(|s| s.name == "linked-skill")
+                .count(),
+            1,
+            "POSIX fallback should deduplicate symlinked skills: {:?}",
+            fallback_inv.skills
+        );
         assert!(fallback_inv.rules.iter().any(|r| r.name == "AGENTS.md"));
         assert!(fallback_inv.workflows.iter().any(|w| w.name == "deploy"));
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn customization_editor_enforces_symlink_boundary_preserves_internal_symlinks_and_prefers_config_gemini_md() {
+        let home = std::env::temp_dir().join(format!("agd-diag-sec-{}", Uuid::new_v4()));
+        let cfg_dir = home.join(".gemini/config");
+        let app_dir = home.join(".gemini/antigravity");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(cfg_dir.join("rules")).unwrap();
+        std::fs::create_dir_all(app_dir.join("rules")).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        std::fs::write(ssh_dir.join("id_rsa"), "PRIVATE_KEY_DATA").unwrap();
+        std::fs::write(app_dir.join("rules/shared.md"), "# Original\n").unwrap();
+        std::fs::write(home.join(".gemini/GEMINI.md"), "# Legacy GEMINI\n").unwrap();
+
+        // gemini_md falls back to ~/.gemini/GEMINI.md when config/GEMINI.md is absent
+        let legacy = read_customization_file_in_home(&home, "antigravity", "gemini_md")
+            .await
+            .unwrap();
+        assert_eq!(legacy, "# Legacy GEMINI\n");
+
+        // When ~/.gemini/config/GEMINI.md exists, gemini_md prefers it over legacy ~/.gemini/GEMINI.md
+        std::fs::write(cfg_dir.join("GEMINI.md"), "# Config GEMINI\n").unwrap();
+        let preferred = read_customization_file_in_home(&home, "antigravity", "gemini_md")
+            .await
+            .unwrap();
+        assert_eq!(preferred, "# Config GEMINI\n");
+        let written_gemini =
+            write_customization_file_in_home(&home, "antigravity", "gemini_md", "# Updated Config\n")
+                .await
+                .unwrap();
+        assert!(written_gemini.replace('\\', "/").ends_with("/.gemini/config/GEMINI.md"));
+        assert_eq!(
+            std::fs::read_to_string(cfg_dir.join("GEMINI.md")).unwrap(),
+            "# Updated Config\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".gemini/GEMINI.md")).unwrap(),
+            "# Legacy GEMINI\n"
+        );
+
+        // External absolute path merely containing `/.gemini/` outside home must be rejected
+        let fake_outside = std::env::temp_dir()
+            .join(format!("agd-outside-{}", Uuid::new_v4()))
+            .join(".gemini/rules/evil.md");
+        assert!(
+            resolve_local_customization_path(
+                &home,
+                "antigravity",
+                &fake_outside.to_string_lossy()
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // External symlink pointing to ~/.ssh/id_rsa must be rejected for both read and write
+            let evil_link = cfg_dir.join("rules/secret.md");
+            symlink(ssh_dir.join("id_rsa"), &evil_link).unwrap();
+            assert!(
+                read_customization_file_in_home(&home, "antigravity", &evil_link.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                write_customization_file_in_home(
+                    &home,
+                    "antigravity",
+                    &evil_link.to_string_lossy(),
+                    "OVERWRITTEN"
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(ssh_dir.join("id_rsa")).unwrap(),
+                "PRIVATE_KEY_DATA"
+            );
+
+            // Dangling symlink pointing outside ~/.gemini/ must be rejected on write
+            let dangling_evil = cfg_dir.join("rules/dangling.md");
+            symlink(ssh_dir.join("authorized_keys"), &dangling_evil).unwrap();
+            assert!(
+                write_customization_file_in_home(
+                    &home,
+                    "antigravity",
+                    &dangling_evil.to_string_lossy(),
+                    "ssh-rsa evil"
+                )
+                .await
+                .is_err()
+            );
+            assert!(!ssh_dir.join("authorized_keys").exists());
+
+            // Allowed symlink inside ~/.gemini/ can be read and edited without clobbering the symlink
+            let internal_link = cfg_dir.join("rules/shared.md");
+            symlink(app_dir.join("rules/shared.md"), &internal_link).unwrap();
+            let content = read_customization_file_in_home(
+                &home,
+                "antigravity",
+                &internal_link.to_string_lossy(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(content, "# Original\n");
+            write_customization_file_in_home(
+                &home,
+                "antigravity",
+                &internal_link.to_string_lossy(),
+                "# Updated via symlink\n",
+            )
+            .await
+            .unwrap();
+            assert!(
+                std::fs::symlink_metadata(&internal_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "writing through an allowed symlink inside ~/.gemini/ must not clobber the symlink"
+            );
+            assert_eq!(
+                std::fs::read_to_string(app_dir.join("rules/shared.md")).unwrap(),
+                "# Updated via symlink\n"
+            );
+
+            // Remote scripts must enforce the same symlink boundary and preserve internal symlinks
+            let remote_evil_read = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_READ_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/secret.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                !remote_evil_read.status.success(),
+                "remote read should reject symlink pointing to ~/.ssh/id_rsa"
+            );
+
+            let remote_evil_write = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_WRITE_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/dangling.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut child = remote_evil_write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(STANDARD.encode("ssh-rsa evil").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let out = child.wait_with_output().await.unwrap();
+                assert!(
+                    !out.status.success(),
+                    "remote write should reject dangling symlink outside ~/.gemini/"
+                );
+                assert!(!ssh_dir.join("authorized_keys").exists());
+            }
+
+            let mut remote_ok_write = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_WRITE_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/shared.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use tokio::io::AsyncWriteExt;
+                if let Some(mut stdin) = remote_ok_write.stdin.take() {
+                    stdin
+                        .write_all(STANDARD.encode("# Remote preserved\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let out = remote_ok_write.wait_with_output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "remote write through internal symlink failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    std::fs::symlink_metadata(&internal_link)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "remote write must preserve internal symlink"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(app_dir.join("rules/shared.md")).unwrap(),
+                    "# Remote preserved\n"
+                );
+            }
+
+            // Remote __GEMINI_MD__ shortcut should prefer ~/.gemini/config/GEMINI.md
+            let remote_gemini = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_READ_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "__GEMINI_MD__",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(remote_gemini.status.success());
+            let decoded_gemini = String::from_utf8(
+                STANDARD
+                    .decode(
+                        String::from_utf8(remote_gemini.stdout)
+                            .unwrap()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded_gemini, "# Updated Config\n");
+
+            // Also verify remote read/write symlink boundary on the POSIX fallback (no python3 in PATH)
+            let posix_bin = home.join("_posix_only_bin");
+            std::fs::create_dir_all(&posix_bin).unwrap();
+            for tool in ["base64", "dirname", "mkdir", "mv", "rm", "realpath"] {
+                for dir in ["/usr/bin", "/bin"] {
+                    let candidate = Path::new(dir).join(tool);
+                    if candidate.exists() {
+                        let _ = symlink(&candidate, posix_bin.join(tool));
+                        break;
+                    }
+                }
+            }
+            let posix_evil_read = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_READ_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/secret.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .env("PATH", &posix_bin)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                !posix_evil_read.status.success(),
+                "POSIX fallback read must reject symlink pointing to ~/.ssh/id_rsa"
+            );
+            let mut posix_ok_write = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_WRITE_CUSTOMIZATION_SCRIPT,
+                    "sh",
+                    "~/.gemini/config/rules/shared.md",
+                    "antigravity",
+                ])
+                .env("HOME", &home)
+                .env("PATH", &posix_bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use tokio::io::AsyncWriteExt;
+                if let Some(mut stdin) = posix_ok_write.stdin.take() {
+                    stdin
+                        .write_all(STANDARD.encode("# POSIX preserved\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let out = posix_ok_write.wait_with_output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "POSIX fallback write through internal symlink failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    std::fs::symlink_metadata(&internal_link)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "POSIX fallback write must preserve internal symlink"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(app_dir.join("rules/shared.md")).unwrap(),
+                    "# POSIX preserved\n"
+                );
+            }
+        }
 
         std::fs::remove_dir_all(home).unwrap();
     }

@@ -1,4 +1,5 @@
 import { commonText, typesText as zh } from "./locales/zh-CN";
+import { CURRENT_KEYBINDINGS_VERSION, migrateLegacyCustomKeybindings } from "./lib/hotkeys";
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -47,6 +48,7 @@ export type AppSettings = {
   pasteCollapseThreshold?: number;
   persistComposerDrafts?: boolean;
   customKeybindings?: Record<string, string>;
+  keybindingsVersion?: number;
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -73,9 +75,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   approvalPolicy: "ask",
   pasteCollapseThreshold: 600,
   customKeybindings: {},
+  keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
 };
 
 export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  const rawVersion = typeof raw?.keybindingsVersion === "number" ? raw.keybindingsVersion : 0;
   return {
     ...DEFAULT_APP_SETTINGS,
     ...(raw ?? {}),
@@ -84,7 +88,8 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
     projectAliases: { ...(raw?.projectAliases ?? {}) },
     collapsedProjects: { ...(raw?.collapsedProjects ?? {}) },
-    customKeybindings: { ...(raw?.customKeybindings ?? {}) },
+    customKeybindings: migrateLegacyCustomKeybindings(raw?.customKeybindings, rawVersion),
+    keybindingsVersion: Math.max(rawVersion, CURRENT_KEYBINDINGS_VERSION),
   };
 }
 
