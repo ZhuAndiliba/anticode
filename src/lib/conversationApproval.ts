@@ -1,0 +1,432 @@
+import type { ApprovalPolicy } from "../types";
+
+export type { ApprovalPolicy };
+
+export type ConversationApprovalOverride = ApprovalPolicy | null;
+
+export type ConversationApprovalOverrideEntry = {
+  policy: ApprovalPolicy;
+  updatedAt: number;
+};
+
+export type ConversationApprovalOverrides = Record<string, ConversationApprovalOverrideEntry>;
+
+export type ResolvedConversationApproval = {
+  effectivePolicy: ApprovalPolicy;
+  isOverridden: boolean;
+  overridePolicy: ApprovalPolicy | null;
+};
+
+export type ApprovalDecisionItem = {
+  variant: string;
+  commandLine?: string | null;
+  pathUri?: string | null;
+};
+
+export type ApprovalStorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+export const CONVERSATION_APPROVAL_STORAGE_KEY = "ag.conversationApprovalPolicies.v1";
+export const MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES = 500;
+
+/**
+ * Core Host safety boundary: these structured user-interaction approval variants
+ * must NEVER be auto-approved regardless of global or per-conversation policy.
+ */
+export const NON_AUTO_APPROVABLE_VARIANTS: ReadonlySet<string> = new Set([
+  "askQuestion",
+  "deploy",
+  "elicitation",
+]);
+
+const NEW_CHAT_KEY = "__new__";
+const TEMP_CHAT_PREFIX = "__new__:";
+
+function isTempCascadeId(cascadeId: string | null | undefined): boolean {
+  return !cascadeId || cascadeId === NEW_CHAT_KEY || cascadeId.startsWith(TEMP_CHAT_PREFIX);
+}
+
+export function isPersistedApprovalCascadeId(cascadeId: string | null | undefined): boolean {
+  return !isTempCascadeId(cascadeId);
+}
+
+export function parseApprovalPolicyOverride(raw?: string | null): ApprovalPolicy | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "ask" || normalized === "auto_safe" || normalized === "auto_all") {
+    return normalized;
+  }
+  return null;
+}
+
+export function normalizeApprovalPolicy(
+  raw?: string | null,
+  fallback: ApprovalPolicy = "ask",
+): ApprovalPolicy {
+  return parseApprovalPolicyOverride(raw) ?? fallback;
+}
+
+/**
+ * Produces an unambiguous, collision-free composite key for `(hostAlias, cascadeId)`.
+ * Returns `""` if either identifier is missing.
+ */
+export function conversationApprovalKey(hostAlias: string, cascadeId: string): string {
+  if (!hostAlias || !cascadeId) return "";
+  return JSON.stringify([hostAlias, cascadeId]);
+}
+
+export function parseConversationApprovalKey(key: string): [hostAlias: string, cascadeId: string] | null {
+  if (!key) return null;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string" &&
+      parsed[0].length > 0 &&
+      parsed[1].length > 0
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    // Ignore malformed key
+  }
+  return null;
+}
+
+export function resolveConversationApprovalPolicy(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+  cascadeId: string | null | undefined,
+  globalDefault?: ApprovalPolicy | string | null,
+): ResolvedConversationApproval {
+  const normalizedGlobal = normalizeApprovalPolicy(globalDefault, "ask");
+  const key = conversationApprovalKey(host, cascadeId ?? "");
+  if (key && Object.hasOwn(overrides, key)) {
+    const entry = overrides[key];
+    const overridePolicy = parseApprovalPolicyOverride(entry?.policy);
+    if (overridePolicy) {
+      return {
+        effectivePolicy: overridePolicy,
+        isOverridden: true,
+        overridePolicy,
+      };
+    }
+  }
+  return {
+    effectivePolicy: normalizedGlobal,
+    isOverridden: false,
+    overridePolicy: null,
+  };
+}
+
+export function pruneConversationApprovalOverrides(
+  overrides: ConversationApprovalOverrides,
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): ConversationApprovalOverrides {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  const entries = Object.entries(overrides);
+  if (entries.length <= limit) return overrides;
+  if (limit === 0) return {};
+
+  entries.sort((a, b) => {
+    const diff = (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0);
+    if (diff !== 0) return diff;
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+  });
+
+  const next: ConversationApprovalOverrides = {};
+  for (let i = 0; i < limit; i++) {
+    const [key, value] = entries[i];
+    next[key] = value;
+  }
+  return next;
+}
+
+export function setConversationApprovalOverride(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+  cascadeId: string,
+  policy: ConversationApprovalOverride,
+  now = Date.now(),
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): ConversationApprovalOverrides {
+  const key = conversationApprovalKey(host, cascadeId);
+  if (!key) return overrides;
+
+  if (policy === null) {
+    if (!Object.hasOwn(overrides, key)) return overrides;
+    const next = { ...overrides };
+    delete next[key];
+    return next;
+  }
+
+  const validPolicy = parseApprovalPolicyOverride(policy);
+  if (!validPolicy) return overrides;
+
+  const existing = Object.hasOwn(overrides, key) ? overrides[key] : undefined;
+  const timestamp = Number.isFinite(now) ? now : Date.now();
+  if (existing && existing.policy === validPolicy && existing.updatedAt === timestamp) {
+    return overrides;
+  }
+
+  const next: ConversationApprovalOverrides = {
+    ...overrides,
+    [key]: { policy: validPolicy, updatedAt: timestamp },
+  };
+  return pruneConversationApprovalOverrides(next, maxEntries);
+}
+
+/**
+ * Migrates a draft/temporary conversation's chosen approval override to the newly created
+ * persisted `(host, toCascadeId)` once the cascade starts (or when temp IDs are reconciled).
+ */
+export function migrateConversationApprovalOverride(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+  fromCascadeId: string,
+  toCascadeId: string,
+  now = Date.now(),
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): ConversationApprovalOverrides {
+  if (!host || !fromCascadeId || !toCascadeId || fromCascadeId === toCascadeId) {
+    return overrides;
+  }
+  const fromKey = conversationApprovalKey(host, fromCascadeId);
+  if (!fromKey || !Object.hasOwn(overrides, fromKey)) return overrides;
+
+  const existing = overrides[fromKey];
+  const validPolicy = parseApprovalPolicyOverride(existing?.policy);
+  const next = { ...overrides };
+  delete next[fromKey];
+
+  if (!validPolicy) return next;
+
+  const toKey = conversationApprovalKey(host, toCascadeId);
+  const timestamp = Number.isFinite(now) ? now : Date.now();
+  next[toKey] = { policy: validPolicy, updatedAt: timestamp };
+  return pruneConversationApprovalOverrides(next, maxEntries);
+}
+
+/**
+ * Copies an existing conversation's approval override to another conversation on the same host
+ * (e.g. when edit-and-resend recreates a conversation) without overwriting an existing target override.
+ */
+export function copyConversationApprovalOverride(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+  fromCascadeId: string,
+  toCascadeId: string,
+  now = Date.now(),
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): ConversationApprovalOverrides {
+  if (!host || !fromCascadeId || !toCascadeId || fromCascadeId === toCascadeId) {
+    return overrides;
+  }
+  const fromKey = conversationApprovalKey(host, fromCascadeId);
+  const toKey = conversationApprovalKey(host, toCascadeId);
+  if (!fromKey || !toKey || !Object.hasOwn(overrides, fromKey) || Object.hasOwn(overrides, toKey)) {
+    return overrides;
+  }
+  const validPolicy = parseApprovalPolicyOverride(overrides[fromKey]?.policy);
+  if (!validPolicy) return overrides;
+
+  const timestamp = Number.isFinite(now) ? now : Date.now();
+  return pruneConversationApprovalOverrides(
+    {
+      ...overrides,
+      [toKey]: { policy: validPolicy, updatedAt: timestamp },
+    },
+    maxEntries,
+  );
+}
+
+export function deleteConversationApprovalOverrides(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+  deletedCascadeIds: Iterable<string>,
+): ConversationApprovalOverrides {
+  if (!host) return overrides;
+  let next: ConversationApprovalOverrides | null = null;
+  for (const cascadeId of deletedCascadeIds) {
+    const key = conversationApprovalKey(host, cascadeId);
+    if (!key || !Object.hasOwn(next ?? overrides, key)) continue;
+    if (!next) next = { ...overrides };
+    delete next[key];
+  }
+  return next ?? overrides;
+}
+
+export function clearHostConversationApprovalOverrides(
+  overrides: ConversationApprovalOverrides,
+  host: string,
+): ConversationApprovalOverrides {
+  if (!host) return overrides;
+  let changed = false;
+  const next: ConversationApprovalOverrides = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    const parsed = parseConversationApprovalKey(key);
+    if (parsed && parsed[0] === host) {
+      changed = true;
+      continue;
+    }
+    next[key] = value;
+  }
+  return changed ? next : overrides;
+}
+
+function defaultApprovalStorage(): ApprovalStorageLike | null {
+  try {
+    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    // Restricted storage environment
+  }
+  return null;
+}
+
+function sanitizePersistedOverrides(
+  rawEntries: Record<string, unknown>,
+  maxEntries: number,
+): ConversationApprovalOverrides {
+  const sanitized: ConversationApprovalOverrides = {};
+  for (const [key, value] of Object.entries(rawEntries)) {
+    const parsedKey = parseConversationApprovalKey(key);
+    if (!parsedKey) continue;
+    const [, cascadeId] = parsedKey;
+    if (!isPersistedApprovalCascadeId(cascadeId)) continue;
+
+    let policy: ApprovalPolicy | null = null;
+    let updatedAt = 0;
+
+    if (typeof value === "string") {
+      policy = parseApprovalPolicyOverride(value);
+    } else if (value && typeof value === "object") {
+      const record = value as { policy?: unknown; updatedAt?: unknown };
+      if (typeof record.policy === "string") {
+        policy = parseApprovalPolicyOverride(record.policy);
+      }
+      if (typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)) {
+        updatedAt = record.updatedAt;
+      }
+    }
+
+    if (!policy) continue;
+    sanitized[conversationApprovalKey(parsedKey[0], parsedKey[1])] = {
+      policy,
+      updatedAt,
+    };
+  }
+  return pruneConversationApprovalOverrides(sanitized, maxEntries);
+}
+
+export function loadConversationApprovalOverrides(
+  storage: ApprovalStorageLike | null = defaultApprovalStorage(),
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): ConversationApprovalOverrides {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(CONVERSATION_APPROVAL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+
+    const record = parsed as { version?: unknown; entries?: unknown };
+    if (record.version === 1 && record.entries && typeof record.entries === "object" && !Array.isArray(record.entries)) {
+      return sanitizePersistedOverrides(record.entries as Record<string, unknown>, maxEntries);
+    }
+    return sanitizePersistedOverrides(parsed as Record<string, unknown>, maxEntries);
+  } catch {
+    return {};
+  }
+}
+
+export function saveConversationApprovalOverrides(
+  overrides: ConversationApprovalOverrides,
+  storage: ApprovalStorageLike | null = defaultApprovalStorage(),
+  maxEntries = MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES,
+): void {
+  if (!storage) return;
+  try {
+    const persisted = sanitizePersistedOverrides(overrides, maxEntries);
+    if (Object.keys(persisted).length === 0) {
+      storage.removeItem(CONVERSATION_APPROVAL_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(
+      CONVERSATION_APPROVAL_STORAGE_KEY,
+      JSON.stringify({ version: 1, entries: persisted }),
+    );
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+export function isNonAutoApprovableVariant(variant: string): boolean {
+  return NON_AUTO_APPROVABLE_VARIANTS.has(variant);
+}
+
+/**
+ * Pure Host enforcement predicate for a single approval request under an effective policy.
+ * Strictly blocks `askQuestion`, `deploy`, and `elicitation` regardless of policy.
+ */
+export function shouldAutoApproveItem(item: ApprovalDecisionItem, policy: ApprovalPolicy): boolean {
+  if (isNonAutoApprovableVariant(item.variant)) return false;
+  if (policy === "ask") return false;
+  if (policy === "auto_safe") {
+    return item.variant !== "runCommand";
+  }
+  return policy === "auto_all";
+}
+
+/**
+ * Evaluates a batch of approval requests strictly for the specific `(host, cascadeId)`
+ * conversation, isolating parallel conversations from one another.
+ */
+export function evaluateConversationApprovals<T extends ApprovalDecisionItem>(params: {
+  overrides: ConversationApprovalOverrides;
+  host: string;
+  cascadeId: string;
+  globalDefault?: ApprovalPolicy | string | null;
+  approvals: readonly T[];
+}): {
+  effectivePolicy: ApprovalPolicy;
+  isOverridden: boolean;
+  autoApprove: T[];
+  requireManual: T[];
+} {
+  const { effectivePolicy, isOverridden } = resolveConversationApprovalPolicy(
+    params.overrides,
+    params.host,
+    params.cascadeId,
+    params.globalDefault,
+  );
+  const autoApprove: T[] = [];
+  const requireManual: T[] = [];
+  for (const item of params.approvals) {
+    if (shouldAutoApproveItem(item, effectivePolicy)) {
+      autoApprove.push(item);
+    } else {
+      requireManual.push(item);
+    }
+  }
+  return { effectivePolicy, isOverridden, autoApprove, requireManual };
+}
+
+/**
+ * Returns true if `requireManual` contains at least one approval item whose key
+ * was not already present in `prevApprovals`. Prevents an earlier auto-approved
+ * item still present in `prevApprovals` from suppressing desktop notifications
+ * for a newly arrived manual approval.
+ */
+export function hasNewManualApproval<T>(
+  prevApprovals: readonly T[],
+  requireManual: readonly T[],
+  keyOf: (item: T) => string,
+): boolean {
+  if (requireManual.length === 0) return false;
+  if (prevApprovals.length === 0) return true;
+  const prevKeys = new Set(prevApprovals.map(keyOf));
+  return requireManual.some((item) => !prevKeys.has(keyOf(item)));
+}

@@ -43,6 +43,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createStore } from "solid-js/store";
 import { Portal } from "solid-js/web";
 import { commonText, messages as t } from "../locales/zh-CN";
+import { normalizeApprovalPolicy } from "../lib/conversationApproval";
 import {
   authMethodLabel,
   effectiveDataDirMode,
@@ -2460,7 +2461,7 @@ export function SettingsView(props: SettingsViewProps) {
                   <CustomSelect
                     class="settings-select"
                     ariaLabel={zh.strong8}
-                    value={props.settings.approvalPolicy || "ask"}
+                    value={normalizeApprovalPolicy(props.settings.approvalPolicy, "ask")}
                     options={APPROVAL_POLICY_OPTIONS}
                     disabled={savingSettings()}
                     onChange={(value) => void updateSettings({ approvalPolicy: value })}
