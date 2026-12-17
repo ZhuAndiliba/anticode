@@ -98,7 +98,7 @@ Antigravity Desktop (Tauri 2 + SolidJS + Rust)
 
 1. **多模态与长文本智能输入（`ChatComposer` + `chat_ops.rs`）**
    - **图片粘贴与拖拽**：拦截剪贴板粘贴与文件拖入中的 `image/*` 资源，以 `[Image #N]` 胶囊预览（支持悬停缩略图与一键移除），编码写入 `SendUserCascadeMessage` 多模态负载。
-   - **长粘贴自动折叠胶囊**：粘贴文本超过阈值（默认 2000 字符）时自动收拢为可点击检查/编辑或展开的紧凑胶囊，避免撑爆输入区。
+   - **长粘贴自动折叠胶囊**：粘贴文本超过阈值（默认 600 字符）时自动收拢为可点击检查/编辑或展开的紧凑胶囊，避免撑爆输入区。
    - **`@` 提及与 `/` 斜杠命令补全**：支持键盘快速选择项目文件/目录及斜杠命令；优先通过 LS `GetSlashCommands` 动态拉取，异常时平滑回退至内置 `/goal`、`/btw`、`/compact`、`/code-review`。
 2. **PowerSlider 两段式模型与推理强度选择**
    - 在模型选择器旁提供紧凑的推理强度档位（`low` / `medium` / `high` / `xhigh`），按模型独立记忆偏好，并通过 `SendOptions.effort` 下发至会话请求。
