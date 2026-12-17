@@ -137,7 +137,7 @@ export const swarmScene = {
   landed: "完成 · 休息",
   sinking: "错误 · 倾斜",
   hint: "拖动旋转 · 滚轮缩放 · 点击蜜蜂查看对话",
-  reduced: "已遵循系统的减少动态效果设置，使用下方平面看板。",
+  reduced: "已启用减少动态效果，使用下方平面看板。",
   unavailable: "3D 不可用，已保留下方完整的成员与消息看板。",
   mail: { idle: "等待传话", flying: "传送中", arriving: "正在接收", delivered: "已送达" },
   mailHint: "一团蜂蜜就是一句话；点击收发成员可以查看对话。",

@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { swarmScene as t } from "../locales/zh-CN";
 import type { SwarmMember, SwarmMessage } from "../lib/swarm-model";
 import type { SwarmScene as Scene } from "../lib/swarm-scene";
+import { motionLevel } from "../theme";
 import "./SwarmScene.css";
 
 export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessage[]; onSelect: (id: string) => void }) {
@@ -16,25 +17,27 @@ export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessa
 
   onMount(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = async () => {
+    const [systemReduced, setSystemReduced] = createSignal(media.matches);
+    const onSystemMotion = () => setSystemReduced(media.matches);
+    media.addEventListener("change", onSystemMotion);
+    onCleanup(() => media.removeEventListener("change", onSystemMotion));
+    createEffect(async () => {
       const current = ++generation;
-      setReduced(media.matches);
+      const reduceMotion = systemReduced() || motionLevel() === "reduced";
+      setReduced(reduceMotion);
       scene?.dispose();
       scene = undefined;
       setReady(false);
-      if (media.matches) return;
+      if (reduceMotion) return;
       try {
         const { SwarmScene: Scene } = await import("../lib/swarm-scene");
-        if (closed || current !== generation || media.matches) return;
+        if (closed || current !== generation) return;
         scene = new Scene(host, props.onSelect, () => setFailed(true));
         scene.setData(props.members, props.messages);
         scene.setPaused(paused());
         setReady(true);
       } catch { if (!closed && current === generation) setFailed(true); }
-    };
-    void sync();
-    media.addEventListener("change", sync);
-    onCleanup(() => media.removeEventListener("change", sync));
+    });
   });
   createEffect(() => { if (ready()) scene?.setData(props.members, props.messages); });
   createEffect(() => {

@@ -468,7 +468,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                       tabIndex={0}
                       onClick={() => setSelectedId(plugin.id)}
                       onKeyDown={(ev) => {
-                        if (ev.key === "Enter" || ev.key === " ") {
+                        if (ev.target === ev.currentTarget && (ev.key === "Enter" || ev.key === " ")) {
                           ev.preventDefault();
                           setSelectedId(plugin.id);
                         }

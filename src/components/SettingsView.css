@@ -1,4 +1,5 @@
 .settings-shell {
+  container-type: inline-size;
   --badge-custom: #6d48c7;
   --badge-custom-soft: color-mix(in srgb, #6d48c7 11%, transparent);
   --badge-custom-border: color-mix(in srgb, #6d48c7 26%, transparent);
@@ -1963,7 +1964,7 @@
   background: var(--bg-elevated);
 }
 
-@media (max-width: 960px) {
+@container (max-width: 760px) {
   .settings-layout {
     grid-template-columns: 1fr;
     grid-template-rows: auto minmax(0, 1fr);
@@ -1976,6 +1977,8 @@
   }
   .settings-nav-item {
     width: auto;
+    flex: none;
+    white-space: nowrap;
   }
   .ls-overview-grid {
     grid-template-columns: 1fr;
@@ -1985,7 +1988,18 @@
   }
 }
 
-@media (max-width: 680px) {
+@container (max-width: 460px) {
+  .settings-topbar {
+    height: auto;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: var(--space-2) 12px;
+  }
+
+  .settings-topbar .settings-search-wrap {
+    width: 100%;
+  }
+
   .data-dir-options {
     grid-template-columns: 1fr;
   }
