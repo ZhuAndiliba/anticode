@@ -131,7 +131,7 @@ import {
 } from "./lib/usageOverview";
 import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
-import { commonText, closeGuard, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
+import { commonText, closeGuard, diffReviewText, editorText, messages as t, serverUpdate } from "./locales/zh-CN";
 import { type OpenFileRequest } from "./project-files";
 import { pluginEventBus } from "./plugins/events";
 import { pluginHost, setPluginNoticeHandler, setPluginViewOpenHandler } from "./plugins/host";
@@ -6704,6 +6704,10 @@ function App() {
                         selectedPath={selectedDiffPath()}
                         embedded={true}
                         onOpenInEditor={(path) => openFileAtLine({ path })}
+                        onAskAboutChange={(text) => {
+                          if (chatKey() !== key || !isConfiguredProject()) return;
+                          quoteTextToComposer(`${diffReviewText.askAboutChangePrompt}\n${text}`, true);
+                        }}
                         onItems={(items) => {
                           if (epochs.get(host) === epoch) {
                             const agentOnly = items.filter((it) => !it.uri.startsWith("git://"));

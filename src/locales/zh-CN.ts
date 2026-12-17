@@ -916,6 +916,10 @@ export const themeToggleText = {
 };
 
 export const diffReviewText = {
+  askAboutChange: "询问差异块",
+  askAboutChangeAt: (line: number) => `询问第 ${line} 行的改动`,
+  askAboutChangeUnavailable: "当前没有可引用的文本差异块。",
+  askAboutChangePrompt: "请解释这个差异块：",
   title: "已保留审阅",
   diffMiniBtn: "取消保留标记",
   diffMiniBtn2: "保留并标记为已审阅",

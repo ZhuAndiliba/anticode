@@ -15,6 +15,7 @@ import {
 import type { editor } from "monaco-editor";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { t } from "../i18n";
+import { diffQuestion, type DiffLineChange } from "../lib/diffQuestion";
 import { ensureMonacoThemes, type MonacoApi } from "../project-files";
 import { resolvedTheme } from "../theme";
 import { askConfirm } from "./ConfirmDialog";
@@ -40,6 +41,7 @@ export type DiffReviewProps = {
   embedded?: boolean;
   selectedPath?: string;
   onOpenInEditor?: (path: string) => void;
+  onAskAboutChange?: (text: string) => void;
   onKeepFile?: (uri: string) => void;
 };
 
@@ -134,6 +136,33 @@ export function unifiedLines(original: string, modified: string): DiffLine[] {
   const middle = matchLines(old.slice(prefix, old.length - suffix), next.slice(prefix, next.length - suffix));
   const context = (text: string): DiffLine => ({ kind: "context", text });
   return [...old.slice(0, prefix).map(context), ...middle, ...old.slice(old.length - suffix).map(context)];
+}
+
+function unifiedChanges(original: string, modified: string): DiffLineChange[] {
+  const changes: DiffLineChange[] = [];
+  let oldLine = 1;
+  let newLine = 1;
+  let start: [number, number] | undefined;
+  for (const { kind } of [...unifiedLines(original, modified), { kind: "context" }]) {
+    if (kind === "context") {
+      if (start) {
+        changes.push({
+          originalStartLineNumber: oldLine === start[0] ? oldLine - 1 : start[0],
+          originalEndLineNumber: oldLine === start[0] ? 0 : oldLine - 1,
+          modifiedStartLineNumber: newLine === start[1] ? newLine - 1 : start[1],
+          modifiedEndLineNumber: newLine === start[1] ? 0 : newLine - 1,
+        });
+        start = undefined;
+      }
+      oldLine++;
+      newLine++;
+    } else {
+      start ??= [oldLine, newLine];
+      if (kind === "removed") oldLine++;
+      else newLine++;
+    }
+  }
+  return changes;
 }
 
 function displayPath(path: string, project: string): string {
@@ -233,9 +262,11 @@ export function DiffReview(props: DiffReviewProps) {
   const [collapsedDirs, setCollapsedDirs] = createSignal<Set<string>>(new Set());
   const [monacoReady, setMonacoReady] = createSignal(false);
   const [monacoFailed, setMonacoFailed] = createSignal(false);
+  const [hunks, setHunks] = createSignal<readonly DiffLineChange[]>([]);
 
   let monacoHost: HTMLDivElement | undefined;
   let diffEditor: editor.IStandaloneDiffEditor | undefined;
+  let diffListener: { dispose: () => void } | undefined;
   let loadedMonaco: MonacoApi | undefined;
   let currentOrigModel: editor.ITextModel | undefined;
   let currentModModel: editor.ITextModel | undefined;
@@ -267,6 +298,15 @@ export function DiffReview(props: DiffReviewProps) {
   });
 
   const current = createMemo(() => props.items.find((file) => file.uri === selected()) ?? props.items[0]);
+  const questions = createMemo(() => {
+    const file = current();
+    if (!file) return [];
+    const changes = monacoFailed() ? unifiedChanges(file.originalContent, file.modifiedContent) : hunks();
+    return changes.flatMap((hunk) => {
+      const text = diffQuestion(displayPath(file.path, props.project), file.originalContent, file.modifiedContent, hunk);
+      return text ? [{ line: Math.max(1, hunk.modifiedStartLineNumber), text }] : [];
+    });
+  });
   const undoableItems = createMemo(() => props.items.filter(canUndo));
   const treeNodes = createMemo(() => buildDiffTree(props.items, props.project));
   const reviewedCount = createMemo(() => {
@@ -332,6 +372,7 @@ export function DiffReview(props: DiffReviewProps) {
           enableSplitViewResizing: true,
           useInlineViewWhenSpaceIsLimited: false,
         });
+        diffListener = diffEditor.onDidUpdateDiff(() => setHunks(diffEditor?.getLineChanges() ?? []));
         setMonacoReady(true);
       } catch {
         if (alive) setMonacoFailed(true);
@@ -361,6 +402,7 @@ export function DiffReview(props: DiffReviewProps) {
   createEffect(() => {
     const file = current();
     const failed = monacoFailed();
+    setHunks([]);
     if (failed) return;
 
     if (!file) {
@@ -413,6 +455,7 @@ export function DiffReview(props: DiffReviewProps) {
 
   onCleanup(() => {
     alive = false;
+    diffListener?.dispose();
     try {
       diffEditor?.setModel(null);
       diffEditor?.dispose();
@@ -795,6 +838,20 @@ export function DiffReview(props: DiffReviewProps) {
                 </Show>
               </div>
             </div>
+            <Show when={props.onAskAboutChange}>
+              <details class="diff-questions">
+                <summary>{zh.askAboutChange}</summary>
+                <Show when={questions().length > 0} fallback={<p>{zh.askAboutChangeUnavailable}</p>}>
+                  <For each={questions()}>
+                    {(question) => (
+                      <button type="button" class="secondary compact" onClick={() => props.onAskAboutChange?.(question.text)}>
+                        {zh.askAboutChangeAt(question.line)}
+                      </button>
+                    )}
+                  </For>
+                </Show>
+              </details>
+            </Show>
           </>
         )}
       </Show>

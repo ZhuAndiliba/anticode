@@ -1858,10 +1858,13 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       setDraggingConversation(false);
       setDraggingProjectFile(false);
       try {
-        const parsed = JSON.parse(rawProjFile) as { path?: string };
-        const citation = parsed?.path ? formatFileCitation(parsed.path) : "";
-        if (citation) {
-          insertInlineFileChipAtCaret(citation);
+        const parsed = JSON.parse(rawProjFile) as { host?: string; project?: string; paths?: unknown[] };
+        const scope = props.mentionScope;
+        if (scope && parsed.host === scope.host && parsed.project === scope.project && Array.isArray(parsed.paths)) {
+          for (const path of new Set(parsed.paths)) {
+            const citation = typeof path === "string" ? formatFileCitation(path) : "";
+            if (citation) insertInlineFileChipAtCaret(citation);
+          }
         }
       } catch {
         // Ignore malformed drag payload

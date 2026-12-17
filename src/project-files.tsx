@@ -33,6 +33,7 @@ import "./project-files.css";
 import { projectFilesText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
 import { formatFileCitation } from "./lib/droppedFiles";
+import { selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
@@ -261,6 +262,8 @@ export function toProjectRelativePath(project: string, rawPath: string): string 
 export default function ProjectFiles(props: ProjectFilesProps) {
   const [dirs, setDirs] = createStore<Record<string, Directory | undefined>>({});
   const [expanded, setExpanded] = createSignal(new Set<string>([""]));
+  const [treeSelection, setTreeSelection] = createSignal<TreeItem[]>([]);
+  let treeAnchor: string | undefined;
   const [tabs, setTabs] = createSignal<Tab[]>([]);
   const [active, setActive] = createSignal<Tab>();
   const [dirty, setDirty] = createSignal(new Set<Tab>());
@@ -355,6 +358,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       connection++;
       requests.clear();
       setExpanded(new Set([""]));
+      setTreeSelection([]);
+      treeAnchor = undefined;
       untrack(() => {
         for (const key of Object.keys(dirs)) setDirs(key, undefined);
       });
@@ -767,6 +772,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
     clearDirectories(source);
     clearDirectories(target);
+    setTreeSelection((items) => items.map((item) => inEntry(item.path, source) ? { ...item, path: movePath(item.path) } : item));
+    if (treeAnchor && inEntry(treeAnchor, source)) treeAnchor = movePath(treeAnchor);
     const moved = [...expanded()].filter((path) => inEntry(path, source));
     setExpanded((old) => new Set([...old].map((path) => (inEntry(path, source) ? movePath(path) : path))));
     for (const path of moved) void list(movePath(path));
@@ -799,6 +806,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         if (active() && affected(active()!.path)) setActive(remaining.at(-1));
         removed.forEach(disposeTab);
         clearDirectories(target);
+        setTreeSelection((items) => items.filter((item) => !affected(item.path)));
+        if (treeAnchor && affected(treeAnchor)) treeAnchor = undefined;
         setExpanded((old) => new Set([...old].filter((path) => !affected(path))));
       } else {
         await call("create_project_entry", { path: next.path, name: entryName, directory: next.directory });
@@ -857,6 +866,21 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     );
   }
 
+  function visibleTreeItems(parent = ""): TreeItem[] {
+    return children(parent).flatMap((entry) => {
+      if (!matches(parent, entry)) return [];
+      const path = join(parent, entry.name);
+      const open = entry.directory && (expanded().has(path) ||
+        (!!filter().trim() && children(path).some((child) => matches(path, child))));
+      return [{ path, directory: entry.directory }, ...(open ? visibleTreeItems(path) : [])];
+    });
+  }
+
+  function citationItems(target: TreeItem) {
+    const selected = treeSelection();
+    return uncoveredTreeItems(selected.some((item) => item.path === target.path) ? selected : [target]);
+  }
+
   function Rows(rowProps: { path: string; depth: number }) {
     const visible = createMemo(() => {
       const entries = children(rowProps.path);
@@ -897,7 +921,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 <div
                   class="remote-tree-row"
                   classList={{
-                    selected: active()?.path === path,
+                    selected: treeSelection().some((item) => item.path === path) || active()?.path === path,
                     "menu-open": rowMenu()?.path === path,
                   }}
                   style={{ "padding-left": `${8 + rowProps.depth * 14}px` }}
@@ -905,11 +929,12 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   onDragStart={(e) => {
                     if (!e.dataTransfer) return;
                     e.dataTransfer.effectAllowed = "copy";
+                    const items = citationItems({ path, directory: entry.directory });
                     e.dataTransfer.setData(
                       "application/x-antigravity-file",
-                      JSON.stringify({ path, name: entry.name, directory: entry.directory }),
+                      JSON.stringify({ host: props.host, project: props.project, paths: items.map((item) => item.path) }),
                     );
-                    e.dataTransfer.setData("text/plain", formatFileCitation(path));
+                    e.dataTransfer.setData("text/plain", items.map((item) => formatFileCitation(item.path)).join(" "));
                   }}
                   onContextMenu={(e) => openRowMenu(e, entry, rowProps.path, path)}
                 >
@@ -918,7 +943,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     class="remote-entry"
                     title={path}
                     aria-expanded={entry.directory ? isOpen() : undefined}
-                    onClick={() => (entry.directory ? toggle(path, isOpen()) : void open(path))}
+                    onClick={(event) => {
+                      const additive = event.ctrlKey || event.metaKey;
+                      const range = event.shiftKey;
+                      setTreeSelection(selectTreeItems(
+                        treeSelection(), range ? visibleTreeItems() : [], { path, directory: entry.directory },
+                        treeAnchor, range, additive,
+                      ));
+                      if (!range) treeAnchor = path;
+                      if (!range && !additive) entry.directory ? toggle(path, isOpen()) : void open(path);
+                    }}
                     disabled={!entry.directory && mutating()}
                   >
                     <Show
@@ -1286,7 +1320,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               onClick={() => {
                 const target = menu();
                 setRowMenu(null);
-                emitCitation(`@${target.path}`);
+                emitCitation(citationItems(target).map((item) => formatFileCitation(item.path)).join(" "));
               }}
             >
               <AtSign size={13} />
