@@ -411,7 +411,10 @@ export function DiffReview(props: DiffReviewProps) {
     } catch {
       // Ignore font measurement errors in headless environments
     }
-    requestAnimationFrame(() => diffEditor?.layout());
+    const rafId = requestAnimationFrame(() => {
+      if (alive) diffEditor?.layout();
+    });
+    onCleanup(() => cancelAnimationFrame(rafId));
   });
 
   // Sync Side-by-Side vs Inline option
@@ -481,12 +484,14 @@ export function DiffReview(props: DiffReviewProps) {
   onCleanup(() => {
     alive = false;
     diffListener?.dispose();
+    diffListener = undefined;
     try {
       diffEditor?.setModel(null);
       diffEditor?.dispose();
     } catch {
       // Ignore cleanup errors
     }
+    diffEditor = undefined;
     currentOrigModel?.dispose();
     currentModModel?.dispose();
     currentOrigModel = undefined;

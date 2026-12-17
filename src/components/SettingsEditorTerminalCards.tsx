@@ -20,7 +20,9 @@ import {
   TERMINAL_LINE_HEIGHT_MIN,
   TERMINAL_SCROLLBACK_MAX,
   TERMINAL_SCROLLBACK_MIN,
+  type CodeFontSettings,
   type TerminalCursorStyle,
+  type TerminalSettings,
 } from "../lib/editorTerminalSettings";
 import { settingsEditorTerminalText as zh } from "../locales/zh-CN";
 import type { AppSettings } from "../types";
@@ -57,8 +59,30 @@ const CURSOR_STYLE_OPTIONS: readonly { value: TerminalCursorStyle; label: string
 const SCROLLBACK_PRESETS = [1000, 5000, 10000, 20000, 50000] as const;
 
 export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsProps) {
-  const codeCfg = createMemo(() => normalizeCodeFontSettings(props.settings));
-  const termCfg = createMemo(() => normalizeTerminalSettings(props.settings));
+  const codeCfg = createMemo<CodeFontSettings>(
+    () => normalizeCodeFontSettings(props.settings),
+    DEFAULT_CODE_FONT_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.codeFontFamily === b.codeFontFamily &&
+        a.codeFontSize === b.codeFontSize &&
+        a.codeLineHeight === b.codeLineHeight &&
+        a.codeFontLigatures === b.codeFontLigatures,
+    },
+  );
+  const termCfg = createMemo<TerminalSettings>(
+    () => normalizeTerminalSettings(props.settings),
+    DEFAULT_TERMINAL_SETTINGS,
+    {
+      equals: (a, b) =>
+        a.terminalFontFamily === b.terminalFontFamily &&
+        a.terminalFontSize === b.terminalFontSize &&
+        a.terminalLineHeight === b.terminalLineHeight &&
+        a.terminalCursorStyle === b.terminalCursorStyle &&
+        a.terminalCursorBlink === b.terminalCursorBlink &&
+        a.terminalScrollback === b.terminalScrollback,
+    },
+  );
 
   // Local draft signals allow smooth live preview while typing/dragging before committing to backend.
   const [codeFontDraft, setCodeFontDraft] = createSignal(codeCfg().codeFontFamily);
@@ -210,6 +234,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
                   type="button"
                   class="general-preset-btn"
                   classList={{ active: codeFontDraft().trim().toLowerCase() === preset.value.toLowerCase() }}
+                  aria-pressed={codeFontDraft().trim().toLowerCase() === preset.value.toLowerCase()}
                   disabled={props.savingSettings}
                   onClick={() => commitCodeFontFamily(preset.value)}
                 >
@@ -374,6 +399,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
                   type="button"
                   class="general-preset-btn"
                   classList={{ active: termFontDraft().trim().toLowerCase() === preset.value.toLowerCase() }}
+                  aria-pressed={termFontDraft().trim().toLowerCase() === preset.value.toLowerCase()}
                   disabled={props.savingSettings}
                   onClick={() => commitTerminalFontFamily(preset.value)}
                 >
@@ -517,6 +543,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
                   type="button"
                   class="general-preset-btn"
                   classList={{ active: termCfg().terminalScrollback === lines }}
+                  aria-pressed={termCfg().terminalScrollback === lines}
                   disabled={props.savingSettings}
                   onClick={() => void props.onUpdateSettings({ terminalScrollback: lines })}
                 >

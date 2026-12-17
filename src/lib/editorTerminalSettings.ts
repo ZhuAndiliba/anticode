@@ -116,6 +116,15 @@ const CSS_GENERIC_FAMILIES: ReadonlySet<string> = new Set([
   "fangsong",
 ]);
 
+const CSS_RESERVED_FONT_KEYWORDS: ReadonlySet<string> = new Set([
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "revert-layer",
+  "default",
+]);
+
 const VALID_CURSOR_STYLES: ReadonlySet<string> = new Set(["block", "underline", "bar"]);
 
 const UNSAFE_FONT_CHARS_RE = /[;{}<>\\]|[\r\n\u0000-\u001f\u007f]/g;
@@ -206,6 +215,9 @@ export function formatCssFontToken(family: string): string {
   const lower = cleaned.toLowerCase();
   if (CSS_GENERIC_FAMILIES.has(lower)) {
     return lower;
+  }
+  if (CSS_RESERVED_FONT_KEYWORDS.has(lower)) {
+    return `"${cleaned}"`;
   }
   if (SAFE_UNQUOTED_IDENT_RE.test(cleaned) && !cleaned.startsWith("--")) {
     return cleaned;
@@ -363,8 +375,8 @@ export function normalizeEditorTerminalSettings(
 
 /**
  * Produces CSS custom property overrides for `:root`.
- * When `codeFontFamily` is empty, `--font-mono` is returned as `null` so the
- * stock stylesheet (`tokens.css`) or any active theme plugin stays composable.
+ * Any field equal to `DEFAULT_CODE_FONT_SETTINGS` emits `null` so the stock
+ * stylesheet (`tokens.css`) or any active theme plugin stays fully composable.
  */
 export function buildCodeCssTokens(
   raw?: Partial<CodeFontSettings> | null,
@@ -373,9 +385,16 @@ export function buildCodeCssTokens(
   const hasCustomFamily = parseFontFamilyList(cfg.codeFontFamily).length > 0;
   return {
     "--font-mono": hasCustomFamily ? buildCodeFontFamily(cfg.codeFontFamily) : null,
-    "--code-font-size": `${cfg.codeFontSize}px`,
-    "--code-line-height": `${cfg.codeLineHeight}`,
-    "--code-ligatures": cfg.codeFontLigatures ? "normal" : "none",
+    "--code-font-size":
+      cfg.codeFontSize !== DEFAULT_CODE_FONT_SIZE ? `${cfg.codeFontSize}px` : null,
+    "--code-line-height":
+      cfg.codeLineHeight !== DEFAULT_CODE_LINE_HEIGHT ? `${cfg.codeLineHeight}` : null,
+    "--code-ligatures":
+      cfg.codeFontLigatures !== DEFAULT_CODE_FONT_LIGATURES
+        ? cfg.codeFontLigatures
+          ? "normal"
+          : "none"
+        : null,
   };
 }
 

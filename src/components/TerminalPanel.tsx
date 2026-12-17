@@ -164,6 +164,7 @@ export function TerminalPanel(props: Props) {
   // Keep every mounted xterm instance synchronized with live terminal configuration
   createEffect(() => {
     const opts = xtermOptions();
+    const rafIds: number[] = [];
     for (const [localId, entry] of mounted.entries()) {
       entry.term.options.fontFamily = opts.fontFamily;
       entry.term.options.fontSize = opts.fontSize;
@@ -172,8 +173,19 @@ export function TerminalPanel(props: Props) {
       entry.term.options.cursorBlink = opts.cursorBlink;
       entry.term.options.scrollback = opts.scrollback;
       if (untrack(() => props.visible && activeId() === localId)) {
-        requestAnimationFrame(() => fitAndFocus(localId, false));
+        rafIds.push(
+          requestAnimationFrame(() => {
+            if (untrack(() => props.visible && activeId() === localId)) {
+              fitAndFocus(localId, false);
+            }
+          }),
+        );
       }
+    }
+    if (rafIds.length > 0) {
+      onCleanup(() => {
+        for (const id of rafIds) cancelAnimationFrame(id);
+      });
     }
   });
 

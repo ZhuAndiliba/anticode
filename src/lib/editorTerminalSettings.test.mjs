@@ -101,7 +101,7 @@ test("sanitizeFontFamilyInput strips unsafe CSS characters and enforces max leng
   assert.equal(sanitizeFontFamilyInput(long).length, 256);
 });
 
-test("formatCssFontToken quotes multi-word and digit-leading names while leaving generics unquoted", () => {
+test("formatCssFontToken quotes multi-word, digit-leading, and CSS-reserved names while leaving generics unquoted", () => {
   assert.equal(formatCssFontToken("monospace"), "monospace");
   assert.equal(formatCssFontToken("UI-Monospace"), "ui-monospace");
   assert.equal(formatCssFontToken("Menlo"), "Menlo");
@@ -110,6 +110,12 @@ test("formatCssFontToken quotes multi-word and digit-leading names while leaving
   assert.equal(formatCssFontToken("MesloLGS NF"), '"MesloLGS NF"');
   assert.equal(formatCssFontToken("0xProto"), '"0xProto"');
   assert.equal(formatCssFontToken("Sarasa Mono SC"), '"Sarasa Mono SC"');
+  assert.equal(formatCssFontToken("inherit"), '"inherit"');
+  assert.equal(formatCssFontToken("Initial"), '"Initial"');
+  assert.equal(formatCssFontToken("unset"), '"unset"');
+  assert.equal(formatCssFontToken("revert"), '"revert"');
+  assert.equal(formatCssFontToken("revert-layer"), '"revert-layer"');
+  assert.equal(formatCssFontToken("default"), '"default"');
 });
 
 test("parseFontFamilyList handles mixed quotes, commas, and whitespace", () => {
@@ -151,12 +157,22 @@ test("buildTerminalFontFamily prioritizes Nerd Fonts ahead of ui-monospace and f
   assert.equal(buildTerminalFontFamily("", ""), buildCodeFontFamily(""));
 });
 
-test("buildCodeCssTokens omits --font-mono override when default so theme plugins stay composable", () => {
+test("buildCodeCssTokens omits default token overrides so theme plugins stay composable", () => {
   const defTokens = buildCodeCssTokens(DEFAULT_CODE_FONT_SETTINGS);
-  assert.equal(defTokens["--font-mono"], null);
-  assert.equal(defTokens["--code-font-size"], "13px");
-  assert.equal(defTokens["--code-line-height"], "1.5");
-  assert.equal(defTokens["--code-ligatures"], "none");
+  assert.deepEqual(defTokens, {
+    "--font-mono": null,
+    "--code-font-size": null,
+    "--code-line-height": null,
+    "--code-ligatures": null,
+  });
+
+  const partialTokens = buildCodeCssTokens({ codeFontSize: 15 });
+  assert.deepEqual(partialTokens, {
+    "--font-mono": null,
+    "--code-font-size": "15px",
+    "--code-line-height": null,
+    "--code-ligatures": null,
+  });
 
   const customTokens = buildCodeCssTokens({
     codeFontFamily: "Fira Code",
@@ -248,22 +264,25 @@ test("host code typography tokens compose cleanly with external theme plugins", 
   };
   clearAllCustomThemeTokensForTest();
   try {
-    // Theme plugin sets surface/accent and a suggested mono font
+    // Theme plugin sets surface/accent plus code typography & ligature tokens
     applyCustomThemeTokens("theme-plugin-x", {
       "--bg-canvas": "#111827",
       "--accent": "#38bdf8",
       "--font-mono": '"Theme Mono", monospace',
+      "--code-font-size": "14px",
+      "--code-line-height": "1.7",
+      "--code-ligatures": "normal",
     });
-    // Default code font leaves --font-mono unforced so theme plugin's font stays intact
+    // Default host code settings preserve all theme plugin tokens without clobbering
     applyHostThemeTokens(buildCodeCssTokens(DEFAULT_CODE_FONT_SETTINGS));
     assert.equal(props.get("--bg-canvas"), "#111827");
     assert.equal(props.get("--accent"), "#38bdf8");
     assert.equal(props.get("--font-mono"), '"Theme Mono", monospace');
-    assert.equal(props.get("--code-font-size"), "13px");
-    assert.equal(props.get("--code-line-height"), "1.5");
-    assert.equal(props.get("--code-ligatures"), "none");
+    assert.equal(props.get("--code-font-size"), "14px");
+    assert.equal(props.get("--code-line-height"), "1.7");
+    assert.equal(props.get("--code-ligatures"), "normal");
 
-    // Explicit user code font overrides --font-mono while keeping theme plugin colors intact
+    // Explicit user customization overrides the customized tokens while keeping theme plugin colors intact
     applyHostThemeTokens(
       buildCodeCssTokens({
         codeFontFamily: "Fira Code",
@@ -279,15 +298,32 @@ test("host code typography tokens compose cleanly with external theme plugins", 
     assert.equal(props.get("--code-line-height"), "1.6");
     assert.equal(props.get("--code-ligatures"), "normal");
 
-    // Deactivating the theme plugin does NOT wipe out the user's code typography tokens
+    // Resetting host settings back to default restores the active theme plugin's tokens
+    applyHostThemeTokens(buildCodeCssTokens(DEFAULT_CODE_FONT_SETTINGS));
+    assert.equal(props.get("--font-mono"), '"Theme Mono", monospace');
+    assert.equal(props.get("--code-font-size"), "14px");
+    assert.equal(props.get("--code-line-height"), "1.7");
+    assert.equal(props.get("--code-ligatures"), "normal");
+
+    // Re-applying explicit user customization survives theme plugin deactivation
+    applyHostThemeTokens(
+      buildCodeCssTokens({
+        codeFontFamily: "Fira Code",
+        codeFontSize: 16,
+        codeLineHeight: 1.55,
+        codeFontLigatures: true,
+      }),
+    );
     clearCustomThemeTokens("theme-plugin-x");
     assert.equal(props.has("--bg-canvas"), false);
     assert.ok(props.get("--font-mono")?.startsWith('"Fira Code", '));
-    assert.equal(props.get("--code-font-size"), "15px");
+    assert.equal(props.get("--code-font-size"), "16px");
+    assert.equal(props.get("--code-line-height"), "1.55");
+    assert.equal(props.get("--code-ligatures"), "normal");
 
-    // Resetting codeFontFamily back to empty clears inline --font-mono cleanly
+    // Resetting host settings with no active plugin removes all inline overrides (falls back to tokens.css)
     applyHostThemeTokens(buildCodeCssTokens(DEFAULT_CODE_FONT_SETTINGS));
-    assert.equal(props.has("--font-mono"), false);
+    assert.equal(props.size, 0);
   } finally {
     clearAllCustomThemeTokensForTest();
     if (prevDocument === undefined) {
