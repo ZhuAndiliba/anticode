@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDraftRestoreGate, draftArchive, unpackDraftArchive } from "./draftStorage.ts";
+import { createDraftRestoreGate, createDraftSaveReporter, draftArchive, unpackDraftArchive } from "./draftStorage.ts";
+
+test("draft save failures report once until an actual save succeeds", async () => {
+  let notices = 0;
+  const report = createDraftSaveReporter(() => notices++);
+  const fail = async () => { throw new Error("unreadable archive"); };
+  await report(fail);
+  await report(fail);
+  await report(async () => false);
+  await report(fail);
+  assert.equal(notices, 1);
+  await report(async () => true);
+  await report(fail);
+  await report(fail);
+  assert.equal(notices, 2);
+});
 
 test("a failed archive read blocks writes until a shared retry restores the archive", async () => {
   let attempts = 0;

@@ -264,7 +264,7 @@ export function DiffReview(props: DiffReviewProps) {
   const [monacoFailed, setMonacoFailed] = createSignal(false);
   const [hunks, setHunks] = createSignal<readonly DiffLineChange[]>([]);
 
-  let monacoHost: HTMLDivElement | undefined;
+  const [monacoHost, setMonacoHost] = createSignal<HTMLDivElement>();
   let diffEditor: editor.IStandaloneDiffEditor | undefined;
   let diffListener: { dispose: () => void } | undefined;
   let loadedMonaco: MonacoApi | undefined;
@@ -343,7 +343,8 @@ export function DiffReview(props: DiffReviewProps) {
   });
 
   async function ensureDiffEditor() {
-    if (diffEditor || monacoFailed() || !monacoHost) return;
+    const host = monacoHost();
+    if (diffEditor || monacoFailed() || !host) return;
     if (initPromise) {
       await initPromise;
       return;
@@ -351,11 +352,11 @@ export function DiffReview(props: DiffReviewProps) {
     initPromise = (async () => {
       try {
         const { monaco } = await editorModule();
-        if (!alive || !monacoHost) return;
+        if (!alive) return;
         ensureMonacoThemes(monaco);
         loadedMonaco = monaco;
         const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
-        diffEditor = monaco.editor.createDiffEditor(monacoHost, {
+        diffEditor = monaco.editor.createDiffEditor(host, {
           theme: themeName,
           readOnly: true,
           originalEditable: false,
@@ -859,10 +860,8 @@ export function DiffReview(props: DiffReviewProps) {
       <div
         class="diff-monaco-host"
         hidden={!current() || monacoFailed()}
-        ref={(el) => {
-          monacoHost = el;
-        }}
       >
+        <div class="diff-monaco-editor" ref={setMonacoHost} />
         <Show when={current() && !monacoReady() && !monacoFailed()}>
           <div class="diff-monaco-loading">{zh.diffMonacoLoading}</div>
         </Show>

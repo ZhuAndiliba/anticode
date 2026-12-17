@@ -381,7 +381,6 @@ code {
   grid-template-columns: clamp(196px, var(--rail-width, 252px), 360px) auto minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
-  min-height: 500px;
   overflow: hidden;
   background: transparent;
 }

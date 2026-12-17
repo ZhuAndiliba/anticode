@@ -16,6 +16,19 @@ export function createDraftRestoreGate(restore: () => Promise<void>): () => Prom
   };
 }
 
+export function createDraftSaveReporter(onError: () => void) {
+  let reported = false;
+  return async (save: () => Promise<boolean>): Promise<void> => {
+    try {
+      if (await save()) reported = false;
+    } catch {
+      if (reported) return;
+      reported = true;
+      onError();
+    }
+  };
+}
+
 export function draftArchive(scopes: Record<string, ScopeDrafts>) {
   const images: Record<string, string> = Object.create(null);
   const entries = JSON.parse(JSON.stringify(scopes, (_key, value) => {

@@ -20,7 +20,7 @@ import {
 } from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
 import { restoreOverlayFocus } from "./lib/overlayFocus";
-import { createDraftRestoreGate, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
+import { createDraftRestoreGate, createDraftSaveReporter, draftArchive, unpackDraftArchive } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import { messageReadingIds, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
@@ -4523,17 +4523,18 @@ function App() {
     }
   }
 
+  const reportDraftSave = createDraftSaveReporter(() => showToast(zh.draftSaveFailed, "error"));
+
   function flushStoredDrafts() {
     clearTimeout(draftSaveTimer);
     if (!settings().persistComposerDrafts || !draftStorageReady()) return draftSaveChain;
-    draftSaveChain = draftSaveChain.then(async () => {
-      if (settings().persistComposerDrafts) {
-        await ensureDraftsRestored();
-        if (settings().persistComposerDrafts) {
-          await invoke("save_composer_drafts", { store: draftArchive(storedDraftScopes()) });
-        }
-      }
-    }).catch(() => { showToast(zh.draftSaveFailed, "error"); });
+    draftSaveChain = draftSaveChain.then(() => reportDraftSave(async () => {
+      if (!settings().persistComposerDrafts) return false;
+      await ensureDraftsRestored();
+      if (!settings().persistComposerDrafts) return false;
+      await invoke("save_composer_drafts", { store: draftArchive(storedDraftScopes()) });
+      return true;
+    }));
     return draftSaveChain;
   }
 

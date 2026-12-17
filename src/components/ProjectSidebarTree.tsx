@@ -663,7 +663,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
         onClick={handleRowClick}
         onContextMenu={(e) => openMenuFromMouse(e, { kind: "conversation", projectPath, conv })}
         onKeyDown={(e) => {
-          if (isEditing()) return;
+          if (isEditing() || e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             handleRowClick();
@@ -1205,7 +1205,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                           openMenuFromMouse(e, { kind: "archived", conv })
                         }
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
+                          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                             e.preventDefault();
                             props.onSelectConversation?.(conv.workspacePaths[0] ?? "", conv);
                           }

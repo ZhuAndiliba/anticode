@@ -318,6 +318,11 @@
   display: none;
 }
 
+.diff-panel .diff-monaco-editor {
+  position: absolute;
+  inset: 0;
+}
+
 .diff-panel .diff-monaco-loading {
   position: absolute;
   inset: 0;
