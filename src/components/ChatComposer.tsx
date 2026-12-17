@@ -45,6 +45,7 @@ import "./ChatComposer.css";
 import { chatComposerText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { snapshotComposerDraft, type ComposerDraft, type FailedComposerDraft } from "../lib/composerDraft";
+import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composerHistory";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { formatFileCitation } from "../lib/droppedFiles";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
@@ -234,6 +235,7 @@ export type ChatComposerProps = {
   fileCandidates?: FileCandidateService;
   mentionScope?: FileCandidateScope;
   mentionConversationKey?: string;
+  sentPrompts?: readonly string[];
   mentionConversations?: readonly MentionConversationItem[];
   slashCommands?: readonly SlashCommandItem[];
   onSelectSlashCommand?: (command: SlashCommandItem) => void;
@@ -650,6 +652,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let lastSyncedImgSig = "";
   let lastSyncedQuoteSig = "";
   let savedRange: Range | null = null;
+  const historyCursors = new Map<string, ComposerHistoryCursor>();
 
   // Local fallbacks for uncontrolled usage
   const [localImages, setLocalImages] = createSignal<ComposerImageAttachment[]>([]);
@@ -1515,6 +1518,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function syncFromEditor() {
     if (!editorEl) return;
+    historyCursors.delete(props.mentionConversationKey ?? "");
     let { text, presentImgIds, presentQuoteIds } = serializeEditor(editorEl);
     const currentImages = activeImages();
     const survivingImgs = currentImages.filter((img) => presentImgIds.has(img.id));
@@ -2442,10 +2446,12 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function performSend() {
     if (props.disabled || isComposing) return;
     if (props.pending) {
+      if (canQueueNow()) historyCursors.delete(props.mentionConversationKey ?? "");
       enqueueCurrentDraft();
       return;
     }
     if (!effectiveCanSend()) return;
+    historyCursors.delete(props.mentionConversationKey ?? "");
 
     const rawText = props.value;
     const pastes = [...activePastes()];
@@ -2482,6 +2488,40 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
     performSend();
+  }
+
+  function browsePromptHistory(event: KeyboardEvent) {
+    if (!editorEl || props.disabled || !props.sentPrompts?.length || autocompleteMenuOpen() ||
+        event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+        (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    const selection = window.getSelection();
+    if (!selection?.isCollapsed || !selection.focusNode || !editorEl.contains(selection.focusNode)) return;
+    const direction = event.key === "ArrowUp" ? -1 : 1;
+    const offset = getEditorCaretOffset(editorEl);
+    const boundary = direction === -1 ? 0 : lastSyncedText.length;
+    if (offset !== boundary) return;
+    const key = props.mentionConversationKey ?? "";
+    const move = moveComposerHistory(props.sentPrompts, historyCursors.get(key),
+      snapshotComposerDraft("history", {
+        rawText: props.value,
+        images: activeImages(),
+        quotes: activeQuotes(),
+        pastedBlocks: activePastes(),
+      }), direction);
+    if (!move) return;
+    event.preventDefault();
+    if (move.cursor) historyCursors.set(key, move.cursor);
+    else historyCursors.delete(key);
+    const { draft } = move;
+    batch(() => {
+      props.onInput(draft.rawText);
+      updateImages([...draft.images]);
+      updateQuotes([...draft.quotes]);
+      updatePastes([...draft.pastedBlocks]);
+      renderEditorFromState(editorEl!, draft.rawText, draft.images, draft.quotes);
+      setEditorCaretOffset(editorEl!, move.cursor && direction === -1 ? 0 : lastSyncedText.length);
+      syncCaret();
+    });
   }
 
   function handleKeyDown(event: KeyboardEvent) {
@@ -2540,6 +2580,9 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         return;
       }
     }
+
+    browsePromptHistory(event);
+    if (event.defaultPrevented) return;
 
     const isInlineAtomChip = (node: Node | null | undefined): node is HTMLElement =>
       node instanceof HTMLElement &&

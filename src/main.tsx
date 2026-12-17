@@ -6498,6 +6498,7 @@ function App() {
                               fileCandidates={fileCandidates}
                               mentionScope={canBrowse() ? activeFileCandidateScope() : undefined}
                               mentionConversationKey={chatKey()}
+                              sentPrompts={(chat()?.messages ?? []).filter((message) => message.role === "you").map((message) => message.text)}
                               mentionConversations={activeMentionConversations()}
                               onOpenBtw={() => openBtwCard()}
                               btwActiveCount={activeBtwThreads().length}
