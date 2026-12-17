@@ -4,7 +4,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { appendReplySuggestion } from "./lib/replySuggestions";
-import { snapshotComposerDraft, takeFailedComposerDraft, type ComposerDraft, type FailedComposerDraft } from "./lib/composerDraft";
+import {
+  composerDraftFromMessageEdit,
+  removeFailedComposerDraft,
+  snapshotComposerDraft,
+  takeFailedComposerDraft,
+  withComposerDraftRecovery,
+  type ComposerDraft,
+  type FailedComposerDraft,
+} from "./lib/composerDraft";
 import { isCompositionKey } from "./lib/composerKeyboard";
 import {
   AlertTriangle,
@@ -817,7 +825,7 @@ function App() {
   const [composerImages, setComposerImages] = createStore<Record<string, ComposerImageAttachment[]>>({});
   const [composerQuotes, setComposerQuotes] = createStore<Record<string, ComposerQuoteAttachment[]>>({});
   const [composerPastes, setComposerPastes] = createStore<Record<string, PastedTextCapsule[]>>({});
-  const [failedComposerDrafts, setFailedComposerDrafts] = createStore<Record<string, FailedComposerDraft[]>>({});
+  const [failedComposerDrafts, setFailedComposerDrafts] = createStore<Record<string, FailedComposerDraft[] | undefined>>({});
   const [queues, setQueues] = createStore<Record<string, QueuedMessage[]>>({});
   const [pendingUserEcho, setPendingUserEcho] = createStore<
     Record<string, { text: string; images: MessageImage[]; prevYouCount: number } | null>
@@ -2969,6 +2977,7 @@ function App() {
         hostHistory(host).items.filter((item) => item.cascadeId !== conv.cascadeId),
       );
       clearUnread(host, conv.cascadeId);
+      clearDeletedConversationDrafts(host, new Set([conv.cascadeId]));
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         selectCascade("");
       }
@@ -3002,6 +3011,7 @@ function App() {
     }
     if (epochs.get(host) !== epoch) return;
     if (deleted.size > 0) {
+      clearDeletedConversationDrafts(host, deleted);
       setHistory(
         hostKey(host),
         "items",
@@ -3566,7 +3576,7 @@ function App() {
     const failed = failedComposerDrafts[fromChatKey];
     if (failed?.length) {
       setFailedComposerDrafts(toChatKey, [...(failedComposerDrafts[toChatKey] ?? []), ...failed]);
-      setFailedComposerDrafts(fromChatKey, []);
+      setFailedComposerDrafts(fromChatKey, undefined);
     }
 
     const existingBtw = btwThreads[fromChatKey];
@@ -3664,9 +3674,9 @@ function App() {
     scroll(true);
   }
 
-  async function askBtwQuestion(question: string, existingThreadId?: string) {
+  async function askBtwQuestion(question: string, existingThreadId?: string): Promise<boolean> {
     const trimmed = question.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
     const host = selectedHost();
     const project = selectedPath();
     const parentCascadeId = selectedCascade();
@@ -3738,7 +3748,7 @@ function App() {
 
     if (!model || session().phase !== "online") {
       if (parentCascadeId) void persistBtwThreads(parentCascadeId, currentList);
-      return;
+      return false;
     }
 
     btwCancelledTurns.delete(turnId);
@@ -3784,9 +3794,10 @@ function App() {
         void cleanupBtwSideCascades(host, [sideCascadeId]);
       }
       if (parentCascadeId) void persistBtwThreads(parentCascadeId, btwThreads[key] ?? []);
-      return;
+      return false;
     }
 
+    let cancelled = false;
     const channel = new Channel<ChatEvent>();
     channel.onmessage = (event) => {
       if (epochs.get(host) !== epoch) return;
@@ -3805,6 +3816,7 @@ function App() {
           updateTurn({ answer: event.text, streaming: true });
         }
       } else if (event.type === "cancelled") {
+        cancelled = true;
         updateTurn({ streaming: false, error: zh.askBtwQuestionError });
       }
     };
@@ -3821,16 +3833,18 @@ function App() {
         ephemeral: true,
         onUpdate: channel,
       });
-      if (epochs.get(host) !== epoch) return;
-      btwCancelledTurns.delete(turnId);
+      if (epochs.get(host) !== epoch) return false;
+      const cancelledByUser = btwCancelledTurns.delete(turnId);
       updateTurn({ streaming: false }, returnedId || sideCascadeId || undefined);
+      return !cancelled && !cancelledByUser;
     } catch (error) {
-      if (epochs.get(host) !== epoch) return;
+      if (epochs.get(host) !== epoch) return false;
       const wasCancelled = btwCancelledTurns.delete(turnId);
       updateTurn({
         streaming: false,
         error: wasCancelled ? zh.askBtwQuestionError : String(error),
       });
+      return false;
     } finally {
       const latestThreads = btwThreads[key] ?? [];
       if (parentCascadeId) {
@@ -4146,6 +4160,25 @@ function App() {
     });
   }
 
+  function retainFailedComposerDraft(key: string, draft: FailedComposerDraft) {
+    setFailedComposerDrafts(key, (prev) => [...(prev ?? []), draft]);
+  }
+
+  function dismissFailedComposerDraft(id: string) {
+    const key = chatKey();
+    setFailedComposerDrafts(key, (prev) => removeFailedComposerDraft(prev ?? [], id));
+    composerInputRef?.focus();
+  }
+
+  function clearDeletedConversationDrafts(host: string, deleted: ReadonlySet<string>) {
+    for (const key of Object.keys(failedComposerDrafts)) {
+      const [draftHost, , conversation] = JSON.parse(key) as [string, string, string];
+      if (draftHost === host && deleted.has(conversation)) {
+        setFailedComposerDrafts(key, undefined);
+      }
+    }
+  }
+
   function restoreFailedComposerDraft(id: string) {
     const key = chatKey();
     const recovery = takeFailedComposerDraft(failedComposerDrafts[key] ?? [], id, readComposerDraft(key));
@@ -4206,10 +4239,8 @@ function App() {
     // Local /btw handling
     if (/^\/btw(?:\s|$)/i.test(trimmed)) {
       const arg = trimmed.replace(/^\/btw\s*/i, "").trim();
-      setDrafts(key, "");
-      setComposerImages(key, []);
-      setComposerQuotes(key, []);
-      setComposerPastes(key, []);
+      const snapshot = snapshotComposerDraft(makeUid("failed-draft"), payload);
+      writeComposerDraft(key, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
       if (!arg) {
         // Open an empty side card ready for input
         const host = selectedHost();
@@ -4233,8 +4264,10 @@ function App() {
         scroll(true);
         return true;
       }
-      void askBtwQuestion(arg);
-      return true;
+      return withComposerDraftRecovery(
+        () => askBtwQuestion(arg),
+        () => retainFailedComposerDraft(key, snapshot),
+      );
     }
 
     return sendMessageInternal({
@@ -4439,7 +4472,7 @@ function App() {
     } catch (error) {
       const errStr = String(error);
       if (failedDraft) {
-        setFailedComposerDrafts(activeKey, (prev) => [...(prev ?? []), failedDraft]);
+        retainFailedComposerDraft(activeKey, failedDraft);
       }
       setPendingUserEcho(activeKey, null);
       if (epochs.get(host) === epoch) {
@@ -4470,21 +4503,17 @@ function App() {
     const trimmed =
       nextText.trim() ||
       (keptImages.length > 0 ? keptImages.map((img) => `[Image #${img.index}]`).join(" ") : "");
-    if (!host || !cascadeId || !model || (!trimmed && keptImages.length === 0) || stepIndex == null) return;
-    if (chats[activeKey]?.pending) return;
+    if (!host || !cascadeId || (!trimmed && keptImages.length === 0)) return;
+    const editedDraft = composerDraftFromMessageEdit(nextText, keptImages, () => makeUid("img"));
+    const failedEdit = snapshotComposerDraft(makeUid("failed-draft"), editedDraft);
+    if (!model || stepIndex == null || chats[activeKey]?.pending) {
+      retainFailedComposerDraft(activeKey, failedEdit);
+      return;
+    }
 
-    const imagePayload = keptImages
-      .map((img) => {
-        const dataUrl = img.dataUrl || "";
-        const commaIdx = dataUrl.indexOf(",");
-        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : "";
-        return {
-          name: img.name || `image-${img.index}.png`,
-          mimeType: img.mimeType || "image/png",
-          base64,
-        };
-      })
-      .filter((img) => img.base64.length > 0);
+    const imagePayload = editedDraft.images
+      .filter((img) => img.base64.length > 0)
+      .map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }));
 
     const epoch = epochs.get(host);
     const truncated: Message[] = [
@@ -4594,6 +4623,7 @@ function App() {
       }
     } catch (error) {
       const errStr = String(error);
+      retainFailedComposerDraft(activeKey, failedEdit);
       if (epochs.get(host) === epoch) {
         setChats(activeKey, "error", errStr);
         void diagnoseAndStoreError(activeKey, errStr);
@@ -6083,6 +6113,7 @@ function App() {
                               onSendPayload={(payload) => void handleComposerPayload(payload)}
                               failedDrafts={failedComposerDrafts[chatKey()] ?? []}
                               onRestoreFailedDraft={restoreFailedComposerDraft}
+                              onDismissFailedDraft={dismissFailedComposerDraft}
                               onStop={() => void stopChat()}
                               disabled={!canChat()}
                               canSend={

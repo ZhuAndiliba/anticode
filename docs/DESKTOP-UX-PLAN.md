@@ -1,8 +1,8 @@
 # Antigravity Desktop 桌面交互改造：五阶段开发计划
 
-状态：待实施 · 基线：Antigravity Desktop 0.3.2（`0c0332d`）· 交互参考：[BaoCode 2.0.14+47 源码快照](https://github.com/baocode-dev/baocode/tree/9ed6df5d831d9a79c72a882b99e876711204ac89)
+状态：实施中（1.1 已实现并通过代码评审）· 实施基线：Antigravity Desktop 0.3.3（`0611245`）· 交互参考：[BaoCode 2.0.14+47 源码快照](https://github.com/baocode-dev/baocode/tree/9ed6df5d831d9a79c72a882b99e876711204ac89)
 
-这份计划补充[产品与技术路线图](ROADMAP.md)，不替代其中的 Phase 1–4。下文用 UX-1 至 UX-5 跟踪桌面体验改造。勾选任务表示实现和对应验收都已完成，不表示参考产品已有该功能。
+这份计划补充[产品与技术路线图](ROADMAP.md)，不替代其中的 Phase 1–4。下文用 UX-1 至 UX-5 跟踪桌面体验改造。勾选任务表示实现已完成并通过代码评审；各平台的桌面验收单独记录。
 
 **目标场景**：用户选中一段尚未保存的代码，在问题中间贴入两段日志，切到另一会话查资料，再回来继续写。发送失败时能取回原文；收到长回复后能停在正在读的位置；从回复、搜索或终端跳转时能回到准确的代码行。
 
@@ -22,21 +22,20 @@
 
 以下来自源码检查和局部模拟，**不是原生客户端实测结果**。修改前在目标 WebView 记录实际表现，修改后用同样的操作复测。
 
-- **中文选词**：模拟输入法组合期间的 Enter。普通输入未触发发送，但 `@` 菜单有候选时会接受补全。原因是[补全按键处理](../src/components/ChatComposer.tsx#L2453-L2545)早于发送分支的输入法判断。需用真实输入法确认事件顺序。
-- **长粘贴**：在「旧版：｜新版：｜」的两个标记处各粘贴 601 个字符。按当前默认阈值 600，两段内容被[统一追加至文末](../src/components/ChatComposer.tsx#L589-L624)，原位置没有对应标记。阈值以用户设置为准，不应写死在新编辑器中。
-- **大项目提及**：按[本地目录遍历规则](../src-tauri/src/files.rs#L489-L546)模拟扫描上述 BaoCode 快照，5,241 个文件中只有前 2,000 个进入[候选池](../src/main.tsx#L1000-L1018)，其中不含聊天输入框目录的 22 个文件。这是检索前截断，增加弹窗行数无效。自动化测试用本地生成的小型文件树，不依赖参考仓库。
-
-- **SSH / WSL 文件集**：[远程枚举](../src-tauri/src/files.rs#L569-L588)用 `rg --files`（无 rg 时用 find），再按未排序的结果截断；rg 遵守 .gitignore，本地遍历不遵守，两端候选集不一致。2,000 是前端四处传入的限制，并非后端 50,000 的上限。
+- **中文选词（1.1 已修复，待原生复测）**：基线中，组合期间按 Enter 不会发送普通输入，但 `@` 菜单可能截获回车、接受补全。现已在[输入事件路由](../src/components/ChatComposer.tsx)中先判断组合输入，并在失焦时清除组合状态；真实输入法事件次序仍需复测。
+- **长粘贴**：在「旧版：｜新版：｜」的两个标记处各粘贴 601 个字符。按当前默认阈值 600，[主输入框的 `composeFinalText`](../src/components/ChatComposer.tsx)会把两段内容统一追加至文末，原位置没有对应标记。阈值以用户设置为准，不应写死在新编辑器中。
+- **大项目提及**：按基线的[本地目录遍历规则](https://github.com/ZhuAndiliba/antigravity-desktop/blob/0611245/src-tauri/src/files.rs#L489-L546)模拟扫描上述 BaoCode 快照，5,241 个文件中只有前 2,000 个进入候选池，其中不含聊天输入框目录的 22 个文件。这是检索前截断，增加弹窗行数无效。自动化测试用本地生成的小型文件树，不依赖参考仓库。
+- **SSH / WSL 文件集**：基线的[远程枚举](https://github.com/ZhuAndiliba/antigravity-desktop/blob/0611245/src-tauri/src/files.rs#L569-L588)用 `rg --files`（无 rg 时用 find），再按未排序的结果截断；rg 遵守 .gitignore，本地遍历不遵守，两端候选集不一致。2,000 是前端四处传入的限制，并非后端 50,000 的上限。
 
 ## UX-1 · 重构聊天输入框内核
 
-**现状**：主输入框已有图片、引用、文件和命令标签。正文、图片、引用、长粘贴及队列分开保存；选区由 DOM 反算。普通发送先清空草稿再调用后端，失败时回显气泡也被移除，正文、图片、引用、长粘贴全部丢失。历史消息则使用另一套文本区。主框是四千余行手写 contentEditable，内核替换是本计划最大风险。
+**现状**：主输入框已有图片、引用、文件和命令标签。正文、图片、引用、长粘贴及队列分开保存；选区由 DOM 反算。基线中，发送失败时草稿与回显气泡会一起消失；1.1 已为普通发送、`/btw`、历史重发保留失败原稿，可手动取回或丢弃。历史消息仍使用另一套文本区。主框是四千余行手写 contentEditable，内核替换是本计划最大风险。
 
-**代码入口**：[主输入框](../src/components/ChatComposer.tsx) · [会话草稿](../src/main.tsx#L814-L818) · [发送与错误处理](../src/main.tsx#L4291-L4414) · [队列派发](../src/lib/queueDispatch.ts) · [历史消息编辑](../src/components/MarkdownMessage.tsx#L2462-L2499)
+**代码入口**：[主输入框](../src/components/ChatComposer.tsx) · [草稿快照](../src/lib/composerDraft.ts) · [`handleComposerPayload`、`sendMessageInternal`、`editAndResendMessage`](../src/main.tsx) · [队列派发](../src/lib/queueDispatch.ts) · [历史消息编辑 `submitInlineEdit`](../src/components/MarkdownMessage.tsx)
 
 ### 开发任务
 
-- [ ] **1.1 先修按键与失败恢复。** 组合输入期间，Enter、方向键、退格、Tab、Esc 先交给输入法；组合结束后再依次处理补全、历史、发送和全局快捷键。保留现有 Enter 或 Ctrl/Cmd+Enter 发送设置。发送前按会话留快照；失败可取回，不能覆盖网络请求期间新写的内容，也不能静默重发。
+- [x] **1.1 先修按键与失败恢复。** 组合输入期间，Enter、方向键、退格、Tab、Esc 先交给输入法；组合结束后再处理应用按键。保留现有 Enter 或 Ctrl/Cmd+Enter 发送设置。按会话保留失败快照，可取回或丢弃；不覆盖网络请求期间新写的内容，也不静默重发。真实输入法验收待补。
 - [ ] **1.2 统一编辑数据。** 草稿包含版本、正文与标签的有序序列、选区起止、附件引用及修改版本号。图片、文件或目录、代码片段、会话、引用、长文本、命令都用稳定 ID；展示编号随顺序生成。正文里的普通文字不能仅因形似标签就绑定到附件。DOM 只负责渲染，不作为持久化格式。
 - [ ] **1.3 验证编辑器选型。** 数据接口定稿后，给 ProseMirror 原型最多 3 个工程日。限定为纯文本、换行和不可拆分的行内标签，不引入富文本工具栏。验证中文输入、跨标签选区、撤销、剪贴板、SolidJS 挂载与释放。同机同数据对照：编辑器相关生产 JS 的 gzip 总体积增量不超过 100 KiB；至少采样 100 次按键，按键到显示延迟 p95 增量不超过 8 ms。超时、超限或跨平台用例未通过均保留现有可编辑 DOM，复用 1.2 接口，不切换默认实现。
 - [ ] **1.4 统一插入、复制与撤销。** 粘贴替换选区，拖动可移动标签；插入一组附件、移除标签、展开长文本各算一步撤销。应用内复制保留可用附件和来源；跨项目重新核对路径，失效时提示。向外复制输出可读文本，不泄露内部序列化数据。Ctrl/Cmd+Shift+V 可绕过长文本折叠。
@@ -56,7 +55,7 @@
 
 **现状**：输入区固定在 44–200 px 范围内，补全弹窗接近整框宽度，文件拖入时显示整框遮罩。文件标签可删除，但不便直接打开核对。
 
-**代码入口**：[输入框样式](../src/components/ChatComposer.css) · [补全与选择](../src/components/ChatComposer.tsx#L1949-L2124) · [原生文件拖放](../src/main.tsx#L1955-L2044) · [文件图标](../src/components/FileTypeIcon.tsx) · [主题变量](../src/styles/tokens.css)
+**代码入口**：[输入框样式](../src/components/ChatComposer.css) · [补全状态与选择](../src/components/ChatComposer.tsx) · [原生文件拖放](../src/main.tsx) · [文件图标](../src/components/FileTypeIcon.tsx) · [主题变量](../src/styles/tokens.css)
 
 ### 开发任务
 
@@ -76,7 +75,7 @@
 
 **现状**：恢复已缓存会话时会强制滚到底部；全局结果只打开会话。普通引用限单条消息，超过 1,600 字符会截断实际内容。历史重发的原生回退请求只回退对话。
 
-**代码入口**：[会话恢复](../src/main.tsx#L2705-L2724) · [滚动策略](../src/main.tsx#L3940-L3966) · [选区引用](../src/components/SelectionQuoteBar.tsx) · [全局搜索](../src/components/GlobalSearchModal.tsx) · [会话查找](../src/components/ChatFindBar.tsx) · [执行时间线](../src/components/AssistantTimeline.tsx) · [重发边界](../src-tauri/src/chat_ops.rs#L1014-L1057)
+**代码入口**：[会话恢复 `resumeConversation`、滚动策略 `scroll`](../src/main.tsx) · [选区引用](../src/components/SelectionQuoteBar.tsx) · [全局搜索](../src/components/GlobalSearchModal.tsx) · [会话查找](../src/components/ChatFindBar.tsx) · [执行时间线](../src/components/AssistantTimeline.tsx) · [重发边界 `edit_and_resend_streaming`](../src-tauri/src/chat_ops.rs)
 
 ### 开发任务
 

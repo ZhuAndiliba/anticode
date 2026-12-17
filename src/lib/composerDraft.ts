@@ -3,6 +3,7 @@ import type {
   ComposerQuoteAttachment,
   PastedTextCapsule,
 } from "../components/ChatComposer";
+import type { MessageImage } from "../components/MarkdownMessage";
 
 export type ComposerDraft = {
   rawText: string;
@@ -27,6 +28,45 @@ export function hasComposerDraftContent(draft: ComposerDraft): boolean {
   return !!(draft.rawText || draft.images.length || draft.quotes.length || draft.pastedBlocks.length);
 }
 
+export function composerDraftFromMessageEdit(rawText: string, images: readonly MessageImage[], makeId: () => string): ComposerDraft {
+  return {
+    rawText,
+    images: images.map((image, i) => {
+      const index = image.index || i + 1;
+      const previewUrl = image.dataUrl || "";
+      const comma = previewUrl.indexOf(",");
+      return {
+        id: makeId(),
+        index,
+        name: image.name || `image-${index}.png`,
+        mimeType: image.mimeType || "image/png",
+        base64: comma >= 0 ? previewUrl.slice(comma + 1).trim() : "",
+        previewUrl,
+      };
+    }),
+    quotes: [],
+    pastedBlocks: [],
+  };
+}
+
+export function removeFailedComposerDraft(drafts: readonly FailedComposerDraft[], id: string) {
+  const remaining = drafts.filter((draft) => draft.id !== id);
+  return remaining.length > 0 ? remaining : undefined;
+}
+
+export async function withComposerDraftRecovery(
+  send: () => Promise<boolean>,
+  retain: () => void,
+): Promise<boolean> {
+  let sent = false;
+  try {
+    sent = await send();
+    return sent;
+  } finally {
+    if (!sent) retain();
+  }
+}
+
 export function takeFailedComposerDraft(
   drafts: readonly FailedComposerDraft[],
   id: string,
@@ -35,5 +75,5 @@ export function takeFailedComposerDraft(
   if (hasComposerDraftContent(current)) return;
   const index = drafts.findIndex((draft) => draft.id === id);
   if (index < 0) return;
-  return { draft: drafts[index], remaining: drafts.filter((_, i) => i !== index) };
+  return { draft: drafts[index], remaining: removeFailedComposerDraft(drafts, id) };
 }

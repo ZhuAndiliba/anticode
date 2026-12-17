@@ -2406,12 +2406,12 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   }
 
   function submitInlineEdit() {
-    const trimmed = editDraft().trim();
+    const rawText = editDraft();
     const kept = editImages().map((img, i) => ({ ...img, index: i + 1 }));
-    if (!trimmed && kept.length === 0) return;
+    if (!rawText.trim() && kept.length === 0) return;
     setEditing(false);
     setEditImages([]);
-    props.onEditResend?.(trimmed, kept);
+    props.onEditResend?.(rawText, kept);
   }
 
   return (

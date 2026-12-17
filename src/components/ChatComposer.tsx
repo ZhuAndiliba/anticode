@@ -224,6 +224,7 @@ export type ChatComposerProps = {
   onSendPayload?: (payload: ComposerSendPayload) => void;
   failedDrafts?: readonly FailedComposerDraft[];
   onRestoreFailedDraft?: (id: string) => void;
+  onDismissFailedDraft?: (id: string) => void;
 
   mentionFiles?: readonly string[];
   mentionConversations?: readonly MentionConversationItem[];
@@ -2761,6 +2762,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   >
                     <Pencil size={12} />
                   </button>
+                  <button
+                    type="button"
+                    class="chat-composer-queue-icon-btn"
+                    title={copy.dismissFailedDraft}
+                    aria-label={copy.dismissFailedDraftAt(index() + 1)}
+                    onClick={() => props.onDismissFailedDraft?.(draft.id)}
+                  >
+                    <X size={12} />
+                  </button>
                 </div>
               )}
             </For>
@@ -3228,7 +3238,10 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
             syncFromEditor();
           }}
           onClick={syncCaret}
-          onBlur={saveCurrentSelection}
+          onBlur={() => {
+            isComposing = false;
+            saveCurrentSelection();
+          }}
           onKeyUp={(e) => {
             if (isCompositionKey(e, isComposing)) return;
             if (

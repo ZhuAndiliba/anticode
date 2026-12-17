@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { snapshotComposerDraft, takeFailedComposerDraft } from "./composerDraft.ts";
+import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
 
@@ -46,4 +46,35 @@ test("recovery never overwrites text or any attachment entered while dispatch wa
     assert.deepEqual(active, { ...emptyDraft, ...update });
     assert.equal(failed.length, 1);
   }
+});
+
+test("discarding or recovering the last failed draft releases the empty conversation entry", () => {
+  const first = snapshotComposerDraft("first", { ...emptyDraft, rawText: "one" });
+  const second = snapshotComposerDraft("second", { ...emptyDraft, rawText: "two" });
+  assert.deepEqual(removeFailedComposerDraft([first, second], "first"), [second]);
+  assert.equal(removeFailedComposerDraft([second], "second"), undefined);
+  assert.deepEqual(takeFailedComposerDraft([second], "second", emptyDraft), { draft: second, remaining: undefined });
+});
+
+test("a failed history edit keeps original whitespace and the preview and bytes of its image", () => {
+  const previewUrl = "data:image/png;base64,AA==";
+  const edit = composerDraftFromMessageEdit("  [Image #1]  ", [
+    { index: 1, name: "edit.png", mimeType: "image/png", dataUrl: previewUrl },
+  ], () => "edit-image");
+  assert.deepEqual(edit, {
+    ...emptyDraft,
+    rawText: "  [Image #1]  ",
+    images: [{ id: "edit-image", index: 1, name: "edit.png", mimeType: "image/png", base64: "AA==", previewUrl }],
+  });
+});
+
+test("a side send retains its cleared snapshot only when cancelled, failed or rejected", async () => {
+  const snapshot = snapshotComposerDraft("side", { ...emptyDraft, rawText: "  /btw question  " });
+  const retained = [];
+  const retain = () => retained.push(snapshot);
+  assert.equal(await withComposerDraftRecovery(async () => true, retain), true);
+  assert.deepEqual(retained, []);
+  assert.equal(await withComposerDraftRecovery(async () => false, retain), false);
+  await assert.rejects(withComposerDraftRecovery(async () => { throw new Error("disconnected"); }, retain), /disconnected/);
+  assert.deepEqual(retained, [snapshot, snapshot]);
 });
