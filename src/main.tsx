@@ -91,6 +91,7 @@ import { type GitFileDiff } from "./components/GitPanel";
 import {
   GlobalSearchModal,
   type GlobalSearchResultItem,
+  type GlobalSearchResponse,
   type SearchableConversationItem,
 } from "./components/GlobalSearchModal";
 import { GoalAndStepsBar, type GoalState } from "./components/GoalAndStepsBar";
@@ -217,13 +218,6 @@ type Chat = {
   speedHistory?: number[];
   lastErrorDiagnosis?: UiErrorDiagnosis | null;
   lastActivityAt?: number;
-};
-type LoadedConversation = {
-  cascadeId: string;
-  status: string;
-  stepCount: number;
-  messages: Message[];
-  workspacePaths?: string[];
 };
 type ChatEvent =
   | { type: "started"; cascadeId: string }
@@ -1608,14 +1602,15 @@ function App() {
   async function runGlobalConversationSearch(
     searchQuery: string,
     signal: AbortSignal,
-  ): Promise<GlobalSearchResultItem[]> {
+  ): Promise<GlobalSearchResponse> {
     const trimmed = searchQuery.trim();
-    if (!trimmed) return [];
+    if (!trimmed) return { items: [] };
     const list = hosts();
     const active = selectedHost();
     const orderedHosts = [...list].sort((a, b) => (a.alias === active ? -1 : b.alias === active ? 1 : 0));
     const results: GlobalSearchResultItem[] = [];
     const seen = new Set<string>();
+    let incomplete = false;
 
     function add(conv: ConversationSummary, host: Host, hit?: ConversationBodyHit) {
       const key = makeUnreadKey(host.alias, conv.cascadeId);
@@ -1635,46 +1630,30 @@ function App() {
     await Promise.all(
       orderedHosts.map(async (host) => {
         if (signal.aborted) return;
-        const cached = new Map<string, Message[]>();
-        for (const key of Object.keys(chats)) {
-          const [alias, , cascadeId] = JSON.parse(key) as [string, string, string];
-          if (alias === host.alias && cascadeId !== NEW_CHAT_KEY && chats[key]?.messages.length) {
-            cached.set(cascadeId, chats[key].messages);
-          }
+        const args = { host: host.alias, query: trimmed };
+        const online = sessions[hostKey(host.alias)]?.phase === "online";
+        const [titles, bodies] = await Promise.all([
+          invoke<ConversationSummary[]>("search_conversations", args).catch(() => []),
+          online
+            ? invoke<{ hits: { conversation: ConversationSummary; messageId: string; snippet: string }[]; unavailableCount: number }>("search_conversation_bodies", args).catch(() => undefined)
+            : undefined,
+        ]);
+        if (signal.aborted) return;
+        if ((!bodies && (online || hostHistory(host.alias).items.length > 0)) || bodies?.unavailableCount) incomplete = true;
+        for (const { conversation, messageId, snippet } of bodies?.hits ?? []) {
+          add(conversation, host, { messageId, snippet, query: trimmed });
         }
-        for (const conv of hostHistory(host.alias).items) {
-          const messages = cached.get(conv.cascadeId);
-          const hit = messages && findConversationBodyHit(messages, messageReadingIds(messages), trimmed);
-          if (hit) add(conv, host, hit);
-        }
-        try {
-          const matchesList = await invoke<ConversationSummary[]>("search_conversations", {
-            host: host.alias,
-            query: trimmed,
-          });
-          if (signal.aborted) return;
-          let next = 0;
-          async function scanCandidates() {
-            while (!signal.aborted && next < matchesList.length) {
-              const index = next++;
-              const conv = matchesList[index];
-              if (seen.has(makeUnreadKey(host.alias, conv.cascadeId))) continue;
-              let messages = cached.get(conv.cascadeId);
-              if (index < 12 && sessions[hostKey(host.alias)]?.phase === "online" && !messages) {
-                const loaded = await invoke<LoadedConversation>("load_conversation", { host: host.alias, cascadeId: conv.cascadeId }).catch(() => undefined);
-                messages = loaded?.messages;
-              }
-              if (!signal.aborted) add(conv, host, messages && findConversationBodyHit(messages, messageReadingIds(messages), trimmed));
-            }
-          }
-          await Promise.all(Array.from({ length: 3 }, scanCandidates));
-        } catch {
-          // Ignore per-host remote search error
+        const lower = trimmed.toLowerCase();
+        for (const summary of titles) {
+          if ([summary.title, ...summary.workspacePaths].some((value) => value.toLowerCase().includes(lower))) add(summary, host);
         }
       }),
     );
 
-    return results.sort((a, b) => Number(!!b.bodyHit) - Number(!!a.bodyHit));
+    return {
+      items: results.sort((a, b) => Number(!!b.bodyHit) - Number(!!a.bodyHit)),
+      warning: incomplete ? zh.globalBodyIndexIncomplete : undefined,
+    };
   }
 
   function openSearchResult(result: GlobalSearchResultItem) {
@@ -4318,7 +4297,7 @@ function App() {
     const el = messageListEl();
     if (!pending || !el || pending.key !== readingKey() || chat()?.loading || chatHydrating()) return;
     const hit = findConversationBodyHit(chat()?.messages ?? [], readingIds(), pending.hit.query, pending.hit.messageId);
-    if (!hit) {
+    if (!hit || hit.messageId !== pending.hit.messageId) {
       if (chat()?.messages.length || chat()?.error) {
         clearGlobalSearchHit();
         showToast(zh.globalBodyHitUnavailable, "error");

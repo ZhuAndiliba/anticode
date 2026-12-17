@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod chat_ops;
+pub mod conversation_index;
 pub mod diagnostics;
 pub mod file_candidates;
 pub mod files;

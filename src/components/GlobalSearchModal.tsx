@@ -52,6 +52,8 @@ export type GlobalSearchResultItem = {
   source?: "local" | "remote";
 };
 
+export type GlobalSearchResponse = { items: GlobalSearchResultItem[]; warning?: string };
+
 export type GlobalSearchModalProps = {
   open: boolean;
   onClose: () => void;
@@ -62,7 +64,7 @@ export type GlobalSearchModalProps = {
   onSearch?: (
     query: string,
     signal: AbortSignal,
-  ) => Promise<GlobalSearchResultItem[]>;
+  ) => Promise<GlobalSearchResponse>;
   onSelectResult: (result: GlobalSearchResultItem) => void;
   onCopySnippet?: (
     text: string,
@@ -226,12 +228,13 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
 
     const timerId = window.setTimeout(() => {
       void searchFn(raw, controller.signal)
-        .then((items) => {
+        .then(({ items, warning }) => {
           if (currentSeq !== requestSeq || controller.signal.aborted) return;
           setRemoteResults(
             items.map((item) => ({ ...item, source: item.source ?? "remote" })),
           );
           setSearching(false);
+          setSearchError(warning ?? null);
         })
         .catch((err: unknown) => {
           if (currentSeq !== requestSeq || controller.signal.aborted) return;

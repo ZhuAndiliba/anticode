@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use antigravity_desktop::{
-    chat, chat_ops, diagnostics, file_candidates, files, git_ops, logging, ls, plugins,
+    chat, chat_ops, conversation_index, diagnostics, file_candidates, files, git_ops, logging, ls, plugins,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, usage_analytics,
 };
@@ -34,6 +34,7 @@ struct HostSession {
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     file_mutations: Mutex<()>,
+    conversation_index: Mutex<conversation_index::ConversationIndex>,
 }
 
 impl HostSession {
@@ -46,6 +47,7 @@ impl HostSession {
             project_cascades: Mutex::new(HashMap::new()),
             active_cascades: Mutex::new(HashMap::new()),
             file_mutations: Mutex::new(()),
+            conversation_index: Mutex::new(conversation_index::ConversationIndex::default()),
         }
     }
 }
@@ -2173,6 +2175,58 @@ async fn search_conversations(
             ));
         }
         Ok(cached_matches)
+    })
+    .await
+    .map_err(error)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BodySearchResult {
+    hits: Vec<conversation_index::BodyHit>,
+    unavailable_count: usize,
+}
+
+#[tauri::command]
+async fn search_conversation_bodies(
+    state: State<'_, AppState>,
+    host: String,
+    query: String,
+) -> CommandResult<BodySearchResult> {
+    Box::pin(async {
+        let session = session(&state, &host).await?;
+        let mut index = session.conversation_index.lock().await;
+        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
+        let cached = state.conversations.lock().await.get(&cache_key).cloned();
+        let catalog = match cached {
+            Some(items) => items,
+            None => chat::list_conversations(&session.remote, None).await?,
+        };
+        index.retain(&catalog);
+        let stale: Vec<_> = catalog.into_iter().filter(|summary| index.needs_refresh(summary)).collect();
+        for batch in stale.chunks(4) {
+            let mut jobs = tokio::task::JoinSet::new();
+            for summary in batch.iter().cloned() {
+                let session = session.clone();
+                jobs.spawn(async move {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        chat::load_conversation(&session.remote, &summary.cascade_id),
+                    ).await;
+                    (summary, result)
+                });
+            }
+            while let Some(result) = jobs.join_next().await {
+                let (summary, result) = result?;
+                match result {
+                    Ok(Ok(loaded)) if !loaded.messages.is_empty() || summary.step_count == 0 => {
+                        index.insert(summary, loaded.messages);
+                    }
+                    _ => index.failed(summary.cascade_id),
+                }
+            }
+        }
+        Ok(BodySearchResult { hits: index.search(&query), unavailable_count: index.failure_count() })
     })
     .await
     .map_err(error)
@@ -4337,6 +4391,7 @@ fn main() {
             load_conversation,
             update_conversation,
             search_conversations,
+            search_conversation_bodies,
             delete_conversation,
             send_message,
             dispatch_message,
