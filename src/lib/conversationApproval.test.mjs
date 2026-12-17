@@ -7,6 +7,7 @@ import {
   copyConversationApprovalOverride,
   deleteConversationApprovalOverrides,
   evaluateConversationApprovals,
+  hasNewManualApproval,
   isNonAutoApprovableVariant,
   isPersistedApprovalCascadeId,
   loadConversationApprovalOverrides,
@@ -312,4 +313,44 @@ test("strictly isolates parallel conversations across same host and across diffe
   assert.equal(resRemoteA.isOverridden, true);
   assert.deepEqual(resRemoteA.autoApprove.map((x) => x.id), []);
   assert.deepEqual(resRemoteA.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5"]);
+});
+
+test("detects newly arrived manual approvals even when an auto-approved item was already present", () => {
+  const keyOf = (item) => `${item.id}:${item.variant}`;
+  const autoFile = { id: "1", variant: "filePermission" };
+  const manualCmd = { id: "2", variant: "runCommand", commandLine: "rm -rf /tmp/x" };
+  const manualQuestion = { id: "3", variant: "askQuestion" };
+
+  // Tick 1 under auto_safe: only auto-approved filePermission arrives -> do not notify
+  const tick1 = evaluateConversationApprovals({
+    overrides: {},
+    host: "local",
+    cascadeId: "conv-1",
+    globalDefault: "auto_safe",
+    approvals: [autoFile],
+  });
+  assert.equal(hasNewManualApproval([], tick1.requireManual, keyOf), false);
+
+  // Tick 2: before LS clears filePermission, manual runCommand arrives -> MUST notify
+  const tick2 = evaluateConversationApprovals({
+    overrides: {},
+    host: "local",
+    cascadeId: "conv-1",
+    globalDefault: "auto_safe",
+    approvals: [autoFile, manualCmd],
+  });
+  assert.equal(hasNewManualApproval([autoFile], tick2.requireManual, keyOf), true);
+
+  // Tick 3: identical snapshot re-delivered -> do not re-notify
+  assert.equal(hasNewManualApproval([autoFile, manualCmd], tick2.requireManual, keyOf), false);
+
+  // Tick 4 under auto_all: askQuestion arrives while autoFile is still present -> MUST notify
+  const tick4 = evaluateConversationApprovals({
+    overrides: {},
+    host: "local",
+    cascadeId: "conv-1",
+    globalDefault: "auto_all",
+    approvals: [autoFile, manualQuestion],
+  });
+  assert.equal(hasNewManualApproval([autoFile], tick4.requireManual, keyOf), true);
 });

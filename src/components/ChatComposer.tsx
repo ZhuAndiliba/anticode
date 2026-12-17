@@ -698,6 +698,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let powerPopoverRef: HTMLDivElement | undefined;
   let approvalTriggerRef: HTMLButtonElement | undefined;
   let approvalPopoverRef: HTMLDivElement | undefined;
+  let approvalPosFrame: number | undefined;
   let dragDepth = 0;
   let isComposing = false;
   let lastSyncedText = "";
@@ -1001,8 +1002,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     onCleanup(() => window.clearInterval(id));
   });
 
+  function cancelApprovalPosFrame() {
+    if (approvalPosFrame !== undefined) {
+      cancelAnimationFrame(approvalPosFrame);
+      approvalPosFrame = undefined;
+    }
+  }
+
   onCleanup(() => {
     if (stallCopyTimer !== undefined) clearTimeout(stallCopyTimer);
+    cancelApprovalPosFrame();
   });
 
   function updateImages(next: ComposerImageAttachment[]) {
@@ -2916,10 +2925,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     if (!updateApprovalMenuPosition()) return;
     setApprovalActiveIndex(initialIndex ?? selectedApprovalOptionIndex());
     setApprovalMenuOpen(true);
-    requestAnimationFrame(() => updateApprovalMenuPosition());
+    approvalTriggerRef?.focus();
+    cancelApprovalPosFrame();
+    approvalPosFrame = requestAnimationFrame(() => {
+      approvalPosFrame = undefined;
+      if (approvalMenuOpen()) updateApprovalMenuPosition();
+    });
   }
 
   function closeApprovalMenu(restoreFocus = false) {
+    cancelApprovalPosFrame();
     if (!approvalMenuOpen()) return;
     setApprovalMenuOpen(false);
     if (restoreFocus) {
@@ -2936,62 +2951,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
 
   function handleApprovalTriggerKeyDown(event: KeyboardEvent) {
     if (!showApprovalControl() || props.disabled || isCompositionKey(event, isComposing)) return;
-    const count = approvalOptions().length;
+    if (approvalMenuOpen()) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     switch (event.key) {
-      case "ArrowDown": {
-        event.preventDefault();
-        if (!approvalMenuOpen()) {
-          openApprovalMenu(selectedApprovalOptionIndex());
-        } else {
-          setApprovalActiveIndex((i) => (i + 1) % count);
-        }
-        break;
-      }
-      case "ArrowUp": {
-        event.preventDefault();
-        if (!approvalMenuOpen()) {
-          openApprovalMenu(selectedApprovalOptionIndex());
-        } else {
-          setApprovalActiveIndex((i) => (i - 1 + count) % count);
-        }
-        break;
-      }
-      case "Home": {
-        if (approvalMenuOpen()) {
-          event.preventDefault();
-          setApprovalActiveIndex(0);
-        }
-        break;
-      }
-      case "End": {
-        if (approvalMenuOpen()) {
-          event.preventDefault();
-          setApprovalActiveIndex(count - 1);
-        }
-        break;
-      }
+      case "ArrowDown":
+      case "ArrowUp":
       case "Enter":
       case " ": {
         event.preventDefault();
-        if (!approvalMenuOpen()) {
-          openApprovalMenu();
-        } else {
-          commitApprovalOption(approvalActiveIndex());
-        }
-        break;
-      }
-      case "Escape": {
-        if (approvalMenuOpen()) {
-          event.preventDefault();
-          event.stopPropagation();
-          closeApprovalMenu(true);
-        }
-        break;
-      }
-      case "Tab": {
-        if (approvalMenuOpen()) {
-          closeApprovalMenu(false);
-        }
+        openApprovalMenu(selectedApprovalOptionIndex());
         break;
       }
     }
@@ -3002,6 +2970,16 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       closeApprovalMenu(false);
     }
   });
+
+  createEffect(
+    on(
+      () => props.mentionConversationKey,
+      () => {
+        if (approvalMenuOpen()) closeApprovalMenu(false);
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(() => {
     if (!approvalMenuOpen() || typeof window === "undefined") return;
@@ -3017,6 +2995,47 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
         e.preventDefault();
         e.stopPropagation();
         closeApprovalMenu(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        closeApprovalMenu(false);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const count = approvalOptions().length;
+      if (count === 0) return;
+      switch (e.key) {
+        case "ArrowDown": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex((i) => (i + 1) % count);
+          break;
+        }
+        case "ArrowUp": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex((i) => (i - 1 + count) % count);
+          break;
+        }
+        case "Home": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex(0);
+          break;
+        }
+        case "End": {
+          e.preventDefault();
+          e.stopPropagation();
+          setApprovalActiveIndex(count - 1);
+          break;
+        }
+        case "Enter":
+        case " ": {
+          e.preventDefault();
+          e.stopPropagation();
+          commitApprovalOption(approvalActiveIndex());
+          break;
+        }
       }
     };
     const onResize = () => {
@@ -4602,6 +4621,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 bottom: pos().bottom !== undefined ? `${pos().bottom}px` : undefined,
                 width: `${pos().width}px`,
               }}
+              onMouseDown={(event) => event.preventDefault()}
             >
               <div class="chat-composer-approval-head">
                 <span class="chat-composer-approval-head-title">

@@ -25,13 +25,16 @@ import { restoreOverlayFocus, trapOverlayTab } from "./lib/overlayFocus";
 import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporter, captureDraftRemoval, draftArchive, draftContents, findRestoredTemporaryCascadeId, unpackDraftArchive, type DraftMutation, type DraftSnapshot } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import {
+  clearHostConversationApprovalOverrides,
   conversationApprovalKey,
   copyConversationApprovalOverride,
   deleteConversationApprovalOverrides,
   evaluateConversationApprovals,
+  hasNewManualApproval,
   loadConversationApprovalOverrides,
   migrateConversationApprovalOverride,
   normalizeApprovalPolicy,
+  parseConversationApprovalKey,
   resolveConversationApprovalPolicy,
   saveConversationApprovalOverrides,
   setConversationApprovalOverride,
@@ -1027,14 +1030,28 @@ function App() {
     );
   }
 
+  function clearHostConversationApprovals(host: string) {
+    if (!host) return;
+    for (const convKey of [...autoApprovedByConversation.keys()]) {
+      const parsed = parseConversationApprovalKey(convKey);
+      if (parsed && parsed[0] === host) {
+        autoApprovedByConversation.delete(convKey);
+      }
+    }
+    updateConversationApprovalOverrides((prev) =>
+      clearHostConversationApprovalOverrides(prev, host),
+    );
+  }
+
   function enforceConversationApprovalPolicy(
     host: string,
     project: string,
     cascadeId: string,
     approvals: readonly PendingApproval[],
-  ): { manualCount: number } {
+    prevApprovals: readonly PendingApproval[],
+  ): { shouldNotifyManual: boolean } {
     if (!host || !cascadeId || approvals.length === 0) {
-      return { manualCount: approvals.length };
+      return { shouldNotifyManual: false };
     }
     const { autoApprove, requireManual } = evaluateConversationApprovals({
       overrides: conversationApprovalOverrides(),
@@ -1079,7 +1096,9 @@ function App() {
         });
       }
     }
-    return { manualCount: requireManual.length };
+    return {
+      shouldNotifyManual: hasNewManualApproval(prevApprovals, requireManual, approvalKey),
+    };
   }
 
   function showToast(text: string, kind: "info" | "success" | "error" = "info", action?: ToastAction) {
@@ -2513,7 +2532,7 @@ function App() {
         }
 
         const prevChat = chats[finalKey];
-        const prevApprovalsCount = prevChat?.approvals?.length ?? 0;
+        const prevApprovals = [...(prevChat?.approvals ?? [])];
         const prevError = prevChat?.error;
         const resendGuard = activeResends.get(finalKey);
         if (resendGuard) {
@@ -2674,13 +2693,14 @@ function App() {
         // Per-conversation auto-approval policy (strictly isolated by (host, cascadeId);
         // never auto-approves askQuestion / deploy / elicitation)
         if (event.approvals.length > 0) {
-          const { manualCount } = enforceConversationApprovalPolicy(
+          const { shouldNotifyManual } = enforceConversationApprovalPolicy(
             host,
             resolvedProject,
             event.cascadeId,
             event.approvals,
+            prevApprovals,
           );
-          if (prevApprovalsCount === 0 && manualCount > 0) {
+          if (shouldNotifyManual) {
             notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
           }
         }
@@ -5513,16 +5533,17 @@ function App() {
           applyStreamingAssistantPatch(activeKey, { text: event.text });
           break;
         case "approvals": {
-          const prevCount = chats[activeKey]?.approvals?.length ?? 0;
+          const prevApprovals = [...(chats[activeKey]?.approvals ?? [])];
           setChats(activeKey, "approvals", event.items);
           if (event.items.length > 0) {
-            const { manualCount } = enforceConversationApprovalPolicy(
+            const { shouldNotifyManual } = enforceConversationApprovalPolicy(
               host,
               project,
               finalCascadeId,
               event.items,
+              prevApprovals,
             );
-            if (prevCount === 0 && manualCount > 0) {
+            if (shouldNotifyManual) {
               notifyIfNeeded("approval", host, project, finalCascadeId);
             }
           }
@@ -6217,6 +6238,7 @@ function App() {
                   onAddSshHost={openAddSshModal}
                   onEditSshHost={openEditSshModal}
                   onDeletedHost={async (alias) => {
+                    clearHostConversationApprovals(alias);
                     finishDisconnect(alias);
                     await refresh();
                   }}

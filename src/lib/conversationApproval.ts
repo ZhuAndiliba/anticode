@@ -413,3 +413,20 @@ export function evaluateConversationApprovals<T extends ApprovalDecisionItem>(pa
   }
   return { effectivePolicy, isOverridden, autoApprove, requireManual };
 }
+
+/**
+ * Returns true if `requireManual` contains at least one approval item whose key
+ * was not already present in `prevApprovals`. Prevents an earlier auto-approved
+ * item still present in `prevApprovals` from suppressing desktop notifications
+ * for a newly arrived manual approval.
+ */
+export function hasNewManualApproval<T>(
+  prevApprovals: readonly T[],
+  requireManual: readonly T[],
+  keyOf: (item: T) => string,
+): boolean {
+  if (requireManual.length === 0) return false;
+  if (prevApprovals.length === 0) return true;
+  const prevKeys = new Set(prevApprovals.map(keyOf));
+  return requireManual.some((item) => !prevKeys.has(keyOf(item)));
+}
