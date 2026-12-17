@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Send, Sparkles, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
 import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
@@ -27,6 +28,7 @@ export type MessageImage = {
 };
 
 export type MarkdownMessageProps = {
+  readingFolds?: ReadingFolds;
   text: string;
   streaming?: boolean;
   showSuggestions?: boolean;
@@ -1768,13 +1770,19 @@ function StreamCursor(): JSX.Element {
 }
 
 function CodeBlockCard(props: {
+  readingFolds?: ReadingFolds;
   lang: string;
   code: string;
   streamingCursor: boolean;
   collapseThreshold: number;
 }): JSX.Element {
   const [copied, setCopied] = createSignal(false);
-  const [expanded, setExpanded] = createSignal(false);
+  const [localExpanded, setLocalExpanded] = createSignal(false);
+  const expanded = () => props.readingFolds?.read("code") ?? localExpanded();
+  const toggleExpanded = () => {
+    if (props.readingFolds) props.readingFolds.write("code", !expanded());
+    else setLocalExpanded((prev) => !prev);
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   onCleanup(() => {
@@ -1810,7 +1818,7 @@ function CodeBlockCard(props: {
             <button
               type="button"
               class="md-code-copy"
-              onClick={() => setExpanded((prev) => !prev)}
+              onClick={toggleExpanded}
               aria-expanded={!isCollapsed()}
             >
               <Show when={isCollapsed()} fallback={<ChevronUp size={13} />}>
@@ -1861,7 +1869,7 @@ function CodeBlockCard(props: {
         <button
           type="button"
           class="md-code-collapse-toggle"
-          onClick={() => setExpanded((prev) => !prev)}
+          onClick={toggleExpanded}
           aria-expanded={!isCollapsed()}
         >
           <Show
@@ -1883,6 +1891,7 @@ function CodeBlockCard(props: {
 }
 
 function CarouselBlockCard(props: {
+  readingFolds?: ReadingFolds;
   code: string;
   handlers?: FileLinkHandlers;
   codeCollapseThreshold: number;
@@ -1941,6 +1950,7 @@ function CarouselBlockCard(props: {
       <div class="md-carousel-stage">
         <BlockList
           blocks={currentBlocks()}
+          readingFolds={childReadingFolds(props.readingFolds, `slide:${active()}`)}
           handlers={props.handlers}
           codeCollapseThreshold={props.codeCollapseThreshold}
         />
@@ -1972,6 +1982,7 @@ function asBlock<T extends BlockNode["type"]>(
 }
 
 function BlockList(props: {
+  readingFolds?: ReadingFolds;
   blocks: BlockNode[];
   showTrailingCursor?: boolean;
   handlers?: FileLinkHandlers;
@@ -1980,6 +1991,7 @@ function BlockList(props: {
   return (
     <Index each={props.blocks}>
       {(block, index) => {
+        const folds = () => childReadingFolds(props.readingFolds, `block:${index}`);
         const isLast = () => Boolean(props.showTrailingCursor) && index === props.blocks.length - 1;
         return (
           <Switch>
@@ -2032,6 +2044,7 @@ function BlockList(props: {
                   when={b().lang.trim().toLowerCase() === "carousel"}
                   fallback={
                     <CodeBlockCard
+                      readingFolds={folds()}
                       lang={b().lang}
                       code={b().code}
                       streamingCursor={isLast()}
@@ -2040,6 +2053,7 @@ function BlockList(props: {
                   }
                 >
                   <CarouselBlockCard
+                    readingFolds={folds()}
                     code={b().code}
                     handlers={props.handlers}
                     codeCollapseThreshold={props.codeCollapseThreshold}
@@ -2053,6 +2067,7 @@ function BlockList(props: {
                 <blockquote class="md-blockquote">
                   <BlockList
                     blocks={b().blocks}
+                    readingFolds={folds()}
                     showTrailingCursor={isLast()}
                     handlers={props.handlers}
                     codeCollapseThreshold={props.codeCollapseThreshold}
@@ -2096,6 +2111,7 @@ function BlockList(props: {
                             <Show when={hasChildren()}>
                               <BlockList
                                 blocks={item().children}
+                                readingFolds={childReadingFolds(folds(), `item:${itemIdx}`)}
                                 showTrailingCursor={isLastItem()}
                                 handlers={props.handlers}
                                 codeCollapseThreshold={props.codeCollapseThreshold}
@@ -2541,6 +2557,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           >
             <BlockList
               blocks={blocks()}
+              readingFolds={props.readingFolds}
               showTrailingCursor={Boolean(props.streaming)}
               handlers={fileHandlers()}
               codeCollapseThreshold={collapseThreshold()}

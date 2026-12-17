@@ -16,6 +16,7 @@ import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./AssistantTimeline.css";
 import { commonText, assistantTimelineText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 
 export type HistorySegment =
   | { kind: "text"; text: string }
@@ -41,6 +42,7 @@ type TaskLogTail = {
 };
 
 export type AssistantTimelineProps = {
+  readingFolds?: ReadingFolds;
   host?: string;
   project?: string;
   segments: readonly HistorySegment[];
@@ -55,15 +57,26 @@ export type AssistantTimelineProps = {
   onAskBtw?: (text: string) => void;
 };
 
-function ToolBatchRow(props: { summary: string; items: readonly string[] }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
+function useTimelineFold(folds: () => ReadingFolds | undefined) {
+  const [localOpen, setLocalOpen] = createSignal(false);
+  const open = () => folds()?.read("open") ?? localOpen();
+  const toggle = () => {
+    const state = folds();
+    if (state) state.write("open", !open());
+    else setLocalOpen((prev) => !prev);
+  };
+  return [open, toggle] as const;
+}
+
+function ToolBatchRow(props: { summary: string; items: readonly string[]; readingFolds?: ReadingFolds }): JSX.Element {
+  const [open, toggle] = useTimelineFold(() => props.readingFolds);
   return (
     <div class="ag-tl-group" classList={{ "is-open": open() }}>
       <button
         type="button"
         class="ag-tl-toggle"
         aria-expanded={open()}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
       >
         <span class="ag-tl-toggle-label">{props.summary}</span>
         <ChevronRight size={13} class="ag-tl-chevron" classList={{ "is-open": open() }} />
@@ -84,8 +97,8 @@ function ToolBatchRow(props: { summary: string; items: readonly string[] }): JSX
   );
 }
 
-function EventRow(props: { label: string; detail?: string | null }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
+function EventRow(props: { label: string; detail?: string | null; readingFolds?: ReadingFolds }): JSX.Element {
+  const [open, toggle] = useTimelineFold(() => props.readingFolds);
   const hasDetail = () => Boolean(props.detail && props.detail.trim());
   return (
     <div class="ag-tl-group" classList={{ "is-open": open() }}>
@@ -102,7 +115,7 @@ function EventRow(props: { label: string; detail?: string | null }): JSX.Element
           type="button"
           class="ag-tl-toggle ag-tl-event-toggle"
           aria-expanded={open()}
-          onClick={() => setOpen((v) => !v)}
+          onClick={toggle}
         >
           <span class="ag-tl-toggle-label">{props.label}</span>
           <ChevronRight size={13} class="ag-tl-chevron" classList={{ "is-open": open() }} />
@@ -118,10 +131,11 @@ function EventRow(props: { label: string; detail?: string | null }): JSX.Element
 }
 
 function TaskCardRow(props: {
+  readingFolds?: ReadingFolds;
   host?: string;
   task: Extract<HistorySegment, { kind: "task" }>;
 }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
+  const [open, toggle] = useTimelineFold(() => props.readingFolds);
   const [liveLog, setLiveLog] = createSignal<string | null>(null);
   const [loadingLog, setLoadingLog] = createSignal(false);
   const [logError, setLogError] = createSignal<string | null>(null);
@@ -211,7 +225,7 @@ function TaskCardRow(props: {
         type="button"
         class="ag-tl-task-head"
         aria-expanded={open()}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
       >
         <span class="ag-tl-task-badge" data-status={props.task.status}>
           <Show when={props.task.status === "running"}>
@@ -295,6 +309,10 @@ function TaskCardRow(props: {
 }
 
 export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
+  const segmentFolds = (segment: HistorySegment, index: number) => childReadingFolds(
+    props.readingFolds,
+    segment.kind === "task" ? `task:${segment.taskId}` : `segment:${segment.kind}:${index}`,
+  );
   const lastTextIndex = () => {
     for (let i = props.segments.length - 1; i >= 0; i--) {
       if (props.segments[i].kind === "text") return i;
@@ -316,6 +334,7 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                   <div class="ag-tl-text">
                     <MarkdownMessage
                       role="assistant"
+                      readingFolds={segmentFolds(seg, idx())}
                       host={props.host}
                       project={props.project}
                       text={textSeg.text}
@@ -338,19 +357,19 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
             <Match when={seg.kind === "tools"}>
               {(() => {
                 const toolSeg = seg as Extract<HistorySegment, { kind: "tools" }>;
-                return <ToolBatchRow summary={toolSeg.summary} items={toolSeg.items} />;
+                return <ToolBatchRow readingFolds={segmentFolds(seg, idx())} summary={toolSeg.summary} items={toolSeg.items} />;
               })()}
             </Match>
             <Match when={seg.kind === "event"}>
               {(() => {
                 const evSeg = seg as Extract<HistorySegment, { kind: "event" }>;
-                return <EventRow label={evSeg.label} detail={evSeg.detail} />;
+                return <EventRow readingFolds={segmentFolds(seg, idx())} label={evSeg.label} detail={evSeg.detail} />;
               })()}
             </Match>
             <Match when={seg.kind === "task"}>
               {(() => {
                 const taskSeg = seg as Extract<HistorySegment, { kind: "task" }>;
-                return <TaskCardRow host={props.host} task={taskSeg} />;
+                return <TaskCardRow readingFolds={segmentFolds(seg, idx())} host={props.host} task={taskSeg} />;
               })()}
             </Match>
           </Switch>

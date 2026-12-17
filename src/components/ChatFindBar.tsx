@@ -25,6 +25,7 @@ export type ChatFindBarProps = {
   open: boolean;
   onClose: () => void;
   onRequestOpen?: () => void;
+  onJump?: (target: HTMLElement) => void;
   targetContainer: () => HTMLElement | null | undefined;
   /** Optional reactive value (e.g. message count or text length) to refresh highlights on updates */
   contentVersion?: unknown;
@@ -133,12 +134,14 @@ export function highlightChatMatches(
 export function focusChatFindMatch(
   marks: readonly HTMLElement[],
   activeIndex: number,
+  onJump?: (target: HTMLElement) => void,
 ): HTMLElement | null {
   for (let i = 0; i < marks.length; i += 1) {
     marks[i].classList.toggle("is-current", i === activeIndex);
   }
   const target = activeIndex >= 0 && activeIndex < marks.length ? marks[activeIndex] : null;
-  if (target && typeof target.scrollIntoView === "function") {
+  if (target && onJump) onJump(target);
+  else if (target && typeof target.scrollIntoView === "function") {
     const reduced =
       typeof document !== "undefined" &&
       document.documentElement.dataset.motionLevel === "reduced";
@@ -186,7 +189,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     const nextIdx =
       preserveIndex && prevIdx >= 0 && prevIdx < result.count ? prevIdx : 0;
     setActiveIndex(nextIdx);
-    focusChatFindMatch(currentMarks, nextIdx);
+    focusChatFindMatch(currentMarks, nextIdx, preserveIndex && prevIdx >= 0 ? () => {} : props.onJump);
   }
 
   function stepMatch(delta: 1 | -1): void {
@@ -195,7 +198,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     const prev = activeIndex();
     const next = prev < 0 ? (delta > 0 ? 0 : total - 1) : (prev + delta + total) % total;
     setActiveIndex(next);
-    focusChatFindMatch(currentMarks, next);
+    focusChatFindMatch(currentMarks, next, props.onJump);
   }
 
   function handleClose(): void {
@@ -231,6 +234,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     });
   });
 
+  let previousSearch: { query: string; caseSensitive: boolean } | undefined;
   createEffect(() => {
     if (!props.open) {
       clearChatFindHighlights(props.targetContainer());
@@ -252,10 +256,13 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     const q = query();
     const cs = caseSensitive();
     void props.contentVersion;
-    if (!isOpen) return;
-    void q;
-    void cs;
-    runHighlight(true);
+    if (!isOpen) {
+      previousSearch = undefined;
+      return;
+    }
+    const preserveIndex = previousSearch?.query === q && previousSearch.caseSensitive === cs;
+    previousSearch = { query: q, caseSensitive: cs };
+    runHighlight(preserveIndex);
   });
 
   const counterText = () => {
