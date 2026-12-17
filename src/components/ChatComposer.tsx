@@ -21,6 +21,9 @@ import {
   MoreHorizontal,
   Pencil,
   RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Slash,
   Sparkles,
   Square,
@@ -60,6 +63,11 @@ import {
   lookupSlashCommandDescription,
   parseLeadingSlashCommand,
 } from "../lib/slashCommand";
+import {
+  normalizeApprovalPolicy,
+  type ApprovalPolicy,
+  type ConversationApprovalOverride,
+} from "../lib/conversationApproval";
 
 export type ComposerModel = {
   id: string;
@@ -282,6 +290,11 @@ export type ChatComposerProps = {
   selectedEffort?: ReasoningEffort | string;
   onSelectEffort?: (effort: ReasoningEffort) => void;
   showEffortPicker?: boolean;
+
+  approvalPolicyOverride?: ConversationApprovalOverride;
+  effectiveApprovalPolicy?: ApprovalPolicy;
+  globalApprovalPolicy?: ApprovalPolicy | string;
+  onSelectApprovalPolicy?: (override: ConversationApprovalOverride) => void;
 
   queuedMessages?: readonly QueuedMessage[];
   onEnqueueMessage?: (item: QueuedMessage) => void;
@@ -671,6 +684,7 @@ function composeFinalText(
 
 export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const modelListboxId = `ag-composer-model-list-${createUniqueId()}`;
+  const approvalListboxId = `ag-composer-approval-list-${createUniqueId()}`;
   let editorEl: HTMLDivElement | undefined;
   let draggingTag: string | undefined;
   const [dragPoint, setDragPoint] = createSignal<{ x: number; y: number }>();
@@ -682,6 +696,8 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   let modelPopoverRef: HTMLDivElement | undefined;
   let powerTriggerRef: HTMLButtonElement | undefined;
   let powerPopoverRef: HTMLDivElement | undefined;
+  let approvalTriggerRef: HTMLButtonElement | undefined;
+  let approvalPopoverRef: HTMLDivElement | undefined;
   let dragDepth = 0;
   let isComposing = false;
   let lastSyncedText = "";
@@ -759,6 +775,17 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   // PowerSlider popover state
   const [powerOpen, setPowerOpen] = createSignal(false);
   const [powerPos, setPowerPos] = createSignal<{ left: number; bottom: number } | null>(null);
+
+  // Per-conversation approval policy popover state
+  const [approvalMenuOpen, setApprovalMenuOpen] = createSignal(false);
+  const [approvalActiveIndex, setApprovalActiveIndex] = createSignal(0);
+  const [approvalMenuPos, setApprovalMenuPos] = createSignal<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+    direction: "up" | "down";
+  } | null>(null);
 
   // Queue drag & inline edit state
   const [dragQueueIndex, setDragQueueIndex] = createSignal<number | null>(null);
@@ -848,6 +875,83 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   const currentEffortMeta = createMemo(
     () => EFFORT_LEVELS.find((e) => e.id === effectiveEffort()) ?? EFFORT_LEVELS[1],
   );
+
+  const showApprovalControl = createMemo(
+    () => Boolean(props.onSelectApprovalPolicy) && !props.onCancelEdit,
+  );
+
+  const normalizedGlobalApprovalPolicy = createMemo<ApprovalPolicy>(() =>
+    normalizeApprovalPolicy(props.globalApprovalPolicy, "ask"),
+  );
+
+  const effectiveApprovalPolicy = createMemo<ApprovalPolicy>(() => {
+    if (props.effectiveApprovalPolicy) return props.effectiveApprovalPolicy;
+    return props.approvalPolicyOverride ?? normalizedGlobalApprovalPolicy();
+  });
+
+  const isApprovalOverridden = createMemo(() => props.approvalPolicyOverride != null);
+
+  function approvalPolicyShortLabel(policy: ApprovalPolicy): string {
+    switch (policy) {
+      case "auto_all":
+        return zh.approvalAutoAllLabel;
+      case "auto_safe":
+        return zh.approvalAutoSafeLabel;
+      default:
+        return zh.approvalAskLabel;
+    }
+  }
+
+  const approvalOptions = createMemo(() => {
+    const globalLabel = approvalPolicyShortLabel(normalizedGlobalApprovalPolicy());
+    return [
+      {
+        key: "default",
+        value: null as ConversationApprovalOverride,
+        label: zh.approvalFollowDefault,
+        desc: zh.approvalFollowDefaultDesc(globalLabel),
+        tone: "default" as const,
+      },
+      {
+        key: "ask",
+        value: "ask" as ConversationApprovalOverride,
+        label: zh.approvalAskLabel,
+        desc: zh.approvalAskDesc,
+        tone: "safe" as const,
+      },
+      {
+        key: "auto_safe",
+        value: "auto_safe" as ConversationApprovalOverride,
+        label: zh.approvalAutoSafeLabel,
+        desc: zh.approvalAutoSafeDesc,
+        tone: "balanced" as const,
+      },
+      {
+        key: "auto_all",
+        value: "auto_all" as ConversationApprovalOverride,
+        label: zh.approvalAutoAllLabel,
+        desc: zh.approvalAutoAllDesc,
+        tone: "danger" as const,
+      },
+    ];
+  });
+
+  const selectedApprovalOptionIndex = createMemo(() => {
+    const override = props.approvalPolicyOverride ?? null;
+    const idx = approvalOptions().findIndex((opt) => opt.value === override);
+    return idx >= 0 ? idx : 0;
+  });
+
+  const approvalTriggerTitle = createMemo(() => {
+    const effectiveLabel = approvalPolicyShortLabel(effectiveApprovalPolicy());
+    if (isApprovalOverridden()) {
+      return zh.approvalTriggerTitleOverride(
+        effectiveLabel,
+        approvalPolicyShortLabel(normalizedGlobalApprovalPolicy()),
+      );
+    }
+    return zh.approvalTriggerTitleDefault(effectiveLabel);
+  });
 
   const unsupportedEffortLabels = createMemo<string[]>(() => {
     const group = activeModelGroup();
@@ -2592,6 +2696,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
   function openModelMenu(initialIndex?: number) {
     if (props.models.length === 0) return;
     setPowerOpen(false);
+    setApprovalMenuOpen(false);
     if (!updateModelMenuPosition()) return;
     const list = orderedModelGroups();
     const fallbackIndex = activeModelFlatIndex() >= 0 ? activeModelFlatIndex() : list.length > 0 ? 0 : -1;
@@ -2772,9 +2877,167 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       return;
     }
     closeModelMenu(false);
+    setApprovalMenuOpen(false);
     updatePowerPosition();
     setPowerOpen(true);
   }
+
+  // Per-conversation approval policy popover positioning, keyboard navigation & outside-click
+  function updateApprovalMenuPosition(): boolean {
+    if (!approvalTriggerRef || typeof window === "undefined") return false;
+    const rect = approvalTriggerRef.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+
+    const pad = 8;
+    const gap = 6;
+    const width = Math.min(296, window.innerWidth - pad * 2);
+    const spaceAbove = rect.top - pad - gap;
+    const spaceBelow = window.innerHeight - rect.bottom - pad - gap;
+    const direction: "up" | "down" = spaceAbove < 210 && spaceBelow > spaceAbove ? "down" : "up";
+    const left = Math.max(
+      pad,
+      Math.min(Math.round(rect.left), Math.round(window.innerWidth - pad - width)),
+    );
+    setApprovalMenuPos({
+      left,
+      top: direction === "down" ? Math.round(rect.bottom + gap) : undefined,
+      bottom: direction === "up" ? Math.round(window.innerHeight - rect.top + gap) : undefined,
+      width,
+      direction,
+    });
+    return true;
+  }
+
+  function openApprovalMenu(initialIndex?: number) {
+    if (!showApprovalControl() || props.disabled) return;
+    closeModelMenu(false);
+    setPowerOpen(false);
+    if (!updateApprovalMenuPosition()) return;
+    setApprovalActiveIndex(initialIndex ?? selectedApprovalOptionIndex());
+    setApprovalMenuOpen(true);
+    requestAnimationFrame(() => updateApprovalMenuPosition());
+  }
+
+  function closeApprovalMenu(restoreFocus = false) {
+    if (!approvalMenuOpen()) return;
+    setApprovalMenuOpen(false);
+    if (restoreFocus) {
+      approvalTriggerRef?.focus();
+    }
+  }
+
+  function commitApprovalOption(index: number) {
+    const option = approvalOptions()[index];
+    if (!option) return;
+    props.onSelectApprovalPolicy?.(option.value);
+    closeApprovalMenu(true);
+  }
+
+  function handleApprovalTriggerKeyDown(event: KeyboardEvent) {
+    if (!showApprovalControl() || props.disabled || isCompositionKey(event, isComposing)) return;
+    const count = approvalOptions().length;
+    switch (event.key) {
+      case "ArrowDown": {
+        event.preventDefault();
+        if (!approvalMenuOpen()) {
+          openApprovalMenu(selectedApprovalOptionIndex());
+        } else {
+          setApprovalActiveIndex((i) => (i + 1) % count);
+        }
+        break;
+      }
+      case "ArrowUp": {
+        event.preventDefault();
+        if (!approvalMenuOpen()) {
+          openApprovalMenu(selectedApprovalOptionIndex());
+        } else {
+          setApprovalActiveIndex((i) => (i - 1 + count) % count);
+        }
+        break;
+      }
+      case "Home": {
+        if (approvalMenuOpen()) {
+          event.preventDefault();
+          setApprovalActiveIndex(0);
+        }
+        break;
+      }
+      case "End": {
+        if (approvalMenuOpen()) {
+          event.preventDefault();
+          setApprovalActiveIndex(count - 1);
+        }
+        break;
+      }
+      case "Enter":
+      case " ": {
+        event.preventDefault();
+        if (!approvalMenuOpen()) {
+          openApprovalMenu();
+        } else {
+          commitApprovalOption(approvalActiveIndex());
+        }
+        break;
+      }
+      case "Escape": {
+        if (approvalMenuOpen()) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeApprovalMenu(true);
+        }
+        break;
+      }
+      case "Tab": {
+        if (approvalMenuOpen()) {
+          closeApprovalMenu(false);
+        }
+        break;
+      }
+    }
+  }
+
+  createEffect(() => {
+    if ((props.disabled || !showApprovalControl()) && approvalMenuOpen()) {
+      closeApprovalMenu(false);
+    }
+  });
+
+  createEffect(() => {
+    if (!approvalMenuOpen() || typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (approvalTriggerRef?.contains(target) || approvalPopoverRef?.contains(target)) return;
+      closeApprovalMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isCompositionKey(e, isComposing)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeApprovalMenu(true);
+      }
+    };
+    const onResize = () => {
+      if (!updateApprovalMenuPosition()) closeApprovalMenu(false);
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && approvalPopoverRef?.contains(target)) return;
+      if (!updateApprovalMenuPosition()) closeApprovalMenu(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    });
+  });
 
   createEffect(() => {
     if (!powerOpen() || typeof window === "undefined") return;
@@ -4025,6 +4288,70 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                 <span class="chat-composer-power-label">{currentEffortMeta().short}</span>
               </button>
             </Show>
+
+            {/* Per-conversation approval safety policy selector */}
+            <Show when={showApprovalControl()}>
+              <button
+                ref={approvalTriggerRef}
+                type="button"
+                role="combobox"
+                class="chat-composer-approval-trigger"
+                classList={{
+                  "is-open": approvalMenuOpen(),
+                  "is-overridden": isApprovalOverridden(),
+                  "is-auto-safe": effectiveApprovalPolicy() === "auto_safe",
+                  "is-auto-all": effectiveApprovalPolicy() === "auto_all",
+                }}
+                disabled={props.disabled}
+                aria-label={zh.approvalAriaLabel}
+                aria-haspopup="listbox"
+                aria-expanded={approvalMenuOpen()}
+                aria-controls={approvalMenuOpen() ? approvalListboxId : undefined}
+                aria-activedescendant={
+                  approvalMenuOpen()
+                    ? `${approvalListboxId}-opt-${approvalActiveIndex()}`
+                    : undefined
+                }
+                title={approvalTriggerTitle()}
+                onClick={() => {
+                  if (approvalMenuOpen()) {
+                    closeApprovalMenu(false);
+                  } else {
+                    openApprovalMenu();
+                  }
+                }}
+                onKeyDown={handleApprovalTriggerKeyDown}
+              >
+                <span class="chat-composer-approval-icon" aria-hidden="true">
+                  <Show
+                    when={effectiveApprovalPolicy() === "auto_all"}
+                    fallback={
+                      <Show
+                        when={effectiveApprovalPolicy() === "auto_safe"}
+                        fallback={<Shield size={12} />}
+                      >
+                        <ShieldCheck size={12} />
+                      </Show>
+                    }
+                  >
+                    <ShieldAlert size={12} />
+                  </Show>
+                </span>
+                <span class="chat-composer-approval-label">
+                  {approvalPolicyShortLabel(effectiveApprovalPolicy())}
+                </span>
+                <span
+                  class="chat-composer-approval-tag"
+                  classList={{
+                    "is-override": isApprovalOverridden(),
+                    "is-auto-all": effectiveApprovalPolicy() === "auto_all",
+                  }}
+                >
+                  {isApprovalOverridden() ? zh.approvalTagOverride : zh.approvalTagDefault}
+                </span>
+                <ChevronDown class="chat-composer-approval-chevron" size={11} aria-hidden="true" />
+              </button>
+            </Show>
           </div>
 
           <div class="chat-composer-right">
@@ -4250,6 +4577,94 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   </p>
                 </Show>
               </div>
+            </div>
+          </Portal>
+        )}
+      </Show>
+
+      {/* Per-conversation approval policy selector popover */}
+      <Show when={approvalMenuOpen() && showApprovalControl() && approvalMenuPos()}>
+        {(pos) => (
+          <Portal>
+            <div
+              ref={approvalPopoverRef}
+              id={approvalListboxId}
+              role="listbox"
+              aria-label={zh.approvalAriaLabel}
+              class="chat-composer-approval-popover"
+              classList={{
+                "is-up": pos().direction === "up",
+                "is-down": pos().direction === "down",
+              }}
+              style={{
+                left: `${pos().left}px`,
+                top: pos().top !== undefined ? `${pos().top}px` : undefined,
+                bottom: pos().bottom !== undefined ? `${pos().bottom}px` : undefined,
+                width: `${pos().width}px`,
+              }}
+            >
+              <div class="chat-composer-approval-head">
+                <span class="chat-composer-approval-head-title">
+                  <Shield size={12} />
+                  <span>{zh.approvalPopoverTitle}</span>
+                </span>
+                <span class="chat-composer-approval-scope-tag">{zh.approvalPopoverScopeTag}</span>
+              </div>
+
+              <div class="chat-composer-approval-options">
+                <For each={approvalOptions()}>
+                  {(opt, idx) => {
+                    const isSelected = () => selectedApprovalOptionIndex() === idx();
+                    const isHighlighted = () => approvalActiveIndex() === idx();
+                    return (
+                      <div
+                        id={`${approvalListboxId}-opt-${idx()}`}
+                        role="option"
+                        aria-selected={isSelected()}
+                        class="chat-composer-approval-option"
+                        classList={{
+                          "is-selected": isSelected(),
+                          "is-highlighted": isHighlighted(),
+                          "is-danger-option": opt.tone === "danger",
+                        }}
+                        onMouseEnter={() => setApprovalActiveIndex(idx())}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => commitApprovalOption(idx())}
+                      >
+                        <span class="chat-composer-approval-opt-icon" aria-hidden="true">
+                          <Show
+                            when={opt.tone === "danger"}
+                            fallback={
+                              <Show
+                                when={opt.tone === "balanced"}
+                                fallback={<Shield size={13} />}
+                              >
+                                <ShieldCheck size={13} />
+                              </Show>
+                            }
+                          >
+                            <ShieldAlert size={13} />
+                          </Show>
+                        </span>
+                        <span class="chat-composer-approval-opt-body">
+                          <span class="chat-composer-approval-opt-label">{opt.label}</span>
+                          <span class="chat-composer-approval-opt-desc">{opt.desc}</span>
+                        </span>
+                        <span class="chat-composer-approval-opt-check" aria-hidden="true">
+                          <Show when={isSelected()}>
+                            <Check size={13} />
+                          </Show>
+                        </span>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+
+              <p class="chat-composer-approval-note">
+                <AlertTriangle size={11} />
+                <span>{zh.approvalSafetyNote}</span>
+              </p>
             </div>
           </Portal>
         )}

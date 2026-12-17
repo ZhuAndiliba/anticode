@@ -24,6 +24,20 @@ import { isCompositionKey } from "./lib/composerKeyboard";
 import { restoreOverlayFocus, trapOverlayTab } from "./lib/overlayFocus";
 import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporter, captureDraftRemoval, draftArchive, draftContents, findRestoredTemporaryCascadeId, unpackDraftArchive, type DraftMutation, type DraftSnapshot } from "./lib/draftStorage";
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
+import {
+  conversationApprovalKey,
+  copyConversationApprovalOverride,
+  deleteConversationApprovalOverrides,
+  evaluateConversationApprovals,
+  loadConversationApprovalOverrides,
+  migrateConversationApprovalOverride,
+  normalizeApprovalPolicy,
+  resolveConversationApprovalPolicy,
+  saveConversationApprovalOverrides,
+  setConversationApprovalOverride,
+  type ConversationApprovalOverride,
+  type ConversationApprovalOverrides,
+} from "./lib/conversationApproval";
 import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
@@ -939,8 +953,10 @@ function App() {
     info: FileLinkInfo;
   } | null>(null);
 
-  // Per-chat goals (/goal), /btw side threads, unread notifications, stall tick, toast
+  // Per-chat goals (/goal), approval overrides, /btw side threads, unread notifications, stall tick, toast
   const [goalVersion, setGoalVersion] = createSignal(0);
+  const [conversationApprovalOverrides, setConversationApprovalOverrides] =
+    createSignal<ConversationApprovalOverrides>(loadConversationApprovalOverrides());
   const [btwThreads, setBtwThreads] = createStore<Record<string, ManagedBtwThread[]>>({});
   const [unreadMap, setUnreadMap] = createSignal<Record<string, UnreadEntry>>({});
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
@@ -969,6 +985,102 @@ function App() {
   const epochs = new Map<string, number>();
   const slashFetchInflight = new Set<string>();
   const historySyncInflight = new Set<string>();
+  const autoApprovedByConversation = new Map<string, Set<string>>();
+
+  function updateConversationApprovalOverrides(
+    updater: (prev: ConversationApprovalOverrides) => ConversationApprovalOverrides,
+  ) {
+    let changed = false;
+    let updated: ConversationApprovalOverrides | undefined;
+    setConversationApprovalOverrides((prev) => {
+      const next = updater(prev);
+      if (next !== prev) {
+        changed = true;
+        updated = next;
+      }
+      return next;
+    });
+    if (changed && updated) {
+      saveConversationApprovalOverrides(updated);
+    }
+  }
+
+  function migrateConversationApproval(host: string, fromCascade: string, toCascade: string) {
+    updateConversationApprovalOverrides((prev) =>
+      migrateConversationApprovalOverride(prev, host, fromCascade, toCascade),
+    );
+  }
+
+  function copyConversationApproval(host: string, fromCascade: string, toCascade: string) {
+    updateConversationApprovalOverrides((prev) =>
+      copyConversationApprovalOverride(prev, host, fromCascade, toCascade),
+    );
+  }
+
+  function clearDeletedConversationApprovals(host: string, deleted: ReadonlySet<string>) {
+    for (const cascadeId of deleted) {
+      const convKey = conversationApprovalKey(host, cascadeId);
+      if (convKey) autoApprovedByConversation.delete(convKey);
+    }
+    updateConversationApprovalOverrides((prev) =>
+      deleteConversationApprovalOverrides(prev, host, deleted),
+    );
+  }
+
+  function enforceConversationApprovalPolicy(
+    host: string,
+    project: string,
+    cascadeId: string,
+    approvals: readonly PendingApproval[],
+  ): { manualCount: number } {
+    if (!host || !cascadeId || approvals.length === 0) {
+      return { manualCount: approvals.length };
+    }
+    const { autoApprove, requireManual } = evaluateConversationApprovals({
+      overrides: conversationApprovalOverrides(),
+      host,
+      cascadeId,
+      globalDefault: settings().approvalPolicy,
+      approvals,
+    });
+    if (autoApprove.length > 0) {
+      const convKey = conversationApprovalKey(host, cascadeId);
+      let seen = autoApprovedByConversation.get(convKey);
+      if (!seen) {
+        if (autoApprovedByConversation.size >= 200) {
+          const oldestKey = autoApprovedByConversation.keys().next().value;
+          if (oldestKey !== undefined) autoApprovedByConversation.delete(oldestKey);
+        }
+        seen = new Set<string>();
+        autoApprovedByConversation.set(convKey, seen);
+      }
+      for (const item of autoApprove) {
+        const aKey = approvalKey(item);
+        if (seen.has(aKey)) continue;
+        seen.add(aKey);
+        const scopedSeen = seen;
+        void invoke("respond_approval", {
+          host,
+          project,
+          cascadeId,
+          response: {
+            trajectoryId: item.trajectoryId,
+            stepIndex: item.stepIndex,
+            variant: item.variant,
+            confirm: true,
+            ...(item.variant === "runCommand" && item.commandLine
+              ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
+              : {}),
+            ...(item.pathUri ? { pathUri: item.pathUri } : {}),
+            ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
+          },
+        }).catch(() => {
+          scopedSeen.delete(aKey);
+        });
+      }
+    }
+    return { manualCount: requireManual.length };
+  }
 
   function showToast(text: string, kind: "info" | "success" | "error" = "info", action?: ToastAction) {
     const id = ++toastSeq;
@@ -1026,6 +1138,30 @@ function App() {
         hostHistory(host.alias).items.some((conv) => matches(conv.title)),
     ),
   );
+
+  const globalApprovalPolicy = createMemo(() =>
+    normalizeApprovalPolicy(settings().approvalPolicy, "ask"),
+  );
+  const activeConversationApproval = createMemo(() =>
+    resolveConversationApprovalPolicy(
+      conversationApprovalOverrides(),
+      selectedHost(),
+      selectedCascade(),
+      settings().approvalPolicy,
+    ),
+  );
+
+  function setActiveConversationApprovalPolicy(nextOverride: ConversationApprovalOverride) {
+    const host = selectedHost();
+    if (!host) return;
+    const currentCascade = selectedCascade();
+    const cascadeId = currentCascade || ensureTempCascade(host, selectedPath(), false);
+    if (!cascadeId) return;
+    if (!currentCascade) selectCascade(cascadeId);
+    updateConversationApprovalOverrides((prev) =>
+      setConversationApprovalOverride(prev, host, cascadeId, nextOverride),
+    );
+  }
 
   const activeTempByProject = new Map<string, string>();
   const activePersistedCascade = () => persistedCascadeId(selectedCascade());
@@ -2324,7 +2460,6 @@ function App() {
       const epoch = epochs.get(host);
       let hydrated = false;
       let wasRunning = false;
-      const autoApprovedKeys = new Set<string>();
 
       const initialKey = makeChatKey(host, activeProject, cascadeId);
       const existingInitial = chats[initialKey];
@@ -2536,38 +2671,16 @@ function App() {
           setChats(finalKey, "lastErrorDiagnosis", null);
         }
 
-        // Auto-approval policy (strictly never auto-approves askQuestion / deploy / elicitation)
+        // Per-conversation auto-approval policy (strictly isolated by (host, cascadeId);
+        // never auto-approves askQuestion / deploy / elicitation)
         if (event.approvals.length > 0) {
-          const policy = settings().approvalPolicy || "ask";
-          if (policy === "auto_safe" || policy === "auto_all") {
-            for (const item of event.approvals) {
-              const aKey = approvalKey(item);
-              if (autoApprovedKeys.has(aKey)) continue;
-              const isStructured = ["askQuestion", "deploy", "elicitation"].includes(item.variant);
-              if (isStructured) continue;
-              if (policy === "auto_safe" && item.variant === "runCommand") continue;
-              autoApprovedKeys.add(aKey);
-              void invoke("respond_approval", {
-                host,
-                project: resolvedProject,
-                cascadeId: event.cascadeId,
-                response: {
-                  trajectoryId: item.trajectoryId,
-                  stepIndex: item.stepIndex,
-                  variant: item.variant,
-                  confirm: true,
-                  ...(item.variant === "runCommand" && item.commandLine
-                    ? { proposedCommandLine: item.commandLine, submittedCommandLine: item.commandLine }
-                    : {}),
-                  ...(item.pathUri ? { pathUri: item.pathUri } : {}),
-                  ...(item.supportsScope ? { scope: "PERMISSION_SCOPE_ONCE" } : {}),
-                },
-              }).catch(() => {
-                autoApprovedKeys.delete(aKey);
-              });
-            }
-          }
-          if (prevApprovalsCount === 0) {
+          const { manualCount } = enforceConversationApprovalPolicy(
+            host,
+            resolvedProject,
+            event.cascadeId,
+            event.approvals,
+          );
+          if (prevApprovalsCount === 0 && manualCount > 0) {
             notifyIfNeeded("approval", host, resolvedProject, event.cascadeId);
           }
         }
@@ -3200,6 +3313,7 @@ function App() {
         ? ensureTempCascade(host, selectedPath(), false)
         : "";
       clearDeletedConversationDrafts(host, new Set([conv.cascadeId]));
+      clearDeletedConversationApprovals(host, new Set([conv.cascadeId]));
       clearDeletedReadingState(host, new Set([conv.cascadeId]), fallback);
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         selectCascade(fallback);
@@ -3238,6 +3352,7 @@ function App() {
         ? ensureTempCascade(host, selectedPath(), false)
         : "";
       clearDeletedConversationDrafts(host, deleted);
+      clearDeletedConversationApprovals(host, deleted);
       clearDeletedReadingState(host, deleted, fallback);
       setHistory(
         hostKey(host),
@@ -3872,6 +3987,7 @@ function App() {
 
   function migrateGoalAndSideState(host: string, project: string, fromCascade: string, toCascade: string) {
     if (fromCascade === toCascade || !toCascade) return;
+    migrateConversationApproval(host, fromCascade, toCascade);
     const fromGoalKey = goalStorageKey(host, project, fromCascade);
     const toGoalKey = goalStorageKey(host, project, toCascade);
     const existingGoal = readStoredGoal(fromGoalKey);
@@ -4774,6 +4890,7 @@ function App() {
       if (host && project && isTemporaryCascadeId(current) && isTempChatEmpty(host, project, current)) {
         const restoredTemp = findRestoredTemporaryCascadeId(Object.keys(stored), host, project);
         if (restoredTemp && restoredTemp !== current) {
+          migrateConversationApproval(host, current, restoredTemp);
           activeTempByProject.set(makeProjectScopeKey(host, project), restoredTemp);
           selectCascade(restoredTemp);
           setConversationNavigation(({ locations, index }) =>
@@ -5340,6 +5457,9 @@ function App() {
       if (targetStarted) return;
       targetStarted = true;
       finalCascadeId = id;
+      if (id && id !== cascadeId) {
+        copyConversationApproval(host, cascadeId, id);
+      }
       const nextKey = makeChatKey(host, project, id);
       const showTarget = chatKey() === sourceKey;
       const fresh = stepIndex === 0 && id !== cascadeId;
@@ -5395,8 +5515,16 @@ function App() {
         case "approvals": {
           const prevCount = chats[activeKey]?.approvals?.length ?? 0;
           setChats(activeKey, "approvals", event.items);
-          if (prevCount === 0 && event.items.length > 0) {
-            notifyIfNeeded("approval", host, project, finalCascadeId);
+          if (event.items.length > 0) {
+            const { manualCount } = enforceConversationApprovalPolicy(
+              host,
+              project,
+              finalCascadeId,
+              event.items,
+            );
+            if (prevCount === 0 && manualCount > 0) {
+              notifyIfNeeded("approval", host, project, finalCascadeId);
+            }
           }
           break;
         }
@@ -7063,6 +7191,10 @@ function App() {
                               onSelectModel={(id) => setSessions(hostKey(selectedHost()), "model", id)}
                               selectedEffort={selectedEffort()}
                               onSelectEffort={setSelectedEffort}
+                              approvalPolicyOverride={activeConversationApproval().overridePolicy}
+                              effectiveApprovalPolicy={activeConversationApproval().effectivePolicy}
+                              globalApprovalPolicy={globalApprovalPolicy()}
+                              onSelectApprovalPolicy={setActiveConversationApprovalPolicy}
                               images={composerImages[chatKey()] ?? []}
                               onImagesChange={(next) => setComposerImages(chatKey(), next)}
                               quotes={composerQuotes[chatKey()] ?? []}

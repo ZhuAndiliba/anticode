@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CONVERSATION_APPROVAL_STORAGE_KEY,
+  clearHostConversationApprovalOverrides,
+  conversationApprovalKey,
+  copyConversationApprovalOverride,
+  deleteConversationApprovalOverrides,
+  evaluateConversationApprovals,
+  isNonAutoApprovableVariant,
+  isPersistedApprovalCascadeId,
+  loadConversationApprovalOverrides,
+  migrateConversationApprovalOverride,
+  normalizeApprovalPolicy,
+  parseApprovalPolicyOverride,
+  parseConversationApprovalKey,
+  pruneConversationApprovalOverrides,
+  resolveConversationApprovalPolicy,
+  saveConversationApprovalOverrides,
+  setConversationApprovalOverride,
+  shouldAutoApproveItem,
+} from "./conversationApproval.ts";
+
+function createMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    setItem(key, value) {
+      map.set(key, String(value));
+    },
+    removeItem(key) {
+      map.delete(key);
+    },
+    dump() {
+      return Object.fromEntries(map.entries());
+    },
+  };
+}
+
+test("normalizes and parses approval policies safely", () => {
+  assert.equal(normalizeApprovalPolicy("ask"), "ask");
+  assert.equal(normalizeApprovalPolicy("AUTO_SAFE"), "auto_safe");
+  assert.equal(normalizeApprovalPolicy("  auto_all  "), "auto_all");
+  assert.equal(normalizeApprovalPolicy("unknown"), "ask");
+  assert.equal(normalizeApprovalPolicy(undefined, "auto_safe"), "auto_safe");
+  assert.equal(parseApprovalPolicyOverride(""), null);
+  assert.equal(parseApprovalPolicyOverride("default"), null);
+  assert.equal(parseApprovalPolicyOverride(null), null);
+  assert.equal(parseApprovalPolicyOverride("auto_all"), "auto_all");
+});
+
+test("keys isolate host aliases with special characters and prototype property names", () => {
+  const k1 = conversationApprovalKey("host:a::b", "c1");
+  const k2 = conversationApprovalKey("host:a", "b::c1");
+  assert.notEqual(k1, k2);
+  assert.deepEqual(parseConversationApprovalKey(k1), ["host:a::b", "c1"]);
+  assert.deepEqual(parseConversationApprovalKey(k2), ["host:a", "b::c1"]);
+  assert.equal(conversationApprovalKey("", "c1"), "");
+  assert.equal(conversationApprovalKey("local", ""), "");
+  assert.equal(parseConversationApprovalKey("not-json"), null);
+
+  // Prototype-like host or cascade strings do not collide with Object.prototype
+  const protoOverrides = {};
+  const resolved = resolveConversationApprovalPolicy(protoOverrides, "toString", "constructor", "auto_safe");
+  assert.deepEqual(resolved, {
+    effectivePolicy: "auto_safe",
+    isOverridden: false,
+    overridePolicy: null,
+  });
+});
+
+test("resolves inherited global default vs per-conversation override cleanly", () => {
+  let overrides = {};
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", "conv-1", "ask"), {
+    effectivePolicy: "ask",
+    isOverridden: false,
+    overridePolicy: null,
+  });
+
+  // Explicit override to auto_all
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-1", "auto_all", 1000);
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", "conv-1", "ask"), {
+    effectivePolicy: "auto_all",
+    isOverridden: true,
+    overridePolicy: "auto_all",
+  });
+
+  // Explicit override to ask stays pinned even if global default later changes to auto_all
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-2", "ask", 1001);
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", "conv-2", "auto_all"), {
+    effectivePolicy: "ask",
+    isOverridden: true,
+    overridePolicy: "ask",
+  });
+
+  // Clearing override (null) restores global default inheritance
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-1", null, 1002);
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", "conv-1", "auto_safe"), {
+    effectivePolicy: "auto_safe",
+    isOverridden: false,
+    overridePolicy: null,
+  });
+});
+
+test("binds draft/temporary composer policy to newly assigned cascadeId on start", () => {
+  const tempId = "__new__:temp-1";
+  assert.equal(isPersistedApprovalCascadeId(tempId), false);
+  assert.equal(isPersistedApprovalCascadeId("__new__"), false);
+  assert.equal(isPersistedApprovalCascadeId(""), false);
+  assert.equal(isPersistedApprovalCascadeId("cascade-real-1"), true);
+
+  let overrides = {};
+  overrides = setConversationApprovalOverride(overrides, "local", tempId, "auto_all", 100);
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", tempId, "ask"), {
+    effectivePolicy: "auto_all",
+    isOverridden: true,
+    overridePolicy: "auto_all",
+  });
+
+  // Once StartCascade/dispatch_message returns a real cascadeId, migrate the draft choice
+  overrides = migrateConversationApprovalOverride(overrides, "local", tempId, "cascade-real-1", 200);
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", tempId, "ask"), {
+    effectivePolicy: "ask",
+    isOverridden: false,
+    overridePolicy: null,
+  });
+  assert.deepEqual(resolveConversationApprovalPolicy(overrides, "local", "cascade-real-1", "ask"), {
+    effectivePolicy: "auto_all",
+    isOverridden: true,
+    overridePolicy: "auto_all",
+  });
+
+  // Migrating a draft that inherited default (no override) leaves the new cascade inheriting default
+  const untouched = migrateConversationApprovalOverride(overrides, "local", "__new__:temp-2", "cascade-real-2", 300);
+  assert.equal(untouched, overrides);
+  assert.deepEqual(resolveConversationApprovalPolicy(untouched, "local", "cascade-real-2", "auto_safe"), {
+    effectivePolicy: "auto_safe",
+    isOverridden: false,
+    overridePolicy: null,
+  });
+});
+
+test("copyConversationApprovalOverride preserves source policy on edit-and-resend recreate without clobbering existing target", () => {
+  let overrides = setConversationApprovalOverride({}, "local", "conv-orig", "auto_safe", 100);
+  overrides = copyConversationApprovalOverride(overrides, "local", "conv-orig", "conv-recreated", 200);
+  assert.equal(resolveConversationApprovalPolicy(overrides, "local", "conv-orig", "ask").effectivePolicy, "auto_safe");
+  assert.equal(resolveConversationApprovalPolicy(overrides, "local", "conv-recreated", "ask").effectivePolicy, "auto_safe");
+
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-recreated", "ask", 250);
+  const preserved = copyConversationApprovalOverride(overrides, "local", "conv-orig", "conv-recreated", 300);
+  assert.equal(resolveConversationApprovalPolicy(preserved, "local", "conv-recreated", "auto_all").effectivePolicy, "ask");
+});
+
+test("persists real overrides across restarts, omits temporary drafts, prunes oldest, and cleans up deleted conversations", () => {
+  const storage = createMemoryStorage();
+  let overrides = {};
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-old", "auto_safe", 10);
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-mid", "auto_all", 20);
+  overrides = setConversationApprovalOverride(overrides, "ssh-prod", "conv-new", "ask", 30);
+  overrides = setConversationApprovalOverride(overrides, "local", "__new__:temp-ephemeral", "auto_all", 40);
+
+  saveConversationApprovalOverrides(overrides, storage, 2);
+
+  // Reloading simulates app restart: temp draft omitted, oldest real entry pruned (maxEntries = 2)
+  const reloaded = loadConversationApprovalOverrides(storage, 10);
+  assert.equal(Object.keys(reloaded).length, 2);
+  assert.equal(resolveConversationApprovalPolicy(reloaded, "local", "conv-old", "ask").isOverridden, false);
+  assert.equal(resolveConversationApprovalPolicy(reloaded, "local", "__new__:temp-ephemeral", "ask").isOverridden, false);
+  assert.equal(resolveConversationApprovalPolicy(reloaded, "local", "conv-mid", "ask").effectivePolicy, "auto_all");
+  assert.equal(resolveConversationApprovalPolicy(reloaded, "ssh-prod", "conv-new", "auto_all").effectivePolicy, "ask");
+
+  // Deleting conversations removes only matching (host, cascadeId) entries
+  const afterDelete = deleteConversationApprovalOverrides(reloaded, "local", new Set(["conv-mid", "conv-new"]));
+  assert.equal(resolveConversationApprovalPolicy(afterDelete, "local", "conv-mid", "ask").isOverridden, false);
+  // Same cascadeId on a different host is untouched
+  assert.equal(resolveConversationApprovalPolicy(afterDelete, "ssh-prod", "conv-new", "auto_all").effectivePolicy, "ask");
+
+  // Clearing host removes remaining overrides for that host and clears storage key when empty
+  const afterHostClear = clearHostConversationApprovalOverrides(afterDelete, "ssh-prod");
+  assert.equal(Object.keys(afterHostClear).length, 0);
+  saveConversationApprovalOverrides(afterHostClear, storage);
+  assert.equal(storage.getItem(CONVERSATION_APPROVAL_STORAGE_KEY), null);
+});
+
+test("handles malformed storage entries and bounded pruning gracefully", () => {
+  const corruptStorage = createMemoryStorage({
+    [CONVERSATION_APPROVAL_STORAGE_KEY]: "{not-valid-json",
+  });
+  assert.deepEqual(loadConversationApprovalOverrides(corruptStorage), {});
+
+  const mixedStorage = createMemoryStorage({
+    [CONVERSATION_APPROVAL_STORAGE_KEY]: JSON.stringify({
+      version: 1,
+      entries: {
+        [conversationApprovalKey("local", "valid-1")]: { policy: "auto_all", updatedAt: 50 },
+        [conversationApprovalKey("local", "__new__:temp-1")]: { policy: "auto_all", updatedAt: 99 },
+        [conversationApprovalKey("local", "bad-policy")]: { policy: "yolo", updatedAt: 80 },
+        "bad-key": { policy: "ask", updatedAt: 70 },
+      },
+    }),
+  });
+  const loaded = loadConversationApprovalOverrides(mixedStorage);
+  assert.deepEqual(Object.keys(loaded), [conversationApprovalKey("local", "valid-1")]);
+
+  const pruned = pruneConversationApprovalOverrides(
+    {
+      [conversationApprovalKey("local", "c1")]: { policy: "ask", updatedAt: 1 },
+      [conversationApprovalKey("local", "c2")]: { policy: "auto_safe", updatedAt: 3 },
+      [conversationApprovalKey("local", "c3")]: { policy: "auto_all", updatedAt: 2 },
+    },
+    2,
+  );
+  assert.deepEqual(Object.keys(pruned).sort(), [
+    conversationApprovalKey("local", "c2"),
+    conversationApprovalKey("local", "c3"),
+  ]);
+});
+
+test("enforces Host safety boundary: NEVER auto-approves askQuestion, deploy, or elicitation under any policy", () => {
+  const blockedVariants = ["askQuestion", "deploy", "elicitation"];
+  const policies = ["ask", "auto_safe", "auto_all"];
+
+  for (const variant of blockedVariants) {
+    assert.equal(isNonAutoApprovableVariant(variant), true);
+    for (const policy of policies) {
+      assert.equal(
+        shouldAutoApproveItem({ variant }, policy),
+        false,
+        `${variant} must NEVER be auto-approved under ${policy}`,
+      );
+    }
+  }
+
+  // Policy matrix for other tool variants
+  assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "ask"), false);
+  assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "ls" }, "ask"), false);
+
+  assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_safe"), true);
+  assert.equal(shouldAutoApproveItem({ variant: "mcp" }, "auto_safe"), true);
+  assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "rm -rf /tmp/x" }, "auto_safe"), false);
+
+  assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_all"), true);
+  assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "npm test" }, "auto_all"), true);
+});
+
+test("strictly isolates parallel conversations across same host and across different hosts", () => {
+  let overrides = {};
+  // Conversation A on local is auto_all; Conversation B on local inherits global "ask";
+  // Conversation C on local is auto_safe; Same cascadeId as A on ssh-prod is explicitly "ask"
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-A", "auto_all", 10);
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-C", "auto_safe", 11);
+  overrides = setConversationApprovalOverride(overrides, "ssh-prod", "conv-A", "ask", 12);
+
+  const incomingApprovals = [
+    { id: "1", variant: "filePermission", pathUri: "file:///repo/a.ts" },
+    { id: "2", variant: "runCommand", commandLine: "npm test" },
+    { id: "3", variant: "askQuestion" },
+    { id: "4", variant: "deploy" },
+    { id: "5", variant: "elicitation" },
+  ];
+
+  // Conversation A (local -> auto_all): auto-approves filePermission & runCommand, NEVER structured prompts
+  const resA = evaluateConversationApprovals({
+    overrides,
+    host: "local",
+    cascadeId: "conv-A",
+    globalDefault: "ask",
+    approvals: incomingApprovals,
+  });
+  assert.equal(resA.effectivePolicy, "auto_all");
+  assert.equal(resA.isOverridden, true);
+  assert.deepEqual(resA.autoApprove.map((x) => x.id), ["1", "2"]);
+  assert.deepEqual(resA.requireManual.map((x) => x.id), ["3", "4", "5"]);
+
+  // Conversation B (local -> inherits global "ask"): NOTHING auto-approved, unaffected by conv-A!
+  const resB = evaluateConversationApprovals({
+    overrides,
+    host: "local",
+    cascadeId: "conv-B",
+    globalDefault: "ask",
+    approvals: incomingApprovals,
+  });
+  assert.equal(resB.effectivePolicy, "ask");
+  assert.equal(resB.isOverridden, false);
+  assert.deepEqual(resB.autoApprove.map((x) => x.id), []);
+  assert.deepEqual(resB.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5"]);
+
+  // Conversation C (local -> auto_safe): auto-approves filePermission only, blocks runCommand & structured
+  const resC = evaluateConversationApprovals({
+    overrides,
+    host: "local",
+    cascadeId: "conv-C",
+    globalDefault: "ask",
+    approvals: incomingApprovals,
+  });
+  assert.equal(resC.effectivePolicy, "auto_safe");
+  assert.equal(resC.isOverridden, true);
+  assert.deepEqual(resC.autoApprove.map((x) => x.id), ["1"]);
+  assert.deepEqual(resC.requireManual.map((x) => x.id), ["2", "3", "4", "5"]);
+
+  // Same cascadeId "conv-A" on a different host ("ssh-prod" -> explicit "ask") stays completely isolated!
+  const resRemoteA = evaluateConversationApprovals({
+    overrides,
+    host: "ssh-prod",
+    cascadeId: "conv-A",
+    globalDefault: "auto_all",
+    approvals: incomingApprovals,
+  });
+  assert.equal(resRemoteA.effectivePolicy, "ask");
+  assert.equal(resRemoteA.isOverridden, true);
+  assert.deepEqual(resRemoteA.autoApprove.map((x) => x.id), []);
+  assert.deepEqual(resRemoteA.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5"]);
+});
