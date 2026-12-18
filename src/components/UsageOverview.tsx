@@ -9,7 +9,6 @@ import {
   Coins,
   Copy,
   Cpu,
-  Database,
   Flame,
   LogIn,
   LogOut,
@@ -109,9 +108,9 @@ export type UsageOverviewProps = {
 
 const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
   { label: commonText.close, tokens: 0 },
-  { label: "80K", tokens: 80_000 },
-  { label: "120K", tokens: 120_000 },
-  { label: "160K", tokens: 160_000 },
+  { label: "256K", tokens: 256_000 },
+  { label: "512K", tokens: 512_000 },
+  { label: "1M", tokens: 1_000_000 },
 ];
 
 const RANGE_OPTIONS: readonly { value: DateRangePreset; label: string }[] = [
@@ -830,12 +829,6 @@ export function UsageOverview(props: UsageOverviewProps) {
             </Show>
             <div class="ov-title-group">
               <h1>{props.embedded ? zh.h1 : zh.h12}</h1>
-              <span class="ov-meta-pill" title={zh.title2}>
-                <Database size={12} />
-                <span>
-                  {dashboard()?.dataDir ?? "antigravity"} ({dashboard()?.scannedFiles ?? 0}{zh.span2}
-                </span>
-              </span>
             </div>
           </div>
 

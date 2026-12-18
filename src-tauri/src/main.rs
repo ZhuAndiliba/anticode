@@ -4743,6 +4743,128 @@ fn request_app_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+#[cfg(target_os = "macos")]
+const MENU_CLOSE_TAB_ID: &str = "menu_close_tab";
+#[cfg(target_os = "macos")]
+const MENU_CLOSE_WINDOW_ID: &str = "menu_close_window";
+#[cfg(target_os = "macos")]
+const MENU_CLOSE_WINDOW_WIN_ID: &str = "menu_close_window_win";
+
+#[cfg(target_os = "macos")]
+fn setup_macos_app_menu(app: &tauri::App) -> Result<()> {
+    use tauri::menu::{
+        AboutMetadata, HELP_SUBMENU_ID, Menu, MenuItem, PredefinedMenuItem, Submenu,
+        WINDOW_SUBMENU_ID,
+    };
+
+    let pkg_info = app.package_info();
+    let config = app.config();
+    let app_title = config
+        .product_name
+        .clone()
+        .unwrap_or_else(|| pkg_info.name.clone());
+    let about_metadata = AboutMetadata {
+        name: Some(app_title.clone()),
+        version: Some(pkg_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+
+    let app_menu = Submenu::with_items(
+        app,
+        app_title,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let close_tab_item =
+        MenuItem::with_id(app, MENU_CLOSE_TAB_ID, "关闭标签页", true, Some("CmdOrCtrl+W"))?;
+    let close_window_item = MenuItem::with_id(
+        app,
+        MENU_CLOSE_WINDOW_ID,
+        "关闭窗口",
+        true,
+        Some("Shift+CmdOrCtrl+W"),
+    )?;
+    let file_menu = Submenu::with_items(app, "文件", true, &[&close_tab_item, &close_window_item])?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let view_menu = Submenu::with_items(
+        app,
+        "视图",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, None)?],
+    )?;
+
+    let window_close_item =
+        MenuItem::with_id(app, MENU_CLOSE_WINDOW_WIN_ID, "关闭窗口", true, None::<&str>)?;
+    let window_menu = Submenu::with_id_and_items(
+        app,
+        WINDOW_SUBMENU_ID,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &window_close_item,
+        ],
+    )?;
+
+    let help_menu = Submenu::with_id_and_items(app, HELP_SUBMENU_ID, "帮助", true, &[])?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+            &help_menu,
+        ],
+    )?;
+
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, event| match event.id.as_ref() {
+        MENU_CLOSE_TAB_ID => {
+            let _ = app.emit("app:close-active-tab", ());
+        }
+        MENU_CLOSE_WINDOW_ID | MENU_CLOSE_WINDOW_WIN_ID => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.close();
+            }
+        }
+        _ => {}
+    });
+    Ok(())
+}
+
 fn setup_system_tray(app: &tauri::App) -> Result<bool> {
     use tauri::{
         menu::{Menu, MenuItem},
@@ -4869,6 +4991,10 @@ fn main() {
                     false
                 }
             };
+            #[cfg(target_os = "macos")]
+            if let Err(err) = setup_macos_app_menu(app) {
+                logging::error(&format!("failed to initialize macOS app menu: {err:#}"));
+            }
             let plugins_dir = config_dir.join("plugins");
             app.manage(AppState {
                 ssh: ssh_store,

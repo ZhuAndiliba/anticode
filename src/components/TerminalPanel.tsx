@@ -64,6 +64,7 @@ type Props = {
   onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
   onOpenLocation?: (host: string, project: string, location: { path: string; startLine?: number; endLine?: number; column?: number }) => void;
   terminalSettings?: EditorTerminalSettingsInput;
+  closeActiveTabSeq?: number;
 };
 
 const XTERM_THEME_DARK: ITheme = {
@@ -456,6 +457,16 @@ export function TerminalPanel(props: Props) {
       setActiveId(fallback);
     }
   }
+
+  let lastCloseTabSeq = untrack(() => props.closeActiveTabSeq ?? 0);
+  createEffect(() => {
+    const seq = props.closeActiveTabSeq ?? 0;
+    if (seq === lastCloseTabSeq) return;
+    lastCloseTabSeq = seq;
+    if (!untrack(() => props.visible)) return;
+    const id = untrack(activeId);
+    if (id) void closeTab(id);
+  });
 
   function defaultTabTitle(tab: TerminalTab): string {
     return `${terminalText.tabLabel(tab.index)} (${tab.hostLabel})`;

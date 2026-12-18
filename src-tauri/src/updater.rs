@@ -6,13 +6,13 @@ use std::time::Duration;
 use url::Url;
 
 pub const GITHUB_REPO_OWNER: &str = "ZhuAndiliba";
-pub const GITHUB_REPO_NAME: &str = "antigravity-desktop";
+pub const GITHUB_REPO_NAME: &str = "anticode";
 pub const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/ZhuAndiliba/antigravity-desktop/releases/latest";
+    "https://api.github.com/repos/ZhuAndiliba/anticode/releases/latest";
 pub const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest";
+    "https://github.com/ZhuAndiliba/anticode/releases/latest";
 pub const GITHUB_RELEASES_URL: &str =
-    "https://github.com/ZhuAndiliba/antigravity-desktop/releases";
+    "https://github.com/ZhuAndiliba/anticode/releases";
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,7 +438,7 @@ mod tests {
         let json = r#"{
             "tag_name": "v0.3.5",
             "name": "v0.3.5",
-            "html_url": "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5",
+            "html_url": "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5",
             "body": "  修复 macOS 标题栏与检查更新问题。\n",
             "draft": false,
             "prerelease": false,
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(res.latest_version.as_deref(), Some("0.3.5"));
         assert_eq!(
             res.release_url,
-            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5"
+            "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5"
         );
         assert_eq!(res.notes.as_deref(), Some("修复 macOS 标题栏与检查更新问题。"));
         assert_eq!(res.published_at.as_deref(), Some("2026-12-17T10:00:00Z"));
@@ -461,7 +461,7 @@ mod tests {
     fn parse_github_release_reports_up_to_date_for_same_or_older_or_draft() {
         let same_json = r#"{
             "tag_name": "v0.3.4",
-            "html_url": "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.4",
+            "html_url": "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.4",
             "body": "未签名的桌面安装包，不提供自动更新。",
             "draft": false
         }"#;
@@ -473,7 +473,7 @@ mod tests {
 
         let draft_json = r#"{
             "tag_name": "v0.4.0",
-            "html_url": "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.4.0",
+            "html_url": "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.4.0",
             "body": "草稿",
             "draft": true
         }"#;
@@ -499,7 +499,7 @@ mod tests {
             GITHUB_RELEASES_URL
         );
         assert_eq!(
-            sanitize_release_url(Some("http://github.com/ZhuAndiliba/antigravity-desktop/releases")),
+            sanitize_release_url(Some("http://github.com/ZhuAndiliba/anticode/releases")),
             GITHUB_RELEASES_URL
         );
         assert_eq!(
@@ -508,27 +508,27 @@ mod tests {
         );
         assert_eq!(
             sanitize_release_url(Some(
-                "https://user:pass@github.com/ZhuAndiliba/antigravity-desktop/releases"
+                "https://user:pass@github.com/ZhuAndiliba/anticode/releases"
             )),
             GITHUB_RELEASES_URL
         );
         assert_eq!(
             sanitize_release_url(Some(
-                "https://user@github.com/ZhuAndiliba/antigravity-desktop/releases"
+                "https://user@github.com/ZhuAndiliba/anticode/releases"
             )),
             GITHUB_RELEASES_URL
         );
         assert_eq!(
             sanitize_release_url(Some(
-                "https://github.com:8443/ZhuAndiliba/antigravity-desktop/releases"
+                "https://github.com:8443/ZhuAndiliba/anticode/releases"
             )),
             GITHUB_RELEASES_URL
         );
         assert_eq!(
             sanitize_release_url(Some(
-                "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.6"
+                "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.6"
             )),
-            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.6"
+            "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.6"
         );
     }
 
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn parse_redirect_location_handles_newer_same_and_invalid_targets() {
         let newer = parse_release_tag_from_redirect_location(
-            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5",
+            "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5",
             "0.3.4",
         )
         .expect("should parse newer redirect");
@@ -550,11 +550,11 @@ mod tests {
         assert_eq!(newer.latest_version.as_deref(), Some("0.3.5"));
         assert_eq!(
             newer.release_url,
-            "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5"
+            "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5"
         );
 
         let same = parse_release_tag_from_redirect_location(
-            "/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.4",
+            "/ZhuAndiliba/anticode/releases/tag/v0.3.4",
             "0.3.4",
         )
         .expect("should parse relative redirect");
@@ -563,7 +563,7 @@ mod tests {
 
         assert!(
             parse_release_tag_from_redirect_location(
-                "https://github.com/ZhuAndiliba/antigravity-desktop/releases",
+                "https://github.com/ZhuAndiliba/anticode/releases",
                 "0.3.4",
             )
             .is_err()

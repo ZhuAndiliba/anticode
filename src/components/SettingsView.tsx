@@ -159,9 +159,9 @@ const EXTERNAL_EDITOR_OPTIONS = [
 
 const AUTO_COMPACT_PRESETS = [
   { label: commonText.close, value: 0 },
-  { label: "80K", value: 80_000 },
-  { label: "120K", value: 120_000 },
-  { label: "160K", value: 160_000 },
+  { label: "256K", value: 256_000 },
+  { label: "512K", value: 512_000 },
+  { label: "1M", value: 1_000_000 },
 ] as const;
 
 const STALL_HINT_PRESETS = [
@@ -2085,7 +2085,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       <p class="ls-muted-empty">
                                         {st().supported
                                           ? "点击右上角「拉取官方版本列表」可查看官方最新发布版和历史旧版。"
-                                          : zh.lsMutedEmpty3}
+                                          : st().unsupportedReason || zh.lsMutedEmpty3}
                                       </p>
                                     }
                                   >

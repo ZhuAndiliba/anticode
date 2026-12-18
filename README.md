@@ -4,10 +4,10 @@
 <p align="center">无需安装完整官方桌面应用，轻量客户端直连本机与 WSL2，内置独立 SSH、LS 多版本管理与原生 Swarm。</p>
 <p align="center">非官方开源客户端 · macOS / Windows / Linux · GPL-3.0</p>
 <p align="center">
-  <a href="https://zhuandiliba.github.io/antigravity-desktop/">项目官网</a> ·
-  <a href="https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest">下载客户端</a> ·
+  <a href="https://zhuandiliba.github.io/anticode/">项目官网</a> ·
+  <a href="https://github.com/ZhuAndiliba/anticode/releases/latest">下载客户端</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="https://github.com/ZhuAndiliba/antigravity-desktop/issues">反馈问题</a>
+  <a href="https://github.com/ZhuAndiliba/anticode/issues">反馈问题</a>
 </p>
 
 ![工作区界面示意：本机 / WSL / SSH 项目、Antigravity 对话、代码和终端](website/assets/workspace.svg)
@@ -21,7 +21,7 @@
 - **客户端与 LS 多版本统一管理**：在配置页统一管理本机 / WSL / SSH 客户端，每个环境独立管理官方语言服务器（`language_server`）——支持探测并免下载导入已有官方 LS、带实时进度下载校验、安全切换与失败回滚、卸载清理、检查官方新版本及自定义 LS 路径。
 - **复用现有开发环境与官方能力**：Agent、项目文件和终端直接运行在对应目标环境中，沿用既有工具链与依赖；直接接入官方 `language_server`（而非 `agy` CLI、ACP 或远程控制包装），支持模型选择、流式对话、服务端历史与原生 Swarm 协作。
 
-客户端免费开源；模型服务仍需有效的 Antigravity 账号和可用额度。目前独立官方 LS 自动下载覆盖 Linux x86-64 环境（远程 SSH 主机、本机 Linux 与 Windows WSL2）；Windows 原生本机 LS 支持探测导入已有官方安装或配置自定义路径（Windows 用户亦可开箱直连内置 WSL2）。客户端尚未覆盖官方应用的全部功能，详见[当前边界](#当前边界)。
+客户端免费开源；模型服务仍需有效的 Antigravity 账号和可用额度。独立官方 LS 在线下载与校验现已覆盖 Linux x86-64 / ARM64（远程 SSH 主机、本机 Linux 与 Windows WSL2）、Windows x64 本机（自动从官方安装包提取）与 macOS Apple Silicon / Intel 本机（按需从官方安装包提取），同时也支持免下载导入已有官方安装或配置自定义 LS 路径。客户端尚未覆盖官方应用的全部功能，详见[当前边界](#当前边界)。
 
 ## 它能做什么
 
@@ -39,13 +39,13 @@
 
 ## 下载
 
-从 [最新发布页](https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest) 选择安装包。客户端内置纯 Rust SSH 实现，**无需额外安装 OpenSSH 客户端**。
+从 [最新发布页](https://github.com/ZhuAndiliba/anticode/releases/latest) 选择安装包。客户端内置纯 Rust SSH 实现，**无需额外安装 OpenSSH 客户端**。
 
-| 桌面系统 | 已发布安装包                        | 备注                                                        |
-| -------- | ----------------------------------- | ----------------------------------------------------------- |
-| macOS    | Apple Silicon / `aarch64` 的 `.dmg` | 当前未提供 Intel Mac 安装包                                 |
-| Windows  | x64 的 `-setup.exe`                 | 需要 WebView2；启用 WSL2 后可自动发现并直连本机 Linux 发行版 |
-| Linux    | x86-64 的 `.deb`、`.AppImage`       | 需要 GTK 3、WebKitGTK 4.1；AppImage 需要 FUSE 或自行解包    |
+| 桌面系统 | 已发布安装包                                          | 备注                                                        |
+| -------- | ----------------------------------------------------- | ----------------------------------------------------------- |
+| macOS    | Apple Silicon（`aarch64`）与 Intel（`x86_64`）的 `.dmg` | 首次打开未签名包时需在「系统设置 → 隐私与安全性」放行        |
+| Windows  | x64 的 `-setup.exe`、`.msi`                           | 需要 WebView2；启用 WSL2 后可自动发现并直连本机 Linux 发行版 |
+| Linux    | x86-64 与 ARM64（`aarch64`）的 `.deb`、`.rpm`、`.AppImage` | 需要 GTK 3、WebKitGTK 4.1；AppImage 需要 FUSE 或自行解包    |
 
 Linux 安装 `.deb` 示例：
 
@@ -53,7 +53,7 @@ Linux 安装 `.deb` 示例：
 sudo apt install ./anticode_*_amd64.deb
 ```
 
-独立官方 LS 自动下载当前覆盖 **Linux x86-64** 环境（远程 SSH 主机、本机 Linux 与 Windows WSL2）；Windows 原生本机支持探测导入已有官方安装或配置自定义 LS 路径（也可直接使用内置 WSL2 直连）。
+独立官方 LS 在线获取当前覆盖 **Linux x86-64 / ARM64**（远程 SSH 主机、本机 Linux 与 Windows WSL2）、**Windows x64 本机**与 **macOS Apple Silicon / Intel 本机**（Windows / macOS 本机自动从官方安装包按需提取并校验 SHA-256），各平台亦支持免下载导入已有官方安装或配置自定义 LS 路径。
 
 ## 快速开始
 
@@ -71,7 +71,7 @@ sudo apt install ./anticode_*_amd64.deb
 **目标环境要求**：
 
 - **Linux x86-64 环境（远程 SSH 主机、本机 Linux、Windows WSL2）**：需要可访问的项目目录、`curl`、`sha256sum`、`openssl`、`timeout` 和 Python 3.8+，且需能访问官方下载地址及 Antigravity / Google 相关服务；远程 SSH 主机还需允许到远端 loopback 的 TCP 转发。
-- **Windows / macOS 原生本机**：支持探测并导入本机已有官方 Antigravity 安装中的 `language_server`，或配置自定义 LS 路径（Windows 用户可直接选用内置 WSL2 客户端开箱运行 Linux x86-64 LS）。
+- **Windows / macOS 原生本机**：支持在线从官方安装包自动提取并校验 `language_server`，也支持探测并导入本机已有官方 Antigravity 安装或配置自定义 LS 路径（Windows 用户还可直接选用内置 WSL2 客户端运行 Linux LS）。
 - 模型使用仍需有效的 Antigravity 账号和可用额度。
 
 ### 2. 管理语言服务器（LS）版本
@@ -85,7 +85,7 @@ sudo apt install ./anticode_*_amd64.deb
 - **安全切换与失败回滚**：同一客户端可保留多个 LS 版本；连接状态下切换启用版本时会先执行启动健康检查再原子切换，若新版本不可用会自动回滚至原版本。
 - **卸载清理与自定义路径**：支持卸载未启用的历史版本（当前运行中的版本受保护，禁止删除）；高级选项支持为单个客户端配置或清除自定义 LS 可执行文件路径。
 
-> 目前独立官方 LS **自动下载**覆盖 **Linux x86-64**（远程 SSH 主机、本机 Linux 与 Windows WSL2）；**Windows 原生本机**暂不自动下载独立 LS，支持官方安装探测导入或自定义路径（Windows 用户亦可使用内置 WSL2 直连开箱即用）。
+> 独立官方 LS 在线下载与校验现已覆盖 **Linux x86-64 / ARM64**（远程 SSH 主机、本机 Linux 与 Windows WSL2）、**Windows x64 本机**及 **macOS Apple Silicon / Intel 本机**（Windows / macOS 自动从官方安装包提取，无需手动安装官方客户端）。
 
 ### 3. 添加项目、登录并开始对话
 
@@ -127,7 +127,7 @@ Rust 后端
 
 这是早期客户端，不是官方应用的完整替代品：
 
-- **LS 平台覆盖**：目前独立官方 LS 自动下载覆盖 Linux x86-64（远程 SSH 主机、本机 Linux、Windows WSL2）；Windows 原生本机暂不自动下载独立 LS，支持探测导入已有官方安装或自定义路径（Windows 端推荐使用内置 WSL2 直连）；macOS 原生本机同样支持官方安装探测导入、自定义路径或通过 SSH 连接远程 Linux x86-64 主机。
+- **LS 平台覆盖**：独立官方 LS 在线获取已覆盖 Linux x86-64 / ARM64（远程 SSH 主机、本机 Linux、Windows WSL2）、Windows x64 本机与 macOS Apple Silicon / Intel 本机；其他架构（如 Windows ARM64 或非 Linux 远程 SSH 主机）暂不支持在线拉取，可使用免下载导入或自定义路径。
 - **SSH 协议特性**：应用内独立 SSH 支持软件专属 Ed25519 密钥、密码认证与自定义私钥，暂不支持 SSH 主机证书、`ProxyJump` 与 `ProxyCommand`。
 - **私有接口**：依赖版本相关的私有 RPC，上游变更或选用「官方新版（实验）」LS 可能导致不兼容。见 [RPC 清单](docs/antigravity-ls-rpc.md)。
 - **Swarm 视图**：仅覆盖当前项目会话内可观察的协作记录，不是完整官方 sidecar 看板。「空闲」不代表完成，取消执行不会移除成员。
@@ -143,8 +143,8 @@ Debian / Ubuntu 示例：
 
 ```sh
 sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-git clone https://github.com/ZhuAndiliba/antigravity-desktop.git
-cd antigravity-desktop
+git clone https://github.com/ZhuAndiliba/anticode.git
+cd anticode
 npm ci
 npm run tauri -- dev
 ```
@@ -180,7 +180,7 @@ website/                独立静态官网（无需 Node 构建）
 python3 -m http.server 4173 --directory website
 ```
 
-打开 `http://localhost:4173`。修改 `website/` 并提交 `main` 后，Pages 工作流会自动发布该目录，也可以从 Actions 手动触发。首次发布需在 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。官网地址为 <https://zhuandiliba.github.io/antigravity-desktop/>。
+打开 `http://localhost:4173`。修改 `website/` 并提交 `main` 后，Pages 工作流会自动发布该目录，也可以从 Actions 手动触发。首次发布需在 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。官网地址为 <https://zhuandiliba.github.io/anticode/>。
 
 ## 参与贡献
 

@@ -6,12 +6,15 @@ import {
   formatKeyboardEventCombo,
   formatShortcutDisplay,
   formatShortcutTokens,
+  isTerminalControlShortcut,
   isUnmodifiedFunctionShortcut,
   matchesShortcutCombo,
   matchesShortcutSearchQuery,
   migrateLegacyCustomKeybindings,
   parseShortcutCombo,
   platformModifierHint,
+  shouldBypassGlobalShortcut,
+  shouldCloseTabOnShortcut,
 } from "./hotkeys.ts";
 
 const press = (key, modifiers = {}) => ({
@@ -263,3 +266,60 @@ test("matchesShortcutSearchQuery supports macOS modifier aliases without false s
   assert.equal(matchesShortcutSearchQuery("Meta+K", "super+k", "linux"), true);
   assert.equal(matchesShortcutSearchQuery("Meta+K", "win+k", "linux"), false);
 });
+
+test("terminal control shortcuts yield inside xterm without breaking Ctrl+` or macOS Cmd shortcuts", () => {
+  // Plain Ctrl+letter chords are terminal control sequences on all platforms
+  assert.equal(isTerminalControlShortcut("Ctrl+W", "macos"), true);
+  assert.equal(isTerminalControlShortcut("Ctrl+K", "macos"), true);
+  assert.equal(isTerminalControlShortcut("Mod+W", "linux"), true);
+  assert.equal(isTerminalControlShortcut("Mod+P", "windows"), true);
+  assert.equal(isTerminalControlShortcut("Mod+K", "linux"), true);
+
+  // macOS Cmd shortcuts and Ctrl+` / Mod+, / Shift chords are NOT terminal control sequences
+  assert.equal(isTerminalControlShortcut("Mod+W", "macos"), false);
+  assert.equal(isTerminalControlShortcut("Mod+K", "macos"), false);
+  assert.equal(isTerminalControlShortcut("Ctrl+`", "macos"), false);
+  assert.equal(isTerminalControlShortcut("Ctrl+`", "linux"), false);
+  assert.equal(isTerminalControlShortcut("Mod+,", "linux"), false);
+  assert.equal(isTerminalControlShortcut("Mod+Shift+B", "linux"), false);
+
+  // Global shortcut bypass in terminal
+  assert.equal(shouldBypassGlobalShortcut("Mod+K", { inTerminal: true }, "linux"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+P", { inTerminal: true }, "windows"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+K", { inTerminal: true }, "macos"), false);
+  assert.equal(shouldBypassGlobalShortcut("Ctrl+K", { inTerminal: true }, "macos"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+,", { inTerminal: true }, "linux"), false);
+  assert.equal(shouldBypassGlobalShortcut("F2", { inMonaco: true }, "macos"), true);
+  assert.equal(shouldBypassGlobalShortcut("F2", { inTerminal: true }, "linux"), true);
+});
+
+test("shouldCloseTabOnShortcut handles Mod+W cleanly across macOS and Windows/Linux", () => {
+  const cmdW = press("w", { metaKey: true });
+  const ctrlW = press("w", { ctrlKey: true });
+
+  // macOS: Cmd+W closes tabs everywhere (including Terminal); Ctrl+W stays untouched for shell
+  assert.equal(shouldCloseTabOnShortcut(cmdW, { inTerminal: false }, "macos"), true);
+  assert.equal(shouldCloseTabOnShortcut(cmdW, { inTerminal: true }, "macos"), true);
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: false }, "macos"), false);
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: true }, "macos"), false);
+
+  // Windows & Linux: Ctrl+W closes tabs outside xterm, passes through inside xterm
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: false }, "windows"), true);
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: true }, "windows"), false);
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: false }, "linux"), true);
+  assert.equal(shouldCloseTabOnShortcut(ctrlW, { inTerminal: true }, "linux"), false);
+});
+
+test("composer Mod+Z / Mod+Shift+Z / Mod+Y / Mod+R never hijack macOS Ctrl chords", () => {
+  assert.equal(matchesShortcutCombo(press("z", { metaKey: true }), "Mod+Z", "macos"), true);
+  assert.equal(matchesShortcutCombo(press("z", { ctrlKey: true }), "Mod+Z", "macos"), false);
+  assert.equal(matchesShortcutCombo(press("z", { metaKey: true, shiftKey: true }), "Mod+Shift+Z", "macos"), true);
+  assert.equal(matchesShortcutCombo(press("y", { ctrlKey: true }), "Mod+Y", "macos"), false);
+  assert.equal(matchesShortcutCombo(press("r", { ctrlKey: true }), "Mod+R", "macos"), false);
+  assert.equal(matchesShortcutCombo(press("r", { metaKey: true }), "Mod+R", "macos"), true);
+
+  assert.equal(matchesShortcutCombo(press("z", { ctrlKey: true }), "Mod+Z", "windows"), true);
+  assert.equal(matchesShortcutCombo(press("y", { ctrlKey: true }), "Mod+Y", "linux"), true);
+  assert.equal(matchesShortcutCombo(press("r", { ctrlKey: true }), "Mod+R", "linux"), true);
+});
+

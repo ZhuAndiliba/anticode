@@ -45,7 +45,7 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwMjZENDhBNkZENjc0QjAKUldTd2ROWnZpdFFtc0NVOWRvd2dFbFB1T3UzYXZOcllPWjRZSFZYYjhSd2FBTEtPYVY0OFp0SVEK",
-      "endpoints": ["https://github.com/ZhuAndiliba/antigravity-desktop/releases/latest/download/latest.json"]
+      "endpoints": ["https://github.com/ZhuAndiliba/anticode/releases/latest/download/latest.json"]
     }
   }
 }

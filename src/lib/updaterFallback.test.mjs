@@ -46,7 +46,7 @@ test("resolveUpdateCheck falls back to GitHub release check on unsigned 404 erro
       status: "updateAvailable",
       currentVersion: "0.3.4",
       latestVersion: "0.3.5",
-      releaseUrl: "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5",
+      releaseUrl: "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5",
       notes: "Bug fixes",
     }),
     currentVersion: "0.3.4",
@@ -56,7 +56,7 @@ test("resolveUpdateCheck falls back to GitHub release check on unsigned 404 erro
     kind: "manual",
     update: {
       version: "0.3.5",
-      releaseUrl: "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.5",
+      releaseUrl: "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.5",
       notes: "Bug fixes",
     },
   });
@@ -71,7 +71,7 @@ test("resolveUpdateCheck returns upToDate when fallback confirms current version
       status: "upToDate",
       currentVersion: "0.3.4",
       latestVersion: "0.3.4",
-      releaseUrl: "https://github.com/ZhuAndiliba/antigravity-desktop/releases/tag/v0.3.4",
+      releaseUrl: "https://github.com/ZhuAndiliba/anticode/releases/tag/v0.3.4",
       notes: null,
     }),
     currentVersion: "0.3.4",

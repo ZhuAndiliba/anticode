@@ -469,18 +469,6 @@ code {
   color: var(--text-primary);
 }
 
-.studio-badge {
-  color: var(--text-muted);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  letter-spacing: 0.04em;
-  font-size: var(--text-xs);
-  font-weight: 550;
-  padding: 1px 7px;
-  margin-left: auto;
-}
-
 .rail-tools {
   padding: 4px 10px 10px;
   display: flex;
@@ -3279,10 +3267,6 @@ main.chat-pane {
 }
 
 @media (max-width: 720px) {
-  .studio-badge {
-    display: none;
-  }
-
   .breadcrumbs > span:first-of-type {
     max-width: 88px;
   }

@@ -53,6 +53,7 @@ import { copyText } from "../lib/clipboard";
 import { draftAppendSuffix, hasComposerDraftContent, moveDraftTag, orderedDraftText, queuedComposerDraft, sliceDraftParts, snapshotComposerDraft, updateQueuedDraft, type ComposerDraft, type DraftPart, type DraftSelection, type FailedComposerDraft, type OrderedDraft } from "../lib/composerDraft";
 import { moveComposerHistory, type ComposerHistoryCursor } from "../lib/composerHistory";
 import { autocompleteConfirmation, composerEnterSends, isCompositionKey } from "../lib/composerKeyboard";
+import { matchesShortcutCombo } from "../lib/hotkeys";
 import { restoreOverlayFocus, trapOverlayTab } from "../lib/overlayFocus";
 import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
@@ -3332,10 +3333,15 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       event.stopPropagation();
       return;
     }
-    bypassPasteFold = (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v";
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && ["y", "z"].includes(event.key.toLowerCase())) {
+    bypassPasteFold = matchesShortcutCombo(event, "Mod+Shift+V");
+    if (matchesShortcutCombo(event, "Mod+Z")) {
       event.preventDefault();
-      revisitEdit(event.shiftKey || event.key.toLowerCase() === "y");
+      revisitEdit(false);
+      return;
+    }
+    if (matchesShortcutCombo(event, "Mod+Shift+Z") || matchesShortcutCombo(event, "Mod+Y")) {
+      event.preventDefault();
+      revisitEdit(true);
       return;
     }
 
@@ -3351,8 +3357,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
       props.onCancelEdit();
       return;
     }
-    if (autocompleteState()?.kind === "mention" && props.mentionScope &&
-        (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r") {
+    if (autocompleteState()?.kind === "mention" && props.mentionScope && matchesShortcutCombo(event, "Mod+R")) {
       event.preventDefault();
       event.stopPropagation();
       refreshMentionFiles();

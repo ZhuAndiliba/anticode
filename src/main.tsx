@@ -145,7 +145,8 @@ import {
 import {
   CURRENT_KEYBINDINGS_VERSION,
   detectHostPlatform,
-  isUnmodifiedFunctionShortcut,
+  shouldBypassGlobalShortcut,
+  shouldCloseTabOnShortcut,
 } from "./lib/hotkeys";
 import {
   ProjectSidebarTree,
@@ -998,6 +999,8 @@ function App() {
   const [accountAuthModalHost, setAccountAuthModalHost] = createSignal<string | null>(null);
   const [accountBusyHost, setAccountBusyHost] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
+  const [closeFileTabSeq, setCloseFileTabSeq] = createSignal(0);
+  const [closeTerminalTabSeq, setCloseTerminalTabSeq] = createSignal(0);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
   const fileCandidates = createFileCandidateService(({ host, project, roots, query }, refresh) =>
     invoke<FileCandidate[]>("search_file_candidates", {
@@ -2201,18 +2204,49 @@ function App() {
     });
     void pluginHost.init();
 
+    const closeActiveWorkspaceTab = (): boolean => {
+      if (view() !== "workspace") return false;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return false;
+      if (!panelOpen()) return false;
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+      if (activeEl?.closest(".project-files") && tab() === "Files" && isConfiguredProject()) {
+        setCloseFileTabSeq((n) => n + 1);
+        return true;
+      }
+      if (activeEl?.closest(".xterm, .terminal-panel") && tab() === "Terminal") {
+        setCloseTerminalTabSeq((n) => n + 1);
+        return true;
+      }
+      if (tab() === "Files" && isConfiguredProject()) {
+        setCloseFileTabSeq((n) => n + 1);
+        return true;
+      }
+      if (tab() === "Terminal") {
+        setCloseTerminalTabSeq((n) => n + 1);
+        return true;
+      }
+      return false;
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (isCompositionKey(event)) return;
       const mod = event.ctrlKey || event.metaKey;
       const comboFor = shortcutCombo;
       const targetEl = event.target instanceof Element ? event.target : null;
-      const inEditorOrTerminal = Boolean(targetEl?.closest(".monaco-editor, .xterm"));
+      const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
+      const inTerminal = Boolean(targetEl?.closest(".xterm"));
       const matchesGlobalAction = (combo: string) => {
-        if (isUnmodifiedFunctionShortcut(combo) && (event.defaultPrevented || inEditorOrTerminal)) {
+        if (shouldBypassGlobalShortcut(combo, { inMonaco, inTerminal, defaultPrevented: event.defaultPrevented })) {
           return false;
         }
         return matchesShortcutCombo(event, combo);
       };
+
+      if (shouldCloseTabOnShortcut(event, { inTerminal })) {
+        event.preventDefault();
+        closeActiveWorkspaceTab();
+        return;
+      }
 
       if (matchesGlobalAction(comboFor("globalSearch"))) {
         event.preventDefault();
@@ -2251,8 +2285,7 @@ function App() {
       }
 
       if (matchesGlobalAction(comboFor("chatFind"))) {
-        const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
-        if (!inMonaco && view() === "workspace" && Boolean(messageListEl())) {
+        if (!inMonaco && !inTerminal && view() === "workspace" && Boolean(messageListEl())) {
           event.preventDefault();
           setChatFindOpen((prev) => !prev);
           return;
@@ -2344,8 +2377,9 @@ function App() {
     };
     window.addEventListener("contextmenu", onContextMenu);
 
-    // Tauri close-guard, drag-drop & conversations:updated events
+    // Tauri close-guard, close-tab menu, drag-drop & conversations:updated events
     let unlistenClose: UnlistenFn | undefined;
+    let unlistenCloseTab: UnlistenFn | undefined;
     let unlistenConvs: UnlistenFn | undefined;
     let unlistenAccountAuth: UnlistenFn | undefined;
     let unlistenDragDrop: UnlistenFn | undefined;
@@ -2409,6 +2443,15 @@ function App() {
           unlistenClose = fn;
           void handlePendingClose();
         } else fn();
+      })
+      .catch(() => {});
+
+    void listen("app:close-active-tab", () => {
+      if (mounted) closeActiveWorkspaceTab();
+    })
+      .then((fn) => {
+        if (mounted) unlistenCloseTab = fn;
+        else fn();
       })
       .catch(() => {});
 
@@ -2622,6 +2665,7 @@ function App() {
       window.removeEventListener("focus", onWindowFocusOrVisible);
       document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
       unlistenClose?.();
+      unlistenCloseTab?.();
       unlistenConvs?.();
       unlistenAccountAuth?.();
       unlistenDragDrop?.();
@@ -6426,7 +6470,6 @@ function App() {
           <div class="brand" data-tauri-drag-region={macDragRegion()}>
             <OrbitMark />
             <strong>{t.brand.name}</strong>
-            <span class="studio-badge">{ui("studio")}</span>
           </div>
           <div class="rail-tools">
             <div class="rail-action-row">
@@ -7932,6 +7975,7 @@ function App() {
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
                       codeFont={codeFontSettings()}
+                      closeActiveTabSeq={closeFileTabSeq()}
                     />
                   )}
                 </For>
@@ -8031,6 +8075,7 @@ function App() {
                     openFileInEditor(location);
                   }}
                   terminalSettings={terminalRuntimeSettings()}
+                  closeActiveTabSeq={closeTerminalTabSeq()}
                 />
 
                 {/* Usage & Overview */}

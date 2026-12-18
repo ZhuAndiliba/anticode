@@ -267,6 +267,64 @@ export function isUnmodifiedFunctionShortcut(
   return !parsed.ctrl && !parsed.alt && !parsed.meta && FUNCTION_KEY_RE.test(parsed.key);
 }
 
+const TERMINAL_CONTROL_KEY_RE = /^(?:[A-Z]|\[|\\|\]|\^|_|@)$/;
+
+/**
+ * Returns true when `combo` resolves to a plain Ctrl+<control-char> sequence
+ * (such as Ctrl+C / Ctrl+D / Ctrl+K / Ctrl+N / Ctrl+P / Ctrl+R / Ctrl+W)
+ * that terminal shells and TUIs rely on directly. Explicitly excludes Ctrl+`
+ * so the terminal toggle shortcut continues working from inside xterm.
+ */
+export function isTerminalControlShortcut(
+  combo: string,
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  const parsed = parseShortcutCombo(combo, platform);
+  if (!parsed) return false;
+  return (
+    parsed.ctrl &&
+    !parsed.alt &&
+    !parsed.shift &&
+    !parsed.meta &&
+    TERMINAL_CONTROL_KEY_RE.test(parsed.key)
+  );
+}
+
+export type ShortcutTargetContext = {
+  inMonaco?: boolean;
+  inTerminal?: boolean;
+  defaultPrevented?: boolean;
+};
+
+export function shouldBypassGlobalShortcut(
+  combo: string,
+  ctx: ShortcutTargetContext,
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  if (
+    isUnmodifiedFunctionShortcut(combo, platform) &&
+    (ctx.defaultPrevented || ctx.inMonaco || ctx.inTerminal)
+  ) {
+    return true;
+  }
+  if (ctx.inTerminal && isTerminalControlShortcut(combo, platform)) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldCloseTabOnShortcut(
+  event: HotkeyEventLike,
+  ctx: { inTerminal?: boolean },
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  if (!matchesShortcutCombo(event, "Mod+W", platform)) return false;
+  if (ctx.inTerminal && isTerminalControlShortcut("Mod+W", platform)) {
+    return false;
+  }
+  return true;
+}
+
 export function migrateLegacyCustomKeybindings(
   bindings?: Record<string, string> | null,
   version = 0,

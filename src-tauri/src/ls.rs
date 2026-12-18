@@ -62,10 +62,16 @@ pub fn verified_releases() -> Vec<LsReleaseItem> {
         .collect()
 }
 
-pub const VERIFIED_WINDOWS_SHA256: &[(&str, &str)] = &[(
-    "2.40.1",
-    "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb",
-)];
+pub const VERIFIED_WINDOWS_SHA256: &[(&str, &str)] = &[
+    (
+        "2.40.0",
+        "9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489",
+    ),
+    (
+        "2.40.1",
+        "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb",
+    ),
+];
 
 pub const VERIFIED_LINUX_ARM64_SHA256: &[(&str, &str)] = &[
     (
@@ -78,6 +84,28 @@ pub const VERIFIED_LINUX_ARM64_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
+pub const VERIFIED_MACOS_ARM64_SHA256: &[(&str, &str)] = &[
+    (
+        "2.40.0",
+        "b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8",
+    ),
+    (
+        "2.40.1",
+        "0855980ab5e82b244b26006e4bcafdea8d90b7bcbd0d2b3c97401f2bb7f529f8",
+    ),
+];
+
+pub const VERIFIED_MACOS_X64_SHA256: &[(&str, &str)] = &[
+    (
+        "2.40.0",
+        "22e0b2e6c2764660190a32e53d8c2ffa97de6167204471f22945ebd7ce3eb35b",
+    ),
+    (
+        "2.40.1",
+        "13aa87af1f3289e6ea09d9e9d3341350e9375844193e6ae78e09105e4ade8b3a",
+    ),
+];
+
 pub fn windows_verified_sha256(version: &str) -> Option<&'static str> {
     VERIFIED_WINDOWS_SHA256
         .iter()
@@ -87,6 +115,20 @@ pub fn windows_verified_sha256(version: &str) -> Option<&'static str> {
 
 pub fn linux_arm64_verified_sha256(version: &str) -> Option<&'static str> {
     VERIFIED_LINUX_ARM64_SHA256
+        .iter()
+        .find(|&&(v, _)| v == version)
+        .map(|&(_, sha)| sha)
+}
+
+pub fn macos_arm64_verified_sha256(version: &str) -> Option<&'static str> {
+    VERIFIED_MACOS_ARM64_SHA256
+        .iter()
+        .find(|&&(v, _)| v == version)
+        .map(|&(_, sha)| sha)
+}
+
+pub fn macos_x64_verified_sha256(version: &str) -> Option<&'static str> {
+    VERIFIED_MACOS_X64_SHA256
         .iter()
         .find(|&&(v, _)| v == version)
         .map(|&(_, sha)| sha)
@@ -110,6 +152,18 @@ pub fn windows_installer_url(version: &str, execution_id: &str) -> String {
     )
 }
 
+pub fn macos_arm64_archive_url(version: &str, execution_id: &str) -> String {
+    format!(
+        "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/darwin-arm/Antigravity.zip"
+    )
+}
+
+pub fn macos_x64_archive_url(version: &str, execution_id: &str) -> String {
+    format!(
+        "https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-{execution_id}/darwin-x64/Antigravity.zip"
+    )
+}
+
 pub fn match_verified_sha256(sha256: &str) -> Option<&'static str> {
     let normalized = sha256.trim().to_ascii_lowercase();
     VERIFIED_RELEASES
@@ -124,6 +178,18 @@ pub fn match_verified_sha256(sha256: &str) -> Option<&'static str> {
         })
         .or_else(|| {
             VERIFIED_WINDOWS_SHA256
+                .iter()
+                .find(|&&(_, expected)| expected == normalized)
+                .map(|&(version, _)| version)
+        })
+        .or_else(|| {
+            VERIFIED_MACOS_ARM64_SHA256
+                .iter()
+                .find(|&&(_, expected)| expected == normalized)
+                .map(|&(version, _)| version)
+        })
+        .or_else(|| {
+            VERIFIED_MACOS_X64_SHA256
                 .iter()
                 .find(|&&(_, expected)| expected == normalized)
                 .map(|&(version, _)| version)
@@ -313,7 +379,7 @@ async fn sha256_file(path: &Path) -> Result<String> {
     .context("SHA-256 worker task failed")?
 }
 
-fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<String>) {
+fn canonical_os_arch(raw_os: &str, raw_arch: &str) -> (String, String) {
     let os_lower = raw_os.trim().to_ascii_lowercase();
     let arch_lower = raw_arch.trim().to_ascii_lowercase();
     let os = match os_lower.as_str() {
@@ -327,9 +393,18 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
         "aarch64" | "arm64" => "arm64",
         other => other,
     };
+    (os.to_owned(), arch.to_owned())
+}
+
+fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<String>) {
+    let (os, arch) = canonical_os_arch(raw_os, raw_arch);
     let platform = format!("{os}/{arch}");
-    match (os, arch) {
-        ("linux", "x86_64") | ("linux", "arm64") | ("windows", "x86_64") => (platform, true, None),
+    match (os.as_str(), arch.as_str()) {
+        ("linux", "x86_64")
+        | ("linux", "arm64")
+        | ("windows", "x86_64")
+        | ("darwin", "arm64")
+        | ("darwin", "x86_64") => (platform, true, None),
         ("windows", _) => (
             platform,
             false,
@@ -342,7 +417,7 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
             platform,
             false,
             Some(
-                "macOS 本机暂未提供预验证直连包。请导入本机官方 Antigravity.app 或配置自定义 LS 路径。"
+                "当前 macOS 架构暂不支持在线自动提取语言服务器。请导入本机官方 Antigravity.app 或配置自定义 LS 路径。"
                     .to_owned(),
             ),
         ),
@@ -351,6 +426,21 @@ fn normalize_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<Str
             false,
             Some(format!(
                 "当前平台 ({platform}) 暂不支持直接下载预编译的 linux/x86_64 或 linux/arm64 语言服务器，可配置自定义 LS 路径。"
+            )),
+        ),
+    }
+}
+
+fn normalize_remote_platform(raw_os: &str, raw_arch: &str) -> (String, bool, Option<String>) {
+    let (os, arch) = canonical_os_arch(raw_os, raw_arch);
+    let platform = format!("{os}/{arch}");
+    match (os.as_str(), arch.as_str()) {
+        ("linux", "x86_64") | ("linux", "arm64") => (platform, true, None),
+        _ => (
+            platform.clone(),
+            false,
+            Some(format!(
+                "远程主机平台 ({platform}) 暂不支持在线下载语言服务器（仅支持 Linux x86_64 / arm64），请使用免下载导入或配置自定义 LS 路径。"
             )),
         ),
     }
@@ -1072,6 +1162,30 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                     ))
                     .await?;
                 }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let mac_url = macos_arm64_archive_url(&version, &exec_id);
+                    let mac_sha = macos_arm64_verified_sha256(&version);
+                    Box::pin(self.install_local_macos_archive(
+                        &version,
+                        &mac_url,
+                        mac_sha,
+                        on_progress.clone(),
+                    ))
+                    .await?;
+                }
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                {
+                    let mac_url = macos_x64_archive_url(&version, &exec_id);
+                    let mac_sha = macos_x64_verified_sha256(&version);
+                    Box::pin(self.install_local_macos_archive(
+                        &version,
+                        &mac_url,
+                        mac_sha,
+                        on_progress.clone(),
+                    ))
+                    .await?;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     Box::pin(self.install_local_from_url(
@@ -1084,6 +1198,8 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                 }
                 #[cfg(not(any(
                     all(target_os = "windows", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64"),
+                    all(target_os = "macos", target_arch = "x86_64"),
                     all(target_os = "linux", target_arch = "aarch64")
                 )))]
                 {
@@ -1134,6 +1250,16 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         Box::pin(self.status(target)).await
     }
 
+    #[cfg_attr(
+        any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ),
+        allow(dead_code)
+    )]
     pub(crate) async fn install_local_from_url(
         &self,
         version: &str,
@@ -1410,6 +1536,142 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         Ok(final_path)
     }
 
+    #[cfg_attr(
+        not(all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) async fn install_local_macos_archive(
+        &self,
+        version: &str,
+        url: &str,
+        expected_sha256: Option<&str>,
+        on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
+    ) -> Result<PathBuf> {
+        let base = self.local_base()?;
+        let version_dir = base.join("versions").join(version);
+        fs::create_dir_all(&version_dir).await?;
+        let archive_tmp = version_dir.join(format!("archive.{}.tmp", Uuid::new_v4()));
+        let bin_tmp = version_dir.join(format!("extract.{}.tmp", Uuid::new_v4()));
+        let final_path = version_dir.join("language_server");
+
+        let result: Result<()> = async {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .build()?;
+
+            match download_macos_ls_single_entry_zip(
+                &client,
+                url,
+                version,
+                &archive_tmp,
+                &on_progress,
+            )
+            .await?
+            {
+                RangeDownloadOutcome::Downloaded => {}
+                RangeDownloadOutcome::FallbackFull => {
+                    let _ = fs::remove_file(&archive_tmp).await;
+                    download_full_macos_archive(&client, url, version, &archive_tmp, &on_progress)
+                        .await?;
+                }
+            }
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Extracting,
+                version: version.to_owned(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: None,
+                message: "正在从官方安装包提取 language_server…".to_owned(),
+            });
+
+            let archive_for_task = archive_tmp.clone();
+            let bin_for_task = bin_tmp.clone();
+            let version_for_task = version.to_owned();
+            let progress_for_task = on_progress.clone();
+            let (extracted_bytes, actual_sha) = tokio::task::spawn_blocking(move || {
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let mut last_percent: Option<u8> = None;
+                extract_macos_ls_from_zip(&archive_for_task, &bin_for_task, |written, total| {
+                    let percent = calc_percent(written, total);
+                    if last_emit.elapsed() >= Duration::from_millis(120) || percent != last_percent
+                    {
+                        last_emit = Instant::now();
+                        last_percent = percent;
+                        progress_for_task(LsInstallProgress {
+                            stage: LsInstallStage::Extracting,
+                            version: version_for_task.clone(),
+                            downloaded_bytes: written,
+                            total_bytes: total,
+                            percent,
+                            message: "正在从官方安装包提取 language_server…".to_owned(),
+                        });
+                    }
+                })
+            })
+            .await
+            .context("macOS archive extraction task panicked")??;
+
+            let _ = fs::remove_file(&archive_tmp).await;
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Verifying,
+                version: version.to_owned(),
+                downloaded_bytes: extracted_bytes,
+                total_bytes: Some(extracted_bytes),
+                percent: Some(100),
+                message: "正在校验提取出的 language_server…".to_owned(),
+            });
+
+            if let Some(expected) = expected_sha256
+                && !actual_sha.eq_ignore_ascii_case(expected)
+            {
+                bail!(
+                    "Extracted language_server failed SHA-256 verification (expected {expected}, got {actual_sha})."
+                );
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&bin_tmp, std::fs::Permissions::from_mode(0o700)).await?;
+            }
+
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Activating,
+                version: version.to_owned(),
+                downloaded_bytes: extracted_bytes,
+                total_bytes: Some(extracted_bytes),
+                percent: Some(100),
+                message: "正在写入版本目录…".to_owned(),
+            });
+
+            #[cfg(not(unix))]
+            if fs::try_exists(&final_path).await.unwrap_or(false) {
+                let _ = fs::remove_file(&final_path).await;
+            }
+            fs::rename(&bin_tmp, &final_path).await?;
+            let _ = fs::remove_file(version_dir.join(".source")).await;
+
+            let marker = base.join("installed-version");
+            if !fs::try_exists(&marker).await.unwrap_or(false) {
+                write_local_marker(&base, version).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = fs::remove_file(&archive_tmp).await;
+        if result.is_err() {
+            let _ = fs::remove_file(&bin_tmp).await;
+        }
+        result?;
+        Ok(final_path)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn install_remote_shell(
         &self,
@@ -1653,8 +1915,8 @@ ver="$2"
 sha=$(sha256sum "$src" | awk '{print $1}')
 if [ -z "$ver" ]; then
     case "$sha" in
-        00dfc9f2f7f4573eb7fc4c8f3f4d8e4117e135495e697985fd749a0e3fec3ece) ver="2.40.0" ;;
-        e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630) ver="2.40.1" ;;
+        00dfc9f2f7f4573eb7fc4c8f3f4d8e4117e135495e697985fd749a0e3fec3ece|e8d412173eb72233a753079c8967026b17f7e555eb9cb4281db0a1ede785fa83) ver="2.40.0" ;;
+        e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630|dc13c681174fb448e73360110d0ebd3b1d4b814e5ec98331ebc43d91c0315a3c) ver="2.40.1" ;;
         *) ver="imported-$(printf '%s' "$sha" | cut -c1-8)" ;;
     esac
 fi
@@ -1889,6 +2151,42 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                     return Ok((path, version));
                 }
             }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let _ = sha;
+                if requested_version.is_some() {
+                    let url = macos_arm64_archive_url(&version, exec_id);
+                    let path = Box::pin(self.install_local_macos_archive(
+                        &version,
+                        &url,
+                        macos_arm64_verified_sha256(&version),
+                        Arc::new(|_| {}),
+                    ))
+                    .await?;
+                    if should_record {
+                        write_local_marker(&base, &version).await?;
+                    }
+                    return Ok((path, version));
+                }
+            }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            {
+                let _ = sha;
+                if requested_version.is_some() {
+                    let url = macos_x64_archive_url(&version, exec_id);
+                    let path = Box::pin(self.install_local_macos_archive(
+                        &version,
+                        &url,
+                        macos_x64_verified_sha256(&version),
+                        Arc::new(|_| {}),
+                    ))
+                    .await?;
+                    if should_record {
+                        write_local_marker(&base, &version).await?;
+                    }
+                    return Ok((path, version));
+                }
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let _ = sha;
@@ -1907,6 +2205,8 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
             }
             #[cfg(not(any(
                 all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "macos", target_arch = "x86_64"),
                 all(target_os = "linux", target_arch = "aarch64")
             )))]
             {
@@ -2212,6 +2512,639 @@ where
     Ok((extracted_bytes, sha))
 }
 
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+enum RangeDownloadOutcome {
+    Downloaded,
+    FallbackFull,
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+struct ZipCdTarget {
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    local_header_offset: u64,
+    raw_cd_record: Vec<u8>,
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+enum CdMatchOutcome {
+    Found(ZipCdTarget),
+    NeedsFullArchive,
+}
+
+fn is_macos_metadata_entry(normalized: &str) -> bool {
+    normalized.starts_with("__MACOSX/") || normalized.contains("/__MACOSX/")
+}
+
+fn macos_ls_archive_match_score(entry_name: &str) -> u8 {
+    let replaced = entry_name.replace('\\', "/");
+    let normalized = replaced
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    if normalized.ends_with('/') || is_macos_metadata_entry(normalized) {
+        return 0;
+    }
+    if normalized == "Antigravity.app/Contents/Resources/bin/language_server"
+        || normalized.ends_with("/Contents/Resources/bin/language_server")
+    {
+        3
+    } else if normalized.eq_ignore_ascii_case("resources/bin/language_server")
+        || normalized
+            .to_ascii_lowercase()
+            .ends_with("/resources/bin/language_server")
+    {
+        2
+    } else if normalized == "language_server" || normalized.ends_with("/language_server") {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_valid_macho_magic(header: &[u8]) -> bool {
+    matches!(
+        header,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+            | [0xCA, 0xFE, 0xBA, 0xBF]
+            | [0xBF, 0xBA, 0xFE, 0xCA]
+    )
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+fn parse_zip_eocd(tail: &[u8], total_len: u64) -> Option<(u64, u64)> {
+    const MAX_CD_SIZE: u64 = 32 * 1024 * 1024;
+    if tail.len() < 22 {
+        return None;
+    }
+    for i in (0..=tail.len() - 22).rev() {
+        if &tail[i..i + 4] != b"PK\x05\x06" {
+            continue;
+        }
+        let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+        if i + 22 + comment_len != tail.len() {
+            continue;
+        }
+        let disk_num = u16::from_le_bytes([tail[i + 4], tail[i + 5]]);
+        let cd_disk = u16::from_le_bytes([tail[i + 6], tail[i + 7]]);
+        let entries_on_disk = u16::from_le_bytes([tail[i + 8], tail[i + 9]]);
+        let total_entries = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
+        let cd_size = u32::from_le_bytes([tail[i + 12], tail[i + 13], tail[i + 14], tail[i + 15]]);
+        let cd_offset =
+            u32::from_le_bytes([tail[i + 16], tail[i + 17], tail[i + 18], tail[i + 19]]);
+
+        if disk_num != 0
+            || cd_disk != 0
+            || entries_on_disk == u16::MAX
+            || total_entries == u16::MAX
+            || cd_size == 0
+            || cd_size == u32::MAX
+            || cd_offset == u32::MAX
+        {
+            return None;
+        }
+        let cd_size_u64 = u64::from(cd_size);
+        let cd_offset_u64 = u64::from(cd_offset);
+        if cd_size_u64 > MAX_CD_SIZE {
+            return None;
+        }
+        if cd_offset_u64
+            .checked_add(cd_size_u64)
+            .is_none_or(|end| end > total_len)
+        {
+            return None;
+        }
+        return Some((cd_offset_u64, cd_size_u64));
+    }
+    None
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+fn has_zip64_extra_field(extra: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= extra.len() {
+        let header_id = u16::from_le_bytes([extra[i], extra[i + 1]]);
+        let data_size = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        if header_id == 0x0001 {
+            return true;
+        }
+        let Some(next) = i.checked_add(4).and_then(|v| v.checked_add(data_size)) else {
+            return true;
+        };
+        if next > extra.len() {
+            return true;
+        }
+        i = next;
+    }
+    false
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+fn find_macos_ls_cd_entry(cd: &[u8]) -> Result<CdMatchOutcome> {
+    let mut pos = 0usize;
+    let mut best: Option<(u8, ZipCdTarget)> = None;
+
+    while pos < cd.len() {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return Ok(CdMatchOutcome::NeedsFullArchive);
+        }
+        let version_made_by = u16::from_le_bytes([cd[pos + 4], cd[pos + 5]]);
+        let flags = u16::from_le_bytes([cd[pos + 8], cd[pos + 9]]);
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let crc32 = u32::from_le_bytes([cd[pos + 16], cd[pos + 17], cd[pos + 18], cd[pos + 19]]);
+        let compressed_size =
+            u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]);
+        let uncompressed_size =
+            u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let disk_start = u16::from_le_bytes([cd[pos + 34], cd[pos + 35]]);
+        let ext_attrs =
+            u32::from_le_bytes([cd[pos + 38], cd[pos + 39], cd[pos + 40], cd[pos + 41]]);
+        let local_off =
+            u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]);
+
+        let Some(record_end) = pos
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            return Ok(CdMatchOutcome::NeedsFullArchive);
+        };
+        if record_end > cd.len() {
+            return Ok(CdMatchOutcome::NeedsFullArchive);
+        }
+
+        let is_unix_symlink =
+            (version_made_by >> 8) == 3 && ((ext_attrs >> 16) & 0o170000) == 0o120000;
+        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]);
+        let score = if is_unix_symlink {
+            0
+        } else {
+            macos_ls_archive_match_score(&name)
+        };
+        if score > 0 {
+            let extra_slice = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+            if disk_start != 0
+                || (flags & 0x0001) != 0
+                || compressed_size == u32::MAX
+                || uncompressed_size == u32::MAX
+                || local_off == u32::MAX
+                || has_zip64_extra_field(extra_slice)
+                || !matches!(method, 0 | 8)
+            {
+                return Ok(CdMatchOutcome::NeedsFullArchive);
+            }
+            if compressed_size > 0
+                && uncompressed_size > 0
+                && best.as_ref().is_none_or(|(prev, _)| score > *prev)
+            {
+                best = Some((
+                    score,
+                    ZipCdTarget {
+                        crc32,
+                        compressed_size,
+                        uncompressed_size,
+                        local_header_offset: u64::from(local_off),
+                        raw_cd_record: cd[pos..record_end].to_vec(),
+                    },
+                ));
+            }
+        }
+        pos = record_end;
+    }
+
+    match best {
+        Some((_, target)) => Ok(CdMatchOutcome::Found(target)),
+        None => bail!(
+            "Official macOS archive did not contain Antigravity.app/Contents/Resources/bin/language_server."
+        ),
+    }
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+async fn download_macos_ls_single_entry_zip(
+    client: &reqwest::Client,
+    url: &str,
+    version: &str,
+    out_zip_path: &Path,
+    on_progress: &Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
+) -> Result<RangeDownloadOutcome> {
+    let head_resp = client
+        .head(url)
+        .send()
+        .await
+        .context("Probing official macOS Antigravity archive")?;
+    if matches!(
+        head_resp.status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let head_resp = head_resp
+        .error_for_status()
+        .context("Official macOS archive probe returned an HTTP error")?;
+
+    if head_resp
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let Some(total_len) = head_resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 22)
+    else {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    };
+    let resolved_url = head_resp.url().clone();
+
+    let tail_size = total_len.min(65_557);
+    let tail_start = total_len - tail_size;
+    let tail_resp = client
+        .get(resolved_url.clone())
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={tail_start}-{}", total_len - 1),
+        )
+        .send()
+        .await
+        .context("Fetching macOS archive directory tail")?;
+    if matches!(
+        tail_resp.status(),
+        reqwest::StatusCode::OK | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+    ) {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let tail_resp = tail_resp
+        .error_for_status()
+        .context("macOS archive tail request returned an HTTP error")?;
+    if tail_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let tail_bytes = tail_resp
+        .bytes()
+        .await
+        .context("Reading macOS archive tail bytes")?;
+    if tail_bytes.len() as u64 != tail_size {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let Some((cd_offset, cd_size)) = parse_zip_eocd(&tail_bytes, total_len) else {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    };
+
+    let cd_resp = client
+        .get(resolved_url.clone())
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={cd_offset}-{}", cd_offset + cd_size - 1),
+        )
+        .send()
+        .await
+        .context("Fetching macOS archive central directory")?;
+    if cd_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let cd_bytes = cd_resp
+        .bytes()
+        .await
+        .context("Reading macOS archive central directory bytes")?;
+    if cd_bytes.len() as u64 != cd_size {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+
+    let target = match find_macos_ls_cd_entry(&cd_bytes)? {
+        CdMatchOutcome::Found(target) => target,
+        CdMatchOutcome::NeedsFullArchive => return Ok(RangeDownloadOutcome::FallbackFull),
+    };
+
+    let local_off = target.local_header_offset;
+    let Some(local_hdr_end) = local_off.checked_add(29) else {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    };
+    if local_hdr_end >= cd_offset {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let lh_resp = client
+        .get(resolved_url.clone())
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={local_off}-{local_hdr_end}"),
+        )
+        .send()
+        .await
+        .context("Fetching macOS language_server ZIP local header")?;
+    if lh_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+    let lh_bytes = lh_resp
+        .bytes()
+        .await
+        .context("Reading macOS language_server ZIP local header")?;
+    if lh_bytes.len() != 30 || &lh_bytes[0..4] != b"PK\x03\x04" {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+
+    let local_name_len = u64::from(u16::from_le_bytes([lh_bytes[26], lh_bytes[27]]));
+    let local_extra_len = u64::from(u16::from_le_bytes([lh_bytes[28], lh_bytes[29]]));
+    let Some(payload_len) = local_name_len
+        .checked_add(local_extra_len)
+        .and_then(|v| v.checked_add(u64::from(target.compressed_size)))
+    else {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    };
+    let Some(entry_total_len) = 30u64.checked_add(payload_len) else {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    };
+    if entry_total_len > u64::from(u32::MAX)
+        || local_off
+            .checked_add(entry_total_len)
+            .is_none_or(|end| end > cd_offset)
+    {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+
+    let payload_start = local_off + 30;
+    let payload_end = local_off + entry_total_len - 1;
+    let mut payload_resp = client
+        .get(resolved_url)
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={payload_start}-{payload_end}"),
+        )
+        .send()
+        .await
+        .context("Downloading official macOS language_server component")?;
+    if payload_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(RangeDownloadOutcome::FallbackFull);
+    }
+
+    let mut local_hdr = [0u8; 30];
+    local_hdr.copy_from_slice(&lh_bytes);
+    let patched_lh_flags = u16::from_le_bytes([local_hdr[6], local_hdr[7]]) & !0x0008;
+    local_hdr[6..8].copy_from_slice(&patched_lh_flags.to_le_bytes());
+    local_hdr[14..18].copy_from_slice(&target.crc32.to_le_bytes());
+    local_hdr[18..22].copy_from_slice(&target.compressed_size.to_le_bytes());
+    local_hdr[22..26].copy_from_slice(&target.uncompressed_size.to_le_bytes());
+
+    let mut file = fs::File::create(out_zip_path).await?;
+    file.write_all(&local_hdr).await?;
+
+    let mut payload_written: u64 = 0;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_percent: Option<u8> = None;
+
+    on_progress(LsInstallProgress {
+        stage: LsInstallStage::Downloading,
+        version: version.to_owned(),
+        downloaded_bytes: 30,
+        total_bytes: Some(entry_total_len),
+        percent: calc_percent(30, Some(entry_total_len)),
+        message: "正在按需下载官方 macOS 语言服务器组件…".to_owned(),
+    });
+
+    while let Some(chunk) = payload_resp
+        .chunk()
+        .await
+        .context("Reading macOS language_server download stream")?
+    {
+        file.write_all(&chunk).await?;
+        payload_written = payload_written.saturating_add(chunk.len() as u64);
+        let downloaded = 30u64.saturating_add(payload_written);
+        let percent = calc_percent(downloaded, Some(entry_total_len));
+        if last_emit.elapsed() >= Duration::from_millis(120) || percent != last_percent {
+            last_emit = Instant::now();
+            last_percent = percent;
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Downloading,
+                version: version.to_owned(),
+                downloaded_bytes: downloaded,
+                total_bytes: Some(entry_total_len),
+                percent,
+                message: "正在按需下载官方 macOS 语言服务器组件…".to_owned(),
+            });
+        }
+    }
+
+    if payload_written != payload_len {
+        bail!(
+            "macOS language_server component download size mismatch (expected {payload_len} bytes, got {payload_written})."
+        );
+    }
+
+    let mut patched_cd = target.raw_cd_record;
+    let patched_cd_flags = u16::from_le_bytes([patched_cd[8], patched_cd[9]]) & !0x0008;
+    patched_cd[8..10].copy_from_slice(&patched_cd_flags.to_le_bytes());
+    patched_cd[34..36].copy_from_slice(&0u16.to_le_bytes());
+    patched_cd[42..46].copy_from_slice(&0u32.to_le_bytes());
+
+    let cd_len_u32 = u32::try_from(patched_cd.len())
+        .context("Synthesized macOS central directory exceeds ZIP32 limit")?;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(b"PK\x05\x06");
+    eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_len_u32.to_le_bytes());
+    eocd[16..20].copy_from_slice(&(entry_total_len as u32).to_le_bytes());
+
+    file.write_all(&patched_cd).await?;
+    file.write_all(&eocd).await?;
+    file.flush().await?;
+    drop(file);
+
+    Ok(RangeDownloadOutcome::Downloaded)
+}
+
+#[cfg_attr(
+    not(all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+async fn download_full_macos_archive(
+    client: &reqwest::Client,
+    url: &str,
+    version: &str,
+    out_zip_path: &Path,
+    on_progress: &Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
+) -> Result<()> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .context("Downloading official macOS Antigravity archive")?
+        .error_for_status()
+        .context("Official macOS archive download returned an HTTP error")?;
+
+    let total_bytes = response.content_length();
+    let mut file = fs::File::create(out_zip_path).await?;
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_percent: Option<u8> = None;
+
+    on_progress(LsInstallProgress {
+        stage: LsInstallStage::Downloading,
+        version: version.to_owned(),
+        downloaded_bytes: 0,
+        total_bytes,
+        percent: calc_percent(0, total_bytes),
+        message: "正在下载官方 macOS 安装包…".to_owned(),
+    });
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Reading macOS archive download stream")?
+    {
+        file.write_all(&chunk).await?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        let percent = calc_percent(downloaded, total_bytes);
+        if last_emit.elapsed() >= Duration::from_millis(120) || percent != last_percent {
+            last_emit = Instant::now();
+            last_percent = percent;
+            on_progress(LsInstallProgress {
+                stage: LsInstallStage::Downloading,
+                version: version.to_owned(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                message: "正在下载官方 macOS 安装包…".to_owned(),
+            });
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    Ok(())
+}
+
+pub fn extract_macos_ls_from_zip<F>(
+    archive_path: &Path,
+    out_path: &Path,
+    mut on_progress: F,
+) -> Result<(u64, String)>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use std::io::{Read as _, Write as _};
+
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("Opening macOS archive {}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Parsing macOS ZIP archive {}", archive_path.display()))?;
+
+    let mut best_match: Option<(usize, u8)> = None;
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx)?;
+        if entry.is_dir() || entry.is_symlink() || entry.size() == 0 {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let score = macos_ls_archive_match_score(&name);
+        if score > 0 && best_match.is_none_or(|(_, prev)| score > prev) {
+            best_match = Some((idx, score));
+        }
+    }
+
+    let (target_index, _) = best_match.context(
+        "macOS archive did not contain Antigravity.app/Contents/Resources/bin/language_server.",
+    )?;
+    let mut target_entry = archive.by_index(target_index)?;
+    let expected_size = target_entry.size();
+
+    let mut out = std::fs::File::create(out_path)
+        .with_context(|| format!("Creating {}", out_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut extracted_bytes: u64 = 0;
+    let mut header_check = [0u8; 4];
+    let mut header_filled = 0usize;
+
+    on_progress(0, Some(expected_size));
+    loop {
+        let read = target_entry
+            .read(&mut buf)
+            .context("Extracting language_server from macOS ZIP archive")?;
+        if read == 0 {
+            break;
+        }
+        if header_filled < 4 {
+            let take = (4 - header_filled).min(read);
+            header_check[header_filled..header_filled + take].copy_from_slice(&buf[..take]);
+            header_filled += take;
+        }
+        out.write_all(&buf[..read])?;
+        hasher.update(&buf[..read]);
+        extracted_bytes = extracted_bytes.saturating_add(read as u64);
+        on_progress(extracted_bytes, Some(expected_size));
+    }
+    out.flush()?;
+
+    if extracted_bytes < 1024
+        || header_filled < 4
+        || !is_valid_macho_magic(&header_check[..header_filled])
+    {
+        bail!("Extracted language_server is not a valid macOS Mach-O executable.");
+    }
+    Ok((extracted_bytes, format_hex(&hasher.finalize())))
+}
+
 fn detect_official_bundle_version(bin_path: &Path) -> Option<String> {
     let resources_dir = bin_path.parent()?.parent()?;
     let candidates = [
@@ -2393,7 +3326,7 @@ fn parse_remote_probe_output(host: &str, stdout: &str, host_cfg: &HostLsConfig) 
         marker_version
     };
 
-    let (platform, supported, unsupported_reason) = normalize_platform(&raw_os, &raw_arch);
+    let (platform, supported, unsupported_reason) = normalize_remote_platform(&raw_os, &raw_arch);
 
     LsStatus {
         host: host.to_owned(),
@@ -2932,6 +3865,12 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         assert_eq!(windows_ls_archive_match_score("resources/app/index.js"), 0);
         assert_eq!(
             match_verified_sha256(
+                "9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489"
+            ),
+            Some("2.40.0")
+        );
+        assert_eq!(
+            match_verified_sha256(
                 "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb"
             ),
             Some("2.40.1")
@@ -2958,6 +3897,362 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
             ),
             Some("2.40.1")
         );
+
+        let (mac_arm, mac_arm_supported, mac_arm_reason) = normalize_platform("macos", "aarch64");
+        assert_eq!(mac_arm, "darwin/arm64");
+        assert!(mac_arm_supported);
+        assert_eq!(mac_arm_reason, None);
+
+        let (mac_x64, mac_x64_supported, mac_x64_reason) = normalize_platform("Darwin", "x86_64");
+        assert_eq!(mac_x64, "darwin/x86_64");
+        assert!(mac_x64_supported);
+        assert_eq!(mac_x64_reason, None);
+
+        let (remote_mac, remote_mac_supported, remote_mac_reason) =
+            normalize_remote_platform("Darwin", "arm64");
+        assert_eq!(remote_mac, "darwin/arm64");
+        assert!(!remote_mac_supported);
+        assert!(remote_mac_reason.is_some());
+
+        let remote_mac_status = parse_remote_probe_output(
+            "mac-ssh",
+            "PLATFORM\tDarwin\tarm64\n",
+            &HostLsConfig::default(),
+        );
+        assert_eq!(remote_mac_status.platform, "darwin/arm64");
+        assert!(!remote_mac_status.supported);
+        assert!(remote_mac_status.unsupported_reason.is_some());
+
+        assert_eq!(
+            macos_arm64_archive_url("2.40.1", "4785096906113024"),
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.1-4785096906113024/darwin-arm/Antigravity.zip"
+        );
+        assert_eq!(
+            macos_x64_archive_url("2.40.1", "4785096906113024"),
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.1-4785096906113024/darwin-x64/Antigravity.zip"
+        );
+        assert_eq!(
+            macos_ls_archive_match_score("Antigravity.app/Contents/Resources/bin/language_server"),
+            3
+        );
+        assert_eq!(
+            macos_ls_archive_match_score("resources/bin/language_server"),
+            2
+        );
+        assert_eq!(macos_ls_archive_match_score("language_server"), 1);
+        assert_eq!(
+            macos_ls_archive_match_score(
+                "__MACOSX/Antigravity.app/Contents/Resources/bin/language_server"
+            ),
+            0
+        );
+        assert_eq!(
+            macos_ls_archive_match_score("Antigravity.app/Contents/Resources/bin/"),
+            0
+        );
+        assert!(is_valid_macho_magic(&[0xCF, 0xFA, 0xED, 0xFE]));
+        assert!(is_valid_macho_magic(&[0xCA, 0xFE, 0xBA, 0xBE]));
+        assert!(!is_valid_macho_magic(b"MZ\x90\x00"));
+        assert!(!is_valid_macho_magic(b"\x7FELF"));
+        assert_eq!(
+            match_verified_sha256(
+                "0855980ab5e82b244b26006e4bcafdea8d90b7bcbd0d2b3c97401f2bb7f529f8"
+            ),
+            Some("2.40.1")
+        );
+        assert_eq!(
+            match_verified_sha256(
+                "b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8"
+            ),
+            Some("2.40.0")
+        );
+        assert_eq!(
+            match_verified_sha256(
+                "13aa87af1f3289e6ea09d9e9d3341350e9375844193e6ae78e09105e4ade8b3a"
+            ),
+            Some("2.40.1")
+        );
+        assert_eq!(
+            match_verified_sha256(
+                "22e0b2e6c2764660190a32e53d8c2ffa97de6167204471f22945ebd7ce3eb35b"
+            ),
+            Some("2.40.0")
+        );
+    }
+
+    fn build_test_macos_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn make_fake_macho_payload(size: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; size.max(2048)];
+        payload[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        for (i, byte) in payload.iter_mut().enumerate().skip(4) {
+            *byte = ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8;
+        }
+        payload
+    }
+
+    #[test]
+    fn extracts_macos_ls_from_zip_and_validates_macho() {
+        let root = std::env::temp_dir().join(format!("agd-mac-zip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let macho_payload = make_fake_macho_payload(4096);
+        let expected_sha = format_hex(&Sha256::digest(&macho_payload));
+        let zip_bytes = build_test_macos_zip(&[
+            (
+                "__MACOSX/Antigravity.app/Contents/Resources/bin/language_server",
+                b"not-real",
+            ),
+            ("Antigravity.app/Contents/Info.plist", b"<plist/>"),
+            (
+                "Antigravity.app/Contents/Resources/bin/language_server",
+                &macho_payload,
+            ),
+        ]);
+        let zip_path = root.join("Antigravity.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let out_path = root.join("language_server");
+        let mut progress_calls = 0usize;
+        let (size, sha) = extract_macos_ls_from_zip(&zip_path, &out_path, |_, _| {
+            progress_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(size, macho_payload.len() as u64);
+        assert_eq!(sha, expected_sha);
+        assert!(progress_calls >= 2);
+        assert_eq!(std::fs::read(&out_path).unwrap(), macho_payload);
+
+        // Non-Mach-O payload must be rejected
+        let bad_zip_bytes = build_test_macos_zip(&[(
+            "Antigravity.app/Contents/Resources/bin/language_server",
+            &vec![b'A'; 4096],
+        )]);
+        let bad_zip_path = root.join("bad.zip");
+        std::fs::write(&bad_zip_path, &bad_zip_bytes).unwrap();
+        let bad_out = root.join("bad_ls");
+        assert!(extract_macos_ls_from_zip(&bad_zip_path, &bad_out, |_, _| {}).is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_macos_archive_install_uses_range_and_falls_back_to_full_zip() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::net::TcpListener;
+
+        let macho_payload = make_fake_macho_payload(16 * 1024);
+        let expected_sha = format_hex(&Sha256::digest(&macho_payload));
+        // Create incompressible padding entries so the full ZIP is much larger than the LS entry
+        let mut padding = vec![0u8; 256 * 1024];
+        let mut lcg: u64 = 0x1234_5678_9ABC_DEF0;
+        for b in &mut padding {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (lcg >> 33) as u8;
+        }
+        let zip_bytes = Arc::new(build_test_macos_zip(&[
+            ("Antigravity.app/Contents/Resources/app.asar", &padding),
+            (
+                "Antigravity.app/Contents/Resources/bin/language_server",
+                &macho_payload,
+            ),
+            ("Antigravity.app/Contents/Frameworks/blob.bin", &padding),
+        ]));
+        let full_zip_len = zip_bytes.len() as u64;
+
+        async fn spawn_zip_server(
+            data: Arc<Vec<u8>>,
+            support_range: bool,
+        ) -> (std::net::SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bytes_sent = Arc::new(AtomicU64::new(0));
+            let bytes_sent_srv = bytes_sent.clone();
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let data = data.clone();
+                    let bytes_sent_srv = bytes_sent_srv.clone();
+                    tokio::spawn(async move {
+                        let mut req_buf = vec![0u8; 4096];
+                        let Ok(n) = sock.read(&mut req_buf).await else {
+                            return;
+                        };
+                        let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        let is_head = first_line.starts_with("HEAD ");
+                        let range_hdr = req_text.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("range")
+                                .then(|| v.trim().to_owned())
+                        });
+
+                        if is_head {
+                            let accept = if support_range { "bytes" } else { "none" };
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: {accept}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            return;
+                        }
+
+                        if support_range
+                            && let Some(range) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned))
+                            && let Some((s, e)) = range.split_once('-')
+                            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                            && start <= end
+                            && end < data.len()
+                        {
+                            let slice = &data[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            bytes_sent_srv.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                            return;
+                        }
+
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                        bytes_sent_srv.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    });
+                }
+            });
+            (addr, bytes_sent, handle)
+        }
+
+        let root = std::env::temp_dir().join(format!("agd-mac-install-{}", Uuid::new_v4()));
+        let manager = LsManager::with_local_home(root.join("cfg"), root.join("home"));
+
+        // 1. Range-capable server: only downloads the LS entry (far less than full ZIP)
+        let (range_addr, range_bytes, range_srv) =
+            spawn_zip_server(zip_bytes.clone(), true).await;
+        let range_url = format!("http://{range_addr}/darwin-arm/Antigravity.zip");
+
+        // Wrong checksum must fail cleanly without leaving final binary
+        assert!(
+            manager
+                .install_local_macos_archive(
+                    "2.40.1",
+                    &range_url,
+                    Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !root
+                .join("home/.antigravity-desktop/versions/2.40.1/language_server")
+                .exists()
+        );
+
+        let bytes_before_good = range_bytes.load(Ordering::Relaxed);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = events.clone();
+        let installed_path = manager
+            .install_local_macos_archive(
+                "2.40.1",
+                &range_url,
+                Some(&expected_sha),
+                Arc::new(move |p| events_cb.lock().unwrap().push(p)),
+            )
+            .await
+            .unwrap();
+        let transferred_for_good = range_bytes.load(Ordering::Relaxed) - bytes_before_good;
+        assert!(
+            transferred_for_good < full_zip_len / 5,
+            "Expected Range download ({transferred_for_good} B) to be far smaller than full ZIP ({full_zip_len} B)"
+        );
+        assert_eq!(std::fs::read(&installed_path).unwrap(), macho_payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let stages: Vec<LsInstallStage> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.stage.clone())
+            .collect();
+        assert!(stages.contains(&LsInstallStage::Downloading));
+        assert!(stages.contains(&LsInstallStage::Extracting));
+        assert!(stages.contains(&LsInstallStage::Verifying));
+        assert!(stages.contains(&LsInstallStage::Activating));
+        range_srv.abort();
+
+        // 2. Non-Range server: automatically falls back to full ZIP download
+        let (full_addr, full_bytes, full_srv) =
+            spawn_zip_server(zip_bytes.clone(), false).await;
+        let full_url = format!("http://{full_addr}/darwin-arm/Antigravity.zip");
+        let fallback_path = manager
+            .install_local_macos_archive("2.40.0", &full_url, Some(&expected_sha), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(full_bytes.load(Ordering::Relaxed), full_zip_len);
+        assert_eq!(std::fs::read(&fallback_path).unwrap(), macho_payload);
+        full_srv.abort();
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn extracts_macos_ls_from_real_archive_when_env_set() {
+        if std::env::var("AGD_TEST_MACOS_LS_LIVE").ok().as_deref() != Some("1") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("agd-mac-live-{}", Uuid::new_v4()));
+        let manager = LsManager::with_local_home(root.join("cfg"), root.join("home"));
+        let url = macos_arm64_archive_url("2.40.1", "4785096906113024");
+        let expected_sha = macos_arm64_verified_sha256("2.40.1");
+        let started = Instant::now();
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stages_cb = stages.clone();
+        let path = manager
+            .install_local_macos_archive(
+                "2.40.1",
+                &url,
+                expected_sha,
+                Arc::new(move |p| stages_cb.lock().unwrap().push(p.stage)),
+            )
+            .await
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        eprintln!(
+            "EXTRACTED_MAC_LS bytes={} elapsed_ms={} path={}",
+            meta.len(),
+            started.elapsed().as_millis(),
+            path.display()
+        );
+        assert!(meta.len() > 100 * 1024 * 1024);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -109,6 +109,7 @@ export type ProjectFilesProps = {
   onOpenInExternalEditor?: (path: string, line?: number) => void;
   onPreviewHtml?: (path: string) => void;
   codeFont?: Partial<CodeFontSettings>;
+  closeActiveTabSeq?: number;
 };
 
 const EXPLORER_WIDTH_KEY = "ag-explorer-width";
@@ -865,6 +866,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     if (active() === tab) setActive(next[Math.min(old.indexOf(tab), next.length - 1)]);
     disposeTab(tab);
   }
+
+  let lastCloseTabSeq = untrack(() => props.closeActiveTabSeq ?? 0);
+  createEffect(() => {
+    const seq = props.closeActiveTabSeq ?? 0;
+    if (seq === lastCloseTabSeq) return;
+    lastCloseTabSeq = seq;
+    if (!untrack(() => props.visible)) return;
+    const current = untrack(active);
+    if (current) void close(current);
+  });
 
   function showAction(next: Action) {
     setName(next.kind === "rename" ? next.name : "");
