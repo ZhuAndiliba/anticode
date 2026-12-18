@@ -3,463 +3,719 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#fafaf8" />
-    <title>AntiCode — 让 Antigravity 在服务器上开发</title>
+    <title>AntiCode — 轻量开源客户端，直连 Antigravity 官方内核</title>
     <meta
       name="description"
-      content="让 Antigravity 在你的 Linux 服务器上开发。无需安装完整官方桌面应用，通过 SSH 统一管理多台主机和项目，直接使用官方语言服务器与原生 Swarm。非官方开源客户端，支持 macOS、Windows 和 Linux。"
+      content="无需安装完整官方桌面应用，也不用折腾反代或残缺 CLI。AntiCode 以 Tauri 2 + Rust 轻量客户端直接接管官方 language_server，在同一工作区打通本机、Windows WSL2 与独立 SSH 服务器，支持多目录工作区与原生 3D Swarm 协作。"
     />
     <meta property="og:type" content="website" />
-    <meta
-      property="og:title"
-      content="AntiCode — 让 Antigravity 在服务器上开发"
-    />
+    <meta property="og:title" content="AntiCode — 轻量开源客户端，直连 Antigravity 官方内核" />
     <meta
       property="og:description"
-      content="无需安装完整官方桌面应用。连接已有 SSH 服务器，复用远端项目与依赖，使用官方语言服务器和原生 Swarm。"
+      content="拆解重型 Electron 外壳，直连官方 language_server。本机直连、WSL2 零 SSH、内置纯 Rust SSH 与原生 3D Swarm，覆盖 macOS / Windows / Linux 全 5 平台。"
     />
-    <meta
-      property="og:url"
-      content="https://zhuandiliba.github.io/anticode/"
-    />
-    <meta
-      property="og:image"
-      content="https://zhuandiliba.github.io/anticode/assets/workspace.svg"
-    />
-    <link
-      rel="canonical"
-      href="https://zhuandiliba.github.io/anticode/"
-    />
+    <meta property="og:url" content="https://zhuandiliba.github.io/anticode/" />
+    <meta property="og:image" content="https://zhuandiliba.github.io/anticode/assets/shots/og-workspace.jpg" />
+    <link rel="canonical" href="https://zhuandiliba.github.io/anticode/" />
     <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("anticode-site-theme");
+          const preferDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.setAttribute("data-theme", saved === "dark" || saved === "light" ? saved : preferDark ? "dark" : "light");
+        } catch {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <div class="page-aura" aria-hidden="true"></div>
     <a class="skip-link" href="#main">跳到正文</a>
-    <header class="header wrap">
-      <a class="brand" href="./" aria-label="AntiCode 首页">
-        <img src="assets/icon.svg" width="30" height="30" alt="" />
-        <span>AntiCode</span>
-      </a>
-      <nav aria-label="主导航">
-        <a class="section-nav" href="#features">工作区</a>
-        <a class="section-nav" href="#start">快速开始</a>
-        <a
-          class="section-nav"
-          href="https://github.com/ZhuAndiliba/anticode"
-          >GitHub ↗</a
-        >
-        <a class="nav-download" href="#download"
-          >下载 <span aria-hidden="true">↓</span></a
-        >
-      </nav>
+
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="#top" aria-label="AntiCode 首页">
+          <img src="assets/icon.svg" width="28" height="28" alt="" />
+          <span>AntiCode</span>
+        </a>
+
+        <nav class="header-nav" aria-label="主导航">
+          <a href="#architecture">架构拆解</a>
+          <a href="#features">核心能力</a>
+          <a href="#download">全平台下载</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+
+        <div class="header-actions">
+          <button type="button" id="theme-toggle" class="icon-pill-btn" aria-label="切换浅色或暗色主题">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span id="theme-toggle-label">浅色</span>
+          </button>
+          <a class="icon-pill-btn" href="https://github.com/ZhuAndiliba/anticode" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.59 2 12.253c0 4.53 2.865 8.374 6.839 9.73.5.095.682-.222.682-.493 0-.243-.009-.887-.014-1.741-2.782.62-3.369-1.375-3.369-1.375-.454-1.182-1.11-1.497-1.11-1.497-.908-.637.069-.624.069-.624 1.003.073 1.531 1.057 1.531 1.057.892 1.568 2.341 1.115 2.91.852.092-.663.35-1.115.636-1.371-2.22-.259-4.555-1.139-4.555-5.07 0-1.12.39-2.036 1.029-2.753-.103-.26-.446-1.303.098-2.716 0 0 .84-.276 2.75 1.052A9.36 9.36 0 0 1 12 6.844c.85.004 1.705.118 2.504.346 1.909-1.328 2.747-1.052 2.747-1.052.546 1.413.203 2.456.1 2.716.64.717 1.028 1.633 1.028 2.753 0 3.941-2.339 4.808-4.566 5.062.359.317.678.943.678 1.901 0 1.372-.012 2.478-.012 2.815 0 .274.18.594.688.493C19.138 20.623 22 16.782 22 12.253 22 6.59 17.523 2 12 2Z" />
+            </svg>
+            <span>GitHub</span>
+          </a>
+          <a class="nav-cta" href="#download">下载</a>
+        </div>
+      </div>
     </header>
 
     <main id="main">
-      <section class="hero wrap" aria-labelledby="hero-title">
-        <p class="eyebrow">
-          <span class="status-dot" aria-hidden="true"></span> 远端运行官方引擎 /
-          本地使用开源客户端
+      <!-- HERO + INTERACTIVE REAL SCREENSHOT STAGE -->
+      <section id="top" class="hero wrap">
+        <div class="hero-eyebrow">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>本机 · Windows WSL2 · 独立 SSH · 全 5 平台开源桌面客户端</span>
+        </div>
+
+        <h1>
+          卸下重型外壳，<br />
+          <span class="hero-gradient">直连 Antigravity 官方内核。</span>
+        </h1>
+
+        <p class="hero-lead">
+          不用安装完整官方桌面应用，也不必折腾反代或残缺 CLI 封装。AntiCode 用轻量
+          <strong>Tauri 2 + Rust</strong> 桌面控制面直接拉取并连接官方
+          <code>language_server</code>，在一个工作区统一驾驭本机、WSL2 与远程 Linux 服务器。
         </p>
-        <div class="hero-heading">
-          <h1 id="hero-title">
-            让 Antigravity<br /><span>在服务器上开发。</span>
-          </h1>
-          <div class="hero-intro">
-            <p>
-              复用你的 Linux 服务器与项目环境。<br />官方语言服务器在远端运行，<br />本地无需安装完整官方桌面应用。
-            </p>
-            <div class="hero-actions">
-              <a class="button button-primary" href="#download"
-                >下载客户端 <span aria-hidden="true">↓</span></a
-              >
-              <a
-                class="text-link"
-                href="https://github.com/ZhuAndiliba/anticode"
-                >查看源码 <span aria-hidden="true">↗</span></a
-              >
-            </div>
-            <p class="hero-note">macOS · Windows · Linux</p>
+
+        <div class="hero-cta-row">
+          <a class="btn-hero-primary" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+            <span class="btn-icon" id="hero-dl-icon" aria-hidden="true">⌘</span>
+            <span class="btn-hero-text">
+              <strong>下载 AntiCode</strong>
+              <small id="hero-dl-meta">macOS · Apple Silicon / Intel (.dmg)</small>
+            </span>
+          </a>
+          <div class="hero-sub-links">
+            <a href="#download">查看全部 5 个平台下载</a>
+            <span class="dot-sep" aria-hidden="true"></span>
+            <span>v0.3.6</span>
+            <span class="dot-sep" aria-hidden="true"></span>
+            <span>GPL-3.0 免费开源</span>
+            <span class="dot-sep" aria-hidden="true"></span>
+            <span>明暗双模 · 点击右上角切换</span>
           </div>
         </div>
-        <figure class="workspace">
-          <div class="workspace-stage">
-            <div class="stage-label">
-              <span>YOUR PROJECT. YOUR SERVER.</span
-              ><span
-                >SSH CONNECTED <i class="status-dot" aria-hidden="true"></i
-              ></span>
-            </div>
-            <img
-              src="assets/workspace.svg"
-              alt="工作区界面示意：左侧管理 SSH 项目，中间是 Antigravity 对话，右侧是代码编辑器和远程终端"
-              width="1280"
-              height="736"
-              fetchpriority="high"
-            />
+
+        <!-- Real Screenshot Showcase -->
+        <div class="showcase">
+          <div class="showcase-tabs" role="tablist" aria-label="AntiCode 真实运行画面">
+            <button type="button" class="showcase-tab" role="tab" aria-selected="true" data-shot="workspace">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M9 3v18M15 3v18" /></svg>
+              <span>对话与代码</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-shot="swarm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l7 4v8l-7 4-7-4V6z" /><path d="M12 22v-4M12 10l7-4M12 10L5 6M12 10v8" /></svg>
+              <span>3D Swarm 蜂群</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-shot="usage">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18" /><path d="M7 15l4-4 4 2 5-6" /></svg>
+              <span>用量与配额</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-shot="settings">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
+              <span>多宿主与 LS</span>
+            </button>
           </div>
-          <figcaption>
-            <span>Agent、代码与终端，共用远端项目环境。</span
-            ><span>界面示意，非运行截图 · 以当前版本为准</span>
-          </figcaption>
-        </figure>
-        <div class="principles" aria-label="项目特性">
-          <span>无需完整官方桌面应用</span><i aria-hidden="true"></i
-          ><span>多主机 · 多项目</span><i aria-hidden="true"></i
-          ><span>原生 Swarm 协作</span><i aria-hidden="true"></i
-          ><span>项目无需同步到本地</span>
+
+          <div class="window-stage">
+            <div class="window-frame">
+              <div class="window-chrome">
+                <span class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="window-title">
+                  <span id="window-title-text">AntiCode — 本机 / AntiCode (2 目录) · IDE 模式</span>
+                </span>
+                <span class="window-theme-pill" id="window-theme-pill">浅色实拍</span>
+              </div>
+
+              <div class="window-viewport">
+                <div class="shot-slide is-active" data-shot="workspace">
+                  <img class="shot-img-light" src="assets/shots/workspace-light.webp" width="1440" height="900" alt="AntiCode 浅色 IDE 模式真实界面：左侧多宿主项目树、中间多目录 Monaco 代码编辑器、右侧 Agent 对话与工具执行" />
+                  <img class="shot-img-dark" src="assets/shots/workspace-dark.webp" width="1440" height="900" alt="AntiCode 暗色 IDE 模式真实界面：左侧多宿主项目树、中间多目录 Monaco 代码编辑器、右侧 Agent 对话与工具执行" />
+                </div>
+                <div class="shot-slide" data-shot="swarm">
+                  <img class="shot-img-light" src="assets/shots/swarm-light.webp" width="1440" height="900" loading="lazy" alt="AntiCode 浅色模式原生 3D Swarm 协作蜂群：Three.js 体素蜂巢空间、多成员并行状态与实时对话" />
+                  <img class="shot-img-dark" src="assets/shots/swarm-dark.webp" width="1440" height="900" loading="lazy" alt="AntiCode 暗色模式原生 3D Swarm 协作蜂群：Three.js 体素蜂巢空间、多成员并行状态与实时对话" />
+                </div>
+                <div class="shot-slide" data-shot="usage">
+                  <img class="shot-img-light" src="assets/shots/usage-light.webp" width="1440" height="900" loading="lazy" alt="AntiCode 浅色模式用量概览：Claude 与 Gemini 5 小时/周模型池限额、自动压缩阈值与缓存命中统计" />
+                  <img class="shot-img-dark" src="assets/shots/usage-dark.webp" width="1440" height="900" loading="lazy" alt="AntiCode 暗色模式用量概览：Claude 与 Gemini 5 小时/周模型池限额、自动压缩阈值与缓存命中统计" />
+                </div>
+                <div class="shot-slide" data-shot="settings">
+                  <img class="shot-img-light" src="assets/shots/settings-light.webp" width="1440" height="900" loading="lazy" alt="AntiCode 浅色模式配置中心：本机、WSL2 与独立 SSH 主机统一管理与语言服务器版本状态" />
+                  <img class="shot-img-dark" src="assets/shots/settings-dark.webp" width="1440" height="900" loading="lazy" alt="AntiCode 暗色模式配置中心：本机、WSL2 与独立 SSH 主机统一管理与语言服务器版本状态" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="showcase-caption-bar">
+            <div>
+              <strong id="showcase-caption-lead">多目录工作区与 Monaco 代码编辑器</strong>
+              <span id="showcase-caption-desc"> — 同一窗口并行处理 Agent 对话、多根目录文件树、语法高亮编辑与代码变更，Cmd+W 仅关闭当前标签页。</span>
+            </div>
+            <span class="showcase-caption-note">真实前端渲染 · 演示数据已脱敏</span>
+          </div>
         </div>
       </section>
 
-      <section
-        id="features"
-        class="features section wrap"
-        aria-labelledby="features-title"
-      >
-        <div class="section-heading">
-          <p class="kicker">01 / THE WORKSPACE</p>
-          <h2 id="features-title">
-            不止连上服务器。<br /><span class="muted"
-              >让 Agent 在项目现场工作。</span
-            >
-          </h2>
+      <!-- ARCHITECTURE DECOMPOSITION + INTERACTIVE ANIMATED FLOW DIAGRAM -->
+      <section id="architecture" class="section wrap reveal">
+        <div class="section-head">
+          <span class="kicker">ARCHITECTURE · 前后端拆解</span>
+          <h2>拆开 Antigravity 前后端，<br />只留最硬核的官方引擎</h2>
           <p>
-            不绕 CLI，直接接入官方语言服务器。<br />让 Agent
-            使用远端现成的项目、依赖和工具链，本地不必再配一遍。
+            官方 Antigravity 桌面端由「重型 Electron IDE 外壳」与「核心 <code>language_server</code> 后端」两部分组成。
+            AntiCode 直接剥离重型外壳，用原生 Tauri 2 + Rust 接管官方语言服务器与私有 RPC，既轻快又零功能阉割。
           </p>
         </div>
-        <article class="feature-row">
-          <div class="feature-copy">
-            <span class="feature-index">01.1 / CONNECT</span>
-            <h3>所有远程项目，<br />一个侧边栏。</h3>
+
+        <!-- Before / After Anatomy -->
+        <div class="arch-compare">
+          <article class="compare-card">
+            <div class="compare-head">
+              <strong>传统官方桌面 / 第三方 CLI 包装</strong>
+              <span class="compare-tag muted">笨重或能力残缺</span>
+            </div>
+            <div class="compare-stack">
+              <span class="stack-box heavy">重型 Electron 桌面壳</span>
+              <span class="stack-plus">+</span>
+              <span class="stack-box">language_server</span>
+            </div>
             <p>
-              开发机、云服务器、测试机，复用已有 SSH 配置统一接入。
-              按主机管理多个项目，不用为每台机器开一个独立客户端。
+              官方完整客户端占用高、在纯命令行 Linux 服务器上无法直接打开；而通过 <code>agy CLI</code>、ACP 包装或第三方反代接入，往往会丢失流式思维链、原生 Swarm、精确配额与服务端会话历史。
             </p>
+          </article>
+
+          <article class="compare-card is-anticode">
+            <div class="compare-head">
+              <strong>AntiCode 架构拆解方案</strong>
+              <span class="compare-tag accent">轻量原生 · 完整引擎</span>
+            </div>
+            <div class="compare-stack">
+              <span class="stack-box light">Tauri 2 + Rust 轻量前端</span>
+              <span class="stack-plus">⇄</span>
+              <span class="stack-box core">官方 language_server（私有 RPC 直连）</span>
+            </div>
+            <p>
+              在目标环境（本机、WSL2 或远端 Linux 主机）自动提取或直连官方 <code>language_server</code>，经 loopback HTTPS 与独立自签证书通信，完整保留模型选择、原生 Swarm、实时额度与项目现场工具链。
+            </p>
+          </article>
+        </div>
+
+        <!-- Interactive Live Animated Flow Diagram -->
+        <div class="flow-board" id="flow-board">
+          <div class="flow-toolbar">
+            <div class="flow-mode-tabs" role="tablist" aria-label="切换连接传输模式">
+              <button type="button" class="flow-mode-btn" role="tab" aria-selected="true" data-mode="local">
+                <span>本机直连</span>
+              </button>
+              <button type="button" class="flow-mode-btn" role="tab" aria-selected="false" data-mode="wsl">
+                <span>WSL2 零 SSH</span>
+              </button>
+              <button type="button" class="flow-mode-btn" role="tab" aria-selected="false" data-mode="ssh">
+                <span>远程独立 SSH</span>
+              </button>
+            </div>
+            <div class="flow-legend" aria-label="数据通道图例">
+              <span class="legend-item"><i class="legend-line rpc"></i>LS 控制与私有 RPC（HTTPS）</span>
+              <span class="legend-item"><i class="legend-line pty"></i>独立交互终端（隔离通道）</span>
+            </div>
           </div>
-          <div class="host-visual visual" aria-label="远程项目管理示意">
-            <div class="mini-window host-window">
-              <div class="mini-title">
-                <span>项目</span><span aria-hidden="true">＋</span>
+
+          <div class="flow-diagram">
+            <!-- Left: AntiCode Client -->
+            <div class="flow-node">
+              <div class="flow-node-head">
+                <div class="flow-node-icon">
+                  <img src="assets/icon.svg" width="24" height="24" alt="" />
+                </div>
+                <div>
+                  <h3>AntiCode 客户端</h3>
+                  <span class="flow-node-sub">Tauri 2 · SolidJS · Monaco</span>
+                </div>
               </div>
-              <div class="host-name">
-                <span class="status-dot" aria-hidden="true"></span> dev-server
-                <small>SSH</small>
+              <div class="flow-chip-list">
+                <span class="flow-chip">流式对话</span>
+                <span class="flow-chip">多目录编辑</span>
+                <span class="flow-chip">3D Swarm</span>
+                <span class="flow-chip">用量与插件</span>
               </div>
-              <div class="project-item selected">
-                <span aria-hidden="true">▱</span> antigravity-desktop
-                <span class="project-status">已连接</span>
+            </div>
+
+            <!-- Pipe 1: Client -> Rust Engine -->
+            <svg class="flow-pipe" viewBox="0 0 74 220" preserveAspectRatio="none" aria-hidden="true">
+              <path class="pipe-track" d="M 0 110 C 30 110, 32 36, 74 36" />
+              <path class="pipe-pulse" data-pipe-mode="local" d="M 0 110 C 30 110, 32 36, 74 36" />
+
+              <path class="pipe-track" d="M 0 110 L 74 110" />
+              <path class="pipe-pulse" data-pipe-mode="wsl" d="M 0 110 L 74 110" />
+
+              <path class="pipe-track" d="M 0 110 C 30 110, 32 184, 74 184" />
+              <path class="pipe-pulse" data-pipe-mode="ssh" d="M 0 110 C 30 110, 32 184, 74 184" />
+              <text class="pipe-label" x="37" y="16">Tauri IPC</text>
+            </svg>
+
+            <!-- Center: 3-Lane Rust Engine -->
+            <div class="transport-stack" role="group" aria-label="Rust 传输层三通道">
+              <button type="button" class="transport-lane is-active" data-mode="local">
+                <div class="lane-top">
+                  <strong>本机直连（Local）</strong>
+                  <span class="lane-badge">macOS / Win / Linux</span>
+                </div>
+                <p>按需提取官方 LS，直连本机 loopback HTTPS 与本地 PTY。</p>
+              </button>
+
+              <button type="button" class="transport-lane" data-mode="wsl">
+                <div class="lane-top">
+                  <strong>Windows WSL2 直连</strong>
+                  <span class="lane-badge">wsl.exe · 零 SSH</span>
+                </div>
+                <p>自动发现发行版，免装 sshd 直通 WSL 内核与 Linux 终端。</p>
+              </button>
+
+              <button type="button" class="transport-lane" data-mode="ssh">
+                <div class="lane-top">
+                  <strong>独立纯 Rust SSH</strong>
+                  <span class="lane-badge">russh · 零依赖</span>
+                </div>
+                <p>独立密钥与指纹校验，TCP 转发控制面与独立终端会话解耦。</p>
+              </button>
+            </div>
+
+            <!-- Pipe 2: Rust Engine -> Target language_server (Dual RPC + PTY conduits) -->
+            <svg class="flow-pipe" viewBox="0 0 86 220" preserveAspectRatio="none" aria-hidden="true">
+              <!-- Upper RPC conduit -->
+              <path class="pipe-track" d="M 0 36 C 40 36, 46 86, 86 86" />
+              <path class="pipe-pulse" data-pipe-mode="local" d="M 0 36 C 40 36, 46 86, 86 86" />
+
+              <path class="pipe-track" d="M 0 110 C 36 110, 48 92, 86 92" />
+              <path class="pipe-pulse" data-pipe-mode="wsl" d="M 0 110 C 36 110, 48 92, 86 92" />
+
+              <path class="pipe-track" d="M 0 184 C 40 184, 46 98, 86 98" />
+              <path class="pipe-pulse" data-pipe-mode="ssh" d="M 0 184 C 40 184, 46 98, 86 98" />
+
+              <!-- Lower Isolated PTY conduit per active lane -->
+              <path class="pipe-track" d="M 0 46 C 34 46, 46 146, 86 146" />
+              <path class="pipe-pulse pty" data-pipe-mode="local" d="M 0 46 C 34 46, 46 146, 86 146" />
+
+              <path class="pipe-track" d="M 0 118 C 36 118, 48 150, 86 150" />
+              <path class="pipe-pulse pty" data-pipe-mode="wsl" d="M 0 118 C 36 118, 48 150, 86 150" />
+
+              <path class="pipe-track" d="M 0 192 C 36 192, 48 154, 86 154" />
+              <path class="pipe-pulse pty" data-pipe-mode="ssh" d="M 0 192 C 36 192, 48 154, 86 154" />
+
+              <text class="pipe-label" x="43" y="16">HTTPS RPC</text>
+              <text class="pipe-label" x="43" y="212">独立 PTY</text>
+            </svg>
+
+            <!-- Right: Official language_server in Target Environment -->
+            <div class="flow-node">
+              <div class="flow-node-head">
+                <div class="flow-node-icon emerald">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z" /><path d="M2 17l10 5 10-5M2 12l10 5 10-5" /></svg>
+                </div>
+                <div>
+                  <h3>官方 language_server</h3>
+                  <span class="flow-node-sub" id="flow-right-sub">本机 · macOS / Windows / Linux</span>
+                </div>
               </div>
-              <div class="project-item">
-                <span aria-hidden="true">▱</span> api-service
+              <div class="flow-chip-list">
+                <span class="flow-chip emerald">项目现场工具链</span>
+                <span class="flow-chip">私有 RPC &amp; 思维链</span>
+                <span class="flow-chip">原生 Swarm</span>
+                <span class="flow-chip">令牌本地隔离</span>
               </div>
-              <div class="project-item">
-                <span aria-hidden="true">▱</span> next-idea
-              </div>
-              <div class="host-name second-host">
-                <span class="offline-dot" aria-hidden="true"></span> staging
-                <small>SSH</small>
-              </div>
-              <div class="project-item">
-                <span aria-hidden="true">▱</span> playground
-              </div>
-              <div class="mini-bottom">
-                <span class="status-dot" aria-hidden="true"></span>
-                远程项目，本地工作区
+              <div class="ls-cloud-link">
+                <span>直连上游模型服务</span>
+                <span class="cloud-pill">Claude · Gemini</span>
               </div>
             </div>
           </div>
-        </article>
-        <div class="feature-pair">
-          <article class="feature-card">
-            <div class="chat-visual visual" aria-label="项目对话示意">
-              <div class="mini-window chat-window">
-                <div class="mini-title">
-                  <span>AntiCode</span
-                  ><span class="mini-badge">项目对话</span>
+
+          <div class="flow-detail-bar" aria-live="polite">
+            <div class="flow-detail-item">
+              <small>01 / 连接与准备</small>
+              <strong id="flow-d1-title">按需提取官方 LS</strong>
+              <p id="flow-d1-desc">macOS 用 HTTP Range 仅下 82 MB 压缩段（省 60% 流量），Windows 解析内嵌 7z，Linux 直连下载，全部校验 SHA-256。</p>
+            </div>
+            <div class="flow-detail-item">
+              <small>02 / 控制面协议</small>
+              <strong id="flow-d2-title">本机 loopback HTTPS</strong>
+              <p id="flow-d2-desc">直接拉起托管目录中的 language_server，仅信任当前会话证书，CSRF 令牌留在 Rust 后端不暴露给 WebView。</p>
+            </div>
+            <div class="flow-detail-item">
+              <small>03 / 终端与安全</small>
+              <strong id="flow-d3-title">本地原生 PTY 终端</strong>
+              <p id="flow-d3-desc">通过 portable-pty 直接在项目目录打开本机 Shell，与语言服务器控制通道互不干扰。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- BENTO ENGINEERING HIGHLIGHTS -->
+      <section id="features" class="section wrap reveal">
+        <div class="section-head">
+          <span class="kicker">ENGINEERING · 核心能力</span>
+          <h2>把桌面开发体验的每一环都打磨顺手</h2>
+          <p>不是套壳网页，而是按主力开发工具的标准，把连接、编辑、多智能体协作、配额与扩展能力做成一整套工作台。</p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Card 1: 5-platform LS extraction -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="range-meter">
+                <div class="range-meter-top">
+                  <span>Antigravity.zip · 226 MB</span>
+                  <strong>Range 82 MB (-64%)</strong>
                 </div>
-                <div class="user-message">梳理这个项目的 SSH 连接流程</div>
-                <div class="agent-message">
-                  <span class="agent-mark" aria-hidden="true">A</span>
-                  <div>
-                    先从连接入口开始，查看配置解析与主机密钥校验。
-                    <div class="tool-call">
-                      <span aria-hidden="true">↳</span> 读取
-                      src-tauri/src/ssh.rs <span aria-hidden="true">✓</span>
-                    </div>
-                  </div>
+                <div class="range-bar">
+                  <div class="range-slice"></div>
                 </div>
-                <div class="mock-input">
-                  继续这个项目的工作 <span aria-hidden="true">↑</span>
+                <div class="range-pills">
+                  <span class="mini-pill ok">SHA-256 ✓</span>
+                  <span class="mini-pill">macOS arm64/x64</span>
+                  <span class="mini-pill">Win x64</span>
+                  <span class="mini-pill">Linux x64/arm64</span>
                 </div>
               </div>
             </div>
-            <div class="feature-card-copy">
-              <span class="feature-index">01.2 / BUILD</span>
-              <h3>直接使用官方语言服务器。</h3>
+            <div class="bento-body">
+              <h3>全 5 平台在线提取 LS &amp; 多版本回滚</h3>
               <p>
-                模型选择、流式对话、历史会话与工具审批，直接对接官方
-                language_server，而非 agy CLI 或 ACP 包装。
-                Agent、文件编辑器与终端共用远端项目目录。
+                全平台自动在线获取官方语言服务器（macOS 支持 HTTP Range 按需提取省 60% 流量，Windows 解析内嵌 7z），同时支持免下载导入本机官方安装、健康检查原子切换与失败自动回滚。
               </p>
             </div>
           </article>
-          <article class="feature-card">
-            <div class="swarm-visual visual" aria-label="原生 Swarm 协作示意">
-              <div class="mini-window swarm-window">
-                <div class="mini-title">
-                  <span>原生 Swarm</span><span class="mini-badge">运行中</span>
+
+          <!-- Card 2: Multi-host Local / WSL2 / SSH -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="host-mini-list">
+                <div class="host-mini-row">
+                  <span class="host-mini-left">本机 macOS <span class="host-mini-tag local">LOCAL</span></span>
+                  <span class="host-mini-status"><i></i>LS v2.40.1</span>
                 </div>
-                <div class="coordinator">
-                  <span class="agent-avatar" aria-hidden="true">A</span
-                  ><span>协调员<small>分配任务，汇总进展</small></span
-                  ><span class="pulse-dot" aria-hidden="true"></span>
+                <div class="host-mini-row">
+                  <span class="host-mini-left">Ubuntu-24.04 <span class="host-mini-tag wsl">WSL2</span></span>
+                  <span class="host-mini-status"><i></i>零 SSH 直连</span>
                 </div>
-                <div class="agent-branch">
-                  <div>
-                    <span class="agent-avatar secondary" aria-hidden="true"
-                      >1</span
-                    ><span>代码检查<small>查看成员对话</small></span
-                    ><span class="agent-state">运行中</span>
+                <div class="host-mini-row">
+                  <span class="host-mini-left">prod-gpu-01 <span class="host-mini-tag">SSH</span></span>
+                  <span class="host-mini-status"><i></i>Ed25519 隔离</span>
+                </div>
+              </div>
+            </div>
+            <div class="bento-body">
+              <h3>本机 · WSL2 · 独立 SSH 一个侧栏统管</h3>
+              <p>
+                纯 Rust 内置 SSH（<code>russh</code>）完全不读写 <code>~/.ssh</code>，支持软件专属密钥、密码与加密私钥及主机指纹变更告警；Windows 端零配置自动发现并直连 WSL2。
+              </p>
+            </div>
+          </article>
+
+          <!-- Card 3: Multi-root Workspaces + Editor -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="ws-mini-card">
+                <div class="ws-mini-head">
+                  <span>AntiCode 工作区</span>
+                  <span class="mini-pill">2 目录</span>
+                </div>
+                <div class="ws-roots">
+                  <div class="ws-root-row primary">
+                    <span>★ anticode</span>
+                    <span>主目录 · Git +2</span>
                   </div>
-                  <div>
-                    <span class="agent-avatar secondary" aria-hidden="true"
-                      >2</span
-                    ><span>测试检查<small>查看成员对话</small></span
-                    ><span class="agent-state idle">空闲</span>
+                  <div class="ws-root-row">
+                    <span>↳ plugin-sdk</span>
+                    <span>index.d.ts</span>
                   </div>
                 </div>
               </div>
             </div>
-            <div class="feature-card-copy">
-              <span class="feature-index">01.3 / COLLABORATE</span>
-              <h3>原生多智能体，不是多个聊天框。</h3>
+            <div class="bento-body">
+              <h3>多目录工作区 &amp; 完整代码工作台</h3>
               <p>
-                直接调用 Antigravity 原生 Swarm，由协调员组织成员分工。
-                在当前项目内追踪成员状态、对话和运行记录中的看板消息，而不是手动来回复制上下文。
+                原生支持多根目录 Workspace、无项目独立对话、Monaco 编辑器、多根 Diff 审查、Git 面板、全文检索替换与快速打开（<code>⌘P</code>），并已适配各平台原生文件选择器与 <code>⌘W</code> 标签页关闭。
+              </p>
+            </div>
+          </article>
+
+          <!-- Card 4: Native 3D Swarm -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="swarm-orbit-box" aria-hidden="true">
+                <div class="orbit-ring">
+                  <span class="orbit-bee b1">W1</span>
+                  <span class="orbit-bee b2">W2</span>
+                  <span class="orbit-bee b3">W3</span>
+                </div>
+                <div class="orbit-core">
+                  <span>Swarm</span>
+                  <small style="font-size: 9px; opacity: 0.85;">3D 蜂巢</small>
+                </div>
+              </div>
+            </div>
+            <div class="bento-body">
+              <h3>原生 3D Swarm 多智能体协作</h3>
+              <p>
+                直接调用 Antigravity 官方 Swarm 协议，由协调员编排多名并行成员；内置 Three.js 3D 体素蜂巢视图，直观追踪每位成员的运行状态、对话记录与看板消息。
+              </p>
+            </div>
+          </article>
+
+          <!-- Card 5: Quota & Cache Analytics -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="quota-mini-box">
+                <div class="quota-stat-row">
+                  <strong>94.8%</strong>
+                  <span>缓存命中 · 512K 自动压缩</span>
+                </div>
+                <div class="quota-bar-row">
+                  <div class="quota-bar-label"><span>Claude 模型池 · 5h</span><span>78%</span></div>
+                  <div class="quota-track"><div class="quota-fill" style="width: 78%;"></div></div>
+                </div>
+                <div class="quota-bar-row">
+                  <div class="quota-bar-label"><span>Gemini Pro · 5h</span><span>92%</span></div>
+                  <div class="quota-track"><div class="quota-fill emerald" style="width: 92%;"></div></div>
+                </div>
+              </div>
+            </div>
+            <div class="bento-body">
+              <h3>实时额度池监控 &amp; 缓存保活守护</h3>
+              <p>
+                实时同步各模型池 5 小时与周限额，支持低配额预警、Prompt 缓存保活与 <code>256K / 512K / 1M</code> 自动压缩阈值，长会话上下文开销一目了然。
+              </p>
+            </div>
+          </article>
+
+          <!-- Card 6: Per-conversation Approval + Plugins -->
+          <article class="bento-card">
+            <div class="bento-visual">
+              <div class="policy-mini-box">
+                <div class="policy-seg">
+                  <span>每次询问</span>
+                  <span class="active">仅高危询问</span>
+                  <span>全自动</span>
+                </div>
+                <div class="plugin-chip-row">
+                  <span class="plugin-chip">Optics 5 套主题</span>
+                  <span class="plugin-chip">自定义壁纸</span>
+                  <span class="plugin-chip">JetBrains Mono</span>
+                  <span class="plugin-chip">Nerd Font 终端</span>
+                </div>
+              </div>
+            </div>
+            <div class="bento-body">
+              <h3>单对话审批策略 &amp; 桌面插件扩展</h3>
+              <p>
+                可按每个独立对话细粒度配置工具审批策略，并严守高危操作安全边界；内置 Plugin Host v1 桌面插件体系（附带 Optics 明暗主题与壁纸插件），支持自定义代码字体与终端排版。
               </p>
             </div>
           </article>
         </div>
-        <p class="visual-note">以上为功能示意，非运行截图。</p>
       </section>
 
-      <section class="remote-section" aria-labelledby="remote-title">
-        <div class="wrap remote-inner">
-          <div class="remote-copy">
-            <p class="kicker">02 / REMOTE BY DESIGN</p>
-            <h2 id="remote-title">
-              保留远端环境。<br /><span>不在本地重新搭一遍。</span>
-            </h2>
-            <p>
-              项目文件、依赖和工具链继续放在服务器上。<br />语言服务器与终端在远端运行，服务器无需桌面环境。<br />本地通过
-              SSH 操作现有项目，无需同步整个仓库。
-            </p>
-            <a
-              class="text-link"
-              href="https://github.com/ZhuAndiliba/anticode#连接与安全"
-              >了解连接与安全 <span aria-hidden="true">↗</span></a
-            >
-          </div>
-          <div
-            class="connection"
-            role="img"
-            aria-label="桌面客户端通过校验主机密钥的 SSH 隧道，连接远程 Linux 主机上的项目和官方 Antigravity language_server"
-          >
-            <div class="connection-node">
-              <svg viewBox="0 0 56 48" aria-hidden="true">
-                <rect x="8" y="5" width="40" height="28" rx="2" />
-                <path d="M2 40h52M22 33v7m12-7v7" /></svg
-              ><strong>你的桌面</strong><small>AntiCode</small>
-            </div>
-            <div class="connection-line">
-              <span>SSH</span><i></i><small>主机密钥校验</small>
-            </div>
-            <div class="connection-node">
-              <svg viewBox="0 0 56 48" aria-hidden="true">
-                <rect x="11" y="3" width="34" height="18" rx="2" />
-                <rect x="11" y="27" width="34" height="18" rx="2" />
-                <path d="M17 12h3m-3 24h3m8-24h11M28 36h11" /></svg
-              ><strong>你的服务器</strong><small>项目 + language_server</small>
-            </div>
-          </div>
+      <!-- ALL 5 PLATFORMS DOWNLOAD -->
+      <section id="download" class="section wrap reveal">
+        <div class="section-head">
+          <span class="kicker">DOWNLOAD · 全 5 平台构建</span>
+          <h2>选择你的系统，一分钟上手</h2>
+          <p>由 GitHub Actions 自动构建全部 5 个桌面发行目标，均内置纯 Rust SSH，无需额外安装 OpenSSH。</p>
         </div>
-        <div class="wrap remote-foot">
-          <span>OFFICIAL LANGUAGE SERVER. UNOFFICIAL CLIENT.</span
-          ><span>远程主机目前支持 Linux x86-64</span>
-        </div>
-      </section>
 
-      <section
-        id="start"
-        class="start section wrap"
-        aria-labelledby="start-title"
-      >
-        <div class="section-heading">
-          <p class="kicker">03 / GET CONNECTED</p>
-          <h2 id="start-title">从你熟悉的 SSH 开始。</h2>
-          <p>
-            一台 Linux x86-64 服务器。一个可用的 Antigravity 账号。<br />然后，把你的项目接进来。
-          </p>
-        </div>
-        <div class="steps">
-          <article>
-            <span class="step-number">01</span>
-            <h3>准备主机</h3>
-            <p>
-              在 <code>~/.ssh/config</code> 添加主机，先用 OpenSSH
-              连接并核实主机密钥。
+        <div class="download-grid">
+          <!-- macOS -->
+          <article class="dl-os-card" data-dl-os="macos">
+            <div class="dl-os-head">
+              <div class="dl-os-title">
+                <span class="dl-os-icon" aria-hidden="true">⌘</span>
+                <h3>macOS</h3>
+              </div>
+              <span class="dl-rec-badge" hidden>当前系统</span>
+            </div>
+            <div class="dl-links">
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Apple Silicon (M1–M4)</strong>
+                  <small>aarch64 · .dmg 安装镜像</small>
+                </div>
+                <span class="dl-arch">arm64 ↗</span>
+              </a>
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Intel Mac</strong>
+                  <small>x86_64 · .dmg 安装镜像</small>
+                </div>
+                <span class="dl-arch">x64 ↗</span>
+              </a>
+            </div>
+            <p class="dl-os-note">
+              支持本机 HTTP Range 按需提取官方 LS，也支持一键免下载导入 <code>/Applications/Antigravity.app</code>。
             </p>
-            <pre><code>Host dev-box
-  HostName your-server
-  User developer
-  IdentityFile ~/.ssh/id_ed25519</code></pre>
           </article>
-          <article>
-            <span class="step-number">02</span>
-            <h3>接入项目，自动准备引擎</h3>
-            <p>
-              选择主机，添加远端绝对路径。首次连接时，客户端会下载并校验支持的官方语言服务器。
-            </p>
-            <div class="path-example">
-              <span aria-hidden="true">↳</span> /home/dev/projects/demo
+
+          <!-- Windows -->
+          <article class="dl-os-card" data-dl-os="windows">
+            <div class="dl-os-head">
+              <div class="dl-os-title">
+                <span class="dl-os-icon" aria-hidden="true">⊞</span>
+                <h3>Windows</h3>
+              </div>
+              <span class="dl-rec-badge" hidden>当前系统</span>
             </div>
-          </article>
-          <article>
-            <span class="step-number">03</span>
-            <h3>登录，开始开发</h3>
-            <p>
-              打开 Google
-              登录，将完整回调链接粘回客户端。选择可用模型，开始项目对话。
+            <div class="dl-links">
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Windows 10 / 11 安装程序</strong>
+                  <small>x64 · -setup.exe (NSIS)</small>
+                </div>
+                <span class="dl-arch">x64 ↗</span>
+              </a>
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Windows MSI 安装包</strong>
+                  <small>x64 · .msi</small>
+                </div>
+                <span class="dl-arch">MSI ↗</span>
+              </a>
+            </div>
+            <p class="dl-os-note">
+              需要 WebView2；支持本机提取官方 LS，启用 WSL2 后自动发现并零 SSH 直连本机 Linux 发行版。
             </p>
-            <a
-              class="text-link"
-              href="https://github.com/ZhuAndiliba/anticode#快速开始"
-              >完整安装指南 <span aria-hidden="true">↗</span></a
-            >
+          </article>
+
+          <!-- Linux -->
+          <article class="dl-os-card" data-dl-os="linux">
+            <div class="dl-os-head">
+              <div class="dl-os-title">
+                <span class="dl-os-icon" aria-hidden="true">&gt;_</span>
+                <h3>Linux</h3>
+              </div>
+              <span class="dl-rec-badge" hidden>当前系统</span>
+            </div>
+            <div class="dl-links">
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Linux x86-64</strong>
+                  <small>.deb · .rpm · .AppImage</small>
+                </div>
+                <span class="dl-arch">amd64 ↗</span>
+              </a>
+              <a class="dl-item" href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>Linux ARM64</strong>
+                  <small>.deb · .rpm · .AppImage</small>
+                </div>
+                <span class="dl-arch">arm64 ↗</span>
+              </a>
+            </div>
+            <p class="dl-os-note">
+              需要 GTK 3 与 WebKitGTK 4.1；本机与远程 SSH 均支持直连下载并校验官方 Linux LS。
+            </p>
           </article>
         </div>
+
+        <p class="download-foot">
+          全部发行版托管于
+          <a href="https://github.com/ZhuAndiliba/anticode/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+          · 客户端以 GPL-3.0 免费开源，模型使用仍需有效的 Antigravity 账号与可用额度。
+        </p>
       </section>
 
-      <section
-        id="download"
-        class="download-section"
-        aria-labelledby="download-title"
-      >
-        <div class="wrap">
-          <div class="download-intro">
-            <p class="kicker">YOUR NEXT WORKSPACE</p>
-            <h2 id="download-title">把服务器，<br />变成 Agent 工作区。</h2>
-            <p>客户端免费开源。<br />模型服务另需有效账号与可用额度。</p>
-          </div>
-          <div class="downloads">
-            <a
-              href="https://github.com/ZhuAndiliba/anticode/releases/latest"
-              ><span class="platform-icon" aria-hidden="true">⌘</span
-              ><strong>macOS</strong><span>Apple Silicon · .dmg</span
-              ><span class="download-arrow" aria-hidden="true">↗</span></a
-            >
-            <a
-              href="https://github.com/ZhuAndiliba/anticode/releases/latest"
-              ><span class="platform-icon" aria-hidden="true">⊞</span
-              ><strong>Windows</strong><span>x64 · 安装程序</span
-              ><span class="download-arrow" aria-hidden="true">↗</span></a
-            >
-            <a
-              href="https://github.com/ZhuAndiliba/anticode/releases/latest"
-              ><span class="platform-icon terminal-icon" aria-hidden="true"
-                >&gt;_</span
-              ><strong>Linux</strong><span>x86-64 · .deb / AppImage</span
-              ><span class="download-arrow" aria-hidden="true">↗</span></a
-            >
-          </div>
-          <p class="download-note">
-            前往 GitHub 最新发布页选择安装包。早期版本，仍在持续完善。<a
-              href="https://github.com/ZhuAndiliba/anticode#当前边界"
-              >查看当前边界 ↗</a
-            >
-          </p>
+      <!-- FAQ -->
+      <section id="faq" class="section wrap reveal">
+        <div class="section-head">
+          <span class="kicker">FAQ · 常见问题</span>
+          <h2>开始之前，你可能关心这些</h2>
         </div>
-      </section>
 
-      <section class="faq section wrap" aria-labelledby="faq-title">
-        <div>
-          <p class="kicker">GOOD TO KNOW</p>
-          <h2 id="faq-title">开始之前。</h2>
-        </div>
         <div class="faq-list">
-          <details>
-            <summary>这是 Google 官方客户端吗？</summary>
+          <details class="faq-item" open>
+            <summary>这是 Google 官方客户端吗？为什么不用装官方桌面应用？</summary>
             <p>
-              不是。这是独立开发的非官方项目，与 Google 或 Antigravity
-              官方团队无隶属、合作或背书关系。Antigravity
-              名称及相关商标属于其各自所有者。
+              不是。AntiCode 是独立开发的非官方开源客户端，与 Google 或 Antigravity 官方团队无隶属、合作或背书关系。
+              因为官方客户端的核心推理、工具执行与 Swarm 引擎位于独立的 <code>language_server</code> 二进制中，AntiCode
+              直接托管并连接该官方语言服务器，因此无需安装重型 Electron 桌面端即可获得完整核心能力。
             </p>
           </details>
-          <details>
-            <summary>需要在本地运行模型吗？</summary>
+
+          <details class="faq-item">
+            <summary>和 agy CLI、ACP 封装或第三方反代有什么区别？</summary>
             <p>
-              不需要。客户端通过 SSH 与远程主机上的官方 Antigravity
-              language_server 通信，而不是包装 agy CLI 或 ACP。模型服务由
-              Antigravity
-              提供，需要有效账号和可用额度，远端必须能访问官方下载地址与相关服务。
+              AntiCode 不走命令行包装，也不依赖第三方中转代理，而是直接通过本地或 SSH 转发的 loopback HTTPS
+              与官方 <code>language_server</code> 私有 RPC 通信。这让流式思维链、多目录 Diff、实时 5 小时/周配额池、服务端会话历史和原生
+              Swarm 得以完整保留。
             </p>
           </details>
-          <details>
-            <summary>支持哪些 SSH 连接方式？</summary>
+
+          <details class="faq-item">
+            <summary>支持哪些 SSH 认证方式？会改我本机的 ~/.ssh 配置吗？</summary>
             <p>
-              当前支持密钥认证，以及受支持平台上的
-              ssh-agent。请预先核实主机密钥并写入
-              known_hosts。暂不支持密码登录、主机证书、ProxyJump 和
-              ProxyCommand。
+              不会。AntiCode 内置纯 Rust SSH（<code>russh</code>），所有主机配置、软件专属 Ed25519 密钥与独立的
+              <code>known_hosts.json</code> 都保存在应用私有配置目录中，完全不读写 <code>~/.ssh</code>。支持软件专属密钥、密码登录与带口令的自定义私钥（暂不支持 SSH 主机证书、ProxyJump 与 ProxyCommand）。
             </p>
           </details>
-          <details>
-            <summary>已经和官方应用功能一致了吗？</summary>
+
+          <details class="faq-item">
+            <summary>语言服务器（LS）怎么获取？安全吗？</summary>
             <p>
-              还没有。项目仍在早期开发，使用版本相关的私有 RPC。Swarm
-              看板是当前会话运行记录的视图，不是完整官方
-              sidecar；暂不提供用户插件系统。差异确认也存在服务端限制，使用前请阅读
-              README。
+              本仓库不重新分发官方二进制。连接或配置客户端时，AntiCode 会直接从官方发布源下载（macOS 采用 HTTP Range 仅提取压缩段，Windows 解析内嵌 7z，Linux 直连下载）并对照内置 SHA-256 白名单校验；如果你本机或服务器上已装过官方客户端，也可以一键免下载导入。
             </p>
           </details>
-          <details>
-            <summary>怎么参与开发？</summary>
+
+          <details class="faq-item">
+            <summary>macOS 打开提示「无法验证开发者」或「已损坏」怎么办？</summary>
             <p>
-              代码以 GPL-3.0 协议发布。欢迎在
-              <a
-                href="https://github.com/ZhuAndiliba/anticode/issues"
-                >GitHub Issues</a
-              >
-              提交可复现的问题，或参考
-              <a
-                href="https://github.com/ZhuAndiliba/anticode#本地开发"
-                >本地开发说明</a
-              >
-              贡献改进。请勿在反馈中附上账号令牌、SSH 私钥或登录回调链接。
+              GitHub Actions 构建的开源安装包目前未购买 Apple Developer 签名，macOS Gatekeeper 首次打开会拦截。可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端对应用执行
+              <code>xattr -cr /Applications/AntiCode.app</code> 后即可正常启动。
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>支持主题插件或参与贡献吗？</summary>
+            <p>
+              支持。AntiCode 已内置 Plugin Host v1 桌面插件系统，仓库内附带 <code>Optics</code> 主题与壁纸插件（含 5 套明暗主题与自定义壁纸），可在「设置 → 桌面插件」中本地挂载或导入 <code>.agplugin</code> 包。欢迎前往
+              <a href="https://github.com/ZhuAndiliba/anticode/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
+              反馈问题或提交 PR。
             </p>
           </details>
         </div>
       </section>
     </main>
 
-    <footer class="footer wrap">
-      <a class="brand" href="./"
-        ><img src="assets/icon.svg" width="26" height="26" alt="" /><span
-          >AntiCode</span
-        ></a
-      >
-      <div class="footer-links">
-        <a href="https://github.com/ZhuAndiliba/anticode"
-          >GitHub ↗</a
-        ><a href="https://github.com/ZhuAndiliba/anticode/issues"
-          >反馈问题 ↗</a
-        ><a
-          href="https://github.com/ZhuAndiliba/anticode/blob/main/LICENSE"
-          >GPL-3.0 ↗</a
-        >
+    <footer class="site-footer">
+      <div class="wrap">
+        <div class="footer-inner">
+          <a class="brand" href="#top">
+            <img src="assets/icon.svg" width="24" height="24" alt="" />
+            <span>AntiCode</span>
+          </a>
+          <div class="footer-links">
+            <a href="https://github.com/ZhuAndiliba/anticode" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/releases" target="_blank" rel="noopener noreferrer">发布下载</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/issues" target="_blank" rel="noopener noreferrer">反馈问题</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0 协议</a>
+          </div>
+        </div>
+        <p class="footer-disclaimer">
+          AntiCode 是非官方独立开源项目，与 Google 或 Antigravity 官方团队无隶属、合作或背书关系。Antigravity 名称及相关商标归其各自所有者所有。
+        </p>
       </div>
-      <p class="disclaimer">独立开源项目 · 非 Google 官方产品</p>
-      <p class="footer-tagline">Remote projects. Local focus.</p>
     </footer>
+
+    <script src="app.js" defer></script>
   </body>
 </html>

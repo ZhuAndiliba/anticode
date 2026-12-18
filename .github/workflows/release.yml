@@ -101,3 +101,19 @@ jobs:
             --bundles ${{ matrix.bundles }}
             --no-sign
             --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+  publish:
+    name: 发布正式版
+    needs: [release, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 将草稿转为正式发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.release.outputs.release_id }}
+        run: |
+          gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -F draft=false \
+            -f make_latest=true
+
