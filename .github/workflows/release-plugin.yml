@@ -263,12 +263,3 @@ jobs:
             echo "- SHA-256：\`${SHA256}\`"
             echo "- 下载地址：https://github.com/${GH_REPO}/releases/download/${ARCHIVE_TAG}/${ASSET_NAME}"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy-pages:
-    name: 同步刷新官网插件索引
-    needs: publish
-    uses: ./.github/workflows/pages.yml
-    permissions:
-      contents: read
-      pages: write
-      id-token: write

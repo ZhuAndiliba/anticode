@@ -6,8 +6,10 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["发布官方插件"]
+    types: [completed]
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -18,6 +20,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -29,8 +32,6 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_type == 'tag' && 'main' || github.ref }}
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
