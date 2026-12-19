@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 anyhow = "1"
 base64 = "0.22"
 getrandom = "0.4"
+minisign-verify = "0.3"
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "rustls-tls-native-roots", "stream", "system-proxy"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

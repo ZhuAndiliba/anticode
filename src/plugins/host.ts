@@ -16,14 +16,43 @@ import type {
   LoadedPluginModuleLike,
   PluginBackendBridge,
   PluginNoticeLevel,
+  PluginPackagePreview,
+  PluginRegistryFetchResult,
+  RemotePluginInstallRequest,
 } from "./types";
 
 const tauriPluginBackend: PluginBackendBridge = {
   list() {
     return invoke<InstalledPluginInfo[]>("plugin_list");
   },
-  installPackage(packagePath: string) {
-    return invoke<InstalledPluginInfo>("plugin_install_package", { packagePath });
+  inspectPackage(packagePath: string) {
+    return invoke<PluginPackagePreview>("plugin_inspect_package", { packagePath });
+  },
+  installPackage(packagePath: string, grantedPermissions?: readonly string[]) {
+    return invoke<InstalledPluginInfo>("plugin_install_package", {
+      packagePath,
+      grantedPermissions: grantedPermissions ? [...grantedPermissions] : null,
+    });
+  },
+  setGrantedPermissions(pluginId: string, grantedPermissions: readonly string[]) {
+    return invoke<InstalledPluginInfo>("plugin_set_granted_permissions", {
+      pluginId,
+      grantedPermissions: [...grantedPermissions],
+    });
+  },
+  getRegistryUrl() {
+    return invoke<string>("plugin_get_registry_url");
+  },
+  setRegistryUrl(registryUrl: string | null) {
+    return invoke<string>("plugin_set_registry_url", { registryUrl });
+  },
+  fetchRegistry(registryUrl?: string | null) {
+    return invoke<PluginRegistryFetchResult>("plugin_fetch_registry", {
+      registryUrl: registryUrl ?? null,
+    });
+  },
+  installRemote(request: RemotePluginInstallRequest) {
+    return invoke<InstalledPluginInfo>("plugin_install_remote", { request });
   },
   devMount(dirPath: string) {
     return invoke<InstalledPluginInfo>("plugin_dev_mount", { dirPath });

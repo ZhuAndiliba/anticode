@@ -101,9 +101,83 @@ export interface PluginContextDeps {
   readonly registerCleanup: (fn: () => void) => void;
 }
 
+export interface PluginPackagePreview {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly apiVersion: number;
+  readonly minHostVersion?: string | null;
+  readonly description?: string | null;
+  readonly category?: string | null;
+  readonly permissions: readonly string[];
+  readonly trusted: boolean;
+  readonly alreadyInstalled: boolean;
+  readonly installedVersion?: string | null;
+}
+
+export interface RegistryReleaseEntry {
+  readonly version: string;
+  readonly apiVersion: number;
+  readonly minHostVersion?: string | null;
+  readonly permissions: readonly string[];
+  readonly assetName: string;
+  readonly url: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly signature?: string | null;
+  readonly publishedAt: string;
+  readonly notes: string;
+}
+
+export interface ResolvedRegistryPlugin {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string | null;
+  readonly category?: string | null;
+  readonly publisher?: string | null;
+  readonly apiVersion: number;
+  readonly permissions: readonly string[];
+  readonly latest: string;
+  readonly compatibleRelease?: RegistryReleaseEntry | null;
+  readonly releases: readonly RegistryReleaseEntry[];
+}
+
+export interface PluginRegistryFetchResult {
+  readonly registryUrl: string;
+  readonly fetchedFrom: string;
+  readonly fromCache: boolean;
+  readonly staleError?: string | null;
+  readonly schemaVersion: number;
+  readonly updatedAt: string;
+  readonly hostVersion: string;
+  readonly plugins: readonly ResolvedRegistryPlugin[];
+}
+
+export interface RemotePluginInstallRequest {
+  readonly url: string;
+  readonly expectedId?: string | null;
+  readonly expectedVersion?: string | null;
+  readonly expectedSha256?: string | null;
+  readonly signature?: string | null;
+  readonly requireTrusted?: boolean;
+  readonly grantedPermissions?: readonly string[] | null;
+}
+
 export interface PluginBackendBridge {
   list(): Promise<InstalledPluginInfo[]>;
-  installPackage(packagePath: string): Promise<InstalledPluginInfo>;
+  inspectPackage?(packagePath: string): Promise<PluginPackagePreview>;
+  installPackage(
+    packagePath: string,
+    grantedPermissions?: readonly string[],
+  ): Promise<InstalledPluginInfo>;
+  setGrantedPermissions?(
+    pluginId: string,
+    grantedPermissions: readonly string[],
+  ): Promise<InstalledPluginInfo>;
+  getRegistryUrl?(): Promise<string>;
+  setRegistryUrl?(registryUrl: string | null): Promise<string>;
+  fetchRegistry?(registryUrl?: string | null): Promise<PluginRegistryFetchResult>;
+  installRemote?(request: RemotePluginInstallRequest): Promise<InstalledPluginInfo>;
   devMount(dirPath: string): Promise<InstalledPluginInfo>;
   devUnmount(pluginId: string): Promise<void>;
   enable(pluginId: string): Promise<InstalledPluginInfo>;

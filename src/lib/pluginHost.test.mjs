@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createPluginContext, resolvePluginAssetUrl } from "../plugins/context.ts";
-import { createPluginHostEngine } from "../plugins/core.ts";
+import { comparePluginSemver, createPluginHostEngine } from "../plugins/core.ts";
 import { createPluginEventBus } from "../plugins/events.ts";
 import {
   ALLOWED_THEME_TOKENS,
@@ -501,7 +501,150 @@ test("PluginHostEngine isolates broken plugins and enforces deactivate timeout",
 });
 
 // ============================================================================
-// 4. Rename-Scan Guard (plugin-first architecture invariant)
+// 4. Permission Reloads, Remote Install/Upgrade & SemVer Helper
+// ============================================================================
+
+test("comparePluginSemver compares versions accurately including prereleases", () => {
+  assert.ok(comparePluginSemver("0.2.0", "0.1.9") > 0);
+  assert.ok(comparePluginSemver("1.0.0", "1.0.0-beta.1") > 0);
+  assert.ok(comparePluginSemver("1.0.0-beta.10", "1.0.0-beta.2") > 0);
+  assert.equal(comparePluginSemver("v0.3.7", "0.3.7+meta"), 0);
+  assert.equal(comparePluginSemver("not-semver", "0.1.0"), null);
+});
+
+test("PluginHostEngine reloads active plugin on permission changes and handles remote upgrades cleanly", async () => {
+  const dom = installMockDocument();
+  clearAllCustomThemeTokensForTest();
+  const bus = createPluginEventBus();
+
+  const records = new Map();
+  const loadedUrls = [];
+  let tokenErrorCaught = false;
+
+  const engine = createPluginHostEngine({
+    hostVersion: "0.3.7",
+    backend: {
+      async list() {
+        return Array.from(records.values());
+      },
+      async installPackage() {
+        throw new Error("unused");
+      },
+      async installRemote(req) {
+        const id = req.expectedId ?? "com.test.remote-canary";
+        const next = makeMockPluginInfo({
+          id,
+          version: req.expectedVersion ?? "1.0.0",
+          source: "installed",
+          trusted: Boolean(req.signature),
+          permissions: ["theme.tokens", "storage.plugin"],
+          grantedPermissions: req.grantedPermissions
+            ? [...req.grantedPermissions]
+            : ["theme.tokens", "storage.plugin"],
+        });
+        records.set(id, next);
+        return next;
+      },
+      async setGrantedPermissions(id, granted) {
+        const cur = records.get(id);
+        const next = { ...cur, grantedPermissions: [...granted] };
+        records.set(id, next);
+        return next;
+      },
+      async devMount() {
+        throw new Error("unused");
+      },
+      async devUnmount() {},
+      async enable(id) {
+        return records.get(id);
+      },
+      async disable(id) {
+        const cur = records.get(id);
+        const next = { ...cur, status: "disabled" };
+        records.set(id, next);
+        return next;
+      },
+      async uninstall() {},
+      async purge() {},
+      async getSettings() {
+        return {};
+      },
+      async setSettings(_id, p) {
+        return p;
+      },
+      async invokeCapability() {
+        return null;
+      },
+    },
+    theme: {
+      getMode: () => ({ resolved: "dark", motionLevel: "full" }),
+      applyTokens: applyCustomThemeTokens,
+      clearTokens: clearCustomThemeTokens,
+      setMotionLevel,
+      subscribe: subscribeThemeChanges,
+    },
+    events: bus,
+    createContext: createPluginContext,
+    async loadModule(url) {
+      loadedUrls.push(url);
+      return {
+        default: {
+          activate(ctx) {
+            try {
+              ctx.theme.applyTokens({ "--accent": "#22cc88" });
+            } catch {
+              tokenErrorCaught = true;
+            }
+          },
+        },
+      };
+    },
+  });
+
+  try {
+    // 1. Remote install v1.0.0 with theme.tokens granted
+    const v1 = await engine.installRemotePlugin({
+      url: "https://example.com/canary-1.0.0.agplugin",
+      expectedId: "com.test.remote-canary",
+      expectedVersion: "1.0.0",
+      signature: "signed-box",
+      requireTrusted: true,
+      grantedPermissions: ["theme.tokens", "storage.plugin"],
+    });
+    assert.equal(v1.trusted, true);
+    assert.equal(v1.version, "1.0.0");
+    assert.equal(dom.props.get("--accent"), "#22cc88");
+    assert.match(loadedUrls[0], /\?v=1$/);
+
+    // 2. Revoking theme.tokens reloads active plugin, rolls back CSS tokens, and blocks new applyTokens
+    tokenErrorCaught = false;
+    const updated = await engine.setPluginPermissions("com.test.remote-canary", ["storage.plugin"]);
+    assert.deepEqual(updated.grantedPermissions, ["storage.plugin"]);
+    assert.equal(tokenErrorCaught, true);
+    assert.equal(dom.props.has("--accent"), false);
+    assert.match(loadedUrls[1], /\?v=2$/);
+
+    // 3. Remote upgrade to v1.1.0 with theme.tokens restored reloads cleanly with ?v=3
+    const v2 = await engine.installRemotePlugin({
+      url: "https://example.com/canary-1.1.0.agplugin",
+      expectedId: "com.test.remote-canary",
+      expectedVersion: "1.1.0",
+      signature: "signed-box-v2",
+      requireTrusted: true,
+      grantedPermissions: ["theme.tokens", "storage.plugin"],
+    });
+    assert.equal(v2.version, "1.1.0");
+    assert.equal(dom.props.get("--accent"), "#22cc88");
+    assert.match(loadedUrls[2], /\?v=3$/);
+  } finally {
+    await engine.deactivateAll();
+    clearAllCustomThemeTokensForTest();
+    dom.restore();
+  }
+});
+
+// ============================================================================
+// 5. Rename-Scan Guard (plugin-first architecture invariant)
 // ============================================================================
 
 test("rename-scan guard: host runtime under src/ contains zero hardcoded optional plugin IDs", () => {

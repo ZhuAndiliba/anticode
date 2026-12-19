@@ -2423,7 +2423,10 @@ function App() {
             return choice === "confirm" ? "retry" : choice === "alternative" ? "discard" : "cancel";
           },
           async () => {
-            if (mounted) await invoke("confirm_force_close", claimed);
+            if (mounted) {
+              await pluginHost.deactivateAll().catch(() => {});
+              await invoke("confirm_force_close", claimed);
+            }
           },
         );
       } catch {
@@ -2612,6 +2615,16 @@ function App() {
       }
     };
 
+    const isPluginPackageDropPath = (rawPath: string) =>
+      /\.(agplugin|zip)$/i.test(rawPath.trim());
+
+    const isPluginSettingsVisible = () =>
+      view() === "settings" && Boolean(document.querySelector(".plugin-settings-section"));
+
+    const dispatchPluginDropState = (active: boolean) => {
+      document.dispatchEvent(new CustomEvent("anticode:plugin-package-drag", { detail: { active } }));
+    };
+
     try {
       void getCurrentWebview()
         .onDragDropEvent((event) => {
@@ -2621,11 +2634,29 @@ function App() {
               x: payload.position.x / window.devicePixelRatio,
               y: payload.position.y / window.devicePixelRatio,
             };
-            setNativeDropPoint(view() === "workspace" && canChat() && !overUnsupportedComposer(point) ? point : undefined);
+            if (isPluginSettingsVisible()) {
+              setNativeDropPoint(undefined);
+              const paths = "paths" in payload && Array.isArray(payload.paths) ? payload.paths : [];
+              dispatchPluginDropState(paths.length === 0 || paths.some(isPluginPackageDropPath));
+            } else {
+              dispatchPluginDropState(false);
+              setNativeDropPoint(view() === "workspace" && canChat() && !overUnsupportedComposer(point) ? point : undefined);
+            }
           } else if (payload.type === "leave") {
             setNativeDropPoint(undefined);
+            dispatchPluginDropState(false);
           } else if (payload.type === "drop") {
             setNativeDropPoint(undefined);
+            dispatchPluginDropState(false);
+            if (isPluginSettingsVisible()) {
+              const pkgPath = payload.paths.find(isPluginPackageDropPath);
+              if (pkgPath) {
+                document.dispatchEvent(
+                  new CustomEvent("anticode:plugin-package-drop", { detail: { path: pkgPath } }),
+                );
+              }
+              return;
+            }
             void handleNativeDroppedFiles(payload.paths, {
               x: payload.position.x / window.devicePixelRatio,
               y: payload.position.y / window.devicePixelRatio,
@@ -2657,6 +2688,7 @@ function App() {
 
     onCleanup(() => {
       mounted = false;
+      void pluginHost.deactivateAll();
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
       window.removeEventListener("keydown", onKeyDown);

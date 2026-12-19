@@ -650,3 +650,365 @@ fn rename_scan_rust_host_contains_no_hardcoded_optional_plugin_names() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn minisign_official_pubkeys_and_tauri_signature_verification() {
+    // Every compiled-in official public key must decode cleanly
+    assert!(!OFFICIAL_PLUGIN_PUBKEYS.is_empty());
+    for key in OFFICIAL_PLUGIN_PUBKEYS {
+        decode_minisign_pubkey(key).expect("official minisign pubkey must decode");
+    }
+
+    // Real keypair + signature fixture generated via `npx tauri signer sign`
+    let test_pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3RTNGNzgxRTZBREQzN0QKUldSOTA2M21nZmZqNTRPSDFZU1N5OStJc2g2Qk1WTDZBME8za3p2WEtjV0N0SzN4ZFo0Q1VDWlQK";
+    let test_sig = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSOTA2M21nZmZqNTlzSVUyR2tmU2VtbnVhaUYxdFVUMTlFSTE4MXVZTlNMOXF4ak5MVXpZTmhISDYxeTd5TW1PeUhGOVVaMVVxK294QnRydTZ3Uk8vSWYwZjlDS1J2WUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjQyNDMzCWZpbGU6cGF5bG9hZC5iaW4KblNqZURPM3RUQ0ora0NkTlpMaUwwakt1S1lsUDRpUEV0RUdXRk9EekNxalk0YUtuSU5nazhWc3lGRmhPUmdORnpOMUlLWHd0ZlNtR2MzM3loY0grQWc9PQo=";
+
+    let payload = b"anticode-plugin-test-payload";
+    verify_archive_signature(payload, test_sig, &[test_pubkey])
+        .expect("valid tauri minisign signature should verify");
+
+    // 1-byte tampered payload must fail
+    let tampered = b"anticode-plugin-test-payloaD";
+    assert!(verify_archive_signature(tampered, test_sig, &[test_pubkey]).is_err());
+
+    // Wrong public key must fail
+    assert!(verify_archive_signature(payload, test_sig, OFFICIAL_PLUGIN_PUBKEYS).is_err());
+
+    // Malformed signature must fail
+    assert!(verify_archive_signature(payload, "not-a-valid-sig", &[test_pubkey]).is_err());
+}
+
+#[test]
+fn registry_parsing_compatibility_selection_and_url_validation() {
+    assert!(validate_remote_https_url("https://example.com/registry.json", "源").is_ok());
+    assert!(validate_remote_https_url("http://example.com/registry.json", "源").is_err());
+    assert!(validate_remote_https_url("https://user:pass@example.com/r.json", "源").is_err());
+    assert!(validate_remote_https_url("", "源").is_err());
+
+    let sha = "a".repeat(64);
+    let raw = serde_json::to_vec(&json!({
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-19T00:00:00Z",
+        "plugins": [
+            {
+                "id": "com.test.catalog-b",
+                "name": "Catalog B",
+                "description": "Plugin B",
+                "category": "tools",
+                "publisher": "official",
+                "apiVersion": 4,
+                "permissions": ["storage.plugin"],
+                "latest": "0.2.0",
+                "releases": [
+                    {
+                        "version": "0.3.0-beta.1",
+                        "apiVersion": 4,
+                        "minHostVersion": "0.3.0",
+                        "permissions": ["storage.plugin"],
+                        "assetName": "com.test.catalog-b-0.3.0-beta.1.agplugin",
+                        "url": "https://github.com/ZhuAndiliba/anticode/releases/download/plugins-archive/com.test.catalog-b-0.3.0-beta.1.agplugin",
+                        "sha256": sha,
+                        "size": 1200,
+                        "signature": "sig-beta",
+                        "publishedAt": "2026-12-19T03:00:00Z",
+                        "notes": "beta"
+                    },
+                    {
+                        "version": "0.4.0",
+                        "apiVersion": 4,
+                        "minHostVersion": "99.0.0",
+                        "permissions": ["storage.plugin"],
+                        "assetName": "com.test.catalog-b-0.4.0.agplugin",
+                        "url": "https://github.com/ZhuAndiliba/anticode/releases/download/plugins-archive/com.test.catalog-b-0.4.0.agplugin",
+                        "sha256": sha,
+                        "size": 1300,
+                        "signature": "sig-future",
+                        "publishedAt": "2026-12-19T04:00:00Z",
+                        "notes": "future host"
+                    },
+                    {
+                        "version": "0.2.0",
+                        "apiVersion": 4,
+                        "minHostVersion": "0.3.5",
+                        "permissions": ["storage.plugin"],
+                        "assetName": "com.test.catalog-b-0.2.0.agplugin",
+                        "url": "https://github.com/ZhuAndiliba/anticode/releases/download/plugins-archive/com.test.catalog-b-0.2.0.agplugin",
+                        "sha256": sha,
+                        "size": 1100,
+                        "signature": "sig-0.2.0",
+                        "publishedAt": "2026-12-19T02:00:00Z",
+                        "notes": "stable"
+                    },
+                    {
+                        "version": "0.1.0",
+                        "apiVersion": 4,
+                        "minHostVersion": "0.3.0",
+                        "permissions": ["storage.plugin"],
+                        "assetName": "com.test.catalog-b-0.1.0.agplugin",
+                        "url": "https://github.com/ZhuAndiliba/anticode/releases/download/plugins-archive/com.test.catalog-b-0.1.0.agplugin",
+                        "sha256": sha,
+                        "size": 1000,
+                        "signature": "sig-0.1.0",
+                        "publishedAt": "2026-12-19T01:00:00Z",
+                        "notes": "initial"
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let doc = parse_and_validate_registry_json(&raw).expect("valid registry should parse");
+    // On host 0.3.7, skips 0.4.0 (needs 99.0.0) and prefers stable 0.2.0 over prerelease 0.3.0-beta.1
+    let resolved = resolve_registry_for_host(
+        doc.clone(),
+        DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
+        DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
+        false,
+        None,
+        "0.3.7",
+    );
+    assert_eq!(resolved.plugins.len(), 1);
+    assert_eq!(
+        resolved.plugins[0]
+            .compatible_release
+            .as_ref()
+            .unwrap()
+            .version,
+        "0.2.0"
+    );
+
+    // On older host 0.3.2, falls back to 0.1.0 (since 0.2.0 needs 0.3.5)
+    let resolved_old = resolve_registry_for_host(
+        doc,
+        DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
+        DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
+        false,
+        None,
+        "0.3.2",
+    );
+    assert_eq!(
+        resolved_old.plugins[0]
+            .compatible_release
+            .as_ref()
+            .unwrap()
+            .version,
+        "0.1.0"
+    );
+
+    // Wrong schemaVersion must be rejected
+    let bad_schema = serde_json::to_vec(&json!({
+        "schemaVersion": 99,
+        "updatedAt": "2026-12-19T00:00:00Z",
+        "plugins": []
+    }))
+    .unwrap();
+    assert!(parse_and_validate_registry_json(&bad_schema).is_err());
+}
+
+#[tokio::test]
+async fn remote_install_verification_upgrade_preservation_and_permissions() {
+    let tmp = TempDir::new("remote-install");
+    let host = PluginHost::new(tmp.path().join("host-plugins"));
+
+    let make_zip_bytes = |version: &str, perms: &[&str]| -> Vec<u8> {
+        let zip_path = tmp.path().join(format!("pkg-{version}.agplugin"));
+        let manifest = serde_json::to_vec(&json!({
+            "apiVersion": 4,
+            "id": "com.test.remote-pkg",
+            "name": "Remote Sample",
+            "version": version,
+            "minHostVersion": "0.3.0",
+            "entry": { "frontend": "dist/index.mjs" },
+            "permissions": perms,
+            "contributes": {}
+        }))
+        .unwrap();
+        create_zip_from_entries(
+            &zip_path,
+            &[
+                ("plugin.json", &manifest),
+                ("dist/index.mjs", b"export default { activate() {} };"),
+            ],
+        );
+        fs::read(&zip_path).unwrap()
+    };
+
+    let bytes_v1 = make_zip_bytes("1.0.0", &["storage.plugin", "hosts.list"]);
+    let sha_v1 = compute_sha256_hex(&bytes_v1);
+
+    // 1. Wrong SHA-256 rejected
+    let bad_sha_req = RemotePluginInstallRequest {
+        url: "https://example.com/pkg.agplugin".to_owned(),
+        expected_id: Some("com.test.remote-pkg".to_owned()),
+        expected_version: Some("1.0.0".to_owned()),
+        expected_sha256: Some("0".repeat(64)),
+        signature: None,
+        require_trusted: false,
+        granted_permissions: None,
+    };
+    assert!(
+        verify_and_install_archive_bytes(&host, &bytes_v1, &bad_sha_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .is_err()
+    );
+
+    // 2. Missing signature when require_trusted=true rejected
+    let need_sig_req = RemotePluginInstallRequest {
+        expected_sha256: Some(sha_v1.clone()),
+        require_trusted: true,
+        ..bad_sha_req.clone()
+    };
+    assert!(
+        verify_and_install_archive_bytes(&host, &bytes_v1, &need_sig_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .is_err()
+    );
+
+    // 3. Invalid signature rejected even when require_trusted=false
+    let bad_sig_req = RemotePluginInstallRequest {
+        expected_sha256: Some(sha_v1.clone()),
+        signature: Some("invalid-signature".to_owned()),
+        require_trusted: false,
+        ..bad_sha_req.clone()
+    };
+    assert!(
+        verify_and_install_archive_bytes(&host, &bytes_v1, &bad_sig_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .is_err()
+    );
+
+    // 4. Expected ID / version mismatch rejected
+    let wrong_ver_req = RemotePluginInstallRequest {
+        expected_version: Some("2.0.0".to_owned()),
+        expected_sha256: Some(sha_v1.clone()),
+        signature: None,
+        require_trusted: false,
+        ..bad_sha_req.clone()
+    };
+    assert!(
+        verify_and_install_archive_bytes(&host, &bytes_v1, &wrong_ver_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .is_err()
+    );
+
+    // 5. Install v1.0.0 with subset of granted permissions (undeclared permission must be filtered out)
+    let ok_v1_req = RemotePluginInstallRequest {
+        expected_sha256: Some(sha_v1.clone()),
+        signature: None,
+        require_trusted: false,
+        granted_permissions: Some(vec![
+            "storage.plugin".to_owned(),
+            "undeclared.evil".to_owned(),
+        ]),
+        ..bad_sha_req.clone()
+    };
+    let installed_v1 =
+        verify_and_install_archive_bytes(&host, &bytes_v1, &ok_v1_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .expect("v1 install should succeed");
+    assert_eq!(installed_v1.version, "1.0.0");
+    assert!(!installed_v1.trusted);
+    assert_eq!(installed_v1.granted_permissions, vec!["storage.plugin"]);
+
+    // Persist settings & KV data
+    host.set_settings("com.test.remote-pkg", json!({ "theme": "amber" }))
+        .await
+        .unwrap();
+    handle_storage_plugin(
+        &host,
+        "com.test.remote-pkg",
+        &json!({ "op": "set", "key": "saved", "value": "keep-me" }),
+    )
+    .await
+    .unwrap();
+
+    // 6. Inspect local v1.1.0 package before upgrading (with invalid sibling .sig rejected)
+    let v11_path = tmp.path().join("pkg-1.1.0.agplugin");
+    let bytes_v11 = make_zip_bytes("1.1.0", &["storage.plugin", "hosts.list"]);
+    let sha_v11 = compute_sha256_hex(&bytes_v11);
+    let preview = host.inspect_package(&v11_path).await.unwrap();
+    assert_eq!(preview.id, "com.test.remote-pkg");
+    assert_eq!(preview.version, "1.1.0");
+    assert!(preview.already_installed);
+    assert_eq!(preview.installed_version.as_deref(), Some("1.0.0"));
+    assert!(!preview.trusted);
+
+    let sibling_sig = tmp.path().join("pkg-1.1.0.agplugin.sig");
+    fs::write(&sibling_sig, "corrupted-sig").unwrap();
+    assert!(host.inspect_package(&v11_path).await.is_err());
+    fs::remove_file(&sibling_sig).unwrap();
+
+    // 7. Upgrade to v1.1.0 preserves settings & KV data
+    let ok_v11_req = RemotePluginInstallRequest {
+        url: "https://example.com/pkg-1.1.0.agplugin".to_owned(),
+        expected_id: Some("com.test.remote-pkg".to_owned()),
+        expected_version: Some("1.1.0".to_owned()),
+        expected_sha256: Some(sha_v11),
+        signature: None,
+        require_trusted: false,
+        granted_permissions: Some(vec!["storage.plugin".to_owned(), "hosts.list".to_owned()]),
+    };
+    let installed_v11 =
+        verify_and_install_archive_bytes(&host, &bytes_v11, &ok_v11_req, OFFICIAL_PLUGIN_PUBKEYS)
+            .await
+            .unwrap();
+    assert_eq!(installed_v11.version, "1.1.0");
+    assert_eq!(
+        installed_v11.granted_permissions,
+        vec!["storage.plugin", "hosts.list"]
+    );
+    assert_eq!(
+        host.get_settings("com.test.remote-pkg").await.unwrap(),
+        json!({ "theme": "amber" })
+    );
+    assert_eq!(
+        handle_storage_plugin(
+            &host,
+            "com.test.remote-pkg",
+            &json!({ "op": "get", "key": "saved" }),
+        )
+        .await
+        .unwrap()["value"],
+        json!("keep-me")
+    );
+
+    // 8. set_granted_permissions filters undeclared permissions and returns fresh info
+    let updated_info = host
+        .set_granted_permissions(
+            "com.test.remote-pkg",
+            vec!["hosts.list".to_owned(), "not.declared".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_info.granted_permissions, vec!["hosts.list"]);
+
+    // 9. Registry URL persistence + cache round-trip
+    assert_eq!(
+        host.get_registry_url().await.unwrap(),
+        DEFAULT_PLUGIN_REGISTRY_URL
+    );
+    assert!(
+        host.set_registry_url(Some("http://insecure.example/reg.json".to_owned()))
+            .await
+            .is_err()
+    );
+    let custom = host
+        .set_registry_url(Some("https://mirror.example.com/registry.json".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(custom, "https://mirror.example.com/registry.json");
+    assert_eq!(
+        host.get_registry_url().await.unwrap(),
+        "https://mirror.example.com/registry.json"
+    );
+    let reset = host.set_registry_url(None).await.unwrap();
+    assert_eq!(reset, DEFAULT_PLUGIN_REGISTRY_URL);
+
+    host.save_registry_cache(DEFAULT_PLUGIN_REGISTRY_URL, b"{\"schemaVersion\":1}")
+        .await
+        .unwrap();
+    let (cached_url, cached_bytes) = host.load_registry_cache().await.unwrap();
+    assert_eq!(cached_url, DEFAULT_PLUGIN_REGISTRY_URL);
+    assert_eq!(cached_bytes, b"{\"schemaVersion\":1}");
+}

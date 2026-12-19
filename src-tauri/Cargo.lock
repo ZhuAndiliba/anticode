@@ -89,6 +89,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "getrandom 0.4.4",
+ "minisign-verify",
  "portable-pty",
  "rcgen",
  "reqwest 0.12.28",

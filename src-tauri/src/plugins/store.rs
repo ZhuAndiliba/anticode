@@ -4,6 +4,10 @@ use super::{
         PluginManifest, load_and_validate_manifest, validate_plugin_id, validate_settings_patch,
     },
     protocol::plugin_base_url,
+    registry::{
+        DEFAULT_PLUGIN_REGISTRY_URL, OFFICIAL_PLUGIN_PUBKEYS, validate_remote_https_url,
+        verify_local_sibling_signature,
+    },
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -75,11 +79,45 @@ pub struct PluginStateEntry {
     pub updated_at_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    pub trusted: bool,
+    pub expected_id: Option<String>,
+    pub expected_version: Option<String>,
+    pub granted_permissions: Option<Vec<String>>,
+    pub check_sibling_signature: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagePreview {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub api_version: u32,
+    pub min_host_version: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub permissions: Vec<String>,
+    pub trusted: bool,
+    pub already_installed: bool,
+    pub installed_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginRegistryCacheFile {
+    registry_url: String,
+    payload: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginStateFile {
     #[serde(default = "default_state_version")]
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_url: Option<String>,
     #[serde(default)]
     plugins: BTreeMap<String, PluginStateEntry>,
 }
@@ -88,6 +126,7 @@ impl Default for PluginStateFile {
     fn default() -> Self {
         Self {
             version: STATE_FILE_VERSION,
+            registry_url: None,
             plugins: BTreeMap::new(),
         }
     }
@@ -158,6 +197,63 @@ impl PluginHost {
 
     pub fn staging_dir(&self) -> PathBuf {
         self.base_dir.join("staging")
+    }
+
+    pub fn registry_cache_path(&self) -> PathBuf {
+        self.base_dir.join("registry-cache.json")
+    }
+
+    pub async fn get_registry_url(&self) -> Result<String> {
+        let _guard = self.io_lock.lock().await;
+        let state = self.load_state_sync()?;
+        Ok(state
+            .registry_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_PLUGIN_REGISTRY_URL.to_owned()))
+    }
+
+    pub async fn set_registry_url(&self, registry_url: Option<String>) -> Result<String> {
+        let normalized = match registry_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let valid = validate_remote_https_url(raw, "插件源")?;
+                if valid == DEFAULT_PLUGIN_REGISTRY_URL {
+                    None
+                } else {
+                    Some(valid)
+                }
+            }
+            None => None,
+        };
+
+        let _guard = self.io_lock.lock().await;
+        self.ensure_layout_sync()?;
+        let mut state = self.load_state_sync()?;
+        state.registry_url = normalized.clone();
+        self.save_state_sync(&state)?;
+        Ok(normalized.unwrap_or_else(|| DEFAULT_PLUGIN_REGISTRY_URL.to_owned()))
+    }
+
+    pub async fn save_registry_cache(&self, registry_url: &str, raw_json: &[u8]) -> Result<()> {
+        let _guard = self.io_lock.lock().await;
+        let payload = String::from_utf8(raw_json.to_vec())
+            .context("插件索引缓存内容不是有效 UTF-8。")?;
+        let cache = PluginRegistryCacheFile {
+            registry_url: registry_url.to_owned(),
+            payload,
+        };
+        let bytes = serde_json::to_vec_pretty(&cache)?;
+        atomic_write_sync(&self.registry_cache_path(), &bytes)
+    }
+
+    pub async fn load_registry_cache(&self) -> Option<(String, Vec<u8>)> {
+        let _guard = self.io_lock.lock().await;
+        let bytes = std::fs::read(self.registry_cache_path()).ok()?;
+        let cache: PluginRegistryCacheFile = serde_json::from_slice(&bytes).ok()?;
+        Some((cache.registry_url, cache.payload.into_bytes()))
     }
 
     pub fn plugin_data_dir(&self, plugin_id: &str) -> PathBuf {
@@ -283,7 +379,7 @@ impl PluginHost {
         Ok(out)
     }
 
-    pub async fn install_package(&self, package_path: &Path) -> Result<InstalledPluginInfo> {
+    pub async fn inspect_package(&self, package_path: &Path) -> Result<PackagePreview> {
         let _guard = self.io_lock.lock().await;
         self.ensure_layout_sync()?;
 
@@ -294,6 +390,75 @@ impl PluginHost {
             );
         }
 
+        let trusted = verify_local_sibling_signature(package_path, OFFICIAL_PLUGIN_PUBKEYS)?;
+
+        let stage_id = Uuid::new_v4().to_string();
+        let stage_root = self.staging_dir().join(format!("inspect-{stage_id}"));
+        std::fs::create_dir_all(&stage_root)?;
+        let _cleanup = StagingCleanupGuard(stage_root.clone());
+
+        unpack_zip_safely(package_path, &stage_root)?;
+        let package_root = locate_package_root(&stage_root)?;
+        let manifest = load_and_validate_manifest(&package_root)?;
+
+        let state = self.load_state_sync()?;
+        let entries = self.effective_entries_sync(&state);
+        let existing = entries.get(&manifest.id);
+        let installed_version = existing.and_then(|entry| {
+            load_and_validate_manifest(Path::new(&entry.root_path))
+                .ok()
+                .map(|m| m.version)
+        });
+
+        Ok(PackagePreview {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            api_version: manifest.api_version,
+            min_host_version: manifest.min_host_version,
+            description: manifest.description,
+            category: manifest.category,
+            permissions: dedup_preserve_order(&manifest.permissions),
+            trusted,
+            already_installed: existing.is_some(),
+            installed_version,
+        })
+    }
+
+    pub async fn install_package(&self, package_path: &Path) -> Result<InstalledPluginInfo> {
+        self.install_package_with_options(
+            package_path,
+            InstallOptions {
+                check_sibling_signature: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn install_package_with_options(
+        &self,
+        package_path: &Path,
+        options: InstallOptions,
+    ) -> Result<InstalledPluginInfo> {
+        let _guard = self.io_lock.lock().await;
+        self.ensure_layout_sync()?;
+
+        if !package_path.is_file() {
+            bail!(
+                "Plugin package file does not exist: {}",
+                package_path.display()
+            );
+        }
+
+        let trusted = if options.trusted {
+            true
+        } else if options.check_sibling_signature {
+            verify_local_sibling_signature(package_path, OFFICIAL_PLUGIN_PUBKEYS)?
+        } else {
+            false
+        };
+
         let stage_id = Uuid::new_v4().to_string();
         let stage_root = self.staging_dir().join(&stage_id);
         std::fs::create_dir_all(&stage_root)?;
@@ -302,6 +467,33 @@ impl PluginHost {
         unpack_zip_safely(package_path, &stage_root)?;
         let package_root = locate_package_root(&stage_root)?;
         let manifest = load_and_validate_manifest(&package_root)?;
+
+        if let Some(expected_id) = options
+            .expected_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && manifest.id != expected_id
+        {
+            bail!(
+                "插件包内的 ID '{}' 与预期 '{}' 不一致，已拒绝安装。",
+                manifest.id,
+                expected_id
+            );
+        }
+        if let Some(expected_ver) = options
+            .expected_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && manifest.version != expected_ver
+        {
+            bail!(
+                "插件包内的版本 '{}' 与预期 '{}' 不一致，已拒绝安装。",
+                manifest.version,
+                expected_ver
+            );
+        }
 
         let target_dir = self.installed_dir().join(&manifest.id);
         let backup_dir = self.staging_dir().join(format!("backup-{stage_id}"));
@@ -324,14 +516,32 @@ impl PluginHost {
             std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
         let now = now_ms();
         let mut state = self.load_state_sync()?;
+        let prev_installed_at = state
+            .plugins
+            .get(&manifest.id)
+            .and_then(|e| e.installed_at_ms);
+
+        let declared = dedup_preserve_order(&manifest.permissions);
+        let granted_permissions = match options.granted_permissions {
+            Some(requested) => {
+                let declared_set: HashSet<&str> = declared.iter().map(String::as_str).collect();
+                let filtered: Vec<String> = requested
+                    .into_iter()
+                    .filter(|p| declared_set.contains(p.as_str()))
+                    .collect();
+                dedup_preserve_order(&filtered)
+            }
+            None => declared,
+        };
+
         let entry = PluginStateEntry {
             id: manifest.id.clone(),
             source: PluginSource::Installed,
-            trusted: false,
+            trusted,
             status: PluginStatus::Enabled,
             root_path: canonical_target.to_string_lossy().into_owned(),
-            granted_permissions: dedup_preserve_order(&manifest.permissions),
-            installed_at_ms: Some(now),
+            granted_permissions,
+            installed_at_ms: Some(prev_installed_at.unwrap_or(now)),
             updated_at_ms: Some(now),
         };
         state.plugins.insert(manifest.id.clone(), entry.clone());
@@ -569,23 +779,51 @@ impl PluginHost {
         Ok(result)
     }
 
-    /// Updates granted permissions for a tracked plugin (useful for future permission UI & tests).
+    /// Updates granted permissions for a tracked or discovered plugin, strictly intersected with
+    /// permissions declared in its `plugin.json`.
     pub async fn set_granted_permissions(
         &self,
         plugin_id: &str,
         granted: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<InstalledPluginInfo> {
         validate_plugin_id(plugin_id)?;
         let _guard = self.io_lock.lock().await;
+        self.ensure_layout_sync()?;
         let mut state = self.load_state_sync()?;
-        let entry = state
-            .plugins
-            .get_mut(plugin_id)
-            .with_context(|| format!("Plugin '{plugin_id}' not found in state."))?;
-        entry.granted_permissions = dedup_preserve_order(&granted);
+        let mut entry = self
+            .effective_entries_sync(&state)
+            .remove(plugin_id)
+            .with_context(|| format!("Plugin '{plugin_id}' not found."))?;
+
+        let manifest_opt = load_and_validate_manifest(Path::new(&entry.root_path)).ok();
+        let next_granted = match &manifest_opt {
+            Some(manifest) => {
+                let declared: HashSet<&str> =
+                    manifest.permissions.iter().map(String::as_str).collect();
+                let filtered: Vec<String> = granted
+                    .into_iter()
+                    .filter(|p| declared.contains(p.as_str()))
+                    .collect();
+                dedup_preserve_order(&filtered)
+            }
+            None => {
+                if granted.is_empty() {
+                    Vec::new()
+                } else {
+                    bail!("Cannot grant permissions for plugin '{plugin_id}' with invalid manifest.");
+                }
+            }
+        };
+
+        entry.granted_permissions = next_granted;
         entry.updated_at_ms = Some(now_ms());
+        state.plugins.insert(plugin_id.to_owned(), entry.clone());
         self.save_state_sync(&state)?;
-        Ok(())
+
+        Ok(match manifest_opt {
+            Some(manifest) => build_plugin_info_with_manifest(&entry, manifest),
+            None => build_plugin_info(&entry),
+        })
     }
 }
 

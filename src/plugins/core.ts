@@ -5,12 +5,55 @@ import type {
   PluginHostEngineDeps,
   PluginModule,
   PluginNoticeLevel,
+  PluginPackagePreview,
+  PluginRegistryFetchResult,
   PluginSlotId,
   PluginSlotRenderer,
   PluginViewRenderer,
   RegisteredSlotEntry,
   RegisteredViewEntry,
+  RemotePluginInstallRequest,
 } from "./types";
+
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+const NUMERIC_IDENT_RE = /^(0|[1-9]\d*)$/;
+
+/**
+ * Compares two SemVer 2.0.0 strings. Returns <0, 0, >0, or `null` if either is invalid.
+ */
+export function comparePluginSemver(a: string, b: string): number | null {
+  const ma = SEMVER_RE.exec(a.trim().replace(/^v/i, ""));
+  const mb = SEMVER_RE.exec(b.trim().replace(/^v/i, ""));
+  if (!ma || !mb) return null;
+
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff;
+  }
+
+  const preA = ma[4] ? ma[4].split(".") : [];
+  const preB = mb[4] ? mb[4].split(".") : [];
+  if (preA.length === 0 && preB.length === 0) return 0;
+  if (preA.length === 0) return 1;
+  if (preB.length === 0) return -1;
+
+  const len = Math.max(preA.length, preB.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= preA.length) return -1;
+    if (i >= preB.length) return 1;
+    const ai = preA[i];
+    const bi = preB[i];
+    if (ai === bi) continue;
+    const aNum = NUMERIC_IDENT_RE.test(ai);
+    const bNum = NUMERIC_IDENT_RE.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
 
 interface ActiveInstance {
   readonly pluginId: string;
@@ -48,7 +91,19 @@ export interface PluginHostEngine {
   reloadPlugin(pluginId: string): Promise<InstalledPluginInfo | null>;
   mountDevPlugin(dirPath: string): Promise<InstalledPluginInfo>;
   unmountDevPlugin(pluginId: string): Promise<void>;
-  installPackage(packagePath: string): Promise<InstalledPluginInfo>;
+  inspectPackage(packagePath: string): Promise<PluginPackagePreview>;
+  installPackage(
+    packagePath: string,
+    grantedPermissions?: readonly string[],
+  ): Promise<InstalledPluginInfo>;
+  installRemotePlugin(request: RemotePluginInstallRequest): Promise<InstalledPluginInfo>;
+  setPluginPermissions(
+    pluginId: string,
+    grantedPermissions: readonly string[],
+  ): Promise<InstalledPluginInfo>;
+  getRegistryUrl(): Promise<string>;
+  setRegistryUrl(registryUrl: string | null): Promise<string>;
+  fetchRegistry(registryUrl?: string | null): Promise<PluginRegistryFetchResult>;
   uninstallPlugin(pluginId: string): Promise<void>;
   purgePlugin(pluginId: string): Promise<void>;
 
@@ -519,13 +574,73 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
       setPluginError(pluginId, null);
     },
 
-    async installPackage(packagePath: string): Promise<InstalledPluginInfo> {
-      const info = await deps.backend.installPackage(packagePath);
+    async inspectPackage(packagePath: string): Promise<PluginPackagePreview> {
+      if (!deps.backend.inspectPackage) {
+        throw new Error("Package inspection is not supported by the current host backend.");
+      }
+      return deps.backend.inspectPackage(packagePath);
+    },
+
+    async installPackage(
+      packagePath: string,
+      grantedPermissions?: readonly string[],
+    ): Promise<InstalledPluginInfo> {
+      const info = await deps.backend.installPackage(packagePath, grantedPermissions);
       upsertPluginInfo(info);
       if (info.status === "enabled" && !info.manifestError) {
         await activatePlugin(info);
       }
       return info;
+    },
+
+    async installRemotePlugin(request: RemotePluginInstallRequest): Promise<InstalledPluginInfo> {
+      if (!deps.backend.installRemote) {
+        throw new Error("Remote plugin installation is not supported by the current host backend.");
+      }
+      const info = await deps.backend.installRemote(request);
+      upsertPluginInfo(info);
+      if (info.status === "enabled" && !info.manifestError) {
+        await activatePlugin(info);
+      }
+      return info;
+    },
+
+    async setPluginPermissions(
+      pluginId: string,
+      grantedPermissions: readonly string[],
+    ): Promise<InstalledPluginInfo> {
+      if (!deps.backend.setGrantedPermissions) {
+        throw new Error("Permission updates are not supported by the current host backend.");
+      }
+      const info = await deps.backend.setGrantedPermissions(pluginId, grantedPermissions);
+      upsertPluginInfo(info);
+      if (info.status === "enabled" && !info.manifestError) {
+        await activatePlugin(info);
+      } else if (activeInstances.has(pluginId)) {
+        await deactivatePlugin(pluginId);
+      }
+      return info;
+    },
+
+    async getRegistryUrl(): Promise<string> {
+      if (!deps.backend.getRegistryUrl) {
+        throw new Error("Plugin registry is not supported by the current host backend.");
+      }
+      return deps.backend.getRegistryUrl();
+    },
+
+    async setRegistryUrl(registryUrl: string | null): Promise<string> {
+      if (!deps.backend.setRegistryUrl) {
+        throw new Error("Plugin registry configuration is not supported by the current host backend.");
+      }
+      return deps.backend.setRegistryUrl(registryUrl);
+    },
+
+    async fetchRegistry(registryUrl?: string | null): Promise<PluginRegistryFetchResult> {
+      if (!deps.backend.fetchRegistry) {
+        throw new Error("Plugin registry fetch is not supported by the current host backend.");
+      }
+      return deps.backend.fetchRegistry(registryUrl ?? null);
     },
 
     async uninstallPlugin(pluginId: string): Promise<void> {

@@ -4523,13 +4523,85 @@ async fn plugin_list(
 }
 
 #[tauri::command]
+async fn plugin_inspect_package(
+    state: State<'_, AppState>,
+    package_path: String,
+) -> CommandResult<plugins::PackagePreview> {
+    state
+        .plugins
+        .inspect_package(Path::new(package_path.trim()))
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn plugin_install_package(
     state: State<'_, AppState>,
     package_path: String,
+    granted_permissions: Option<Vec<String>>,
 ) -> CommandResult<plugins::InstalledPluginInfo> {
     state
         .plugins
-        .install_package(Path::new(package_path.trim()))
+        .install_package_with_options(
+            Path::new(package_path.trim()),
+            plugins::InstallOptions {
+                trusted: false,
+                expected_id: None,
+                expected_version: None,
+                granted_permissions,
+                check_sibling_signature: true,
+            },
+        )
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_set_granted_permissions(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    granted_permissions: Vec<String>,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    state
+        .plugins
+        .set_granted_permissions(&plugin_id, granted_permissions)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_get_registry_url(state: State<'_, AppState>) -> CommandResult<String> {
+    state.plugins.get_registry_url().await.map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_set_registry_url(
+    state: State<'_, AppState>,
+    registry_url: Option<String>,
+) -> CommandResult<String> {
+    state
+        .plugins
+        .set_registry_url(registry_url)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_fetch_registry(
+    state: State<'_, AppState>,
+    registry_url: Option<String>,
+) -> CommandResult<plugins::PluginRegistryFetchResult> {
+    plugins::fetch_plugin_registry(&state.plugins, registry_url.as_deref())
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn plugin_install_remote(
+    state: State<'_, AppState>,
+    request: plugins::RemotePluginInstallRequest,
+) -> CommandResult<plugins::InstalledPluginInfo> {
+    plugins::download_and_install_plugin(&state.plugins, request)
         .await
         .map_err(error)
 }
@@ -5205,7 +5277,13 @@ fn main() {
             terminal_resize,
             terminal_close,
             plugin_list,
+            plugin_inspect_package,
             plugin_install_package,
+            plugin_set_granted_permissions,
+            plugin_get_registry_url,
+            plugin_set_registry_url,
+            plugin_fetch_registry,
+            plugin_install_remote,
             plugin_dev_mount,
             plugin_dev_unmount,
             plugin_enable,
