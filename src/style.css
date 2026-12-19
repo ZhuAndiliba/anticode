@@ -2885,16 +2885,59 @@ main.chat-pane {
 }
 
 .dialog .update-notes {
-  max-height: 40vh;
+  margin: 10px 0 14px;
+  max-height: 44vh;
   overflow: auto;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: var(--text-sm);
+  line-height: 1.65;
   color: var(--text-secondary);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 10px 12px;
+  padding: 12px 14px;
+}
+
+.dialog .update-notes h1,
+.dialog .update-notes h2,
+.dialog .update-notes h3 {
+  margin: 0.7em 0 0.4em;
+  font-size: var(--text-base);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.dialog .update-notes :first-child {
+  margin-top: 0;
+}
+
+.dialog .update-notes :last-child {
+  margin-bottom: 0;
+}
+
+.dialog .update-notes p {
+  margin: 0.45em 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.dialog .update-notes ul,
+.dialog .update-notes ol {
+  margin: 0.4em 0;
+  padding-left: 1.35em;
+}
+
+.dialog .update-notes li {
+  margin: 0.25em 0;
+}
+
+.dialog .update-notes blockquote {
+  margin: 0.6em 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--border-strong, var(--border-default));
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 /* SSH Host Modal */

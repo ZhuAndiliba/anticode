@@ -1929,17 +1929,47 @@
 
 .updater-notes {
   margin: 0;
-  padding: 11px 12px;
-  max-height: 180px;
+  padding: 11px 13px;
+  max-height: 220px;
   overflow: auto;
+  overflow-wrap: anywhere;
   border-radius: var(--radius-sm);
   background: var(--bg-code);
   border: 1px solid var(--border-default);
-  font-family: var(--font-mono);
   font-size: var(--text-xs);
-  line-height: 1.6;
-  white-space: pre-wrap;
+  line-height: 1.62;
   color: var(--text-secondary);
+}
+
+.updater-notes h1,
+.updater-notes h2,
+.updater-notes h3 {
+  margin: 0.6em 0 0.35em;
+  font-size: var(--text-sm);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.updater-notes :first-child {
+  margin-top: 0;
+}
+
+.updater-notes :last-child {
+  margin-bottom: 0;
+}
+
+.updater-notes p {
+  margin: 0.4em 0;
+}
+
+.updater-notes ul,
+.updater-notes ol {
+  margin: 0.35em 0;
+  padding-left: 1.3em;
+}
+
+.updater-notes li {
+  margin: 0.2em 0;
 }
 
 /* Dark-mode contrast & vibrancy refinements for tinted pills/badges */

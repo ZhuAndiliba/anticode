@@ -6,6 +6,7 @@ import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, appUpdaterText as zh, messages } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
+import { MarkdownMessage } from "./MarkdownMessage";
 import {
   resolveUpdateCheck,
   shouldSurfaceUpdaterStatus,
@@ -259,7 +260,11 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             <p class="updater-panel-sub" aria-live="polite">{message()}</p>
           </Show>
           <Show when={update()?.body || manualUpdate()?.notes}>
-            {(notes) => <pre class="updater-notes">{notes()}</pre>}
+            {(notes) => (
+              <div class="updater-notes">
+                <MarkdownMessage text={notes()} />
+              </div>
+            )}
           </Show>
         </div>
       }
@@ -301,7 +306,11 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             {(manual) => <p aria-live="polite">{t.manualAvailable(manual().version)}</p>}
           </Show>
           <Show when={update()?.body || manualUpdate()?.notes}>
-            {(notes) => <p class="update-notes">{notes()}</p>}
+            {(notes) => (
+              <div class="update-notes">
+                <MarkdownMessage text={notes()} />
+              </div>
+            )}
           </Show>
           <Show when={stage()}>{(status) => <p aria-live="polite">{t[status()]}</p>}</Show>
           <Show when={stage() === "downloading"}>

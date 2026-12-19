@@ -44,7 +44,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwMjZENDhBNkZENjc0QjAKUldTd2ROWnZpdFFtc0NVOWRvd2dFbFB1T3UzYXZOcllPWjRZSFZYYjhSd2FBTEtPYVY0OFp0SVEK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQxNkEzNkExNzBDMDFCNjcKUldSbkc4QndvVFpxMFF1bDZIMzQ4cnJ4akZGYzN4NEF0NEpzdGRmZ2t3N1BLc21FR2hnRXNmUDgK",
       "endpoints": ["https://github.com/ZhuAndiliba/anticode/releases/latest/download/latest.json"]
     }
   }
