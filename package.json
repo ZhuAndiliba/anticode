@@ -6,9 +6,12 @@
   "type": "module",
   "scripts": {
     "demo:swarm": "node scripts/build-swarm-demo.mjs",
+    "plugin:pack": "node scripts/pack-plugin.mjs",
+    "plugin:registry": "node scripts/plugin-registry.mjs",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "node --conditions browser --test src/lib/*.test.mjs",
+    "test:plugins": "node --test scripts/plugin-packaging.test.mjs examples/hello-plugin/test/hello.test.mjs plugins/optics-theme/test/optics.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

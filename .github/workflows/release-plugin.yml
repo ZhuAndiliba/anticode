@@ -1,0 +1,274 @@
+name: 发布官方插件
+
+on:
+  push:
+    tags:
+      - "plugin/*/v*"
+  workflow_dispatch:
+    inputs:
+      plugin_dir:
+        description: "plugins/ 下的插件目录名（例如 optics-theme）"
+        required: true
+        type: string
+      notes:
+        description: "本次发布说明（可选）"
+        required: false
+        default: ""
+        type: string
+      allow_overwrite:
+        description: "允许覆盖已有同版本归档（仅应急补发时勾选）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-release-archive
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: 打包签名并更新插件归档
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 解析目标插件并校验版本
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PLUGIN_DIR: ${{ inputs.plugin_dir }}
+          INPUT_ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+        run: |
+          node --input-type=module - <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { loadAndValidatePluginDir } from "./scripts/pack-plugin.mjs";
+
+          const eventName = process.env.EVENT_NAME;
+          const refName = process.env.REF_NAME || "";
+          const inputDir = (process.env.INPUT_PLUGIN_DIR || "").trim();
+          const allowOverwrite = process.env.INPUT_ALLOW_OVERWRITE === "true";
+
+          let slug = "";
+          let tagVersion = null;
+
+          if (eventName === "push") {
+            const match = /^plugin\/([a-z0-9][a-z0-9._-]*)\/v(.+)$/.exec(refName);
+            if (!match) {
+              throw new Error(
+                `Tag '${refName}' must match 'plugin/<plugin-dir>/v<version>' (e.g. plugin/optics-theme/v0.1.0).`,
+              );
+            }
+            slug = match[1];
+            tagVersion = match[2];
+          } else {
+            if (!/^[a-z0-9][a-z0-9._-]*$/.test(inputDir)) {
+              throw new Error(`Invalid plugin_dir '${inputDir}': expected a single directory name under plugins/.`);
+            }
+            slug = inputDir;
+          }
+
+          const pluginDir = path.join("plugins", slug);
+          const { manifest } = loadAndValidatePluginDir(pluginDir);
+          if (tagVersion && manifest.version !== tagVersion) {
+            throw new Error(
+              `Tag version '${tagVersion}' does not match ${pluginDir}/plugin.json version '${manifest.version}'.`,
+            );
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `plugin_slug=${slug}\n`);
+          fs.appendFileSync(out, `plugin_dir=${pluginDir}\n`);
+          fs.appendFileSync(out, `entry_frontend=${manifest.entryFrontend}\n`);
+          fs.appendFileSync(out, `allow_overwrite=${allowOverwrite ? "true" : "false"}\n`);
+          console.log(`Resolved plugin: ${manifest.id}@${manifest.version} (${pluginDir})`);
+          JS
+
+      - name: 运行插件与宿主契约测试
+        env:
+          PLUGIN_DIR: ${{ steps.resolve.outputs.plugin_dir }}
+          ENTRY_FRONTEND: ${{ steps.resolve.outputs.entry_frontend }}
+        run: |
+          set -euo pipefail
+          node --check "$PLUGIN_DIR/$ENTRY_FRONTEND"
+          node --test scripts/plugin-packaging.test.mjs
+          node --conditions browser --test src/lib/pluginHost.test.mjs
+
+          shopt -s nullglob
+          test_files=("$PLUGIN_DIR"/test/*.test.mjs "$PLUGIN_DIR"/test/*.test.js)
+          if [ "${#test_files[@]}" -gt 0 ]; then
+            node --test "${test_files[@]}"
+          fi
+
+      - name: 校验并打包 .agplugin
+        id: pack
+        env:
+          PLUGIN_DIR: ${{ steps.resolve.outputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="$RUNNER_TEMP/plugin-dist"
+          META_PATH="$RUNNER_TEMP/plugin-meta.json"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+
+          node scripts/pack-plugin.mjs "$PLUGIN_DIR" --out "$DIST_DIR" --meta-out "$META_PATH"
+
+          node --input-type=module - "$META_PATH" <<'JS'
+          import fs from "node:fs";
+
+          const meta = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `plugin_id=${meta.id}\n`);
+          fs.appendFileSync(out, `plugin_version=${meta.version}\n`);
+          fs.appendFileSync(out, `asset_name=${meta.assetName}\n`);
+          fs.appendFileSync(out, `asset_path=${meta.outputPath}\n`);
+          fs.appendFileSync(out, `sha256=${meta.sha256}\n`);
+          fs.appendFileSync(out, `size=${meta.size}\n`);
+          fs.appendFileSync(out, `meta_path=${process.argv[2]}\n`);
+          JS
+
+      - name: 使用 minisign 签名安装包
+        id: sign
+        env:
+          ASSET_PATH: ${{ steps.pack.outputs.asset_path }}
+          PLUGIN_SIGNING_PRIVATE_KEY: ${{ secrets.PLUGIN_SIGNING_PRIVATE_KEY }}
+          PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PLUGIN_SIGNING_PRIVATE_KEY" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY="$PLUGIN_SIGNING_PRIVATE_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD"
+          elif [ -n "$UPDATER_SIGNING_PRIVATE_KEY" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY="$UPDATER_SIGNING_PRIVATE_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UPDATER_SIGNING_PRIVATE_KEY_PASSWORD"
+          else
+            echo "::error::缺少插件签名私钥：请在仓库 Secrets 中配置 PLUGIN_SIGNING_PRIVATE_KEY 或 TAURI_SIGNING_PRIVATE_KEY。"
+            exit 1
+          fi
+
+          npx tauri signer sign "$ASSET_PATH"
+          SIG_PATH="${ASSET_PATH}.sig"
+          if [ ! -s "$SIG_PATH" ]; then
+            echo "::error::签名文件未生成或为空：$SIG_PATH"
+            exit 1
+          fi
+          echo "sig_path=$SIG_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: 上传至滚动归档 Release 并更新 registry.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLUGIN_ID: ${{ steps.pack.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ steps.pack.outputs.plugin_version }}
+          ASSET_NAME: ${{ steps.pack.outputs.asset_name }}
+          ASSET_PATH: ${{ steps.pack.outputs.asset_path }}
+          SIG_PATH: ${{ steps.sign.outputs.sig_path }}
+          META_PATH: ${{ steps.pack.outputs.meta_path }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+          ALLOW_OVERWRITE: ${{ steps.resolve.outputs.allow_overwrite }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_TAG="plugins-archive"
+          RELEASE_JSON="$RUNNER_TEMP/archive-release.json"
+          EXISTING_REGISTRY="$RUNNER_TEMP/existing-registry.json"
+          NEXT_REGISTRY="$RUNNER_TEMP/registry.json"
+
+          HTTP_CODE="$(curl -sS -o "$RELEASE_JSON" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPO/releases/tags/$ARCHIVE_TAG")"
+
+          if [ "$HTTP_CODE" = "404" ]; then
+            echo "Creating rolling plugin archive pre-release '$ARCHIVE_TAG'..."
+            gh api --method POST "repos/$GH_REPO/releases" \
+              -f tag_name="$ARCHIVE_TAG" \
+              -f target_commitish="main" \
+              -f name="AntiCode Plugins Archive" \
+              -f body="托管官方插件历史 .agplugin 安装包、签名与 registry.json 索引（内部归档，不影响客户端最新版发布）。" \
+              -F draft=false \
+              -F prerelease=true \
+              -f make_latest=false > "$RELEASE_JSON"
+          elif [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::查询归档 Release '$ARCHIVE_TAG' 失败（HTTP $HTTP_CODE）"
+            cat "$RELEASE_JSON"
+            exit 1
+          fi
+
+          EXISTING_ASSET_ID="$(jq -r --arg name "$ASSET_NAME" '([.assets[]? | select(.name == $name) | .id] | first) // ""' "$RELEASE_JSON")"
+          if [ -n "$EXISTING_ASSET_ID" ] && [ "$ALLOW_OVERWRITE" != "true" ]; then
+            echo "::error::归档 Release 中已存在 $ASSET_NAME。请升级 plugin.json 版本号，或在手动触发时显式勾选 allow_overwrite。"
+            exit 1
+          fi
+
+          REGISTRY_ASSET_ID="$(jq -r '([.assets[]? | select(.name == "registry.json") | .id] | first) // ""' "$RELEASE_JSON")"
+          UPSERT_ARGS=(
+            scripts/plugin-registry.mjs upsert
+            --meta "$META_PATH"
+            --url "https://github.com/${GH_REPO}/releases/download/${ARCHIVE_TAG}/${ASSET_NAME}"
+            --sig-file "$SIG_PATH"
+            --notes "$RELEASE_NOTES"
+            --out "$NEXT_REGISTRY"
+          )
+
+          if [ -n "$REGISTRY_ASSET_ID" ]; then
+            curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$GH_REPO/releases/assets/$REGISTRY_ASSET_ID" \
+              -o "$EXISTING_REGISTRY"
+            UPSERT_ARGS+=(--registry "$EXISTING_REGISTRY")
+          fi
+
+          if [ "$ALLOW_OVERWRITE" = "true" ]; then
+            UPSERT_ARGS+=(--force)
+          fi
+
+          node "${UPSERT_ARGS[@]}"
+          node scripts/plugin-registry.mjs validate --registry "$NEXT_REGISTRY" --require-signature
+
+          # 先上传实体包和签名，最后再更新 registry.json，避免出现悬空下载链接
+          if [ "$ALLOW_OVERWRITE" = "true" ]; then
+            gh release upload "$ARCHIVE_TAG" "$ASSET_PATH" "$SIG_PATH" --repo "$GH_REPO" --clobber
+          else
+            gh release upload "$ARCHIVE_TAG" "$ASSET_PATH" "$SIG_PATH" --repo "$GH_REPO"
+          fi
+
+          gh release upload "$ARCHIVE_TAG" "$NEXT_REGISTRY" --repo "$GH_REPO" --clobber
+
+          {
+            echo "### 插件发布完成"
+            echo "- 插件：\`${PLUGIN_ID}@${PLUGIN_VERSION}\`"
+            echo "- 归档包：\`${ASSET_NAME}\`"
+            echo "- SHA-256：\`${SHA256}\`"
+            echo "- 下载地址：https://github.com/${GH_REPO}/releases/download/${ARCHIVE_TAG}/${ASSET_NAME}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-pages:
+    name: 同步刷新官网插件索引
+    needs: publish
+    uses: ./.github/workflows/pages.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

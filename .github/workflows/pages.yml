@@ -7,6 +7,7 @@ on:
       - "website/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -28,12 +29,55 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_type == 'tag' && 'main' || github.ref }}
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 组装官网与插件索引
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          cp -R website _site
+          mkdir -p _site/plugins
+
+          ARCHIVE_TAG="plugins-archive"
+          RELEASE_JSON="$RUNNER_TEMP/pages-archive-release.json"
+          HTTP_CODE="$(curl -sS -o "$RELEASE_JSON" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPO/releases/tags/$ARCHIVE_TAG")"
+
+          if [ "$HTTP_CODE" = "200" ]; then
+            ASSET_ID="$(jq -r '([.assets[]? | select(.name == "registry.json") | .id] | first) // ""' "$RELEASE_JSON")"
+            if [ -n "$ASSET_ID" ]; then
+              curl -fsSL \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/octet-stream" \
+                "https://api.github.com/repos/$GH_REPO/releases/assets/$ASSET_ID" \
+                -o _site/plugins/registry.json
+              node scripts/plugin-registry.mjs validate --registry _site/plugins/registry.json --require-signature
+            else
+              node scripts/plugin-registry.mjs init --out _site/plugins/registry.json
+            fi
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "Archive release '$ARCHIVE_TAG' not created yet; publishing empty plugin registry."
+            node scripts/plugin-registry.mjs init --out _site/plugins/registry.json
+          else
+            echo "::error::查询插件归档 Release '$ARCHIVE_TAG' 失败（HTTP $HTTP_CODE）"
+            cat "$RELEASE_JSON"
+            exit 1
+          fi
       - name: 配置 GitHub Pages
         uses: actions/configure-pages@v5
       - name: 上传静态官网
         uses: actions/upload-pages-artifact@v3
         with:
-          path: website
+          path: _site
       - name: 发布官网
         id: deployment
         uses: actions/deploy-pages@v4
