@@ -402,7 +402,7 @@ function parseModelEffortSuffix(label: string): {
 
 function classifyModelFamily(baseLabel: string, id?: string): ModelFamily {
   const hay = `${baseLabel} ${id ?? ""}`.toLowerCase();
-  if (/\bgemini\b/.test(hay) || /\b(?:neon|carbon|hydrogen|gemma)\b/.test(hay)) {
+  if (/\bgemini\b/.test(hay) || /\b(?:neon|carbon|hydrogen|helium|gemma)\b/.test(hay)) {
     return "Gemini";
   }
   if (

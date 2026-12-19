@@ -3066,6 +3066,7 @@ fn is_gemini_family_text(lower: &str) -> bool {
         || lower.contains("argon")
         || lower.contains("neon")
         || lower.contains("hydrogen")
+        || lower.contains("helium")
         || lower.contains("helix")
         || lower.contains("flash")
         || lower.contains("nano banana")
@@ -3200,6 +3201,7 @@ fn resolve_model_pool_key(
     let orch_other = orig_lower.contains("neon")
         || orig_lower.contains("argon")
         || orig_lower.contains("hydrogen")
+        || orig_lower.contains("helium")
         || orig_lower.contains("helix")
         || orig_lower.contains("flash")
         || orig_lower.contains("worker");
@@ -7090,6 +7092,19 @@ mod tests {
         assert_eq!(
             summary.quota_pools[1].model_labels,
             vec!["Gemini 4 Carbon", "Orchestrator (Carbon)"]
+        );
+        // Gemini Helium and Orchestrator (Helium) route to the Gemini pool, not Carbon
+        assert_eq!(
+            resolve_model_pool_key("Gemini Helium (High)", true, true),
+            Some("gemini")
+        );
+        assert_eq!(
+            resolve_model_pool_key("Orchestrator (Helium)", true, true),
+            Some("gemini")
+        );
+        assert_eq!(
+            resolve_model_pool_key("gemini-helium-medium", true, true),
+            Some("gemini")
         );
         assert_eq!(
             summary.quota_pools[1]

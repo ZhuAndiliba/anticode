@@ -30,12 +30,12 @@ export function requestQuotaPoolKey(
     hasCarbonPool &&
     (/carbon/i.test(raw) ||
       (/^(?:gemini-pro-)?orchestrator\b/i.test(raw) &&
-        !/neon|argon|hydrogen|helix|flash|worker/i.test(raw)))
+        !/neon|argon|hydrogen|helium|helix|flash|worker/i.test(raw)))
   ) {
     return "carbon";
   }
   if (hasArgonPool && /argon/i.test(raw)) return "argon";
-  if (/gemini|orchestrator|carbon|argon|neon|hydrogen|helix/i.test(raw)) return "gemini";
+  if (/gemini|orchestrator|carbon|argon|neon|hydrogen|helium|helix/i.test(raw)) return "gemini";
   return "";
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { QuotaTracker, resolveWeeklyQuotaWindow } from "./quotaTracker.ts";
+import { QuotaTracker, requestQuotaPoolKey, resolveWeeklyQuotaWindow } from "./quotaTracker.ts";
 
 function makeMemoryStorage() {
   const map = new Map();
@@ -181,3 +181,12 @@ test("logout inserts a timeline break so subsequent account does not absorb earl
   assert.equal(iso.emailAt(now - 120_000), "");
   assert.equal(iso.emailAt(now + 1_000), "fresh@gmail.com");
 });
+
+test("Gemini Helium routes to gemini quota pool without colliding with carbon", () => {
+  assert.equal(requestQuotaPoolKey("Gemini Helium (High)", true, true), "gemini");
+  assert.equal(requestQuotaPoolKey("Orchestrator (Helium)", true, true), "gemini");
+  assert.equal(requestQuotaPoolKey("gemini-helium-medium", true, true), "gemini");
+  assert.equal(requestQuotaPoolKey("Helium (XHigh)", true, true), "gemini");
+  assert.equal(requestQuotaPoolKey("Orchestrator (Carbon)", true, true), "carbon");
+});
+

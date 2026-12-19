@@ -112,7 +112,7 @@ sudo apt install ./anticode_*_amd64.deb
 
 点击侧边栏底部的「**设置**」进入「**客户端与语言服务器**」，可按客户端独立管理 LS 多版本：
 
-- **在线下载 / 按需提取与校验**：内置已实测稳定版（如 `v2.40.1`、`v2.40.0`，全平台内置 SHA-256 校验），也可点击「拉取官方版本列表」安装最新尝鲜版或历史回退版，界面实时展示下载、提取与校验进度。
+- **在线下载 / 按需提取与校验**：内置已实测稳定版（如 `v2.42.0`、`v2.40.1`、`v2.40.0`，全平台内置 SHA-256 校验），也可点击「拉取官方版本列表」安装最新尝鲜版或历史回退版，界面实时展示下载、提取与校验进度。
 - **探测并免下载导入已有官方 LS**：自动扫描本机或远端已安装的官方语言服务器（macOS 扫描 `/Applications/Antigravity.app/...` 与 `~/Applications/Antigravity.app/...`；Windows 扫描 `%LOCALAPPDATA%\Programs\Antigravity\...` 与 `C:\Program Files\Antigravity\...`；Linux / WSL / SSH 扫描 `~/.antigravity-hub-server`、`~/.antigravity-ide-server`、`~/.antigravity-server`），一键复制到托管目录，不改动官方原文件。
 - **安全切换与失败回滚**：同一客户端可保留多个 LS 版本；切换启用版本时先做启动健康检查再原子切换，若新版本不可用会自动回滚至原版本。
 

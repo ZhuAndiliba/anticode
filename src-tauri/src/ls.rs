@@ -34,6 +34,12 @@ pub const VERIFIED_RELEASES: &[(&str, &str, &str, bool)] = &[
         "2.40.1",
         "4785096906113024",
         "e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630",
+        false,
+    ),
+    (
+        "2.42.0",
+        "6194469217894400",
+        "fb506c0eb38e581d4e46fe80a8c18f44cf1e74165166ace534e8aeb30400c9bc",
         true,
     ),
 ];
@@ -71,6 +77,10 @@ pub const VERIFIED_WINDOWS_SHA256: &[(&str, &str)] = &[
         "2.40.1",
         "ba3ffebc12424e1232275f1b64f5b580ccd0fa7faef214943442697865748feb",
     ),
+    (
+        "2.42.0",
+        "2d697d329d0653b2cc0252898e2bf59e877d977aa9e53e554c89f8a6dc91073c",
+    ),
 ];
 
 pub const VERIFIED_LINUX_ARM64_SHA256: &[(&str, &str)] = &[
@@ -81,6 +91,10 @@ pub const VERIFIED_LINUX_ARM64_SHA256: &[(&str, &str)] = &[
     (
         "2.40.1",
         "dc13c681174fb448e73360110d0ebd3b1d4b814e5ec98331ebc43d91c0315a3c",
+    ),
+    (
+        "2.42.0",
+        "163a4ac3feaa13251d9a8a27017bea12ce3ce89e8896eb16efc57b20e99a4d26",
     ),
 ];
 
@@ -93,6 +107,10 @@ pub const VERIFIED_MACOS_ARM64_SHA256: &[(&str, &str)] = &[
         "2.40.1",
         "0855980ab5e82b244b26006e4bcafdea8d90b7bcbd0d2b3c97401f2bb7f529f8",
     ),
+    (
+        "2.42.0",
+        "9280007552372f173c275e62891deec87361f016411e28ee97007771ec5cda81",
+    ),
 ];
 
 pub const VERIFIED_MACOS_X64_SHA256: &[(&str, &str)] = &[
@@ -103,6 +121,10 @@ pub const VERIFIED_MACOS_X64_SHA256: &[(&str, &str)] = &[
     (
         "2.40.1",
         "13aa87af1f3289e6ea09d9e9d3341350e9375844193e6ae78e09105e4ade8b3a",
+    ),
+    (
+        "2.42.0",
+        "4467cb0f9346a5978bcb0f954f445c78bd1bc16f9bbdb33fe5423d785855fbfd",
     ),
 ];
 
@@ -1917,6 +1939,7 @@ if [ -z "$ver" ]; then
     case "$sha" in
         00dfc9f2f7f4573eb7fc4c8f3f4d8e4117e135495e697985fd749a0e3fec3ece|e8d412173eb72233a753079c8967026b17f7e555eb9cb4281db0a1ede785fa83) ver="2.40.0" ;;
         e5c07aebcdc24f2562035dcc90e30fe02be7899a4c2e77e01289af841d8d5630|dc13c681174fb448e73360110d0ebd3b1d4b814e5ec98331ebc43d91c0315a3c) ver="2.40.1" ;;
+        fb506c0eb38e581d4e46fe80a8c18f44cf1e74165166ace534e8aeb30400c9bc|163a4ac3feaa13251d9a8a27017bea12ce3ce89e8896eb16efc57b20e99a4d26) ver="2.42.0" ;;
         *) ver="imported-$(printf '%s' "$sha" | cut -c1-8)" ;;
     esac
 fi
@@ -3583,22 +3606,28 @@ mod tests {
     fn merges_official_releases_preserving_verified_entries() {
         let payload = json!({
             "releases": [
-                { "version": "2.40.1", "executionId": "9999999" },
-                { "version": "2.42.0", "executionId": "111122223333" },
+                { "version": "2.42.0", "executionId": "9999999" },
+                { "version": "2.43.0", "executionId": "111122223333" },
                 { "version": "2.41.0", "execution_id": "444455556666" },
                 { "version": "../evil", "executionId": "123" }
             ]
         });
         let merged = merge_official_releases(&payload);
-        assert_eq!(merged.len(), 4);
-        assert_eq!(merged[0].version, "2.42.0");
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0].version, "2.43.0");
         assert!(!merged[0].verified);
         assert!(!merged[0].recommended);
         assert_eq!(merged[0].sha256, None);
 
+        let v2420 = merged.iter().find(|r| r.version == "2.42.0").unwrap();
+        assert!(v2420.verified);
+        assert!(v2420.recommended);
+        assert_eq!(v2420.execution_id, "6194469217894400");
+        assert!(v2420.sha256.is_some());
+
         let v2401 = merged.iter().find(|r| r.version == "2.40.1").unwrap();
         assert!(v2401.verified);
-        assert!(v2401.recommended);
+        assert!(!v2401.recommended);
         assert_eq!(v2401.execution_id, "4785096906113024");
         assert!(v2401.sha256.is_some());
 
@@ -3658,8 +3687,9 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
     #[test]
     fn version_comparison_only_offers_update_for_older_versions() {
         assert!(is_older_than_latest("2.40.0"));
-        assert!(!is_older_than_latest("2.40.1"));
+        assert!(is_older_than_latest("2.40.1"));
         assert!(!is_older_than_latest("2.42.0"));
+        assert!(!is_older_than_latest("2.43.0"));
         assert!(!is_older_than_latest("custom"));
     }
 
@@ -3978,6 +4008,15 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
             ),
             Some("2.40.0")
         );
+        for sha in [
+            "fb506c0eb38e581d4e46fe80a8c18f44cf1e74165166ace534e8aeb30400c9bc",
+            "163a4ac3feaa13251d9a8a27017bea12ce3ce89e8896eb16efc57b20e99a4d26",
+            "2d697d329d0653b2cc0252898e2bf59e877d977aa9e53e554c89f8a6dc91073c",
+            "9280007552372f173c275e62891deec87361f016411e28ee97007771ec5cda81",
+            "4467cb0f9346a5978bcb0f954f445c78bd1bc16f9bbdb33fe5423d785855fbfd",
+        ] {
+            assert_eq!(match_verified_sha256(sha), Some("2.42.0"));
+        }
     }
 
     fn build_test_macos_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {

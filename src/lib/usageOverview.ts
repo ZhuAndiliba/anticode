@@ -300,7 +300,7 @@ export function modelIdentity(label = ""): { id: string; effort: string } {
         .replace(/(claude-(?:opus|sonnet|haiku|fable)-\d+)\.(\d+)/, "$1-$2");
       return { id: `orchestrator-${norm}`, effort: depth };
     }
-    const g4 = tail.match(/(?:gemini[\s-]*4[\s-]*)?(neon|carbon|argon|hydrogen)$/);
+    const g4 = tail.match(/(?:gemini[\s-]*4[\s-]*)?(neon|carbon|argon|hydrogen|helium)$/);
     const variant = g4 ? g4[1] : tail.replace(/\s+/g, "-");
     const id =
       !variant || variant === "carbon"
@@ -340,6 +340,7 @@ export function pricingKey(request: { model?: string; role?: string }): string {
     const gFlash = raw.match(/gemini[\s-]*(\d+(?:\.\d+)?)[\s-]*flash/i);
     if (gFlash) return `gemini-${gFlash[1]}-flash`;
     if (/helix/i.test(raw)) return "gemini-4-helix";
+    if (/helium/i.test(raw)) return "gemini-helium";
     if (/hydrogen/i.test(raw)) return "gemini-4-hydrogen";
     if (/neon/i.test(raw)) return "gemini-4-neon";
     if (/argon/i.test(raw)) return "gemini-4-argon";
@@ -360,6 +361,7 @@ export function pricingKey(request: { model?: string; role?: string }): string {
   }
   const codename = raw.match(/^gemini-(hydrogen|neon|helix)(?=-|$)/i);
   if (codename) return `gemini-4-${codename[1].toLowerCase()}`;
+  if (/^gemini-(?:4-)?helium(?=-|$)/i.test(raw)) return "gemini-helium";
   return modelKey(raw);
 }
 
