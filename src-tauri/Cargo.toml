@@ -1,6 +1,6 @@
 [package]
 name = "anticode"
-version = "0.3.7"
+version = "0.3.8"
 license = "GPL-3.0-only"
 description = "A desktop workspace for Antigravity over SSH"
 edition = "2024"
