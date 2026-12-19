@@ -1220,6 +1220,199 @@
 .ov-price-model {
   font-weight: 500;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-pricing-head {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ov-pricing-toolbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-pricing-hint {
+  margin-bottom: 10px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.ov-unpriced-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border-default));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ov-unpriced-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--warn);
+}
+
+.ov-unpriced-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ov-unpriced-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ov-unpriced-chip small {
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.ov-unpriced-chip:hover {
+  border-color: var(--accent);
+}
+
+.ov-price-form {
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ov-price-form-grid {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr 1fr;
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .ov-price-form-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.ov-price-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ov-price-field input {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.ov-price-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.ov-price-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ov-price-form-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-compact-btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.ov-price-origin {
+  font-size: 10.5px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.ov-price-origin[data-origin="custom"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ov-price-origin[data-origin="remote"] {
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  color: var(--success);
+}
+
+.ov-price-actions {
+  white-space: nowrap;
+}
+
+.ov-icon-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.ov-icon-action:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.ov-icon-action.is-danger:hover {
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+.ov-drill-btn[data-tone="warn"] {
+  color: var(--warn);
 }
 
 .ov-efforts {

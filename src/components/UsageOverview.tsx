@@ -13,7 +13,9 @@ import {
   LogIn,
   LogOut,
   Maximize2,
+  Pencil,
   Plug,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -22,6 +24,7 @@ import {
   ShieldCheck,
   Sparkles,
   Stethoscope,
+  Trash2,
   TrendingUp,
   X,
 } from "lucide-solid";
@@ -50,16 +53,25 @@ import {
   modelIdentity,
   OFFICIAL_PRICING_RATES,
   priceRequests,
+  pricingKey,
   PRICING_VERIFIED_AT,
   resolveDateRange,
   subscriptionIdentity,
   summarizeRequests,
+  USD_TO_CNY_RATE,
   type CacheAnomaly,
   type DateRangePreset,
   type PricedUsageRequest,
   type UsageDashboardData,
   type WeeklyPoolEstimate,
 } from "../lib/usageOverview";
+import {
+  collectUnpricedModels,
+  mergePricingSources,
+  type CustomModelPriceRate,
+  type EffectiveModelPriceRate,
+  type PricingCatalogResponse,
+} from "../lib/pricing";
 import { sharedQuotaTracker } from "../lib/quotaTracker";
 import "./UsageOverview.css";
 import { commonText, usageOverviewText as zh } from "../locales/zh-CN";
@@ -112,6 +124,26 @@ const COMPACT_PRESETS: readonly { label: string; tokens: number }[] = [
   { label: "512K", tokens: 512_000 },
   { label: "1M", tokens: 1_000_000 },
 ];
+
+const [sharedPricingResp, setSharedPricingResp] = createSignal<PricingCatalogResponse | null>(null);
+const [sharedCustomRates, setSharedCustomRates] = createSignal<CustomModelPriceRate[]>([]);
+const [sharedPricingSyncing, setSharedPricingSyncing] = createSignal(false);
+let pricingBootstrapped = false;
+
+async function syncPricingFromBackend(forceRefresh = false): Promise<void> {
+  if (sharedPricingSyncing()) return;
+  setSharedPricingSyncing(true);
+  try {
+    const [catalogResp, customList] = await Promise.all([
+      invoke<PricingCatalogResponse>("get_pricing_catalog", { forceRefresh }).catch(() => null),
+      invoke<CustomModelPriceRate[]>("get_custom_pricing").catch(() => null),
+    ]);
+    if (catalogResp) setSharedPricingResp(catalogResp);
+    if (customList) setSharedCustomRates(customList);
+  } finally {
+    setSharedPricingSyncing(false);
+  }
+}
 
 const RANGE_OPTIONS: readonly { value: DateRangePreset; label: string }[] = [
   { value: "weeklyQuota", label: zh.rangeOptionsLabel },
@@ -527,6 +559,20 @@ export function UsageOverview(props: UsageOverviewProps) {
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [trackerRev, setTrackerRev] = createSignal(0);
 
+  // Custom pricing editor state
+  const [priceEditorOpen, setPriceEditorOpen] = createSignal(false);
+  const [priceModelDraft, setPriceModelDraft] = createSignal("");
+  const [priceInputDraft, setPriceInputDraft] = createSignal("");
+  const [priceCacheDraft, setPriceCacheDraft] = createSignal("");
+  const [priceOutputDraft, setPriceOutputDraft] = createSignal("");
+  const [priceSaving, setPriceSaving] = createSignal(false);
+  const [priceError, setPriceError] = createSignal("");
+
+  if (!pricingBootstrapped) {
+    pricingBootstrapped = true;
+    void syncPricingFromBackend(false);
+  }
+
   let subbarRef: HTMLDivElement | undefined;
 
   const clockTimer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -628,13 +674,100 @@ export function UsageOverview(props: UsageOverviewProps) {
   const refreshAll = () => {
     const host = selectedHost();
     void loadDashboard(host, true);
+    void syncPricingFromBackend(true);
     if (isHostOnline()) {
       void loadQuota(host);
     }
   };
 
-  const pricedRequests = createMemo(() => priceRequests(dashboard()?.requests ?? []));
-  const pricedErrors = createMemo(() => priceRequests(dashboard()?.errors ?? []));
+  const effectivePricing = createMemo(() =>
+    mergePricingSources({
+      builtinRates: OFFICIAL_PRICING_RATES,
+      builtinVerifiedAt: PRICING_VERIFIED_AT,
+      builtinUsdToCnyRate: USD_TO_CNY_RATE,
+      remoteCatalog: sharedPricingResp()?.catalog,
+      customRates: sharedCustomRates(),
+    }),
+  );
+
+  const fmtMoney = (usd: number | null | undefined) =>
+    formatMoney(usd, currency(), effectivePricing().usdToCnyRate);
+
+  const pricedRequests = createMemo(() =>
+    priceRequests(
+      dashboard()?.requests ?? [],
+      effectivePricing().rates,
+      effectivePricing().aliases,
+    ),
+  );
+  const pricedErrors = createMemo(() =>
+    priceRequests(
+      dashboard()?.errors ?? [],
+      effectivePricing().rates,
+      effectivePricing().aliases,
+    ),
+  );
+
+  const unpricedModels = createMemo(() =>
+    collectUnpricedModels(pricedRequests(), pricingKey),
+  );
+
+  function openPriceEditor(preset?: { model?: string; input?: number; cache?: number; output?: number }) {
+    setPriceModelDraft(preset?.model ?? "");
+    setPriceInputDraft(preset?.input != null ? String(preset.input) : "");
+    setPriceCacheDraft(preset?.cache != null ? String(preset.cache) : "");
+    setPriceOutputDraft(preset?.output != null ? String(preset.output) : "");
+    setPriceError("");
+    setPriceEditorOpen(true);
+  }
+
+  async function handleSaveCustomPrice(e?: Event) {
+    e?.preventDefault();
+    if (priceSaving()) return;
+    const model = priceModelDraft().trim();
+    const inputVal = Number(priceInputDraft().trim());
+    const cacheRaw = priceCacheDraft().trim();
+    const cacheVal = cacheRaw === "" ? 0 : Number(cacheRaw);
+    const outputVal = Number(priceOutputDraft().trim());
+    if (!model) {
+      setPriceError("请填写模型 ID（例如 gemini-helium）。");
+      return;
+    }
+    if (!Number.isFinite(inputVal) || inputVal < 0 || !Number.isFinite(cacheVal) || cacheVal < 0 || !Number.isFinite(outputVal) || outputVal < 0) {
+      setPriceError("输入、缓存读取与输出单价必须为不小于 0 的有效数字（美元 / 百万 Token）。");
+      return;
+    }
+    setPriceSaving(true);
+    setPriceError("");
+    try {
+      const updated = await invoke<CustomModelPriceRate[]>("save_custom_pricing_rate", {
+        model,
+        input: inputVal,
+        cache: cacheVal,
+        output: outputVal,
+      });
+      setSharedCustomRates(updated);
+      setPriceEditorOpen(false);
+    } catch (err) {
+      setPriceError(String(err));
+    } finally {
+      setPriceSaving(false);
+    }
+  }
+
+  async function handleDeleteCustomPrice(model: string) {
+    if (priceSaving()) return;
+    setPriceSaving(true);
+    setPriceError("");
+    try {
+      const updated = await invoke<CustomModelPriceRate[]>("delete_custom_pricing_rate", { model });
+      setSharedCustomRates(updated);
+    } catch (err) {
+      setPriceError(String(err));
+    } finally {
+      setPriceSaving(false);
+    }
+  }
 
   const oldestTimestamp = createMemo(() => {
     const reqs = pricedRequests();
@@ -1353,9 +1486,20 @@ export function UsageOverview(props: UsageOverviewProps) {
               <span>{zh.span17}</span>
               <Coins size={16} />
             </div>
-            <div class="ov-value">{formatMoney(summary().cost, currency())}</div>
+            <div class="ov-value">{fmtMoney(summary().cost)}</div>
             <div class="ov-metric-detail">
-              <span>{zh.span18}{formatMoney(avgCostPerReq(), currency())}</span>
+              <span>{zh.span18}{fmtMoney(avgCostPerReq())}</span>
+              <Show when={unpricedModels().length > 0}>
+                <button
+                  type="button"
+                  class="ov-drill-btn"
+                  data-tone="warn"
+                  onClick={() => drillToSubTab("models", { modelMode: "pricing" })}
+                  title="存在尚未配置单价的新模型，点击去配置或同步远端单价"
+                >
+                  {unpricedModels().length} 个模型未定价
+                </button>
+              </Show>
               <button
                 type="button"
                 class="ov-drill-btn"
@@ -1409,7 +1553,9 @@ export function UsageOverview(props: UsageOverviewProps) {
             </button>
           </div>
           <span class="ov-muted">
-            {zh.ovMuted9}{PRICING_VERIFIED_AT}）
+            {zh.ovMuted9}{effectivePricing().verifiedAt}
+            {effectivePricing().remoteLoaded ? " · 远端已同步" : ""}
+            {effectivePricing().customCount > 0 ? ` · ${effectivePricing().customCount} 项自定义` : ""}）
           </span>
         </div>
 
@@ -1879,12 +2025,145 @@ export function UsageOverview(props: UsageOverviewProps) {
 
             <Show when={modelsMode() === "both" || modelsMode() === "pricing"}>
               <section class="ov-card">
-                <div class="ov-card-head">
-                  <h2>{zh.h25}</h2>
-                  <span class="ov-muted">
-                    {zh.ovMuted15}{currency()}{zh.ovMuted16}{PRICING_VERIFIED_AT}
-                  </span>
+                <div class="ov-card-head ov-pricing-head">
+                  <div>
+                    <h2>{zh.h25}</h2>
+                    <span class="ov-muted">
+                      {zh.ovMuted15}{currency()}{zh.ovMuted16}{effectivePricing().verifiedAt}
+                      {effectivePricing().remoteLoaded ? " · 已同步远端价格表" : " · 内置价格表"}
+                      {effectivePricing().customCount > 0 ? ` · ${effectivePricing().customCount} 项自定义` : ""}
+                    </span>
+                  </div>
+                  <div class="ov-pricing-toolbar">
+                    <button
+                      type="button"
+                      class="ov-action-btn"
+                      disabled={sharedPricingSyncing()}
+                      onClick={() => void syncPricingFromBackend(true)}
+                      title="从官方托管的 pricing.json 立即同步最新模型单价与别名"
+                    >
+                      <RefreshCw size={12} classList={{ "ov-spin": sharedPricingSyncing() }} />
+                      <span>{sharedPricingSyncing() ? "同步中…" : "同步远端单价"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="ov-action-btn"
+                      onClick={() => openPriceEditor()}
+                    >
+                      <Plus size={12} />
+                      <span>自定义单价</span>
+                    </button>
+                  </div>
                 </div>
+
+                <Show when={sharedPricingResp()?.error}>
+                  {(err) => (
+                    <div class="ov-pricing-hint" title={err()}>
+                      远端价格同步暂时失败，当前继续使用{sharedPricingResp()?.fromCache ? "本地缓存" : "内置"}价格表。
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={unpricedModels().length > 0}>
+                  <div class="ov-unpriced-banner">
+                    <div class="ov-unpriced-title">
+                      <AlertTriangle size={13} />
+                      <span>检测到 {unpricedModels().length} 个未定价模型（暂未计入预估费用）：</span>
+                    </div>
+                    <div class="ov-unpriced-chips">
+                      <For each={unpricedModels()}>
+                        {(item) => (
+                          <button
+                            type="button"
+                            class="ov-unpriced-chip"
+                            onClick={() => openPriceEditor({ model: item.key })}
+                            title={`共 ${item.requests} 次请求，${formatCompactNumber(item.tokens)} tokens — 点击为该模型设置单价`}
+                          >
+                            <span>{item.key}</span>
+                            <small>{item.requests} 次 · 设置单价</small>
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                </Show>
+
+                <Show when={priceEditorOpen()}>
+                  <form class="ov-price-form" onSubmit={(e) => void handleSaveCustomPrice(e)}>
+                    <div class="ov-price-form-grid">
+                      <label class="ov-price-field">
+                        <span>模型 ID</span>
+                        <input
+                          type="text"
+                          placeholder="如 gemini-helium"
+                          value={priceModelDraft()}
+                          onInput={(e) => setPriceModelDraft(e.currentTarget.value)}
+                          disabled={priceSaving()}
+                        />
+                      </label>
+                      <label class="ov-price-field">
+                        <span>输入 ($ / 1M)</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="1.5"
+                          value={priceInputDraft()}
+                          onInput={(e) => setPriceInputDraft(e.currentTarget.value)}
+                          disabled={priceSaving()}
+                        />
+                      </label>
+                      <label class="ov-price-field">
+                        <span>缓存读 ($ / 1M)</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="0.075"
+                          value={priceCacheDraft()}
+                          onInput={(e) => setPriceCacheDraft(e.currentTarget.value)}
+                          disabled={priceSaving()}
+                        />
+                      </label>
+                      <label class="ov-price-field">
+                        <span>输出 ($ / 1M)</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="7.5"
+                          value={priceOutputDraft()}
+                          onInput={(e) => setPriceOutputDraft(e.currentTarget.value)}
+                          disabled={priceSaving()}
+                        />
+                      </label>
+                    </div>
+                    <Show when={priceError()}>
+                      <div class="ov-price-error">{priceError()}</div>
+                    </Show>
+                    <div class="ov-price-form-actions">
+                      <span class="ov-muted">单价统一按美元（$/1M tokens）保存，切换 CNY 时自动换算。</span>
+                      <div class="ov-price-form-btns">
+                        <button
+                          type="button"
+                          class="ov-action-btn"
+                          disabled={priceSaving()}
+                          onClick={() => setPriceEditorOpen(false)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          class="ov-primary-btn ov-compact-btn"
+                          disabled={priceSaving()}
+                        >
+                          {priceSaving() ? "保存中…" : "保存单价"}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                </Show>
+
                 <div class="ov-table-wrap">
                   <table class="ov-table ov-pricing-table">
                     <thead>
@@ -1894,24 +2173,66 @@ export function UsageOverview(props: UsageOverviewProps) {
                         <th class="numeric">{zh.numeric12}</th>
                         <th class="numeric">{zh.numeric13}</th>
                         <th>{zh.th3}</th>
+                        <th class="numeric">操作</th>
                       </tr>
                     </thead>
                     <tbody>
-                      <For each={[...OFFICIAL_PRICING_RATES]}>
-                        {(rate) => {
+                      <For each={effectivePricing().rates}>
+                        {(rate: EffectiveModelPriceRate) => {
                           const active = activeRateNumbers(rate, nowMs());
-                          const note = rate.until && rate.next
-                            ? zh.note(rate.until, formatMoney(rate.next.input, currency()), formatMoney(rate.next.cache, currency()), formatMoney(rate.next.output, currency()))
-                            : rate.cacheWrite != null
-                              ? zh.note2(formatMoney(rate.cacheWrite, currency()))
-                              : zh.note3;
+                          const note = rate.origin === "custom"
+                            ? "本地自定义单价"
+                            : rate.until && rate.next
+                              ? zh.note(rate.until, fmtMoney(rate.next.input), fmtMoney(rate.next.cache), fmtMoney(rate.next.output))
+                              : rate.cacheWrite != null
+                                ? zh.note2(fmtMoney(rate.cacheWrite))
+                                : zh.note3;
+                          const originLabel =
+                            rate.origin === "custom"
+                              ? "自定义"
+                              : rate.origin === "remote"
+                                ? "远端"
+                                : "内置";
                           return (
                             <tr>
-                              <td class="ov-price-model">{rate.model}</td>
-                              <td class="numeric">{formatMoney(active.input, currency())}</td>
-                              <td class="numeric">{formatMoney(active.cache, currency())}</td>
-                              <td class="numeric">{formatMoney(active.output, currency())}</td>
+                              <td class="ov-price-model">
+                                <span>{rate.model}</span>
+                                <span class="ov-price-origin" data-origin={rate.origin}>
+                                  {originLabel}
+                                </span>
+                              </td>
+                              <td class="numeric">{fmtMoney(active.input)}</td>
+                              <td class="numeric">{fmtMoney(active.cache)}</td>
+                              <td class="numeric">{fmtMoney(active.output)}</td>
                               <td class="ov-muted">{note}</td>
+                              <td class="numeric ov-price-actions">
+                                <button
+                                  type="button"
+                                  class="ov-icon-action"
+                                  title="编辑此模型自定义单价"
+                                  onClick={() =>
+                                    openPriceEditor({
+                                      model: rate.model,
+                                      input: active.input,
+                                      cache: active.cache,
+                                      output: active.output,
+                                    })
+                                  }
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <Show when={rate.origin === "custom"}>
+                                  <button
+                                    type="button"
+                                    class="ov-icon-action is-danger"
+                                    title={rate.hasFallbackDefault ? "恢复默认单价" : "删除自定义单价"}
+                                    disabled={priceSaving()}
+                                    onClick={() => void handleDeleteCustomPrice(rate.model)}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </Show>
+                              </td>
                             </tr>
                           );
                         }}

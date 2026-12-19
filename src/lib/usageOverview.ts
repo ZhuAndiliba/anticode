@@ -1,6 +1,7 @@
 import type { QuotaPoolItem, UserQuotaSummary } from "../types";
 import { usageOverviewLibText as zh } from "../locales/zh-CN";
 import { requestQuotaPoolKey, resolveWeeklyQuotaWindow } from "./quotaTracker";
+import { normalizePricingKey, resolvePricingAlias } from "./pricing";
 export { requestQuotaPoolKey, resolveWeeklyQuotaWindow };
 
 export type UsageRequestEvent = {
@@ -192,12 +193,13 @@ const DAY_MS = 86_400_000;
 const WEEKLY_DURATION_MS = 7 * DAY_MS;
 const GEMINI_SOURCE = "https://aistudio.google.com/docs/pricing";
 const PARTNER_SOURCE = "https://cloud.google.com/model-garden/partner-models/pricing";
-export const PRICING_VERIFIED_AT = "2026-11-19";
+export const PRICING_VERIFIED_AT = "2026-12-20";
 export const USD_TO_CNY_RATE = 7.25;
 
 // Official Standard API prices, USD per million tokens. Output includes thinking.
 export const OFFICIAL_PRICING_RATES: readonly ModelPriceRate[] = [
   ...[
+    { model: "gemini-helium", input: 1.5, cache: 0.075, output: 7.5 },
     { model: "gemini-4-carbon", input: 2, cache: 0.1, output: 10, until: "2026-12-01", next: { input: 4, cache: 0.2, output: 20 } },
     { model: "gemini-4-argon", input: 2, cache: 0.1, output: 10, until: "2026-12-01", next: { input: 4, cache: 0.2, output: 20 } },
     { model: "gemini-4-neon", input: 3, cache: 0.15, output: 15 },
@@ -383,11 +385,23 @@ export function findRateForModel(
   modelLabel: string,
   role = "",
   rates: readonly ModelPriceRate[] = OFFICIAL_PRICING_RATES,
+  aliases?: Readonly<Record<string, string>> | null,
 ): ModelPriceRate | null {
-  const key = pricingKey({ model: modelLabel, role });
-  if (!key) return null;
-  let rate = rates.find((r) => r.model === key) ?? null;
-  if (!rate) {
+  const rawNorm = normalizePricingKey(modelLabel);
+  const baseKey = pricingKey({ model: modelLabel, role });
+  const aliasedKey = resolvePricingAlias([rawNorm, modelKey(modelLabel), baseKey], aliases);
+  const candidateKeys = [aliasedKey, baseKey, rawNorm].filter(
+    (k): k is string => Boolean(k),
+  );
+  if (candidateKeys.length === 0) return null;
+
+  for (const key of candidateKeys) {
+    const exact = rates.find((r) => r.model === key);
+    if (exact) return exact;
+  }
+
+  for (const key of candidateKeys) {
+    let rate: ModelPriceRate | null = null;
     let bestLen = -1;
     for (const r of rates) {
       if (key.startsWith(`${r.model}-`) && r.model.length > bestLen) {
@@ -395,15 +409,17 @@ export function findRateForModel(
         bestLen = r.model.length;
       }
     }
+    if (rate) return rate;
   }
-  return rate;
+  return null;
 }
 
 export function estimateCostUsd(
   request: UsageRequestEvent,
   rates: readonly ModelPriceRate[] = OFFICIAL_PRICING_RATES,
+  aliases?: Readonly<Record<string, string>> | null,
 ): number | null {
-  const rate = findRateForModel(request.model, request.role, rates);
+  const rate = findRateForModel(request.model, request.role, rates, aliases);
   if (!rate) return null;
   const active = activeRateNumbers(rate, request.timestampMs);
   const inputTokens = Number(request.inputTokens) || 0;
@@ -418,10 +434,14 @@ export function estimateCostUsd(
   return Number.isFinite(cost) ? cost : null;
 }
 
-export function priceRequests(requests: UsageRequestEvent[]): PricedUsageRequest[] {
+export function priceRequests(
+  requests: UsageRequestEvent[],
+  rates: readonly ModelPriceRate[] = OFFICIAL_PRICING_RATES,
+  aliases?: Readonly<Record<string, string>> | null,
+): PricedUsageRequest[] {
   return requests.map((r) => ({
     ...r,
-    costUsd: estimateCostUsd(r),
+    costUsd: estimateCostUsd(r, rates, aliases),
   }));
 }
 
@@ -1023,9 +1043,10 @@ export function formatCompactNumber(value: number | null | undefined): string {
 export function formatMoney(
   usd: number | null | undefined,
   currency: "USD" | "CNY" = "USD",
+  usdToCnyRate = USD_TO_CNY_RATE,
 ): string {
   if (usd == null || !Number.isFinite(usd)) return "-";
-  const val = currency === "CNY" ? usd * USD_TO_CNY_RATE : usd;
+  const val = currency === "CNY" ? usd * usdToCnyRate : usd;
   const sym = currency === "CNY" ? "¥" : "$";
   if (val === 0) return `${sym}0.00`;
   if (val < 0.01) return `${sym}${val.toFixed(4)}`;

@@ -2,6 +2,7 @@
 
 use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
+    pricing,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, updater, usage_analytics, workspaces,
 };
@@ -211,6 +212,7 @@ struct AppState {
     ssh: ssh::SshStore,
     ls: ls::LsManager,
     plugins: plugins::PluginHost,
+    pricing: pricing::PricingStore,
     hosts: Mutex<HashMap<String, Connection>>,
     workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
@@ -2184,6 +2186,47 @@ async fn get_usage_dashboard(
     })
     .await
     .map_err(error)
+}
+
+#[tauri::command]
+async fn get_pricing_catalog(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> CommandResult<pricing::PricingCatalogResponse> {
+    Ok(state
+        .pricing
+        .get_catalog(force_refresh.unwrap_or(false))
+        .await)
+}
+
+#[tauri::command]
+async fn get_custom_pricing(
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<pricing::CustomModelPriceRate>> {
+    state.pricing.get_custom_rates().await.map_err(error)
+}
+
+#[tauri::command]
+async fn save_custom_pricing_rate(
+    state: State<'_, AppState>,
+    model: String,
+    input: f64,
+    cache: f64,
+    output: f64,
+) -> CommandResult<Vec<pricing::CustomModelPriceRate>> {
+    state
+        .pricing
+        .save_custom_rate(&model, input, cache, output)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn delete_custom_pricing_rate(
+    state: State<'_, AppState>,
+    model: String,
+) -> CommandResult<Vec<pricing::CustomModelPriceRate>> {
+    state.pricing.delete_custom_rate(&model).await.map_err(error)
 }
 
 #[tauri::command]
@@ -5070,8 +5113,9 @@ fn main() {
             let plugins_dir = config_dir.join("plugins");
             app.manage(AppState {
                 ssh: ssh_store,
-                ls: ls::LsManager::new(config_dir),
+                ls: ls::LsManager::new(config_dir.clone()),
                 plugins: plugins::PluginHost::new(plugins_dir),
+                pricing: pricing::PricingStore::new(config_dir),
                 hosts: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
@@ -5196,6 +5240,10 @@ fn main() {
             model_catalog,
             get_user_quota,
             get_usage_dashboard,
+            get_pricing_catalog,
+            get_custom_pricing,
+            save_custom_pricing_rate,
+            delete_custom_pricing_rate,
             list_conversations,
             load_conversation,
             update_conversation,
