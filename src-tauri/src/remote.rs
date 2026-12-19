@@ -1939,6 +1939,31 @@ fn rename_local_windows(source: &str, target: &str, directory: bool) -> u32 {
     }
 }
 
+fn pick_local_https_port() -> Result<u16> {
+    for _ in 0..16 {
+        let primary = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("Allocating loopback port for local language server")?;
+        let port = primary.local_addr()?.port();
+        if port == u16::MAX {
+            continue;
+        }
+        // Older LS versions (2.40.x) also bind `port + 1` as a fixed HTTP port when given a fixed HTTPS port.
+        if std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return Ok(port);
+        }
+    }
+    let fallback = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .context("Allocating fallback loopback port for local language server")?;
+    Ok(fallback.local_addr()?.port())
+}
+
+fn is_port_bind_conflict(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("address already in use")
+        || lower.contains("only one usage of each socket address")
+        || (lower.contains("bind") && lower.contains("port"))
+}
+
 impl Remote {
     #[cfg(test)]
     pub(crate) fn for_test_rpc(base: String) -> Self {
@@ -2030,83 +2055,103 @@ impl Remote {
         let csrf = Uuid::new_v4().to_string();
         let override_version = ide_version_for_launch(&resolved_version);
 
-        let mut cmd = hidden_command(&binary_path.to_string_lossy());
-        cmd.args([
-            "--standalone",
-            "--headless",
-            "--https_server_port=0",
-            &format!("--csrf_token={csrf}"),
-            &format!("--app_data_dir={}", data_dir_mode.app_data_dir_name()),
-            "--disable_telemetry",
-            "--override_ide_name=antigravity",
-            "--subclient_type=hub",
-            &format!("--override_ide_version={override_version}"),
-            "--override_user_agent_name=antigravity",
-            "--api_server_url=https://generativelanguage.googleapis.com",
-            "--cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        for attempt in 0..2 {
+            // LS >= 2.42.0 treats `--https_server_port=0` as "disable HTTPS"; pass a free non-zero loopback port.
+            let https_port = pick_local_https_port()?;
+            let mut cmd = hidden_command(&binary_path.to_string_lossy());
+            cmd.args([
+                "--standalone",
+                "--headless",
+                &format!("--https_server_port={https_port}"),
+                &format!("--csrf_token={csrf}"),
+                &format!("--app_data_dir={}", data_dir_mode.app_data_dir_name()),
+                "--disable_telemetry",
+                "--override_ide_name=antigravity",
+                "--subclient_type=hub",
+                &format!("--override_ide_version={override_version}"),
+                "--override_user_agent_name=antigravity",
+                "--api_server_url=https://generativelanguage.googleapis.com",
+                "--cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("Launching local language server {}", binary_path.display())
-        })?;
-        #[cfg(windows)]
-        windows_job::assign_child(&child);
-        let stdin = child.stdin.take().context("Missing local LS stdin")?;
-        let stdout = child.stdout.take().context("Missing local LS stdout")?;
-        let stderr = child.stderr.take().context("Missing local LS stderr")?;
+            let mut child = cmd.spawn().with_context(|| {
+                format!("Launching local language server {}", binary_path.display())
+            })?;
+            #[cfg(windows)]
+            windows_job::assign_child(&child);
+            let stdin = child.stdin.take().context("Missing local LS stdin")?;
+            let stdout = child.stdout.take().context("Missing local LS stdout")?;
+            let stderr = child.stderr.take().context("Missing local LS stderr")?;
 
-        let state = Arc::new(Mutex::new(LaunchState::default()));
-        let (port_tx, port_rx) = oneshot::channel();
-        let reader = spawn_child_monitor(
-            stdout,
-            stderr,
-            Some(resolved_version),
-            state.clone(),
-            port_tx,
-        );
+            let state = Arc::new(Mutex::new(LaunchState::default()));
+            let (port_tx, port_rx) = oneshot::channel();
+            let reader = spawn_child_monitor(
+                stdout,
+                stderr,
+                Some(resolved_version.clone()),
+                state.clone(),
+                port_tx,
+            );
 
-        let stdin = RemoteStdin::Child(Arc::new(AsyncMutex::new(Some(stdin))));
-        let (remote_port, version) = match timeout(Duration::from_secs(90), port_rx).await {
-            Ok(Ok(launch)) => launch,
-            result => {
-                reader.abort();
-                let _ = stdin.eof().await;
-                let _ = child.kill().await;
-                if result.is_err() {
-                    bail!("Timed out starting the local language server.");
+            let stdin = RemoteStdin::Child(Arc::new(AsyncMutex::new(Some(stdin))));
+            match timeout(Duration::from_secs(30), port_rx).await {
+                Ok(Ok((remote_port, version))) => {
+                    let child_pid = child.id().unwrap_or(0);
+                    return Ok(Self {
+                        transport: RemoteTransport::Local {
+                            child: Arc::new(AsyncMutex::new(Some(child))),
+                        },
+                        stdin,
+                        state,
+                        reader,
+                        http: OnceCell::new(),
+                        base: format!("https://127.0.0.1:{remote_port}"),
+                        csrf,
+                        remote_port,
+                        version,
+                        data_dir_mode,
+                        managed_pid: AtomicU32::new(child_pid),
+                    });
                 }
-                let guard = state.lock().unwrap();
-                let message = guard
-                    .error
-                    .as_deref()
-                    .or(guard.last_stderr.as_deref())
-                    .unwrap_or(
-                        "The local language server exited before opening its HTTPS listener.",
-                    );
-                bail!("{message}");
+                result => {
+                    reader.abort();
+                    let _ = stdin.eof().await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let last_msg = {
+                        let guard = state.lock().unwrap();
+                        guard
+                            .error
+                            .clone()
+                            .or_else(|| guard.last_stderr.clone())
+                    };
+                    if result.is_ok()
+                        && attempt == 0
+                        && last_msg
+                            .as_deref()
+                            .is_some_and(is_port_bind_conflict)
+                    {
+                        continue;
+                    }
+                    if result.is_err() {
+                        if let Some(detail) = last_msg {
+                            bail!("Timed out starting the local language server ({detail}).");
+                        }
+                        bail!("Timed out starting the local language server.");
+                    }
+                    let message = last_msg.unwrap_or_else(|| {
+                        "The local language server exited before opening its HTTPS listener."
+                            .to_owned()
+                    });
+                    bail!("{message}");
+                }
             }
-        };
-
-        let child_pid = child.id().unwrap_or(0);
-        Ok(Self {
-            transport: RemoteTransport::Local {
-                child: Arc::new(AsyncMutex::new(Some(child))),
-            },
-            stdin,
-            state,
-            reader,
-            http: OnceCell::new(),
-            base: format!("https://127.0.0.1:{remote_port}"),
-            csrf,
-            remote_port,
-            version,
-            data_dir_mode,
-            managed_pid: AtomicU32::new(child_pid),
-        })
+        }
+        unreachable!("loop always returns or bails")
     }
 
     async fn connect_wsl(
@@ -3369,9 +3414,63 @@ mod tests {
             Some(40000)
         );
         assert_eq!(
+            https_port(
+                "server.go:1711] Language server listening on fixed port at 63408 for HTTPS (gRPC)"
+            ),
+            Some(63408)
+        );
+        assert_eq!(
             https_port("Language server listening on random port at 40001 for HTTP"),
             None
         );
+    }
+
+    #[test]
+    fn picks_free_local_https_port_and_detects_bind_conflicts() {
+        let port = pick_local_https_port().expect("should allocate loopback port");
+        assert!(port > 0);
+        assert!(is_port_bind_conflict("listen tcp 127.0.0.1:42000: bind: address already in use"));
+        assert!(is_port_bind_conflict(
+            "Only one usage of each socket address (protocol/network address/port) is normally permitted."
+        ));
+        assert!(!is_port_bind_conflict("connection refused"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervise_script_replaces_zero_https_port_with_free_port() {
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                supervise_script().as_str(),
+                "python3",
+                "-c",
+                "import sys; print(' '.join(sys.argv[1:]), flush=True)",
+                "--standalone",
+                "--https_server_port=0",
+                "--csrf_token=abc",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python3 supervise.py spawn failed");
+        let _keep_stdin_open = child.stdin.take();
+        let out = child
+            .wait_with_output()
+            .expect("python3 supervise.py wait failed");
+        assert!(
+            out.status.success(),
+            "supervise.py failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let port_arg = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("--https_server_port="))
+            .expect("missing --https_server_port arg");
+        let port: u16 = port_arg.parse().expect("port must be numeric u16");
+        assert!(port > 0, "expected non-zero HTTPS port, got {port}");
     }
 
     #[test]
