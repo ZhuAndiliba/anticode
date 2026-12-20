@@ -1,5 +1,5 @@
-// Optics Theme & Custom Wallpaper Plugin (Plugin API 4)
-// High-craft light/dark theme presets, frosted glass surfaces, built-in & custom wallpapers.
+// AntiCode Theme & Wallpaper Plugin (Plugin API 4)
+// 4 curated light/dark themes + custom HD wallpaper engine with auto palette extraction.
 // Zero external runtime dependencies — loads directly via agplugin:// as standard browser ESM.
 
 import {
@@ -110,7 +110,7 @@ export async function activate(ctx) {
 
   const applyTokensNow = () => {
     if (rt.disposed) return;
-    const tokens = buildThemeTokens(rt.settings, rt.resolvedTheme);
+    const tokens = buildThemeTokens(rt.settings, rt.resolvedTheme, rt.customWallpaper);
 
     // Always dispose previous token handle before applying new tokens to avoid race/leak.
     disposeHandle(rt.tokenHandle);
@@ -164,7 +164,6 @@ export async function activate(ctx) {
   const updateSettings = async (patch) => {
     if (rt.disposed) return rt.settings;
     const merged = normalizeSettings({ ...rt.settings, ...patch });
-    // Optimistically apply locally for responsive UI sliders
     applySettings(merged);
     if (ctx.settings?.set) {
       const saved = await Promise.resolve(ctx.settings.set(patch));
@@ -177,11 +176,15 @@ export async function activate(ctx) {
 
   const selectPreset = async (presetId) => {
     const preset = getPresetById(presetId);
-    return updateSettings({
+    const patch = {
       preset: preset.id,
       surfaceOpacity: preset.recommended.surfaceOpacity,
       backdropBlur: preset.recommended.backdropBlur,
-    });
+    };
+    if (preset.id === "custom" && rt.customWallpaper?.dataUrl) {
+      patch.wallpaper = "custom";
+    }
+    return updateSettings(patch);
   };
 
   const loadCustomWallpaper = async () => {
@@ -195,8 +198,8 @@ export async function activate(ctx) {
       const val = unwrapStorageValue(res);
       if (val && typeof val === "object" && typeof val.dataUrl === "string") {
         rt.customWallpaper = val;
-        renderAllWallpapers();
-        updateAllPanels();
+        // Re-apply tokens too in case `preset === "custom"` depends on extracted swatches!
+        syncAll();
         return val;
       }
     } catch {
@@ -214,8 +217,18 @@ export async function activate(ctx) {
     });
     if (rt.disposed) return payload;
     rt.customWallpaper = payload;
-    await updateSettings({ wallpaper: "custom" });
-    ctx.ui?.showNotice?.("自定义壁纸已应用", "info");
+    const customPreset = getPresetById("custom");
+    await updateSettings({
+      preset: "custom",
+      wallpaper: "custom",
+      wallpaperSwatch: 0,
+      wallpaperFit: "auto",
+      wallpaperPosY: 50,
+      wallpaperOpacity: Math.max(78, rt.settings.wallpaperOpacity || 78),
+      surfaceOpacity: customPreset.recommended.surfaceOpacity,
+      backdropBlur: customPreset.recommended.backdropBlur,
+    });
+    ctx.ui?.showNotice?.("自定义壁纸已应用并自动提取配色", "info");
     return payload;
   };
 
@@ -226,11 +239,17 @@ export async function activate(ctx) {
     });
     if (rt.disposed) return;
     rt.customWallpaper = null;
-    if (rt.settings.wallpaper === "custom") {
-      await updateSettings({ wallpaper: "none" });
+    const patch = {};
+    if (rt.settings.wallpaper === "custom") patch.wallpaper = "none";
+    if (rt.settings.preset === "custom") {
+      patch.preset = "default";
+      patch.surfaceOpacity = DEFAULT_SETTINGS.surfaceOpacity;
+      patch.backdropBlur = DEFAULT_SETTINGS.backdropBlur;
+    }
+    if (Object.keys(patch).length > 0) {
+      await updateSettings(patch);
     } else {
-      renderAllWallpapers();
-      updateAllPanels();
+      syncAll();
     }
     ctx.ui?.showNotice?.("已清除自定义壁纸", "info");
   };
@@ -317,8 +336,6 @@ export async function activate(ctx) {
 
   ctx.onCleanup?.(() => cleanupRuntime());
 
-  // Initialize settings and persisted custom wallpaper before returning from activate()
-  // so there is zero flash of unstyled content when slots mount.
   try {
     const initialSettings = await Promise.resolve(ctx.settings?.getAll?.());
     if (!rt.disposed) {

@@ -190,15 +190,15 @@ src/                    SolidJS 工作台、多目录文件与 Monaco 编辑器�
 src/locales/            中文界面文案
 src-tauri/src/          Rust 独立 SSH、本机/WSL/远程传输、全平台 LS 提取管理、RPC、插件宿主与更新器
 packages/plugin-api/    桌面插件 API 4 类型定义
-plugins/optics-theme/   官方示例主题插件（5 套明暗双模主题与壁纸引擎）
+plugins/optics-theme/   官方「主题与壁纸」插件（4 套高定明暗双模主题与智能吸色壁纸引擎）
 docs/                   language server RPC 清单、桌面 UX 规划与 3D Swarm 说明
 website/                独立静态官网（零构建依赖，自动部署至 GitHub Pages）
 .github/workflows/      全 5 平台自动构建发布（release.yml）与官网部署（pages.yml）
 ```
 
-### 桌面插件开发（Optics 示例）
+### 桌面插件开发（主题与壁纸示例）
 
-仓库内置 [Optics 主题与壁纸插件](plugins/optics-theme/README.md)，可直接在「设置 → 桌面插件 → 本地开发挂载」填入 `plugins/optics-theme` 路径，或打包为 `.agplugin` 导入：
+仓库内置 [主题与壁纸插件](plugins/optics-theme/README.md)（`com.antigravity.optics`），可直接在「设置 → 桌面插件 → 本地开发挂载」填入 `plugins/optics-theme` 路径，或打包为 `.agplugin` 导入：
 
 ```sh
 node plugins/optics-theme/scripts/pack.mjs

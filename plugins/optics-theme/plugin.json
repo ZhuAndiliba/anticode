@@ -1,10 +1,10 @@
 {
   "apiVersion": 4,
   "id": "com.antigravity.optics",
-  "name": "Optics 主题与壁纸",
-  "version": "0.1.0",
+  "name": "主题与壁纸",
+  "version": "0.2.0",
   "minHostVersion": "0.3.0",
-  "description": "精选明暗双模主题预设、毛玻璃层级、代码连字、动效控制与内置/自定义壁纸引擎。",
+  "description": "4 套深浅双模高定主题与自定义高清壁纸引擎，支持智能图片吸色、画幅铺放与全局毛玻璃微调。",
   "category": "appearance",
   "entry": {
     "frontend": "dist/index.mjs"
@@ -24,20 +24,21 @@
         "preset": {
           "type": "string",
           "title": "主题预设",
-          "description": "选择明暗双模自适应主题方案。",
+          "description": "选择明暗双模高定主题，或根据自定义壁纸智能吸色生成专属外观。",
           "enum": [
             "default",
-            "aurora-glass",
-            "warm-atelier",
-            "midnight-ocean",
-            "cyber-minimal"
+            "aurora",
+            "vesper",
+            "kanagawa",
+            "everforest",
+            "custom"
           ],
           "default": "default"
         },
         "wallpaper": {
           "type": "string",
           "title": "背景壁纸",
-          "description": "选择内置环境壁纸或自定义图片壁纸。",
+          "description": "选择内置环境壁纸或上传自定义高清图片壁纸。",
           "enum": [
             "none",
             "aurora-mesh",
@@ -50,10 +51,88 @@
         },
         "wallpaperOpacity": {
           "type": "number",
-          "title": "壁纸不透明度 (%)",
+          "title": "壁纸显影度 (%)",
+          "minimum": 15,
+          "maximum": 100,
+          "default": 78
+        },
+        "wallpaperBlur": {
+          "type": "number",
+          "title": "背景柔焦度 (px)",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 0
+        },
+        "wallpaperFit": {
+          "type": "string",
+          "title": "画幅铺放",
+          "enum": [
+            "auto",
+            "contain",
+            "cover"
+          ],
+          "default": "auto"
+        },
+        "wallpaperPosY": {
+          "type": "number",
+          "title": "壁纸上下位置 (%)",
           "minimum": 0,
           "maximum": 100,
-          "default": 55
+          "default": 50
+        },
+        "wallpaperSwatch": {
+          "type": "number",
+          "title": "智能吸色方案",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0
+        },
+        "accentTone": {
+          "type": "string",
+          "title": "强调色覆写",
+          "enum": [
+            "follow",
+            "cobalt",
+            "iris",
+            "amber",
+            "emerald",
+            "mono"
+          ],
+          "default": "follow"
+        },
+        "cornerStyle": {
+          "type": "string",
+          "title": "圆角风格",
+          "enum": [
+            "sharp",
+            "balanced",
+            "soft"
+          ],
+          "default": "balanced"
+        },
+        "userBubbleTint": {
+          "type": "boolean",
+          "title": "用户消息气泡着色",
+          "default": false
+        },
+        "userBubblePreset": {
+          "type": "string",
+          "title": "气泡配色预设",
+          "enum": [
+            "accent",
+            "slate",
+            "ocean",
+            "sage",
+            "sand",
+            "plum",
+            "custom"
+          ],
+          "default": "accent"
+        },
+        "userBubbleColor": {
+          "type": "string",
+          "title": "气泡自定义颜色",
+          "default": "#2F75C3"
         },
         "backdropBlur": {
           "type": "number",
@@ -87,6 +166,6 @@
     }
   },
   "trust": {
-    "publisher": "antigravity-official"
+    "publisher": "anticode-official"
   }
 }

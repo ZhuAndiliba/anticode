@@ -11,11 +11,13 @@ import {
   DEFAULT_SETTINGS,
   THEME_PRESETS,
   buildThemeTokens,
+  normalizeSettings,
 } from "../dist/presets.mjs";
 import {
   BUILTIN_WALLPAPERS,
   CUSTOM_WALLPAPER_KEY,
   WALLPAPER_STYLE_ID,
+  extractPaletteFromRgba,
 } from "../dist/wallpaper.mjs";
 import { PANEL_STYLE_ID } from "../dist/settings-panel.mjs";
 import { packPlugin } from "../scripts/pack.mjs";
@@ -293,7 +295,8 @@ test("optics plugin.json matches Plugin API 4 schema and references real entry",
   );
   assert.equal(manifest.apiVersion, 4);
   assert.equal(manifest.id, "com.antigravity.optics");
-  assert.equal(manifest.name, "Optics 主题与壁纸");
+  assert.equal(manifest.name, "主题与壁纸");
+  assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.category, "appearance");
   assert.equal(manifest.entry.frontend, "dist/index.mjs");
   assert.deepEqual(manifest.permissions, ["theme.tokens", "storage.plugin"]);
@@ -307,7 +310,7 @@ test("optics plugin.json matches Plugin API 4 schema and references real entry",
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.entry.frontend)));
 });
 
-test("all tokens emitted by Optics presets match real CSS variables in src/styles/tokens.css", () => {
+test("all tokens emitted by theme presets, accent tones, corners, and bubbles match src/styles/tokens.css", () => {
   const tokensCssPath = path.join(repoRoot, "src", "styles", "tokens.css");
   const cssText = fs.readFileSync(tokensCssPath, "utf8");
   const definedVars = new Set(cssText.match(/--[a-z0-9-]+(?=\s*:)/gi) || []);
@@ -316,16 +319,35 @@ test("all tokens emitted by Optics presets match real CSS variables in src/style
   assert.equal(buildThemeTokens(DEFAULT_SETTINGS, "dark"), null);
   assert.equal(buildThemeTokens(DEFAULT_SETTINGS, "light"), null);
 
+  // Legacy preset IDs migrate seamlessly to v0.2 curated presets
+  assert.equal(normalizeSettings({ preset: "aurora-glass" }).preset, "aurora");
+  assert.equal(normalizeSettings({ preset: "warm-atelier" }).preset, "vesper");
+  assert.equal(normalizeSettings({ preset: "midnight-ocean" }).preset, "kanagawa");
+  assert.equal(normalizeSettings({ preset: "cyber-minimal" }).preset, "everforest");
+
+  const fakeCustomWp = {
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+    swatches: [
+      { label: "月光冰银", primary: "#96BCD8", lightPrimary: "#1D4ED8", aura2: "#E6B580", lightAura2: "#D97706" },
+    ],
+  };
+
   for (const preset of THEME_PRESETS) {
     for (const mode of ["dark", "light"]) {
       const tokens = buildThemeTokens(
         {
           ...DEFAULT_SETTINGS,
           preset: preset.id,
+          wallpaper: preset.id === "custom" ? "custom" : "none",
           surfaceOpacity: preset.id === "default" ? 85 : preset.recommended.surfaceOpacity,
           backdropBlur: 12,
+          accentTone: preset.id === "vesper" ? "iris" : "follow",
+          cornerStyle: preset.id === "kanagawa" ? "soft" : preset.id === "everforest" ? "sharp" : "balanced",
+          userBubbleTint: preset.id === "aurora",
+          userBubblePreset: "ocean",
         },
         mode,
+        fakeCustomWp,
       );
       assert.ok(tokens, `Expected tokens for ${preset.id} (${mode})`);
       for (const key of Object.keys(tokens)) {
@@ -335,6 +357,26 @@ test("all tokens emitted by Optics presets match real CSS variables in src/style
         );
       }
     }
+  }
+});
+
+test("extractPaletteFromRgba extracts 3 distinct dual-mode swatches and detects tone", () => {
+  // Bright cyan-teal pixels -> light tone + cyan/teal primary bucket
+  const pixels = new Uint8Array(48 * 48 * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = 45;
+    pixels[i + 1] = 212;
+    pixels[i + 2] = 191;
+    pixels[i + 3] = 255;
+  }
+  const res = extractPaletteFromRgba(pixels);
+  assert.equal(res.tone, "light");
+  assert.equal(res.swatches.length, 3);
+  for (const sw of res.swatches) {
+    assert.match(sw.primary, /^#[0-9A-F]{6}$/);
+    assert.match(sw.lightPrimary, /^#[0-9A-F]{6}$/);
+    assert.match(sw.aura2, /^#[0-9A-F]{6}$/);
+    assert.ok(sw.label.length > 0);
   }
 });
 
@@ -358,9 +400,9 @@ test("optics activates, switches presets across light/dark modes, and updates wa
     onCleanup: () => {},
   });
 
-  // Switch to aurora-glass via preset card click in settings panel
+  // Switch to aurora via visual gallery card click in settings panel
   const auroraBtn = panelContainer.queryAll(
-    (el) => el.getAttribute("data-preset-id") === "aurora-glass",
+    (el) => el.getAttribute("data-preset-id") === "aurora",
   )[0];
   assert.ok(auroraBtn);
   auroraBtn.click();
@@ -368,7 +410,7 @@ test("optics activates, switches presets across light/dark modes, and updates wa
 
   const darkTokens = env.getActiveTokens();
   assert.ok(darkTokens);
-  assert.equal(darkTokens["--accent"], "#56d6ff");
+  assert.equal(darkTokens["--accent"], "#2DD4BF");
   assert.equal(darkTokens["--backdrop-blur"], "14px");
   assert.ok(Number(darkTokens["--surface-alpha"]) < 1);
 
@@ -376,7 +418,19 @@ test("optics activates, switches presets across light/dark modes, and updates wa
   env.emitHostThemeChange({ resolved: "light" });
   const lightTokens = env.getActiveTokens();
   assert.ok(lightTokens);
-  assert.equal(lightTokens["--accent"], "#2563eb");
+  assert.equal(lightTokens["--accent"], "#0D9488");
+
+  // Override accent tone, corner style, and user bubble tint
+  await env.ctx.settings.set({
+    accentTone: "iris",
+    cornerStyle: "soft",
+    userBubbleTint: true,
+    userBubblePreset: "plum",
+  });
+  const refined = env.getActiveTokens();
+  assert.equal(refined["--accent"], "#7C3AED");
+  assert.equal(refined["--radius-lg"], "15px");
+  assert.match(refined["--user-bubble-bg"], /^rgba\(/);
 
   // Select every built-in wallpaper and verify DOM
   for (const wp of BUILTIN_WALLPAPERS.filter((w) => w.id !== "none")) {
@@ -433,7 +487,14 @@ test("optics uploads custom wallpaper to storage.plugin (not settings.json), ren
   )[0];
   assert.ok(fileInput);
 
-  fileInput.files = [{ dataUrl: sampleDataUrl, name: "studio.png" }];
+  fileInput.files = [{
+    dataUrl: sampleDataUrl,
+    name: "studio.png",
+    swatches: [
+      { label: "月光冰银", primary: "#96BCD8", lightPrimary: "#1D4ED8", aura2: "#E6B580", lightAura2: "#D97706" },
+      { label: "散景流金", primary: "#E8B77D", lightPrimary: "#B45309", aura2: "#8EB4D0", lightAura2: "#0284C7" },
+    ],
+  }];
   fileInput.dispatch("change");
   await new Promise((r) => setTimeout(r, 15));
 
@@ -443,11 +504,18 @@ test("optics uploads custom wallpaper to storage.plugin (not settings.json), ren
   assert.equal(stored.dataUrl, sampleDataUrl);
   assert.equal(stored.name, "studio.png");
   assert.equal(env.getSettings().wallpaper, "custom");
+  assert.equal(env.getSettings().preset, "custom");
   assert.equal("dataUrl" in env.getSettings(), false);
+  assert.equal(env.getActiveTokens()["--accent"], "#96BCD8");
 
-  const img = wpContainer.queryAll((el) => el.tagName === "IMG")[0];
-  assert.ok(img, "Expected <img> rendered in wallpaper slot");
-  assert.equal(img.src, sampleDataUrl);
+  // Switching extracted swatch updates accent immediately; contain mode adds blurred backdrop
+  await env.ctx.settings.set({ wallpaperSwatch: 1, wallpaperFit: "contain", wallpaperBlur: 6 });
+  assert.equal(env.getActiveTokens()["--accent"], "#E8B77D");
+  const imgs = wpContainer.queryAll((el) => el.tagName === "IMG");
+  assert.equal(imgs.length, 2, "Expected backdrop + main <img> in contain fit mode");
+  assert.equal(imgs[1].src, sampleDataUrl);
+  assert.equal(imgs[1].style.objectFit, "contain");
+  assert.equal(imgs[1].style.filter, "blur(6px)");
 
   // Reject invalid format via file input (surfaces inline error message)
   fileInput.files = [{ dataUrl: "not-a-data-url", name: "bad.txt" }];

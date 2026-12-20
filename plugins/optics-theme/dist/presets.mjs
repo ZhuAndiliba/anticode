@@ -1,10 +1,19 @@
-// Optics Theme Presets & Token Builder
-// Strictly maps to host CSS variables defined in src/styles/tokens.css.
+// AntiCode Theme & Wallpaper Plugin — Curated Presets & Token Builder
+// Strictly maps to host CSS variables defined in src/styles/tokens.css & ALLOWED_THEME_TOKENS.
 
 export const DEFAULT_SETTINGS = Object.freeze({
   preset: "default",
   wallpaper: "none",
-  wallpaperOpacity: 55,
+  wallpaperOpacity: 78,
+  wallpaperBlur: 0,
+  wallpaperFit: "auto",
+  wallpaperPosY: 50,
+  wallpaperSwatch: 0,
+  accentTone: "follow",
+  cornerStyle: "balanced",
+  userBubbleTint: false,
+  userBubblePreset: "accent",
+  userBubbleColor: "#2F75C3",
   backdropBlur: 0,
   surfaceOpacity: 100,
   codeLigatures: true,
@@ -13,11 +22,20 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 export const VALID_PRESETS = Object.freeze([
   "default",
-  "aurora-glass",
-  "warm-atelier",
-  "midnight-ocean",
-  "cyber-minimal",
+  "aurora",
+  "vesper",
+  "kanagawa",
+  "everforest",
+  "custom",
 ]);
+
+export const LEGACY_PRESET_MAP = Object.freeze({
+  native: "default",
+  "aurora-glass": "aurora",
+  "warm-atelier": "vesper",
+  "midnight-ocean": "kanagawa",
+  "cyber-minimal": "everforest",
+});
 
 export const VALID_WALLPAPERS = Object.freeze([
   "none",
@@ -27,6 +45,95 @@ export const VALID_WALLPAPERS = Object.freeze([
   "warm-grain",
   "custom",
 ]);
+
+export const VALID_WALLPAPER_FITS = Object.freeze(["auto", "contain", "cover"]);
+
+export const VALID_ACCENT_TONES = Object.freeze([
+  "follow",
+  "cobalt",
+  "iris",
+  "amber",
+  "emerald",
+  "mono",
+]);
+
+export const VALID_CORNER_STYLES = Object.freeze(["sharp", "balanced", "soft"]);
+
+export const VALID_BUBBLE_PRESETS = Object.freeze([
+  "accent",
+  "slate",
+  "ocean",
+  "sage",
+  "sand",
+  "plum",
+  "custom",
+]);
+
+export const DEFAULT_WALLPAPER_SWATCHES = Object.freeze([
+  Object.freeze({
+    label: "月光冰银",
+    primary: "#96BCD8",
+    lightPrimary: "#1D4ED8",
+    aura2: "#E6B580",
+    lightAura2: "#D97706",
+  }),
+  Object.freeze({
+    label: "散景流金",
+    primary: "#E8B77D",
+    lightPrimary: "#B45309",
+    aura2: "#8EB4D0",
+    lightAura2: "#0284C7",
+  }),
+  Object.freeze({
+    label: "深海雾蓝",
+    primary: "#6BA3CC",
+    lightPrimary: "#0369A1",
+    aura2: "#C8A882",
+    lightAura2: "#92400E",
+  }),
+]);
+
+export const ACCENT_TONE_OPTIONS = Object.freeze([
+  { id: "follow", name: "跟随主题", dark: null, light: null },
+  { id: "cobalt", name: "钴蓝", dark: "#669DF6", light: "#2563EB" },
+  { id: "iris", name: "鸢尾紫", dark: "#A58AF8", light: "#7C3AED" },
+  { id: "amber", name: "琥珀金", dark: "#F2B84B", light: "#D97706" },
+  { id: "emerald", name: "翡翠绿", dark: "#34D399", light: "#059669" },
+  { id: "mono", name: "极简灰", dark: "#D4D7E0", light: "#334155" },
+]);
+
+export const CORNER_STYLE_OPTIONS = Object.freeze([
+  { id: "sharp", name: "锐利" },
+  { id: "balanced", name: "均衡" },
+  { id: "soft", name: "柔和" },
+]);
+
+export const USER_BUBBLE_PRESETS = Object.freeze([
+  { id: "accent", name: "跟随强调色", color: null },
+  { id: "slate", name: "雾岩灰", color: "#52647A" },
+  { id: "ocean", name: "深海蓝", color: "#2F6FB8" },
+  { id: "sage", name: "松烟绿", color: "#3D7A64" },
+  { id: "sand", name: "暖砂棕", color: "#9A6B3C" },
+  { id: "plum", name: "暮梅紫", color: "#6F5A8E" },
+  { id: "custom", name: "自定义", color: null },
+]);
+
+const CORNER_TOKENS = Object.freeze({
+  sharp: Object.freeze({
+    "--radius-xs": "2px",
+    "--radius-sm": "4px",
+    "--radius-md": "5px",
+    "--radius-lg": "7px",
+    "--radius-xl": "10px",
+  }),
+  soft: Object.freeze({
+    "--radius-xs": "6px",
+    "--radius-sm": "8px",
+    "--radius-md": "11px",
+    "--radius-lg": "15px",
+    "--radius-xl": "20px",
+  }),
+});
 
 function clamp(value, min, max, fallback) {
   const num = Number(value);
@@ -39,12 +146,79 @@ function rgba(rgb, alpha) {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a})`;
 }
 
+export function hexToRgb(hex) {
+  if (typeof hex !== "string") return null;
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function rgbToHex(rgb) {
+  return `#${rgb.map((v) => Math.round(clamp(v, 0, 255, 0)).toString(16).padStart(2, "0")).join("")}`;
+}
+
+function mixRgb(a, b, ratio) {
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * ratio),
+    Math.round(a[1] + (b[1] - a[1]) * ratio),
+    Math.round(a[2] + (b[2] - a[2]) * ratio),
+  ];
+}
+
+function relativeLuminance(rgb) {
+  const [r, g, b] = rgb.map((v) => v / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function accentTokensFromHex(hex, mode) {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return {};
+  const isDark = mode !== "light";
+  const hoverRgb = isDark ? mixRgb(rgb, [255, 255, 255], 0.14) : mixRgb(rgb, [0, 0, 0], 0.14);
+  const textOnAccent = relativeLuminance(rgb) > 0.62 ? "#0F172A" : "#FFFFFF";
+  return {
+    "--accent": hex,
+    "--accent-hover": rgbToHex(hoverRgb),
+    "--accent-soft": rgba(rgb, isDark ? 0.15 : 0.11),
+    "--accent-border": rgba(rgb, isDark ? 0.36 : 0.30),
+    "--accent-glow": rgba(rgb, isDark ? 0.26 : 0.18),
+    "--border-focus": hex,
+    "--text-on-accent": textOnAccent,
+  };
+}
+
+export function normalizeHexColor(raw, fallback = DEFAULT_SETTINGS.userBubbleColor) {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toUpperCase() : fallback;
+}
+
 export function normalizeSettings(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const preset = VALID_PRESETS.includes(src.preset) ? src.preset : DEFAULT_SETTINGS.preset;
+  const migratedPreset =
+    typeof src.preset === "string" && Object.prototype.hasOwnProperty.call(LEGACY_PRESET_MAP, src.preset)
+      ? LEGACY_PRESET_MAP[src.preset]
+      : src.preset;
+  const preset = VALID_PRESETS.includes(migratedPreset) ? migratedPreset : DEFAULT_SETTINGS.preset;
   const wallpaper = VALID_WALLPAPERS.includes(src.wallpaper)
     ? src.wallpaper
     : DEFAULT_SETTINGS.wallpaper;
+  const wallpaperFit = VALID_WALLPAPER_FITS.includes(src.wallpaperFit)
+    ? src.wallpaperFit
+    : DEFAULT_SETTINGS.wallpaperFit;
+  const accentTone = VALID_ACCENT_TONES.includes(src.accentTone)
+    ? src.accentTone
+    : DEFAULT_SETTINGS.accentTone;
+  const cornerStyle = VALID_CORNER_STYLES.includes(src.cornerStyle)
+    ? src.cornerStyle
+    : DEFAULT_SETTINGS.cornerStyle;
+  const userBubblePreset = VALID_BUBBLE_PRESETS.includes(src.userBubblePreset)
+    ? src.userBubblePreset
+    : DEFAULT_SETTINGS.userBubblePreset;
   const motionLevel =
     src.motionLevel === "reduced" || src.motionLevel === "full"
       ? src.motionLevel
@@ -54,8 +228,26 @@ export function normalizeSettings(raw) {
     preset,
     wallpaper,
     wallpaperOpacity: Math.round(
-      clamp(src.wallpaperOpacity, 0, 100, DEFAULT_SETTINGS.wallpaperOpacity),
+      clamp(src.wallpaperOpacity, 15, 100, DEFAULT_SETTINGS.wallpaperOpacity),
     ),
+    wallpaperBlur: Math.round(
+      clamp(src.wallpaperBlur, 0, 32, DEFAULT_SETTINGS.wallpaperBlur),
+    ),
+    wallpaperFit,
+    wallpaperPosY: Math.round(
+      clamp(src.wallpaperPosY, 0, 100, DEFAULT_SETTINGS.wallpaperPosY),
+    ),
+    wallpaperSwatch: Math.round(
+      clamp(src.wallpaperSwatch, 0, 2, DEFAULT_SETTINGS.wallpaperSwatch),
+    ),
+    accentTone,
+    cornerStyle,
+    userBubbleTint:
+      typeof src.userBubbleTint === "boolean"
+        ? src.userBubbleTint
+        : DEFAULT_SETTINGS.userBubbleTint,
+    userBubblePreset,
+    userBubbleColor: normalizeHexColor(src.userBubbleColor, DEFAULT_SETTINGS.userBubbleColor),
     backdropBlur: Math.round(clamp(src.backdropBlur, 0, 24, DEFAULT_SETTINGS.backdropBlur)),
     surfaceOpacity: Math.round(clamp(src.surfaceOpacity, 45, 100, DEFAULT_SETTINGS.surfaceOpacity)),
     codeLigatures:
@@ -67,15 +259,24 @@ export function normalizeSettings(raw) {
 export const THEME_PRESETS = Object.freeze([
   {
     id: "default",
-    name: "系统默认",
-    subtitle: "宿主原生设计令牌",
+    name: "原生跟随",
+    subtitle: "恢复客户端系统默认外观",
     badge: "默认",
     baseAlpha: 1,
     defaultBlur: 0,
     recommended: { surfaceOpacity: 100, backdropBlur: 0 },
+    preview: {
+      lightBg: "#FCFCFD",
+      darkBg: "#0E1117",
+      darkSidebar: "#131720",
+      darkCard: "#161B26",
+      darkFg: "#E9EDF5",
+      darkAccent: "#6B83FF",
+      darkAura: "#3B82F6",
+    },
     swatches: {
-      dark: ["#0e1117", "#161b26", "#6b83ff"],
-      light: ["#fcfcfd", "#ffffff", "#4560f5"],
+      dark: ["#0E1117", "#161B26", "#6B83FF"],
+      light: ["#FCFCFD", "#FFFFFF", "#4560F5"],
     },
     palettes: {
       dark: {
@@ -103,333 +304,445 @@ export const THEME_PRESETS = Object.freeze([
     },
   },
   {
-    id: "aurora-glass",
-    name: "极光毛玻璃",
-    subtitle: "半透明磨砂层与青紫极光氛围",
+    id: "aurora",
+    name: "极光琉璃",
+    subtitle: "北极冷翠光幕与冰川暗夜",
     badge: "毛玻璃",
-    baseAlpha: 0.84,
+    baseAlpha: 0.86,
     defaultBlur: 14,
     recommended: { surfaceOpacity: 88, backdropBlur: 14 },
+    preview: {
+      lightBg: "#F2FAF8",
+      darkBg: "#080D14",
+      darkSidebar: "#05080D",
+      darkCard: "#0F1722",
+      darkFg: "#E6F4F1",
+      darkAccent: "#2DD4BF",
+      darkAura: "#818CF8",
+    },
     swatches: {
-      dark: ["#0a1120", "#14223b", "#56d6ff", "#8b7bff"],
-      light: ["#eef5ff", "#ffffff", "#2563eb", "#7c3aed"],
+      dark: ["#080D14", "#0F1722", "#2DD4BF", "#818CF8"],
+      light: ["#F2FAF8", "#FFFFFF", "#0D9488", "#6366F1"],
     },
     palettes: {
       dark: {
         surfaces: {
-          canvas: [9, 14, 26],
-          rail: [13, 20, 36],
-          surface: [17, 26, 46],
-          elevated: [22, 34, 58],
-          subtle: [15, 23, 40],
-          input: [12, 19, 34],
-          code: [8, 13, 24],
+          canvas: [8, 13, 20],
+          rail: [5, 8, 13],
+          surface: [15, 23, 34],
+          elevated: [18, 28, 42],
+          subtle: [17, 27, 39],
+          input: [12, 19, 29],
+          code: [7, 11, 18],
         },
         tokens: {
-          "--bg-hover": "rgba(96, 175, 255, 0.13)",
-          "--bg-active": "rgba(96, 175, 255, 0.22)",
-          "--border-subtle": "rgba(148, 198, 255, 0.12)",
-          "--border-default": "rgba(148, 198, 255, 0.20)",
-          "--border-strong": "rgba(148, 198, 255, 0.34)",
-          "--border-focus": "#56d6ff",
-          "--text-primary": "#eef6ff",
-          "--text-secondary": "#b7cbe6",
-          "--text-muted": "#7d97bc",
-          "--text-faint": "#546b8e",
-          "--accent": "#56d6ff",
-          "--accent-hover": "#7be1ff",
-          "--accent-soft": "rgba(86, 214, 255, 0.15)",
-          "--accent-border": "rgba(86, 214, 255, 0.36)",
-          "--accent-glow": "rgba(139, 123, 255, 0.28)",
-          "--user-bubble-bg": "rgba(86, 214, 255, 0.11)",
-          "--user-bubble-border": "rgba(139, 123, 255, 0.32)",
+          "--bg-hover": "rgba(45, 212, 191, 0.11)",
+          "--bg-active": "rgba(45, 212, 191, 0.20)",
+          "--border-subtle": "rgba(148, 215, 206, 0.12)",
+          "--border-default": "#1C2B3B",
+          "--border-strong": "rgba(148, 215, 206, 0.30)",
+          "--border-focus": "#2DD4BF",
+          "--text-primary": "#E6F4F1",
+          "--text-secondary": "#B9D8D2",
+          "--text-muted": "#7DA09B",
+          "--text-faint": "#4F6F6B",
+          "--text-on-accent": "#041311",
+          "--accent": "#2DD4BF",
+          "--accent-hover": "#5EEAD4",
+          "--accent-soft": "rgba(45, 212, 191, 0.15)",
+          "--accent-border": "rgba(45, 212, 191, 0.36)",
+          "--accent-glow": "rgba(129, 140, 248, 0.28)",
+          "--user-bubble-bg": "rgba(45, 212, 191, 0.11)",
+          "--user-bubble-border": "rgba(129, 140, 248, 0.30)",
           "--ambient-gradient":
-            "radial-gradient(62% 52% at 14% 12%, rgba(86, 214, 255, 0.16) 0%, transparent 65%), radial-gradient(56% 48% at 86% 18%, rgba(139, 123, 255, 0.17) 0%, transparent 68%)",
+            "radial-gradient(62% 52% at 14% 12%, rgba(45, 212, 191, 0.16) 0%, transparent 65%), radial-gradient(56% 48% at 86% 18%, rgba(129, 140, 248, 0.17) 0%, transparent 68%)",
           "--composer-beam":
-            "linear-gradient(90deg, rgba(86, 214, 255, 0) 0%, rgba(86, 214, 255, 0.72) 48%, rgba(139, 123, 255, 0.72) 68%, rgba(139, 123, 255, 0) 100%)",
+            "linear-gradient(90deg, rgba(45, 212, 191, 0) 0%, rgba(45, 212, 191, 0.72) 48%, rgba(129, 140, 248, 0.72) 68%, rgba(129, 140, 248, 0) 100%)",
         },
       },
       light: {
         surfaces: {
-          canvas: [242, 247, 255],
-          rail: [235, 243, 255],
+          canvas: [242, 250, 248],
+          rail: [230, 243, 240],
           surface: [255, 255, 255],
           elevated: [255, 255, 255],
-          subtle: [240, 246, 255],
+          subtle: [232, 245, 242],
           input: [255, 255, 255],
-          code: [238, 244, 253],
+          code: [234, 246, 243],
         },
         tokens: {
-          "--bg-hover": "rgba(37, 99, 235, 0.08)",
-          "--bg-active": "rgba(37, 99, 235, 0.14)",
-          "--border-subtle": "rgba(59, 130, 246, 0.13)",
-          "--border-default": "rgba(59, 130, 246, 0.22)",
-          "--border-strong": "rgba(59, 130, 246, 0.35)",
-          "--border-focus": "#2563eb",
-          "--text-primary": "#0f1c33",
-          "--text-secondary": "#384b6b",
-          "--text-muted": "#617596",
-          "--text-faint": "#8a9cb8",
-          "--accent": "#2563eb",
-          "--accent-hover": "#1d4ed8",
-          "--accent-soft": "rgba(37, 99, 235, 0.11)",
-          "--accent-border": "rgba(37, 99, 235, 0.30)",
-          "--accent-glow": "rgba(124, 58, 237, 0.18)",
-          "--user-bubble-bg": "rgba(37, 99, 235, 0.08)",
-          "--user-bubble-border": "rgba(124, 58, 237, 0.24)",
+          "--bg-hover": "rgba(13, 148, 136, 0.08)",
+          "--bg-active": "rgba(13, 148, 136, 0.14)",
+          "--border-subtle": "#D6E8E4",
+          "--border-default": "#CBE0DC",
+          "--border-strong": "#A9CAC4",
+          "--border-focus": "#0D9488",
+          "--text-primary": "#0B2220",
+          "--text-secondary": "#1E403C",
+          "--text-muted": "#4D6F6A",
+          "--text-faint": "#7D9B96",
+          "--text-on-accent": "#FFFFFF",
+          "--accent": "#0D9488",
+          "--accent-hover": "#0F766E",
+          "--accent-soft": "rgba(13, 148, 136, 0.11)",
+          "--accent-border": "rgba(13, 148, 136, 0.30)",
+          "--accent-glow": "rgba(99, 102, 241, 0.18)",
+          "--user-bubble-bg": "rgba(13, 148, 136, 0.08)",
+          "--user-bubble-border": "rgba(99, 102, 241, 0.24)",
           "--ambient-gradient":
-            "radial-gradient(58% 48% at 15% 10%, rgba(56, 189, 248, 0.16) 0%, transparent 65%), radial-gradient(52% 46% at 88% 16%, rgba(139, 92, 246, 0.13) 0%, transparent 68%)",
+            "radial-gradient(58% 48% at 15% 10%, rgba(45, 212, 191, 0.16) 0%, transparent 65%), radial-gradient(52% 46% at 88% 16%, rgba(99, 102, 241, 0.12) 0%, transparent 68%)",
           "--composer-beam":
-            "linear-gradient(90deg, rgba(37, 99, 235, 0) 0%, rgba(14, 165, 233, 0.65) 45%, rgba(124, 58, 237, 0.65) 70%, rgba(124, 58, 237, 0) 100%)",
+            "linear-gradient(90deg, rgba(13, 148, 136, 0) 0%, rgba(13, 148, 136, 0.65) 45%, rgba(99, 102, 241, 0.65) 70%, rgba(99, 102, 241, 0) 100%)",
         },
       },
     },
   },
   {
-    id: "warm-atelier",
-    name: "暖纸工坊",
-    subtitle: "温润象牙纸感与浓缩琥珀点缀",
-    badge: "纸感",
+    id: "vesper",
+    name: "黑金暮影",
+    subtitle: "拉丝黑曜碳纤与香槟流金",
+    badge: "黑金",
     baseAlpha: 1,
-    defaultBlur: 0,
+    defaultBlur: 4,
     recommended: { surfaceOpacity: 96, backdropBlur: 4 },
+    preview: {
+      lightBg: "#FAF8F5",
+      darkBg: "#101010",
+      darkSidebar: "#0A0A0A",
+      darkCard: "#171717",
+      darkFg: "#F5F5F4",
+      darkAccent: "#EEB678",
+      darkAura: "#D97706",
+    },
     swatches: {
-      dark: ["#17120e", "#241d17", "#e29a4b"],
-      light: ["#faf5ed", "#fffdf8", "#b8641a"],
+      dark: ["#101010", "#171717", "#EEB678", "#6EE7B7"],
+      light: ["#FAF8F5", "#FFFFFF", "#A16207", "#D97706"],
     },
     palettes: {
       dark: {
         surfaces: {
-          canvas: [22, 18, 15],
-          rail: [28, 23, 19],
-          surface: [35, 29, 24],
-          elevated: [43, 36, 30],
-          subtle: [31, 25, 20],
-          input: [25, 20, 16],
-          code: [18, 14, 11],
+          canvas: [16, 16, 16],
+          rail: [10, 10, 10],
+          surface: [23, 23, 23],
+          elevated: [28, 28, 28],
+          subtle: [25, 24, 23],
+          input: [19, 18, 17],
+          code: [13, 13, 13],
         },
         tokens: {
-          "--bg-hover": "#322921",
-          "--bg-active": "#423324",
-          "--border-subtle": "#2e261f",
-          "--border-default": "#3d332a",
-          "--border-strong": "#544639",
-          "--border-focus": "#e29a4b",
-          "--text-primary": "#f5efe6",
-          "--text-secondary": "#cfc3b3",
-          "--text-muted": "#9c8d7a",
-          "--text-faint": "#706353",
-          "--accent": "#e29a4b",
-          "--accent-hover": "#edaa61",
-          "--accent-soft": "rgba(226, 154, 75, 0.15)",
-          "--accent-border": "rgba(226, 154, 75, 0.35)",
-          "--accent-glow": "rgba(226, 154, 75, 0.22)",
-          "--user-bubble-bg": "rgba(226, 154, 75, 0.10)",
-          "--user-bubble-border": "rgba(226, 154, 75, 0.28)",
+          "--bg-hover": "#22201E",
+          "--bg-active": "rgba(238, 182, 120, 0.16)",
+          "--border-subtle": "#22201E",
+          "--border-default": "#282624",
+          "--border-strong": "#3F3B37",
+          "--border-focus": "#EEB678",
+          "--text-primary": "#F5F5F4",
+          "--text-secondary": "#D6D3CE",
+          "--text-muted": "#8C877E",
+          "--text-faint": "#635E56",
+          "--text-on-accent": "#120E0A",
+          "--accent": "#EEB678",
+          "--accent-hover": "#F5C992",
+          "--accent-soft": "rgba(238, 182, 120, 0.15)",
+          "--accent-border": "rgba(238, 182, 120, 0.36)",
+          "--accent-glow": "rgba(217, 119, 6, 0.24)",
+          "--user-bubble-bg": "rgba(238, 182, 120, 0.10)",
+          "--user-bubble-border": "rgba(238, 182, 120, 0.28)",
           "--ambient-gradient":
-            "radial-gradient(60% 50% at 80% 10%, rgba(226, 154, 75, 0.12) 0%, transparent 66%)",
+            "radial-gradient(60% 50% at 80% 10%, rgba(238, 182, 120, 0.13) 0%, transparent 66%)",
           "--composer-beam":
-            "linear-gradient(90deg, rgba(226, 154, 75, 0) 0%, rgba(226, 154, 75, 0.65) 50%, rgba(226, 154, 75, 0) 100%)",
+            "linear-gradient(90deg, rgba(238, 182, 120, 0) 0%, rgba(238, 182, 120, 0.68) 50%, rgba(110, 231, 183, 0.55) 75%, rgba(110, 231, 183, 0) 100%)",
         },
       },
       light: {
         surfaces: {
-          canvas: [250, 246, 239],
-          rail: [243, 236, 226],
-          surface: [255, 253, 248],
-          elevated: [255, 254, 251],
-          subtle: [246, 240, 231],
-          input: [255, 253, 249],
-          code: [244, 238, 229],
-        },
-        tokens: {
-          "--bg-hover": "#ede4d7",
-          "--bg-active": "#f3e3cc",
-          "--border-subtle": "#ebe2d4",
-          "--border-default": "#dfd3c1",
-          "--border-strong": "#c8b79e",
-          "--border-focus": "#b8641a",
-          "--text-primary": "#241c15",
-          "--text-secondary": "#54473b",
-          "--text-muted": "#7d6d5d",
-          "--text-faint": "#a69684",
-          "--accent": "#b8641a",
-          "--accent-hover": "#9d5312",
-          "--accent-soft": "rgba(184, 100, 26, 0.11)",
-          "--accent-border": "rgba(184, 100, 26, 0.30)",
-          "--accent-glow": "rgba(184, 100, 26, 0.16)",
-          "--user-bubble-bg": "rgba(184, 100, 26, 0.08)",
-          "--user-bubble-border": "rgba(184, 100, 26, 0.24)",
-          "--ambient-gradient":
-            "radial-gradient(56% 48% at 85% 12%, rgba(217, 138, 59, 0.13) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(184, 100, 26, 0) 0%, rgba(184, 100, 26, 0.58) 50%, rgba(184, 100, 26, 0) 100%)",
-        },
-      },
-    },
-  },
-  {
-    id: "midnight-ocean",
-    name: "深海微光",
-    subtitle: "沉静蓝靛编码视野与海雾微光",
-    badge: "专注",
-    baseAlpha: 1,
-    defaultBlur: 0,
-    recommended: { surfaceOpacity: 94, backdropBlur: 6 },
-    swatches: {
-      dark: ["#09111d", "#111f33", "#38bdf8"],
-      light: ["#f2f7fc", "#fbfdff", "#0284c7"],
-    },
-    palettes: {
-      dark: {
-        surfaces: {
-          canvas: [9, 17, 29],
-          rail: [13, 23, 38],
-          surface: [17, 31, 51],
-          elevated: [22, 39, 64],
-          subtle: [14, 26, 44],
-          input: [11, 21, 36],
-          code: [7, 13, 24],
-        },
-        tokens: {
-          "--bg-hover": "#1b2e4a",
-          "--bg-active": "#1e3a5f",
-          "--border-subtle": "#1a2b44",
-          "--border-default": "#243b5c",
-          "--border-strong": "#33517a",
-          "--border-focus": "#38bdf8",
-          "--text-primary": "#e5eff9",
-          "--text-secondary": "#adc2db",
-          "--text-muted": "#728fae",
-          "--text-faint": "#4d6784",
-          "--accent": "#38bdf8",
-          "--accent-hover": "#5ccbfa",
-          "--accent-soft": "rgba(56, 189, 248, 0.14)",
-          "--accent-border": "rgba(56, 189, 248, 0.34)",
-          "--accent-glow": "rgba(56, 189, 248, 0.22)",
-          "--user-bubble-bg": "rgba(56, 189, 248, 0.10)",
-          "--user-bubble-border": "rgba(56, 189, 248, 0.28)",
-          "--ambient-gradient":
-            "radial-gradient(64% 56% at 22% 8%, rgba(56, 189, 248, 0.13) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(56, 189, 248, 0) 0%, rgba(56, 189, 248, 0.65) 50%, rgba(56, 189, 248, 0) 100%)",
-        },
-      },
-      light: {
-        surfaces: {
-          canvas: [242, 247, 252],
-          rail: [233, 241, 248],
-          surface: [251, 253, 255],
-          elevated: [255, 255, 255],
-          subtle: [238, 245, 251],
+          canvas: [250, 248, 245],
+          rail: [242, 239, 233],
+          surface: [255, 255, 255],
+          elevated: [255, 254, 252],
+          subtle: [243, 239, 232],
           input: [255, 255, 255],
-          code: [236, 243, 250],
+          code: [244, 240, 234],
         },
         tokens: {
-          "--bg-hover": "#e2edf7",
-          "--bg-active": "#d4e8f8",
-          "--border-subtle": "#dfe9f3",
-          "--border-default": "#cddce9",
-          "--border-strong": "#aec5d9",
-          "--border-focus": "#0284c7",
-          "--text-primary": "#102136",
-          "--text-secondary": "#38506b",
-          "--text-muted": "#607892",
-          "--text-faint": "#8aa0b8",
-          "--accent": "#0284c7",
-          "--accent-hover": "#0369a1",
-          "--accent-soft": "rgba(2, 132, 199, 0.10)",
-          "--accent-border": "rgba(2, 132, 199, 0.28)",
-          "--accent-glow": "rgba(2, 132, 199, 0.16)",
-          "--user-bubble-bg": "rgba(2, 132, 199, 0.08)",
-          "--user-bubble-border": "rgba(2, 132, 199, 0.24)",
+          "--bg-hover": "#EDE8DF",
+          "--bg-active": "rgba(161, 98, 7, 0.12)",
+          "--border-subtle": "#ECE6DA",
+          "--border-default": "#E5DEC9",
+          "--border-strong": "#CFC4A9",
+          "--border-focus": "#A16207",
+          "--text-primary": "#181614",
+          "--text-secondary": "#3A352E",
+          "--text-muted": "#6E665B",
+          "--text-faint": "#9B9285",
+          "--text-on-accent": "#FFFFFF",
+          "--accent": "#A16207",
+          "--accent-hover": "#854D0E",
+          "--accent-soft": "rgba(161, 98, 7, 0.11)",
+          "--accent-border": "rgba(161, 98, 7, 0.30)",
+          "--accent-glow": "rgba(217, 119, 6, 0.16)",
+          "--user-bubble-bg": "rgba(161, 98, 7, 0.08)",
+          "--user-bubble-border": "rgba(161, 98, 7, 0.24)",
           "--ambient-gradient":
-            "radial-gradient(60% 50% at 20% 8%, rgba(2, 132, 199, 0.12) 0%, transparent 66%)",
+            "radial-gradient(56% 48% at 85% 12%, rgba(217, 119, 6, 0.12) 0%, transparent 66%)",
           "--composer-beam":
-            "linear-gradient(90deg, rgba(2, 132, 199, 0) 0%, rgba(2, 132, 199, 0.56) 50%, rgba(2, 132, 199, 0) 100%)",
+            "linear-gradient(90deg, rgba(161, 98, 7, 0) 0%, rgba(161, 98, 7, 0.60) 50%, rgba(161, 98, 7, 0) 100%)",
         },
       },
     },
   },
   {
-    id: "cyber-minimal",
-    name: "极简霓虹",
-    subtitle: "高对比碳黑基底与锐利翡翠光束",
-    badge: "锐利",
+    id: "kanagawa",
+    name: "神奈川浪",
+    subtitle: "浮世绘群青暗海与樱珊瑚",
+    badge: "浮世绘",
     baseAlpha: 1,
-    defaultBlur: 0,
-    recommended: { surfaceOpacity: 96, backdropBlur: 8 },
+    defaultBlur: 6,
+    recommended: { surfaceOpacity: 95, backdropBlur: 6 },
+    preview: {
+      lightBg: "#F4EFE1",
+      darkBg: "#1F1F28",
+      darkSidebar: "#16161D",
+      darkCard: "#2A2A37",
+      darkFg: "#DCD7BA",
+      darkAccent: "#7E9CD8",
+      darkAura: "#E46876",
+    },
     swatches: {
-      dark: ["#080b0f", "#11161f", "#10e8a6", "#22d3ee"],
-      light: ["#f6faf8", "#ffffff", "#059669", "#0891b2"],
+      dark: ["#1F1F28", "#2A2A37", "#7E9CD8", "#E46876"],
+      light: ["#F4EFE1", "#FAF7EE", "#2D4F67", "#C84053"],
     },
     palettes: {
       dark: {
         surfaces: {
-          canvas: [8, 11, 15],
-          rail: [12, 17, 23],
-          surface: [16, 22, 30],
-          elevated: [21, 29, 39],
-          subtle: [13, 19, 26],
-          input: [10, 15, 21],
-          code: [6, 9, 13],
+          canvas: [31, 31, 40],
+          rail: [22, 22, 29],
+          surface: [42, 42, 55],
+          elevated: [50, 50, 66],
+          subtle: [37, 37, 48],
+          input: [28, 28, 37],
+          code: [20, 20, 27],
         },
         tokens: {
-          "--bg-hover": "#1a2430",
-          "--bg-active": "rgba(16, 232, 166, 0.16)",
-          "--border-subtle": "#1a242e",
-          "--border-default": "#243240",
-          "--border-strong": "#334759",
-          "--border-focus": "#10e8a6",
-          "--text-primary": "#eff6fa",
-          "--text-secondary": "#b2c4d0",
-          "--text-muted": "#728796",
-          "--text-faint": "#4c5f6e",
-          "--accent": "#10e8a6",
-          "--accent-hover": "#36f2ba",
-          "--accent-soft": "rgba(16, 232, 166, 0.14)",
-          "--accent-border": "rgba(16, 232, 166, 0.36)",
-          "--accent-glow": "rgba(16, 232, 166, 0.24)",
-          "--user-bubble-bg": "rgba(16, 232, 166, 0.09)",
-          "--user-bubble-border": "rgba(34, 211, 238, 0.30)",
+          "--bg-hover": "#313142",
+          "--bg-active": "rgba(126, 156, 216, 0.18)",
+          "--border-subtle": "#2E2E3C",
+          "--border-default": "#363646",
+          "--border-strong": "#4D4D64",
+          "--border-focus": "#7E9CD8",
+          "--text-primary": "#DCD7BA",
+          "--text-secondary": "#C8C093",
+          "--text-muted": "#938AA9",
+          "--text-faint": "#6A657D",
+          "--text-on-accent": "#16161D",
+          "--accent": "#7E9CD8",
+          "--accent-hover": "#95B1E6",
+          "--accent-soft": "rgba(126, 156, 216, 0.16)",
+          "--accent-border": "rgba(126, 156, 216, 0.36)",
+          "--accent-glow": "rgba(228, 104, 118, 0.24)",
+          "--user-bubble-bg": "rgba(126, 156, 216, 0.12)",
+          "--user-bubble-border": "rgba(228, 104, 118, 0.30)",
           "--ambient-gradient":
-            "radial-gradient(50% 42% at 88% 8%, rgba(16, 232, 166, 0.13) 0%, transparent 64%), radial-gradient(46% 40% at 12% 92%, rgba(34, 211, 238, 0.10) 0%, transparent 64%)",
+            "radial-gradient(62% 54% at 22% 10%, rgba(126, 156, 216, 0.14) 0%, transparent 66%), radial-gradient(50% 44% at 84% 16%, rgba(228, 104, 118, 0.12) 0%, transparent 66%)",
           "--composer-beam":
-            "linear-gradient(90deg, rgba(16, 232, 166, 0) 0%, rgba(16, 232, 166, 0.82) 45%, rgba(34, 211, 238, 0.82) 65%, rgba(34, 211, 238, 0) 100%)",
+            "linear-gradient(90deg, rgba(126, 156, 216, 0) 0%, rgba(126, 156, 216, 0.68) 45%, rgba(228, 104, 118, 0.65) 70%, rgba(228, 104, 118, 0) 100%)",
         },
       },
       light: {
         surfaces: {
-          canvas: [246, 250, 248],
-          rail: [238, 245, 242],
+          canvas: [244, 239, 225],
+          rail: [234, 227, 210],
+          surface: [250, 247, 238],
+          elevated: [253, 251, 245],
+          subtle: [236, 229, 213],
+          input: [252, 249, 242],
+          code: [237, 231, 216],
+        },
+        tokens: {
+          "--bg-hover": "#E4DCC8",
+          "--bg-active": "rgba(45, 79, 103, 0.14)",
+          "--border-subtle": "#E2DAC6",
+          "--border-default": "#D7CEB8",
+          "--border-strong": "#BCB199",
+          "--border-focus": "#2D4F67",
+          "--text-primary": "#22262D",
+          "--text-secondary": "#393E46",
+          "--text-muted": "#6A665A",
+          "--text-faint": "#928C7E",
+          "--text-on-accent": "#FAF7EE",
+          "--accent": "#2D4F67",
+          "--accent-hover": "#223D50",
+          "--accent-soft": "rgba(45, 79, 103, 0.11)",
+          "--accent-border": "rgba(45, 79, 103, 0.30)",
+          "--accent-glow": "rgba(200, 64, 83, 0.16)",
+          "--user-bubble-bg": "rgba(45, 79, 103, 0.09)",
+          "--user-bubble-border": "rgba(200, 64, 83, 0.24)",
+          "--ambient-gradient":
+            "radial-gradient(60% 50% at 20% 8%, rgba(45, 79, 103, 0.11) 0%, transparent 66%), radial-gradient(48% 42% at 84% 16%, rgba(200, 64, 83, 0.09) 0%, transparent 66%)",
+          "--composer-beam":
+            "linear-gradient(90deg, rgba(45, 79, 103, 0) 0%, rgba(45, 79, 103, 0.62) 45%, rgba(200, 64, 83, 0.56) 70%, rgba(200, 64, 83, 0) 100%)",
+        },
+      },
+    },
+  },
+  {
+    id: "everforest",
+    name: "苍松雾林",
+    subtitle: "山岚松针柔绿与护眼宣纸",
+    badge: "护眼",
+    baseAlpha: 1,
+    defaultBlur: 4,
+    recommended: { surfaceOpacity: 96, backdropBlur: 4 },
+    preview: {
+      lightBg: "#F5F1E6",
+      darkBg: "#272E33",
+      darkSidebar: "#1E2326",
+      darkCard: "#2E383C",
+      darkFg: "#D3C6AA",
+      darkAccent: "#A7C080",
+      darkAura: "#7FBBB3",
+    },
+    swatches: {
+      dark: ["#272E33", "#2E383C", "#A7C080", "#7FBBB3"],
+      light: ["#F5F1E6", "#FCF9F2", "#5A8233", "#DFA000"],
+    },
+    palettes: {
+      dark: {
+        surfaces: {
+          canvas: [39, 46, 51],
+          rail: [30, 35, 38],
+          surface: [46, 56, 60],
+          elevated: [55, 65, 69],
+          subtle: [42, 51, 55],
+          input: [35, 42, 46],
+          code: [29, 34, 38],
+        },
+        tokens: {
+          "--bg-hover": "#374145",
+          "--bg-active": "rgba(167, 192, 128, 0.16)",
+          "--border-subtle": "#364045",
+          "--border-default": "#414B50",
+          "--border-strong": "#556268",
+          "--border-focus": "#A7C080",
+          "--text-primary": "#D3C6AA",
+          "--text-secondary": "#C5B99F",
+          "--text-muted": "#859289",
+          "--text-faint": "#647169",
+          "--text-on-accent": "#1E2326",
+          "--accent": "#A7C080",
+          "--accent-hover": "#BBD098",
+          "--accent-soft": "rgba(167, 192, 128, 0.15)",
+          "--accent-border": "rgba(167, 192, 128, 0.36)",
+          "--accent-glow": "rgba(127, 187, 179, 0.22)",
+          "--user-bubble-bg": "rgba(167, 192, 128, 0.11)",
+          "--user-bubble-border": "rgba(127, 187, 179, 0.30)",
+          "--ambient-gradient":
+            "radial-gradient(56% 48% at 86% 12%, rgba(167, 192, 128, 0.12) 0%, transparent 65%), radial-gradient(48% 42% at 14% 88%, rgba(127, 187, 179, 0.11) 0%, transparent 65%)",
+          "--composer-beam":
+            "linear-gradient(90deg, rgba(167, 192, 128, 0) 0%, rgba(167, 192, 128, 0.72) 46%, rgba(127, 187, 179, 0.68) 68%, rgba(127, 187, 179, 0) 100%)",
+        },
+      },
+      light: {
+        surfaces: {
+          canvas: [245, 241, 230],
+          rail: [234, 228, 211],
+          surface: [252, 249, 242],
+          elevated: [255, 253, 248],
+          subtle: [237, 231, 215],
+          input: [252, 249, 242],
+          code: [238, 232, 217],
+        },
+        tokens: {
+          "--bg-hover": "#E6DFCD",
+          "--bg-active": "rgba(90, 130, 51, 0.13)",
+          "--border-subtle": "#E2DBC9",
+          "--border-default": "#D8D1C0",
+          "--border-strong": "#BFB6A2",
+          "--border-focus": "#5A8233",
+          "--text-primary": "#434D52",
+          "--text-secondary": "#4C565C",
+          "--text-muted": "#707B75",
+          "--text-faint": "#95A09A",
+          "--text-on-accent": "#FFFFFF",
+          "--accent": "#5A8233",
+          "--accent-hover": "#496B28",
+          "--accent-soft": "rgba(90, 130, 51, 0.11)",
+          "--accent-border": "rgba(90, 130, 51, 0.30)",
+          "--accent-glow": "rgba(223, 160, 0, 0.15)",
+          "--user-bubble-bg": "rgba(90, 130, 51, 0.08)",
+          "--user-bubble-border": "rgba(90, 130, 51, 0.24)",
+          "--ambient-gradient":
+            "radial-gradient(54% 46% at 86% 10%, rgba(90, 130, 51, 0.11) 0%, transparent 64%)",
+          "--composer-beam":
+            "linear-gradient(90deg, rgba(90, 130, 51, 0) 0%, rgba(90, 130, 51, 0.62) 48%, rgba(223, 160, 0, 0.52) 72%, rgba(223, 160, 0, 0) 100%)",
+        },
+      },
+    },
+  },
+  {
+    id: "custom",
+    name: "我的壁纸",
+    subtitle: "上传高清图片并自动吸取光影配色",
+    badge: "吸色",
+    baseAlpha: 0.78,
+    defaultBlur: 12,
+    recommended: { surfaceOpacity: 82, backdropBlur: 12 },
+    preview: {
+      lightBg: "#F3F7FB",
+      darkBg: "#0C1219",
+      darkSidebar: "#080C12",
+      darkCard: "#131C26",
+      darkFg: "#EFF5FA",
+      darkAccent: "#96BCD8",
+      darkAura: "#E6B580",
+    },
+    swatches: {
+      dark: ["#0C1219", "#131C26", "#96BCD8", "#E6B580"],
+      light: ["#F3F7FB", "#FFFFFF", "#1D4ED8", "#D97706"],
+    },
+    palettes: {
+      dark: {
+        surfaces: {
+          canvas: [10, 15, 22],
+          rail: [8, 12, 18],
+          surface: [15, 22, 32],
+          elevated: [18, 26, 37],
+          subtle: [19, 28, 39],
+          input: [14, 21, 31],
+          code: [9, 14, 20],
+        },
+        tokens: {
+          "--bg-hover": "rgba(205, 224, 240, 0.10)",
+          "--bg-active": "rgba(150, 188, 216, 0.18)",
+          "--border-subtle": "rgba(205, 224, 240, 0.12)",
+          "--border-default": "rgba(205, 224, 240, 0.18)",
+          "--border-strong": "rgba(205, 224, 240, 0.30)",
+          "--text-primary": "#EFF5FA",
+          "--text-secondary": "#D0DCE8",
+          "--text-muted": "#9BB0C4",
+          "--text-faint": "#6D8296",
+        },
+      },
+      light: {
+        surfaces: {
+          canvas: [244, 248, 252],
+          rail: [235, 242, 250],
           surface: [255, 255, 255],
           elevated: [255, 255, 255],
-          subtle: [241, 248, 245],
+          subtle: [234, 241, 248],
           input: [255, 255, 255],
-          code: [239, 246, 243],
+          code: [236, 242, 249],
         },
         tokens: {
-          "--bg-hover": "#e4f0eb",
-          "--bg-active": "rgba(5, 150, 105, 0.13)",
-          "--border-subtle": "#e2ece8",
-          "--border-default": "#cfdcd6",
-          "--border-strong": "#aec2b9",
-          "--border-focus": "#059669",
-          "--text-primary": "#0e1a16",
-          "--text-secondary": "#374d45",
-          "--text-muted": "#5f766e",
-          "--text-faint": "#889e96",
-          "--accent": "#059669",
-          "--accent-hover": "#047857",
-          "--accent-soft": "rgba(5, 150, 105, 0.10)",
-          "--accent-border": "rgba(5, 150, 105, 0.30)",
-          "--accent-glow": "rgba(8, 145, 178, 0.16)",
-          "--user-bubble-bg": "rgba(5, 150, 105, 0.08)",
-          "--user-bubble-border": "rgba(8, 145, 178, 0.24)",
-          "--ambient-gradient":
-            "radial-gradient(52% 44% at 88% 8%, rgba(16, 185, 129, 0.12) 0%, transparent 64%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(5, 150, 105, 0) 0%, rgba(5, 150, 105, 0.68) 45%, rgba(8, 145, 178, 0.68) 65%, rgba(8, 145, 178, 0) 100%)",
+          "--bg-hover": "rgba(15, 23, 42, 0.06)",
+          "--bg-active": "rgba(29, 78, 216, 0.12)",
+          "--border-subtle": "rgba(15, 23, 42, 0.10)",
+          "--border-default": "rgba(15, 23, 42, 0.14)",
+          "--border-strong": "rgba(15, 23, 42, 0.24)",
+          "--text-primary": "#0F172A",
+          "--text-secondary": "#1E293B",
+          "--text-muted": "#475569",
+          "--text-faint": "#7B8CA1",
         },
       },
     },
@@ -437,21 +750,38 @@ export const THEME_PRESETS = Object.freeze([
 ]);
 
 export function getPresetById(id) {
-  return THEME_PRESETS.find((p) => p.id === id) || THEME_PRESETS[0];
+  const mapped =
+    typeof id === "string" && Object.prototype.hasOwnProperty.call(LEGACY_PRESET_MAP, id)
+      ? LEGACY_PRESET_MAP[id]
+      : id;
+  return THEME_PRESETS.find((p) => p.id === mapped) || THEME_PRESETS[0];
+}
+
+export function resolveWallpaperSwatch(settings, customWallpaper) {
+  const list =
+    Array.isArray(customWallpaper?.swatches) && customWallpaper.swatches.length > 0
+      ? customWallpaper.swatches
+      : DEFAULT_WALLPAPER_SWATCHES;
+  const idx = Math.min(list.length - 1, Math.max(0, Math.round(Number(settings?.wallpaperSwatch) || 0)));
+  return list[idx] || DEFAULT_WALLPAPER_SWATCHES[0];
 }
 
 /**
- * Compute CSS custom property overrides for the current Optics settings and resolved theme.
+ * Compute CSS custom property overrides for the current Theme & Wallpaper settings and resolved theme.
  * Returns `null` when settings match pure stock defaults so the plugin clears all inline tokens.
  */
-export function buildThemeTokens(rawSettings, resolvedTheme = "dark") {
+export function buildThemeTokens(rawSettings, resolvedTheme = "dark", customWallpaper = null) {
   const settings = normalizeSettings(rawSettings);
   const mode = resolvedTheme === "light" ? "light" : "dark";
+  const isDark = mode !== "light";
   const presetDef = getPresetById(settings.preset);
 
   const isStockDefault =
     presetDef.id === "default" &&
     settings.wallpaper === "none" &&
+    settings.accentTone === "follow" &&
+    settings.cornerStyle === "balanced" &&
+    settings.userBubbleTint === false &&
     settings.surfaceOpacity === 100 &&
     settings.backdropBlur === 0 &&
     settings.codeLigatures === true;
@@ -463,31 +793,59 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark") {
   const palette = presetDef.palettes[mode];
   const tokens = {};
 
-  const effectiveAlpha = Math.round((settings.surfaceOpacity / 100) * presetDef.baseAlpha * 1000) / 1000;
+  const hasCustomImage =
+    settings.wallpaper === "custom" &&
+    typeof customWallpaper?.dataUrl === "string" &&
+    customWallpaper.dataUrl.length > 0;
+  const hasAnyWallpaper = settings.wallpaper !== "none" && (settings.wallpaper !== "custom" || hasCustomImage);
+
+  const effectiveAlpha =
+    Math.round((settings.surfaceOpacity / 100) * presetDef.baseAlpha * 1000) / 1000;
   const effectiveBlur =
     settings.backdropBlur > 0 ? settings.backdropBlur : presetDef.defaultBlur;
 
-  // Apply preset color tokens if non-default preset
   if (palette.tokens) {
     Object.assign(tokens, palette.tokens);
   }
 
-  // Apply surface tokens (either custom preset colors OR translucent stock surfaces when alpha < 1 or wallpaper active)
+  // Custom wallpaper preset dynamically derives accent & ambient glow from extracted swatches.
+  if (presetDef.id === "custom") {
+    const sw = resolveWallpaperSwatch(settings, customWallpaper);
+    const primaryHex = isDark ? sw.primary || "#96BCD8" : sw.lightPrimary || "#1D4ED8";
+    const aura2Hex = isDark ? sw.aura2 || "#E6B580" : sw.lightAura2 || "#D97706";
+    const pRgb = hexToRgb(primaryHex) || [150, 188, 216];
+    const a2Rgb = hexToRgb(aura2Hex) || [230, 181, 128];
+
+    Object.assign(tokens, accentTokensFromHex(primaryHex, mode));
+    tokens["--user-bubble-bg"] = rgba(pRgb, isDark ? 0.14 : 0.09);
+    tokens["--user-bubble-border"] = rgba(a2Rgb, isDark ? 0.30 : 0.24);
+    tokens["--ambient-gradient"] =
+      `radial-gradient(60% 50% at 16% 12%, ${rgba(pRgb, isDark ? 0.17 : 0.14)} 0%, transparent 66%), radial-gradient(54% 46% at 86% 18%, ${rgba(a2Rgb, isDark ? 0.15 : 0.11)} 0%, transparent 66%)`;
+    tokens["--composer-beam"] =
+      `linear-gradient(90deg, ${rgba(pRgb, 0)} 0%, ${rgba(pRgb, 0.72)} 46%, ${rgba(a2Rgb, 0.68)} 68%, ${rgba(a2Rgb, 0)} 100%)`;
+  }
+
+  // Surface translucency & layering
   const needsSurfaceOverride =
-    presetDef.id !== "default" || effectiveAlpha < 1 || settings.wallpaper !== "none";
+    presetDef.id !== "default" || effectiveAlpha < 1 || hasAnyWallpaper;
 
   if (needsSurfaceOverride && palette.surfaces) {
-    // When wallpaper is enabled on an opaque setting, softly reduce canvas opacity so wallpaper shines through.
-    const canvasAlpha =
-      settings.wallpaper !== "none"
+    const isCustomWithPhoto = presetDef.id === "custom" && hasCustomImage;
+    const canvasAlpha = isCustomWithPhoto
+      ? clamp(effectiveAlpha - 0.36, 0.24, 0.72, 0.34)
+      : hasAnyWallpaper
         ? clamp(effectiveAlpha - 0.22, 0.22, 0.88, 0.72)
         : clamp(effectiveAlpha - 0.08, 0.35, 1, effectiveAlpha);
-    const railAlpha = clamp(effectiveAlpha - 0.04, 0.42, 1, effectiveAlpha);
-    const surfaceAlpha = clamp(effectiveAlpha, 0.45, 1, effectiveAlpha);
-    const elevatedAlpha = clamp(effectiveAlpha + 0.06, 0.52, 1, effectiveAlpha);
-    const subtleAlpha = clamp(effectiveAlpha - 0.03, 0.42, 1, effectiveAlpha);
-    const inputAlpha = clamp(effectiveAlpha + 0.04, 0.5, 1, effectiveAlpha);
-    const codeAlpha = clamp(effectiveAlpha + 0.08, 0.58, 1, effectiveAlpha);
+    const railAlpha = isCustomWithPhoto
+      ? clamp(effectiveAlpha - 0.12, 0.42, 0.86, 0.60)
+      : clamp(effectiveAlpha - 0.04, 0.42, 1, effectiveAlpha);
+    const surfaceAlpha = isCustomWithPhoto
+      ? clamp(effectiveAlpha - 0.04, 0.48, 0.90, 0.70)
+      : clamp(effectiveAlpha, 0.45, 1, effectiveAlpha);
+    const elevatedAlpha = clamp(surfaceAlpha + 0.08, 0.56, 0.96, surfaceAlpha);
+    const subtleAlpha = clamp(surfaceAlpha - 0.06, 0.40, 0.92, surfaceAlpha);
+    const inputAlpha = clamp(surfaceAlpha + 0.04, 0.50, 0.96, surfaceAlpha);
+    const codeAlpha = clamp(surfaceAlpha + 0.08, 0.58, 0.96, surfaceAlpha);
 
     tokens["--bg-canvas"] = rgba(palette.surfaces.canvas, canvasAlpha);
     tokens["--bg-rail"] = rgba(palette.surfaces.rail, railAlpha);
@@ -496,6 +854,39 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark") {
     tokens["--bg-subtle"] = rgba(palette.surfaces.subtle, subtleAlpha);
     tokens["--bg-input"] = rgba(palette.surfaces.input, inputAlpha);
     tokens["--bg-code"] = rgba(palette.surfaces.code, codeAlpha);
+  }
+
+  // Optional accent tone override (independent of theme preset)
+  if (settings.accentTone !== "follow") {
+    const toneDef = ACCENT_TONE_OPTIONS.find((item) => item.id === settings.accentTone);
+    const overrideHex = toneDef ? (isDark ? toneDef.dark : toneDef.light) : null;
+    if (overrideHex) {
+      Object.assign(tokens, accentTokensFromHex(overrideHex, mode));
+    }
+  }
+
+  // Optional corner style override
+  if (settings.cornerStyle === "sharp" || settings.cornerStyle === "soft") {
+    Object.assign(tokens, CORNER_TOKENS[settings.cornerStyle]);
+  }
+
+  // Optional user message bubble tint
+  if (settings.userBubbleTint) {
+    let bubbleHex = null;
+    if (settings.userBubblePreset === "accent") {
+      bubbleHex = tokens["--accent"] || (isDark ? "#6B83FF" : "#4560F5");
+    } else if (settings.userBubblePreset === "custom") {
+      bubbleHex = settings.userBubbleColor;
+    } else {
+      bubbleHex =
+        USER_BUBBLE_PRESETS.find((item) => item.id === settings.userBubblePreset)?.color || null;
+    }
+    const bubbleRgb = hexToRgb(bubbleHex);
+    if (bubbleRgb) {
+      tokens["--user-bubble-bg"] = rgba(bubbleRgb, isDark ? 0.22 : 0.13);
+      tokens["--user-bubble-border"] = rgba(bubbleRgb, isDark ? 0.44 : 0.34);
+      tokens["--user-bubble-text"] = isDark ? "#F4F7FC" : "#111827";
+    }
   }
 
   tokens["--surface-alpha"] = String(effectiveAlpha);
