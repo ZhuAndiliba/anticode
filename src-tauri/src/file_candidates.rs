@@ -184,6 +184,31 @@ impl FileCandidateCache {
             .await
     }
 
+    pub async fn list_file_paths(
+        &self,
+        host: &str,
+        project: &str,
+        limit: usize,
+        target: impl Future<Output = Result<ResolvedTarget>>,
+    ) -> Result<(Vec<String>, bool)> {
+        let index = self
+            .get_index(host, project, false, target, INDEX_TIMEOUT)
+            .await?;
+        let mut paths = Vec::with_capacity(index.0.len().min(limit));
+        let mut truncated = false;
+        for entry in &index.0 {
+            if entry.item.directory {
+                continue;
+            }
+            if paths.len() >= limit {
+                truncated = true;
+                break;
+            }
+            paths.push(entry.item.path.clone());
+        }
+        Ok((paths, truncated))
+    }
+
     pub async fn search_multi(
         &self,
         host: &str,

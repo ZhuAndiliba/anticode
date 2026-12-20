@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anticode::{
-    chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls, plugins,
-    pricing,
+    chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls,
+    mobile_link, plugins, pricing,
     remote::{self, Remote, latest_version},
     ssh, swarm, terminal, updater, usage_analytics, workspaces,
 };
@@ -213,6 +213,7 @@ struct AppState {
     ls: ls::LsManager,
     plugins: plugins::PluginHost,
     pricing: pricing::PricingStore,
+    mobile_link: Arc<mobile_link::MobileLinkManager>,
     hosts: Mutex<HashMap<String, Connection>>,
     workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
@@ -5046,6 +5047,497 @@ fn log_legacy_migration(kind: &str, migration: &ssh::ConfigMigrationReport) {
     }
 }
 
+struct TauriMobileBackend {
+    app: AppHandle,
+}
+
+impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
+    fn list_projects(
+        &self,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<mobile_link::bridge::HostProjectRecord>>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let hosts = state.ssh.list_targets().await.unwrap_or_default();
+            let settings = state.ssh.get_settings().await.unwrap_or_default();
+            let projects_map = {
+                let store = state.workspaces.lock().await;
+                store.legacy_visible_projects_map(&settings)
+            };
+            let host_labels: HashMap<String, String> = hosts
+                .iter()
+                .map(|h| (h.alias.clone(), h.label.clone()))
+                .collect();
+            let mut records = Vec::new();
+            for (host, paths) in projects_map {
+                let host_label = host_labels
+                    .get(&host)
+                    .cloned()
+                    .unwrap_or_else(|| host.clone());
+                let pinned_list = settings.pinned_projects.get(&host);
+                let aliases = settings.project_aliases.get(&host);
+                for path in paths {
+                    let alias = aliases
+                        .and_then(|m| m.get(&path))
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let name = alias.unwrap_or_else(|| {
+                        path.trim_end_matches(['/', '\\'])
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&path)
+                            .to_owned()
+                    });
+                    let pinned = pinned_list.is_some_and(|list| list.iter().any(|p| p == &path));
+                    records.push(mobile_link::bridge::HostProjectRecord {
+                        host: host.clone(),
+                        host_label: host_label.clone(),
+                        path,
+                        name,
+                        pinned,
+                    });
+                }
+            }
+            Ok(records)
+        })
+    }
+
+    fn list_conversations(
+        &self,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<mobile_link::bridge::HostConversationRecord>>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let hosts = state.ssh.list_targets().await.unwrap_or_default();
+            let settings = state.ssh.get_settings().await.unwrap_or_default();
+            let visible_projects = {
+                let store = state.workspaces.lock().await;
+                store.legacy_visible_projects_map(&settings)
+            };
+            let mut hidden_btw_ids = if let Ok(dir) = btw_dir(&self.app).await {
+                chat_ops::collect_all_btw_side_cascade_ids(&dir).await
+            } else {
+                std::collections::HashSet::new()
+            };
+
+            let open_sessions: Vec<(String, String, Arc<HostSession>)> = {
+                let guard = state.hosts.lock().await;
+                hosts
+                    .iter()
+                    .filter_map(|h| match guard.get(&h.alias).map(|c| &c.phase) {
+                        Some(ConnectionPhase::Open(s)) if !s.remote.closed() => {
+                            Some((h.alias.clone(), h.label.clone(), Arc::clone(s)))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            let mut out = Vec::new();
+            let mut covered_hosts = std::collections::HashSet::new();
+
+            for (host, host_label, sess) in open_sessions {
+                covered_hosts.insert(host.clone());
+                let cache_key = conversation_cache_key(&host, sess.remote.app_data_dir());
+                let cached = state
+                    .conversations
+                    .lock()
+                    .await
+                    .get(&cache_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let known_ids: Vec<String> =
+                    cached.iter().map(|c| c.cascade_id.clone()).collect();
+                let live = chat::list_conversations_hydrated(
+                    &sess.remote,
+                    None,
+                    &known_ids,
+                    false,
+                )
+                .await
+                .unwrap_or_else(|_| cached.clone());
+                let ann_ids = sess.annotation_btw_ids.lock().await.clone();
+                hidden_btw_ids.extend(ann_ids);
+                let merged = chat::merge_conversation_summaries(live, &cached);
+                let host_projects = visible_projects.get(&host);
+                for summary in merged {
+                    if hidden_btw_ids.contains(&summary.cascade_id) {
+                        continue;
+                    }
+                    let project_path = summary
+                        .workspace_paths
+                        .first()
+                        .cloned()
+                        .or_else(|| host_projects.and_then(|v| v.first()).cloned())
+                        .unwrap_or_default();
+                    out.push(mobile_link::bridge::HostConversationRecord {
+                        host: host.clone(),
+                        host_label: host_label.clone(),
+                        project_path,
+                        summary,
+                    });
+                }
+            }
+
+            // Include cached conversations for hosts not currently connected
+            let cache_guard = state.conversations.lock().await;
+            for h in &hosts {
+                if covered_hosts.contains(&h.alias) {
+                    continue;
+                }
+                let mode = settings.effective_data_dir_mode(&h.alias);
+                let key = conversation_cache_key(&h.alias, mode.app_data_dir_name());
+                let Some(items) = cache_guard.get(&key) else {
+                    continue;
+                };
+                let host_projects = visible_projects.get(&h.alias);
+                for summary in items {
+                    if hidden_btw_ids.contains(&summary.cascade_id) {
+                        continue;
+                    }
+                    let project_path = summary
+                        .workspace_paths
+                        .first()
+                        .cloned()
+                        .or_else(|| host_projects.and_then(|v| v.first()).cloned())
+                        .unwrap_or_default();
+                    out.push(mobile_link::bridge::HostConversationRecord {
+                        host: h.alias.clone(),
+                        host_label: h.label.clone(),
+                        project_path,
+                        summary: summary.clone(),
+                    });
+                }
+            }
+
+            Ok(out)
+        })
+    }
+
+    fn list_models(
+        &self,
+        host: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<chat::Model>>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            let status = sess.remote.readiness_probe("GetUserStatus").await?;
+            Ok(chat::models(&status))
+        })
+    }
+
+    fn get_defaults(
+        &self,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::HostDefaults>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let settings = state.ssh.get_settings().await?;
+            Ok(mobile_link::bridge::HostDefaults {
+                default_model: settings.default_model,
+                default_effort: settings.default_effort,
+                approval_policy: settings.approval_policy,
+            })
+        })
+    }
+
+    fn get_quota(
+        &self,
+        host: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<chat::UserQuotaSummary>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::get_user_quota(&sess.remote).await
+        })
+    }
+
+    fn fetch_trajectory(
+        &self,
+        host: String,
+        cascade_id: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::RawTrajectorySnapshot>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::fetch_raw_trajectory_snapshot(&sess.remote, &cascade_id).await
+        })
+    }
+
+    fn get_diffs(
+        &self,
+        host: String,
+        cascade_id: String,
+        project_path: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<chat::FileDiffItem>>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::get_diffs(&sess.remote, &cascade_id, &project_path).await
+        })
+    }
+
+    fn list_project_files(
+        &self,
+        host: String,
+        project_path: String,
+        limit: usize,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<(Vec<String>, bool)>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            state
+                .file_candidates
+                .list_file_paths(
+                    &host,
+                    &project_path,
+                    limit,
+                    state.ssh.resolve_target(&host),
+                )
+                .await
+        })
+    }
+
+    fn list_project_folder(
+        &self,
+        host: String,
+        project_path: String,
+        rel_path: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            let entries = files::list(&sess.remote, &project_path, &rel_path).await?;
+            let mut folders = Vec::new();
+            let mut file_names = Vec::new();
+            for entry in entries {
+                if entry.directory {
+                    folders.push(entry.name);
+                } else {
+                    file_names.push(entry.name);
+                }
+            }
+            Ok((folders, file_names))
+        })
+    }
+
+    fn read_project_file(
+        &self,
+        host: String,
+        project_path: String,
+        rel_path: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::ProjectFileRead>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            match files::read(&sess.remote, &project_path, &rel_path).await {
+                Ok(text) => Ok(mobile_link::bridge::ProjectFileRead::Text(text)),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg == "notText" {
+                        Ok(mobile_link::bridge::ProjectFileRead::Binary)
+                    } else if msg == "fileTooLarge" {
+                        Ok(mobile_link::bridge::ProjectFileRead::TooLarge(
+                            2 * 1024 * 1024,
+                        ))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        })
+    }
+
+    fn read_project_image(
+        &self,
+        host: String,
+        project_path: String,
+        rel_path: String,
+        max_bytes: usize,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::ProjectImageRead>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            let mime = mobile_link::bridge::image_mime_for_path(&rel_path)
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            match files::read_binary(&sess.remote, &project_path, &rel_path, max_bytes).await? {
+                files::BinaryReadResult::Bytes(bytes) => {
+                    Ok(mobile_link::bridge::ProjectImageRead::Data { mime, bytes })
+                }
+                files::BinaryReadResult::TooLarge(size) => {
+                    Ok(mobile_link::bridge::ProjectImageRead::TooLarge(size))
+                }
+            }
+        })
+    }
+
+    fn undo_diffs(
+        &self,
+        host: String,
+        cascade_id: String,
+        project_path: String,
+        paths: Option<Vec<String>>,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            let _mutation = sess.file_mutations.lock().await;
+            let all_diffs = chat::get_diffs(&sess.remote, &cascade_id, &project_path).await?;
+            let selected: Vec<chat::ReviewedDiff> = all_diffs
+                .iter()
+                .filter(|d| match &paths {
+                    None => true,
+                    Some(target_paths) => {
+                        let rel = mobile_link::bridge::relative_to_project(&project_path, &d.path);
+                        target_paths.iter().any(|p| p == &rel)
+                    }
+                })
+                .map(chat::ReviewedDiff::from_file_diff)
+                .collect();
+            if selected.is_empty() {
+                return Ok(());
+            }
+            chat::discard_diff(&sess.remote, &cascade_id, &project_path, selected).await
+        })
+    }
+
+    fn start_conversation(
+        &self,
+        host: String,
+        project_path: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::start(&sess.remote, &project_path).await
+        })
+    }
+
+    fn dispatch_message(
+        &self,
+        host: String,
+        cascade_id: String,
+        model: String,
+        text: String,
+        opts: chat_ops::SendOptions,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::dispatch_message(&sess.remote, &cascade_id, &model, text, opts).await
+        })
+    }
+
+    fn cancel_conversation(
+        &self,
+        host: String,
+        cascade_id: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::cancel(&sess.remote, &cascade_id).await
+        })
+    }
+
+    fn respond_approval(
+        &self,
+        host: String,
+        cascade_id: String,
+        response: chat::ApprovalResponse,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::respond_approval(&sess.remote, &cascade_id, response).await
+        })
+    }
+
+    fn update_conversation(
+        &self,
+        host: String,
+        cascade_id: String,
+        input: chat::UpdateConversationInput,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::update_conversation(&sess.remote, &cascade_id, &input).await?;
+            Ok(())
+        })
+    }
+
+    fn delete_conversation(
+        &self,
+        host: String,
+        cascade_id: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = session(&state, &host).await?;
+            chat::delete_conversation(&sess.remote, &cascade_id).await
+        })
+    }
+}
+
+#[tauri::command]
+async fn mobile_link_status(
+    state: State<'_, AppState>,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state.mobile_link.status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn mobile_link_update_config(
+    state: State<'_, AppState>,
+    config: mobile_link::pairing::MobileLinkConfig,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state
+        .mobile_link
+        .update_config(config)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn mobile_link_start_pairing(
+    state: State<'_, AppState>,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state.mobile_link.start_pairing().await.map_err(error)
+}
+
+#[tauri::command]
+async fn mobile_link_cancel_pairing(
+    state: State<'_, AppState>,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state.mobile_link.cancel_pairing().await.map_err(error)
+}
+
+#[tauri::command]
+async fn mobile_link_resolve_pairing(
+    state: State<'_, AppState>,
+    approve: bool,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state
+        .mobile_link
+        .resolve_pending_pairing(approve)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn mobile_link_unpair(
+    state: State<'_, AppState>,
+    phone_id: String,
+) -> CommandResult<mobile_link::MobileLinkStatus> {
+    state
+        .mobile_link
+        .unpair_phone(&phone_id)
+        .await
+        .map_err(error)
+}
+
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
@@ -5111,11 +5603,13 @@ fn main() {
                 logging::error(&format!("failed to initialize macOS app menu: {err:#}"));
             }
             let plugins_dir = config_dir.join("plugins");
+            let mobile_link_mgr = mobile_link::MobileLinkManager::new(config_dir.clone());
             app.manage(AppState {
                 ssh: ssh_store,
                 ls: ls::LsManager::new(config_dir.clone()),
                 plugins: plugins::PluginHost::new(plugins_dir),
                 pricing: pricing::PricingStore::new(config_dir),
+                mobile_link: Arc::clone(&mobile_link_mgr),
                 hosts: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
@@ -5132,6 +5626,18 @@ fn main() {
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 close_request: CloseRequest::default(),
+            });
+            let mobile_backend = Arc::new(TauriMobileBackend {
+                app: app.handle().clone(),
+            });
+            let notify_app = app.handle().clone();
+            let status_cb: mobile_link::StatusChangeCallback = Arc::new(move || {
+                let _ = notify_app.emit("mobile-link-status-changed", json!({}));
+            });
+            tauri::async_runtime::spawn(async move {
+                mobile_link_mgr
+                    .attach_backend(mobile_backend, Some(status_cb))
+                    .await;
             });
             logging::info("setup completed");
             Ok(())
@@ -5341,6 +5847,12 @@ fn main() {
             plugin_get_settings,
             plugin_set_settings,
             plugin_invoke_capability,
+            mobile_link_status,
+            mobile_link_update_config,
+            mobile_link_start_pairing,
+            mobile_link_cancel_pairing,
+            mobile_link_resolve_pairing,
+            mobile_link_unpair,
         ])
         .build(tauri::generate_context!());
     let app = match result {

@@ -39,8 +39,14 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    name: String,
-    directory: bool,
+    pub name: String,
+    pub directory: bool,
+}
+
+#[derive(Debug)]
+pub enum BinaryReadResult {
+    Bytes(Vec<u8>),
+    TooLarge(u64),
 }
 
 struct ProjectPath {
@@ -197,6 +203,37 @@ pub async fn read(remote: &Remote, project: &str, path: &str) -> Result<String> 
         .resolve(remote, FILE)
         .await?;
     read_text(remote, &uri).await
+}
+
+pub async fn read_binary(
+    remote: &Remote,
+    project: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<BinaryReadResult> {
+    let uri = ProjectPath::new(project, path)?
+        .resolve(remote, FILE)
+        .await?;
+    let stat = remote
+        .unary("StatUri", json!({ "uri": uri.as_str() }))
+        .await?;
+    ensure!(stat["fileType"] == FILE, "missingEntry");
+    let size = stat["size"]
+        .as_u64()
+        .or_else(|| stat["size"].as_str()?.parse().ok())
+        .unwrap_or_default();
+    if size > max_bytes as u64 {
+        return Ok(BinaryReadResult::TooLarge(size));
+    }
+    let result = remote
+        .unary("ReadFile", json!({ "uri": uri.as_str() }))
+        .await?;
+    let content = result["content"].as_str().unwrap_or_default();
+    let bytes = STANDARD.decode(content)?;
+    if bytes.len() > max_bytes {
+        return Ok(BinaryReadResult::TooLarge(bytes.len() as u64));
+    }
+    Ok(BinaryReadResult::Bytes(bytes))
 }
 
 pub async fn write(

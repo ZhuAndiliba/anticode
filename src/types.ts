@@ -484,6 +484,77 @@ export type LsMemoryInfo = {
   sampledAtMs: number;
 };
 
+export type MobileRelayMode = "auto" | "direct" | "custom";
+
+export type MobileLinkConfig = {
+  enabled: boolean;
+  relayMode: MobileRelayMode;
+  directPort: number;
+  customRelays: string[];
+  publicAddress: string;
+  deviceName: string;
+};
+
+export type MobilePairingOfferView = {
+  uri: string;
+  qrSvg: string;
+  expiresAtMs: number;
+};
+
+export type PendingPairingView = {
+  phoneId: string;
+  name: string;
+  system: string;
+  safetyCode: string[];
+  needsApproval: boolean;
+};
+
+export type ConnectionPathInfo = {
+  kind: "lan" | "direct" | "relay" | string;
+  rttMs?: number | null;
+  relay?: string | null;
+  remoteAddr?: string | null;
+};
+
+export type ConnectedPhoneView = {
+  id: string;
+  name: string;
+  system: string;
+  away: boolean;
+  path?: ConnectionPathInfo | null;
+};
+
+export type PairedPhone = {
+  id: string;
+  key: string;
+  name: string;
+  system: string;
+  fingerprint: string;
+  pairedAtMs: number;
+  lastSeenMs?: number | null;
+  push?: {
+    token: string;
+    sandbox?: boolean;
+  } | null;
+};
+
+export type MobileLinkStatus = {
+  enabled: boolean;
+  transportStatus: "offline" | "starting" | "online" | "degraded" | "error" | string;
+  lastError?: string | null;
+  deviceId: string;
+  deviceName: string;
+  fingerprint: string;
+  config: MobileLinkConfig;
+  relayConnected: boolean;
+  relayUrl?: string | null;
+  addrs: string[];
+  offer?: MobilePairingOfferView | null;
+  pendingPairing?: PendingPairingView | null;
+  pairedPhones: PairedPhone[];
+  connectedPhones: ConnectedPhoneView[];
+};
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;

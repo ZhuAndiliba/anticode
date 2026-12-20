@@ -8,6 +8,7 @@ pub mod files;
 pub mod git_ops;
 pub mod logging;
 pub mod ls;
+pub mod mobile_link;
 pub mod plugins;
 pub mod pricing;
 pub mod remote;

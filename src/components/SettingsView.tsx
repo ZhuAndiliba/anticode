@@ -35,6 +35,7 @@ import {
   Server,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Trash2,
   Unplug,
   Wrench,
@@ -70,6 +71,7 @@ import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
 import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
+import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { pluginHost } from "../plugins/host";
@@ -91,7 +93,14 @@ import {
 
 export type ExtendedAppSettings = AppSettings;
 
-type SettingsTab = "clients" | "ssh" | "workflow" | "extensions" | "plugins" | "shortcuts_data";
+type SettingsTab =
+  | "clients"
+  | "ssh"
+  | "workflow"
+  | "extensions"
+  | "plugins"
+  | "mobile_link"
+  | "shortcuts_data";
 type ClientFilter = "all" | TargetKind;
 
 type SettingsSearchItem = {
@@ -115,6 +124,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "ext-mcp", tab: "extensions", title: zh.settingsSearchIndexTitle9, keywords: zh.settingsSearchIndexKeywords9 },
   { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: zh.settingsSearchIndexKeywords10 },
   { id: "desktop-plugins", tab: "plugins", title: zh.settingsSearchIndexTitlePlugins, keywords: zh.settingsSearchIndexKeywordsPlugins },
+  { id: "mobile-link", tab: "mobile_link", title: zh.settingsSearchIndexTitleMobileLink, keywords: zh.settingsSearchIndexKeywordsMobileLink },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
 ];
@@ -311,9 +321,20 @@ export type SettingsViewProps = {
 
 export function SettingsView(props: SettingsViewProps) {
   const [activeTab, setActiveTab] = createSignal<SettingsTab>("clients");
+  const [mobileConnectedCount, setMobileConnectedCount] = createSignal(0);
   const [settingsSearch, setSettingsSearch] = createSignal("");
   const [filter, setFilter] = createSignal<ClientFilter>("all");
   const [banner, setBanner] = createSignal<{ kind: "info" | "success" | "error"; text: string } | null>(null);
+
+  onMount(() => {
+    void invoke<{ connectedPhones?: unknown[] }>("mobile_link_status")
+      .then((res) => {
+        if (Array.isArray(res?.connectedPhones)) {
+          setMobileConnectedCount(res.connectedPhones.length);
+        }
+      })
+      .catch(() => {});
+  });
 
   const searchMatches = createMemo(() => {
     const q = settingsSearch().trim().toLowerCase();
@@ -1087,6 +1108,19 @@ export function SettingsView(props: SettingsViewProps) {
             <span>{zh.spanPlugins}</span>
             <Show when={pluginHost.plugins().length > 0}>
               <span class="settings-nav-count">{pluginHost.plugins().length}</span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "mobile_link" }}
+            aria-current={activeTab() === "mobile_link" ? "page" : undefined}
+            onClick={() => setActiveTab("mobile_link")}
+          >
+            <Smartphone size={15} />
+            <span>{zh.spanMobileLink}</span>
+            <Show when={mobileConnectedCount() > 0}>
+              <span class="settings-nav-count">{mobileConnectedCount()}</span>
             </Show>
           </button>
           <button
@@ -2920,6 +2954,14 @@ export function SettingsView(props: SettingsViewProps) {
           {/* TAB 5: 桌面插件 */}
           <Show when={activeTab() === "plugins"}>
             <SettingsPluginsTab searchQuery={settingsSearch()} />
+          </Show>
+
+          {/* TAB 6: 手机互联 */}
+          <Show when={activeTab() === "mobile_link"}>
+            <SettingsMobileLinkTab
+              searchQuery={settingsSearch()}
+              onConnectedCountChange={setMobileConnectedCount}
+            />
           </Show>
 
           {/* TAB 5: 快捷键与数据 */}

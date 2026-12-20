@@ -2773,6 +2773,81 @@ pub async fn load_conversation(remote: &Remote, cascade_id: &str) -> Result<Load
     })
 }
 
+pub async fn fetch_raw_trajectory_snapshot(
+    remote: &Remote,
+    cascade_id: &str,
+) -> Result<crate::mobile_link::bridge::RawTrajectorySnapshot> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    let steps_resp = match remote
+        .unary(
+            "GetCascadeTrajectorySteps",
+            json!({"cascadeId": cascade_id}),
+        )
+        .await
+    {
+        Ok(resp) if resp["steps"].as_array().is_some_and(|arr| !arr.is_empty()) => resp,
+        first => match load_trajectory(remote, cascade_id).await {
+            Ok(()) => {
+                remote
+                    .unary(
+                        "GetCascadeTrajectorySteps",
+                        json!({"cascadeId": cascade_id}),
+                    )
+                    .await?
+            }
+            Err(_) => first?,
+        },
+    };
+    let steps = steps_resp["steps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let (status, trajectory_id, waiting_steps, workspace_paths) = match remote
+        .unary("GetCascadeTrajectory", json!({"cascadeId": cascade_id}))
+        .await
+    {
+        Ok(meta) => {
+            let uris = collect_workspace_uris(&meta);
+            let paths = uris
+                .iter()
+                .filter_map(|uri| workspace_path_from_uri(uri))
+                .collect();
+            let tid = string(&meta["trajectoryId"])
+                .or_else(|| meta.pointer("/trajectory/trajectoryId").and_then(Value::as_str))
+                .unwrap_or(cascade_id)
+                .to_owned();
+            let waiting = meta["waitingSteps"]
+                .as_array()
+                .or_else(|| meta.pointer("/state/waitingSteps").and_then(Value::as_array))
+                .or_else(|| meta.pointer("/trajectory/waitingSteps").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let idx = step_index(&entry["stepIndex"])?;
+                            Some((idx, entry["step"].clone()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (
+                normalize_status(meta["status"].as_str()),
+                tid,
+                waiting,
+                paths,
+            )
+        }
+        Err(_) => ("idle".into(), cascade_id.to_owned(), Vec::new(), Vec::new()),
+    };
+    Ok(crate::mobile_link::bridge::RawTrajectorySnapshot {
+        cascade_id: cascade_id.to_owned(),
+        trajectory_id,
+        status,
+        steps,
+        waiting_steps,
+        workspace_paths,
+    })
+}
+
 pub async fn delete_conversation(remote: &Remote, cascade_id: &str) -> Result<()> {
     let cascade_id = validate_cascade_id(cascade_id)?;
     remote
@@ -2925,7 +3000,7 @@ fn unix_seconds_to_iso8601(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn parse_iso8601_to_unix_secs(raw: &str) -> Option<i64> {
+pub fn parse_iso8601_to_unix_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
     // Byte-index slicing below would panic on a multi-byte character.
     if s.len() < 19 || !s.is_ascii() {
@@ -3928,23 +4003,23 @@ const CONFIRM_VARIANTS: &[&str] = &[
     "approvalInteraction",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalResponse {
-    trajectory_id: String,
-    step_index: u32,
-    variant: String,
-    confirm: bool,
-    proposed_command_line: Option<String>,
-    submitted_command_line: Option<String>,
-    path_uri: Option<String>,
-    scope: Option<String>,
-    edited_target: Option<String>,
-    deploy_target: Option<Value>,
-    subdomain: Option<String>,
-    responses: Option<Vec<Value>>,
-    action: Option<String>,
-    content_json: Option<String>,
+    pub trajectory_id: String,
+    pub step_index: u32,
+    pub variant: String,
+    pub confirm: bool,
+    pub proposed_command_line: Option<String>,
+    pub submitted_command_line: Option<String>,
+    pub path_uri: Option<String>,
+    pub scope: Option<String>,
+    pub edited_target: Option<String>,
+    pub deploy_target: Option<Value>,
+    pub subdomain: Option<String>,
+    pub responses: Option<Vec<Value>>,
+    pub action: Option<String>,
+    pub content_json: Option<String>,
 }
 
 fn string(value: &Value) -> Option<&str> {
@@ -4140,6 +4215,14 @@ pub struct ReviewedDiff {
 }
 
 impl ReviewedDiff {
+    pub fn from_file_diff(diff: &FileDiffItem) -> Self {
+        Self {
+            uri: diff.uri.clone(),
+            original_content: diff.original_content.clone(),
+            modified_content: diff.modified_content.clone(),
+        }
+    }
+
     fn path_in(&self, prefix: &str) -> Result<String> {
         let uri = Url::parse(&self.uri)?;
         ensure!(
@@ -4248,17 +4331,17 @@ pub async fn discard_diff_in_roots(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
-    trajectory_id: String,
-    step_index: u32,
-    variant: String,
-    title: String,
-    detail: Option<String>,
-    command_line: Option<String>,
-    path_uri: Option<String>,
-    supports_scope: bool,
+    pub trajectory_id: String,
+    pub step_index: u32,
+    pub variant: String,
+    pub title: String,
+    pub detail: Option<String>,
+    pub command_line: Option<String>,
+    pub path_uri: Option<String>,
+    pub supports_scope: bool,
 }
 
-fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option<PendingApproval> {
+pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option<PendingApproval> {
     let interaction = step["requestedInteraction"].as_object()?;
     if interaction.len() != 1 {
         return None;
@@ -4360,12 +4443,12 @@ const WAITING: &str = "CORTEX_STEP_STATUS_WAITING";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiffItem {
-    uri: String,
-    path: String,
-    original_content: String,
-    modified_content: String,
-    additions: usize,
-    deletions: usize,
+    pub uri: String,
+    pub path: String,
+    pub original_content: String,
+    pub modified_content: String,
+    pub additions: usize,
+    pub deletions: usize,
 }
 
 impl FileDiffItem {
