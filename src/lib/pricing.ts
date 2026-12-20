@@ -80,6 +80,18 @@ export function normalizePricingKey(raw = ""): string {
     .replace(/\s+/g, "-");
 }
 
+export function normalizeGeminiCodenameKey(raw = ""): string | null {
+  const trimmed = String(raw || "").trim();
+  const codename = trimmed.match(
+    /^gemini[\s-]+(?:4[\s-]+)?(carbon|argon|neon|hydrogen|helix)(?=[\s(-]|$)/i,
+  );
+  if (codename) return `gemini-4-${codename[1].toLowerCase()}`;
+  if (/^gemini[\s-]+(?:4[\s-]+)?helium(?=[\s(-]|$)/i.test(trimmed)) {
+    return "gemini-helium";
+  }
+  return null;
+}
+
 function isValidRateNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_RATE;
 }

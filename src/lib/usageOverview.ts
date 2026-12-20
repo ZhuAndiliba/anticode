@@ -1,7 +1,11 @@
 import type { QuotaPoolItem, UserQuotaSummary } from "../types";
 import { usageOverviewLibText as zh } from "../locales/zh-CN";
 import { requestQuotaPoolKey, resolveWeeklyQuotaWindow } from "./quotaTracker";
-import { normalizePricingKey, resolvePricingAlias } from "./pricing";
+import {
+  normalizeGeminiCodenameKey,
+  normalizePricingKey,
+  resolvePricingAlias,
+} from "./pricing";
 export { requestQuotaPoolKey, resolveWeeklyQuotaWindow };
 
 export type UsageRequestEvent = {
@@ -361,9 +365,8 @@ export function pricingKey(request: { model?: string; role?: string }): string {
   if (bareClaude) {
     return `claude-${bareClaude[1].toLowerCase()}-${bareClaude[2]}${bareClaude[3] ? `-${bareClaude[3]}` : ""}`;
   }
-  const codename = raw.match(/^gemini-(hydrogen|neon|helix)(?=-|$)/i);
-  if (codename) return `gemini-4-${codename[1].toLowerCase()}`;
-  if (/^gemini-(?:4-)?helium(?=-|$)/i.test(raw)) return "gemini-helium";
+  const geminiCodename = normalizeGeminiCodenameKey(raw);
+  if (geminiCodename) return geminiCodename;
   return modelKey(raw);
 }
 

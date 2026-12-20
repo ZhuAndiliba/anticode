@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   collectUnpricedModels,
   mergePricingSources,
+  normalizeGeminiCodenameKey,
   normalizePricingKey,
   resolvePricingAlias,
 } from "./pricing.ts";
@@ -120,9 +121,26 @@ test("website/pricing.json parses cleanly and provides gemini-helium rate and al
   });
   assert.equal(merged.remoteLoaded, true);
   assert.equal(resolvePricingAlias(["gemini-helium-medium"], merged.aliases), "gemini-helium");
+  assert.equal(resolvePricingAlias(["gemini-neon"], merged.aliases), "gemini-4-neon");
+  assert.equal(resolvePricingAlias(["gemini-carbon"], merged.aliases), "gemini-4-carbon");
+  assert.equal(resolvePricingAlias(["gemini-argon"], merged.aliases), "gemini-4-argon");
+  assert.equal(resolvePricingAlias(["gemini-hydrogen"], merged.aliases), "gemini-4-hydrogen");
+  assert.equal(resolvePricingAlias(["gemini-helix"], merged.aliases), "gemini-4-helix");
   const helium = merged.rates.find((r) => r.model === "gemini-helium");
   assert.ok(helium);
   assert.equal(helium.input, 1.5);
   assert.equal(helium.cache, 0.075);
   assert.equal(helium.output, 7.5);
+});
+
+test("normalizeGeminiCodenameKey matches space-separated and hyphenated Gemini codenames", () => {
+  assert.equal(normalizeGeminiCodenameKey("Gemini Neon"), "gemini-4-neon");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Neon (Medium)"), "gemini-4-neon");
+  assert.equal(normalizeGeminiCodenameKey("gemini-neon"), "gemini-4-neon");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Carbon (High)"), "gemini-4-carbon");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Argon"), "gemini-4-argon");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Hydrogen"), "gemini-4-hydrogen");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Helix"), "gemini-4-helix");
+  assert.equal(normalizeGeminiCodenameKey("Gemini Helium (Medium)"), "gemini-helium");
+  assert.equal(normalizeGeminiCodenameKey("Claude Sonnet 4.5"), null);
 });

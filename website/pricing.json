@@ -6,7 +6,12 @@
     "gemini-helium-medium": "gemini-helium",
     "gemini-4-helium": "gemini-helium",
     "gemini-pro-orchestrator-helium": "gemini-helium",
-    "orchestrator-helium": "gemini-helium"
+    "orchestrator-helium": "gemini-helium",
+    "gemini-neon": "gemini-4-neon",
+    "gemini-carbon": "gemini-4-carbon",
+    "gemini-argon": "gemini-4-argon",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "gemini-helix": "gemini-4-helix"
   },
   "rates": [
     { "model": "gemini-helium", "input": 1.5, "cache": 0.075, "output": 7.5, "source": "Google AI Pricing" },
