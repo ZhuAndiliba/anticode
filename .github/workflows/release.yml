@@ -3,12 +3,23 @@ name: 构建桌面发布包
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（例如 v0.3.12）'
+        required: true
+        type: string
+      keep_draft:
+        description: '保留为草稿发布（不对外推送自动更新）'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -17,15 +28,24 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
+      tag: ${{ steps.draft.outputs.tag }}
+      keep_draft: ${{ steps.draft.outputs.keep_draft }}
     steps:
       - name: 准备草稿发布
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_KEEP_DRAFT: ${{ github.event.inputs.keep_draft }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          release="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG)')"
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          KEEP_DRAFT="false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${INPUT_KEEP_DRAFT:-true}" = "true" ]; then
+            KEEP_DRAFT="true"
+          fi
+          release="$(gh api --paginate "repos/$GH_REPO/releases" --jq --arg tag "$TAG" '.[] | select(.tag_name == $tag)')"
           if [ -z "$release" ]; then
             release="$(gh api --method POST "repos/$GH_REPO/releases" \
               -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$TAG" \
@@ -37,6 +57,8 @@ jobs:
             exit 1
           fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "keep_draft=$KEEP_DRAFT" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.target }}
@@ -97,7 +119,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
+          tagName: ${{ needs.release.outputs.tag }}
           includeUpdaterJson: false
           uploadUpdaterSignatures: true
           args: >-
@@ -105,16 +127,17 @@ jobs:
             --bundles ${{ matrix.bundles }}
 
   publish:
-    name: 生成更新清单并发布正式版
+    name: 生成更新清单并发布
     needs: [release, build]
     runs-on: ubuntu-22.04
     steps:
-      - name: 汇总全平台签名生成 latest.json 并转正式发布
+      - name: 汇总全平台签名生成 latest.json 并按模式发布或保留草稿
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.release.outputs.tag }}
+          KEEP_DRAFT: ${{ needs.release.outputs.keep_draft }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, subprocess, urllib.request
@@ -228,8 +251,12 @@ jobs:
             --data-binary @latest.json \
             "${upload_url}?name=latest.json" > /dev/null
 
-          gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
-            -F draft=false \
-            -f make_latest=true
+          if [ "$KEEP_DRAFT" = "true" ]; then
+            echo "已上传全平台安装包与 latest.json，按要求保留为草稿发布（Release ID: $RELEASE_ID）。"
+          else
+            gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+              -F draft=false \
+              -f make_latest=true
+          fi
 
 
