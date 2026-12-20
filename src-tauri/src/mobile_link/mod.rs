@@ -326,6 +326,18 @@ impl MobileLinkManager {
         };
         if need_start {
             self.start_transport().await?;
+            // Give iroh up to 1.2s to collect initial LAN/STUN addresses and home relay.
+            for _ in 0..6 {
+                let ready = {
+                    let inner = self.inner.lock().await;
+                    let direct = inner.config.relay_mode == MobileRelayMode::Direct;
+                    !inner.discovered_addrs.is_empty() && (direct || inner.relay_url.is_some())
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
         let token = random_bytes::<16>()?;
         {
@@ -336,19 +348,7 @@ impl MobileLinkManager {
                     .then_some(inner.config.public_address.as_str()),
             );
             let direct = inner.config.relay_mode == MobileRelayMode::Direct;
-            let relays = if direct {
-                Vec::new()
-            } else if let Some(ref active) = inner.relay_url {
-                let mut list = vec![active.clone()];
-                for r in inner.config.effective_relays() {
-                    if !list.contains(&r) {
-                        list.push(r);
-                    }
-                }
-                list
-            } else {
-                inner.config.effective_relays()
-            };
+            let relays = build_effective_relays_locked(&inner);
             inner.offer = Some(ActivePairingOffer {
                 name: inner.config.effective_device_name(),
                 public_key: inner.identity.public_key,
@@ -448,7 +448,11 @@ impl MobileLinkManager {
 
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let initial_addrs: Vec<SocketAddr> = endpoint.addr().ip_addrs().copied().collect();
-        let initial_relay = endpoint.addr().relay_urls().next().map(|u| u.to_string());
+        let initial_relay = endpoint
+            .addr()
+            .relay_urls()
+            .next()
+            .map(|u| u.to_string().trim_end_matches('/').to_owned());
 
         {
             let mut inner = self.inner.lock().await;
@@ -505,7 +509,10 @@ impl MobileLinkManager {
                     _ = ticker.tick() => {
                         let addr = ep_watch.addr();
                         let ips: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
-                        let relay = addr.relay_urls().next().map(|u| u.to_string());
+                        let relay = addr
+                            .relay_urls()
+                            .next()
+                            .map(|u| u.to_string().trim_end_matches('/').to_owned());
                         let mut changed = false;
                         {
                             let mut inner = mgr_watch.inner.lock().await;
@@ -528,17 +535,22 @@ impl MobileLinkManager {
                                 inner.transport_status = next_status.to_owned();
                                 changed = true;
                             }
-                            // Refresh active pairing offer addresses dynamically as LAN/STUN addrs arrive
+                            // Refresh active pairing offer addresses and relays dynamically as LAN/STUN/relay arrive
                             let new_addrs = select_advertised_addrs(
                                 &inner.discovered_addrs,
                                 (!inner.config.public_address.is_empty())
                                     .then_some(inner.config.public_address.as_str()),
                             );
-                            if let Some(ref mut offer) = inner.offer
-                                && offer.addrs != new_addrs
-                            {
-                                offer.addrs = new_addrs;
-                                changed = true;
+                            let new_relays = build_effective_relays_locked(&inner);
+                            if let Some(ref mut offer) = inner.offer {
+                                if offer.addrs != new_addrs {
+                                    offer.addrs = new_addrs;
+                                    changed = true;
+                                }
+                                if offer.relays != new_relays {
+                                    offer.relays = new_relays;
+                                    changed = true;
+                                }
                             }
                         }
                         if changed {
@@ -589,20 +601,7 @@ impl MobileLinkManager {
 
     fn build_device_info_locked(inner: &InnerState) -> Value {
         let direct = inner.config.relay_mode == MobileRelayMode::Direct;
-        let relays = if direct {
-            Vec::new()
-        } else {
-            let mut list = Vec::new();
-            if let Some(ref r) = inner.relay_url {
-                list.push(r.clone());
-            }
-            for r in inner.config.effective_relays() {
-                if !list.contains(&r) {
-                    list.push(r);
-                }
-            }
-            list
-        };
+        let relays = build_effective_relays_locked(inner);
         let addrs = select_advertised_addrs(
             &inner.discovered_addrs,
             (!inner.config.public_address.is_empty())
@@ -714,6 +713,7 @@ impl MobileLinkManager {
                 self.notify_ui().await;
                 Ok(Value::Null)
             }
+            "setMe" => Ok(Value::Null),
             _ => {
                 let bridge = {
                     let inner = self.inner.lock().await;
@@ -1145,6 +1145,26 @@ impl MobileLinkManager {
     }
 }
 
+fn build_effective_relays_locked(inner: &InnerState) -> Vec<String> {
+    if inner.config.relay_mode == MobileRelayMode::Direct {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    if let Some(ref r) = inner.relay_url {
+        let clean = r.trim_end_matches('/').to_owned();
+        if !clean.is_empty() && !list.contains(&clean) {
+            list.push(clean);
+        }
+    }
+    for r in inner.config.effective_relays() {
+        let clean = r.trim_end_matches('/').to_owned();
+        if !clean.is_empty() && !list.contains(&clean) {
+            list.push(clean);
+        }
+    }
+    list
+}
+
 fn push_notification_id_of(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let mut out = String::with_capacity(32);
@@ -1536,7 +1556,7 @@ mod tests {
             serde_json::from_slice(&frame::read_frame(&mut recv).await.unwrap().unwrap()).unwrap();
         assert_eq!(r4["id"], 4);
         assert_eq!(r4["r"]["items"][0]["t"], "user");
-        assert_eq!(r4["r"]["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(r4["r"]["choices"].as_array().unwrap().len(), 4);
 
         // 5. send RPC (with retry dedup id)
         let send_req = json!({
@@ -1551,12 +1571,49 @@ mod tests {
         assert_eq!(r5["r"]["session"], "local::c-1");
         assert_eq!(backend.sent_count.load(Ordering::SeqCst), 1);
 
-        // 6. files RPC on bulk stream (verifies relative changes map)
+        // 5b. draft -> open -> send seamless New Chat handoff (stays on draft id)
+        let draft_req = json!({
+            "id": 51,
+            "m": "draft",
+            "p": { "project": "/Users/dev/demo" }
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&draft_req).unwrap())
+            .await
+            .unwrap();
+        let r51 = read_reply_for_id(&mut recv, 51).await;
+        let draft_sid = r51["r"]["session"].as_str().unwrap().to_owned();
+        assert!(draft_sid.starts_with("draft-"));
+
+        let open_draft = json!({ "id": 52, "m": "open", "p": { "session": draft_sid } });
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_draft).unwrap())
+            .await
+            .unwrap();
+        let r52 = read_reply_for_id(&mut recv, 52).await;
+        assert_eq!(r52["r"]["count"], 0);
+
+        let send_draft = json!({
+            "id": 53,
+            "m": "send",
+            "p": { "session": draft_sid, "text": "新建对话第一条" }
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&send_draft).unwrap())
+            .await
+            .unwrap();
+        let r53 = read_reply_for_id(&mut recv, 53).await;
+        assert_eq!(r53["r"]["session"], draft_sid);
+
+        let close_draft = json!({ "id": 54, "m": "close", "p": { "session": draft_sid } });
+        frame::write_frame(&mut send, &serde_json::to_vec(&close_draft).unwrap())
+            .await
+            .unwrap();
+        let _r54 = read_reply_for_id(&mut recv, 54).await;
+
+        // 6. files RPC on bulk stream (verifies relative changes map with native local project id)
         let (mut bulk_send, mut bulk_recv) = conn.open_bi().await.unwrap();
         let files_req = json!({
             "id": 0,
             "m": "files",
-            "p": { "project": "local::/Users/dev/demo" }
+            "p": { "project": "/Users/dev/demo" }
         });
         frame::write_frame(&mut bulk_send, &serde_json::to_vec(&files_req).unwrap())
             .await
@@ -1571,7 +1628,7 @@ mod tests {
         let folder_req = json!({
             "id": 6,
             "m": "folder",
-            "p": { "project": "local::/Users/dev/demo", "path": "" }
+            "p": { "project": "/Users/dev/demo", "path": "" }
         });
         frame::write_frame(&mut send, &serde_json::to_vec(&folder_req).unwrap())
             .await
@@ -1583,7 +1640,7 @@ mod tests {
         let read_req = json!({
             "id": 7,
             "m": "read",
-            "p": { "project": "local::/Users/dev/demo", "path": "src/app.ts" }
+            "p": { "project": "/Users/dev/demo", "path": "src/app.ts" }
         });
         frame::write_frame(&mut send, &serde_json::to_vec(&read_req).unwrap())
             .await
@@ -1605,7 +1662,7 @@ mod tests {
         let read_after_keep = json!({
             "id": 9,
             "m": "read",
-            "p": { "project": "local::/Users/dev/demo", "path": "src/app.ts" }
+            "p": { "project": "/Users/dev/demo", "path": "src/app.ts" }
         });
         frame::write_frame(&mut send, &serde_json::to_vec(&read_after_keep).unwrap())
             .await

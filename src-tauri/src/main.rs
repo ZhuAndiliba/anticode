@@ -5051,6 +5051,33 @@ struct TauriMobileBackend {
     app: AppHandle,
 }
 
+async fn ensure_mobile_host_session(state: &AppState, host: &str) -> Result<Arc<HostSession>> {
+    if let Ok(sess) = session(state, host).await {
+        return Ok(sess);
+    }
+    let is_connecting = matches!(
+        state.hosts.lock().await.get(host).map(|c| &c.phase),
+        Some(ConnectionPhase::Connecting)
+    );
+    if !is_connecting {
+        let mode = state
+            .ssh
+            .get_settings()
+            .await
+            .map(|s| s.effective_data_dir_mode(host))
+            .unwrap_or_default();
+        connect_host_internal(state, host, mode).await?;
+    } else {
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(sess) = session(state, host).await {
+                return Ok(sess);
+            }
+        }
+    }
+    session(state, host).await
+}
+
 impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     fn list_projects(
         &self,
@@ -5149,14 +5176,20 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
                     .unwrap_or_default();
                 let known_ids: Vec<String> =
                     cached.iter().map(|c| c.cascade_id.clone()).collect();
+                let should_hydrate = !*sess.hydrated.lock().await;
                 let live = chat::list_conversations_hydrated(
                     &sess.remote,
                     None,
                     &known_ids,
-                    false,
+                    should_hydrate,
                 )
                 .await
                 .unwrap_or_else(|_| cached.clone());
+                if should_hydrate {
+                    *sess.hydrated.lock().await = true;
+                    let ann_ids = sess.remote.list_annotation_side_question_ids().await;
+                    *sess.annotation_btw_ids.lock().await = ann_ids;
+                }
                 let ann_ids = sess.annotation_btw_ids.lock().await.clone();
                 hidden_btw_ids.extend(ann_ids);
                 let merged = chat::merge_conversation_summaries(live, &cached);
@@ -5221,7 +5254,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<chat::Model>>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             let status = sess.remote.readiness_probe("GetUserStatus").await?;
             Ok(chat::models(&status))
         })
@@ -5247,7 +5280,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<chat::UserQuotaSummary>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::get_user_quota(&sess.remote).await
         })
     }
@@ -5260,7 +5293,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::fetch_raw_trajectory_snapshot(&sess.remote, &cascade_id).await
         })
     }
@@ -5273,7 +5306,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<chat::FileDiffItem>>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::get_diffs(&sess.remote, &cascade_id, &project_path).await
         })
     }
@@ -5306,7 +5339,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             let entries = files::list(&sess.remote, &project_path, &rel_path).await?;
             let mut folders = Vec::new();
             let mut file_names = Vec::new();
@@ -5329,7 +5362,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::ProjectFileRead>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             match files::read(&sess.remote, &project_path, &rel_path).await {
                 Ok(text) => Ok(mobile_link::bridge::ProjectFileRead::Text(text)),
                 Err(err) => {
@@ -5357,7 +5390,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<mobile_link::bridge::ProjectImageRead>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             let mime = mobile_link::bridge::image_mime_for_path(&rel_path)
                 .unwrap_or("application/octet-stream")
                 .to_owned();
@@ -5381,7 +5414,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             let _mutation = sess.file_mutations.lock().await;
             let all_diffs = chat::get_diffs(&sess.remote, &cascade_id, &project_path).await?;
             let selected: Vec<chat::ReviewedDiff> = all_diffs
@@ -5409,8 +5442,13 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
-            chat::start(&sess.remote, &project_path).await
+            let sess = ensure_mobile_host_session(&state, &host).await?;
+            let effective = if project_path == "standalone" {
+                ""
+            } else {
+                project_path.as_str()
+            };
+            chat::start(&sess.remote, effective).await
         })
     }
 
@@ -5424,7 +5462,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::dispatch_message(&sess.remote, &cascade_id, &model, text, opts).await
         })
     }
@@ -5436,7 +5474,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::cancel(&sess.remote, &cascade_id).await
         })
     }
@@ -5449,7 +5487,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::respond_approval(&sess.remote, &cascade_id, response).await
         })
     }
@@ -5462,7 +5500,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::update_conversation(&sess.remote, &cascade_id, &input).await?;
             Ok(())
         })
@@ -5475,8 +5513,30 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let sess = session(&state, &host).await?;
+            let sess = ensure_mobile_host_session(&state, &host).await?;
             chat::delete_conversation(&sess.remote, &cascade_id).await
+        })
+    }
+
+    fn pin_project(
+        &self,
+        host: String,
+        project_path: String,
+        pinned: bool,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let mut settings = state.ssh.get_settings().await?;
+            let list = settings.pinned_projects.entry(host).or_default();
+            if pinned {
+                if !list.iter().any(|p| p == &project_path) {
+                    list.push(project_path);
+                }
+            } else {
+                list.retain(|p| p != &project_path);
+            }
+            state.ssh.save_settings(settings).await?;
+            Ok(())
         })
     }
 }
