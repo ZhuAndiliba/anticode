@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/backend";
 import { Check, Copy, FolderOpen, KeyRound, Lock, Server, X } from "lucide-solid";
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";

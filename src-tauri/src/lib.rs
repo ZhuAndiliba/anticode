@@ -12,6 +12,7 @@ pub mod mobile_link;
 pub mod plugins;
 pub mod pricing;
 pub mod remote;
+pub mod remote_workspace;
 pub mod ssh;
 pub mod swarm;
 pub mod terminal;

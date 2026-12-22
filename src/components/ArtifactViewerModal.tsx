@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/backend";
 import { Check, Code2, Copy, Eye, FileCode, FileText, Globe, Image as ImageIcon, Loader2, X } from "lucide-solid";
 import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";

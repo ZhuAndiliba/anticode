@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./backend";
 import type { AppSettings, Workspace } from "../types";
 
 export function listHostWorkspaces(host: string): Promise<Workspace[]> {

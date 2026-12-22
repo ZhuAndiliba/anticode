@@ -1,4 +1,4 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "../lib/backend";
 import { macDragRegion } from "../lib/platform";
 import {
   AlertTriangle,
@@ -73,6 +73,8 @@ import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
+import { SettingsRemoteWorkspaceTab } from "./SettingsRemoteWorkspaceTab";
+import { remoteSession } from "../lib/backend";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { pluginHost } from "../plugins/host";
 import { ThemeToggle } from "./ThemeToggle";
@@ -100,6 +102,7 @@ type SettingsTab =
   | "extensions"
   | "plugins"
   | "mobile_link"
+  | "remote_workspace"
   | "shortcuts_data";
 type ClientFilter = "all" | TargetKind;
 
@@ -125,6 +128,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: zh.settingsSearchIndexKeywords10 },
   { id: "desktop-plugins", tab: "plugins", title: zh.settingsSearchIndexTitlePlugins, keywords: zh.settingsSearchIndexKeywordsPlugins },
   { id: "mobile-link", tab: "mobile_link", title: zh.settingsSearchIndexTitleMobileLink, keywords: zh.settingsSearchIndexKeywordsMobileLink },
+  { id: "remote-workspace", tab: "remote_workspace", title: zh.settingsSearchIndexTitleRemoteWorkspace, keywords: zh.settingsSearchIndexKeywordsRemoteWorkspace },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
 ];
@@ -317,6 +321,7 @@ export type SettingsViewProps = {
   onAccountLogin?: (alias: string) => void;
   onAccountLogout?: (alias: string) => Promise<void> | void;
   accountBusyHost?: string | null;
+  onRemoteConnectionChanged?: (connected: boolean) => void;
 };
 
 export function SettingsView(props: SettingsViewProps) {
@@ -1121,6 +1126,19 @@ export function SettingsView(props: SettingsViewProps) {
             <span>{zh.spanMobileLink}</span>
             <Show when={mobileConnectedCount() > 0}>
               <span class="settings-nav-count">{mobileConnectedCount()}</span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "remote_workspace" }}
+            aria-current={activeTab() === "remote_workspace" ? "page" : undefined}
+            onClick={() => setActiveTab("remote_workspace")}
+          >
+            <Monitor size={15} />
+            <span>{zh.spanRemoteWorkspace}</span>
+            <Show when={remoteSession()?.connected}>
+              <span class="settings-nav-count">连</span>
             </Show>
           </button>
           <button
@@ -2961,6 +2979,15 @@ export function SettingsView(props: SettingsViewProps) {
             <SettingsMobileLinkTab
               searchQuery={settingsSearch()}
               onConnectedCountChange={setMobileConnectedCount}
+            />
+          </Show>
+
+          {/* TAB 7: 远程电脑 */}
+          <Show when={activeTab() === "remote_workspace"}>
+            <SettingsRemoteWorkspaceTab
+              searchQuery={settingsSearch()}
+              onRemoteConnectionChanged={props.onRemoteConnectionChanged}
+              onBackToWorkspace={props.onBack}
             />
           </Show>
 

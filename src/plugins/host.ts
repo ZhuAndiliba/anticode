@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/backend";
 import { version as hostVersion } from "../../package.json";
 import {
   applyCustomThemeTokens,

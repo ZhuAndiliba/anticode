@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod remote_dispatch;
+
 use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls,
     mobile_link, plugins, pricing,
     remote::{self, Remote, latest_version},
-    ssh, swarm, terminal, updater, usage_analytics, workspaces,
+    remote_workspace, ssh, swarm, terminal, updater, usage_analytics, workspaces,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -214,6 +216,7 @@ struct AppState {
     plugins: plugins::PluginHost,
     pricing: pricing::PricingStore,
     mobile_link: Arc<mobile_link::MobileLinkManager>,
+    remote_workspace: Arc<remote_workspace::RemoteWorkspaceManager>,
     hosts: Mutex<HashMap<String, Connection>>,
     workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
@@ -222,6 +225,7 @@ struct AppState {
     terminals: terminal::TerminalManager,
     active_streams: Arc<AtomicUsize>,
     active_subscription: Mutex<Option<ActiveSubscription>>,
+    remote_subscriptions: Mutex<HashMap<u64, ActiveSubscription>>,
     next_subscription_id: std::sync::atomic::AtomicU64,
     last_restart_ms: Mutex<HashMap<String, u64>>,
     html_previews: Mutex<std::collections::VecDeque<(String, HtmlPreviewSession)>>,
@@ -470,6 +474,18 @@ async fn stop_subscription_for_host(state: &AppState, host: &str) {
         && let Some(sub) = active.take()
     {
         sub.stop();
+    }
+    drop(active);
+    let mut remotes = state.remote_subscriptions.lock().await;
+    let keys: Vec<u64> = remotes
+        .iter()
+        .filter(|(_, sub)| sub.host == host)
+        .map(|(k, _)| *k)
+        .collect();
+    for k in keys {
+        if let Some(sub) = remotes.remove(&k) {
+            sub.stop();
+        }
     }
 }
 
@@ -2889,6 +2905,90 @@ async fn unsubscribe_conversation(
         && let Some(sub) = active.take()
     {
         sub.stop();
+    }
+    Ok(())
+}
+
+/// Multi-subscriber variant used by Remote Workspace clients so remote viewing
+/// never displaces the host desktop's own `active_subscription`.
+async fn subscribe_conversation_remote(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    project: Option<String>,
+    roots: Option<Vec<String>>,
+    on_update: Channel<chat::ConversationStreamEvent>,
+) -> CommandResult<u64> {
+    Box::pin(async {
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let project_trimmed = project.unwrap_or_default().trim().to_owned();
+        let extra_roots: Vec<String> = {
+            let store = state.workspaces.lock().await;
+            if let Some(root_list) = roots.filter(|list| !list.is_empty()) {
+                root_list
+                    .into_iter()
+                    .filter(|r| store.contains_path(&host, r))
+                    .collect()
+            } else if !project_trimmed.is_empty() {
+                store
+                    .resolve_workspace_paths(&host, None, &project_trimmed, None)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let session = session(&state, &host).await?;
+        if !project_trimmed.is_empty() {
+            session
+                .project_cascades
+                .lock()
+                .await
+                .insert(project_trimmed.clone(), cascade_id.clone());
+        }
+        let sub_id = state.next_subscription_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let active_streams = Arc::clone(&state.active_streams);
+        let host_name = host.clone();
+        let handle = tokio::spawn(async move {
+            chat::subscribe_conversation(
+                &session.remote,
+                cascade_id,
+                project_trimmed,
+                extra_roots,
+                active_streams,
+                rx,
+                on_update,
+            )
+            .await;
+        });
+        state.remote_subscriptions.lock().await.insert(
+            sub_id,
+            ActiveSubscription {
+                id: sub_id,
+                host: host_name,
+                cancel: tx,
+                handle,
+            },
+        );
+        Ok(sub_id)
+    })
+    .await
+    .map_err(error)
+}
+
+async fn unsubscribe_conversation_remote(
+    state: State<'_, AppState>,
+    subscription_id: Option<u64>,
+) -> CommandResult<()> {
+    let mut remotes = state.remote_subscriptions.lock().await;
+    if let Some(id) = subscription_id {
+        if let Some(sub) = remotes.remove(&id) {
+            sub.stop();
+        }
+    } else {
+        for (_, sub) in remotes.drain() {
+            sub.stop();
+        }
     }
     Ok(())
 }
@@ -5598,6 +5698,149 @@ async fn mobile_link_unpair(
         .map_err(error)
 }
 
+#[tauri::command]
+async fn remote_workspace_status(
+    state: State<'_, AppState>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state.remote_workspace.status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_update_host_config(
+    state: State<'_, AppState>,
+    config: remote_workspace::store::RemoteHostConfig,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .update_host_config(config)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_create_invite(
+    state: State<'_, AppState>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .create_pairing_invite()
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_cancel_invite(
+    state: State<'_, AppState>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .cancel_pairing_invite()
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_revoke_client(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .revoke_client(&client_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_connect(
+    state: State<'_, AppState>,
+    input: remote_workspace::RemoteConnectInput,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .connect_remote(input)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_disconnect(
+    state: State<'_, AppState>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state.remote_workspace.disconnect_remote().await;
+    state.remote_workspace.status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_remove_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .remove_saved_profile(&profile_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_proxy_invoke(
+    state: State<'_, AppState>,
+    command: String,
+    args: serde_json::Value,
+) -> CommandResult<serde_json::Value> {
+    state
+        .remote_workspace
+        .invoke_remote(command, args, None)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_proxy_stream(
+    state: State<'_, AppState>,
+    command: String,
+    args: serde_json::Value,
+    on_chunk: Channel<serde_json::Value>,
+) -> CommandResult<serde_json::Value> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if on_chunk.send(payload).is_err() {
+                break;
+            }
+        }
+    });
+    state
+        .remote_workspace
+        .invoke_remote(command, args, Some(tx))
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_get_handoff_snapshot(
+    state: State<'_, AppState>,
+) -> CommandResult<Option<remote_workspace::protocol::WorkspaceHandoffSnapshot>> {
+    state
+        .remote_workspace
+        .get_handoff_snapshot()
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_save_handoff_snapshot(
+    state: State<'_, AppState>,
+    snapshot: remote_workspace::protocol::WorkspaceHandoffSnapshot,
+) -> CommandResult<()> {
+    state
+        .remote_workspace
+        .save_handoff_snapshot(snapshot)
+        .await
+        .map_err(error)
+}
+
 fn main() {
     logging::init();
     let result = tauri::Builder::default()
@@ -5664,12 +5907,14 @@ fn main() {
             }
             let plugins_dir = config_dir.join("plugins");
             let mobile_link_mgr = mobile_link::MobileLinkManager::new(config_dir.clone());
+            let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
             app.manage(AppState {
                 ssh: ssh_store,
                 ls: ls::LsManager::new(config_dir.clone()),
                 plugins: plugins::PluginHost::new(plugins_dir),
                 pricing: pricing::PricingStore::new(config_dir),
                 mobile_link: Arc::clone(&mobile_link_mgr),
+                remote_workspace: Arc::clone(&remote_ws_mgr),
                 hosts: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
@@ -5678,6 +5923,7 @@ fn main() {
                 terminals: terminal::TerminalManager::default(),
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 active_subscription: Mutex::new(None),
+                remote_subscriptions: Mutex::new(HashMap::new()),
                 next_subscription_id: std::sync::atomic::AtomicU64::new(0),
                 last_restart_ms: Mutex::new(HashMap::new()),
                 html_previews: Mutex::new(std::collections::VecDeque::new()),
@@ -5697,6 +5943,22 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 mobile_link_mgr
                     .attach_backend(mobile_backend, Some(status_cb))
+                    .await;
+            });
+            let remote_dispatcher = Arc::new(remote_dispatch::TauriRemoteDispatcher {
+                app: app.handle().clone(),
+            });
+            let rw_status_app = app.handle().clone();
+            let rw_status_cb: remote_workspace::StatusCallback = Arc::new(move || {
+                let _ = rw_status_app.emit("remote-workspace-status-changed", json!({}));
+            });
+            let rw_event_app = app.handle().clone();
+            let rw_event_cb = Arc::new(move |ev: String, payload: serde_json::Value| {
+                let _ = rw_event_app.emit(&ev, payload);
+            });
+            tauri::async_runtime::spawn(async move {
+                remote_ws_mgr
+                    .attach(remote_dispatcher, Some(rw_status_cb), Some(rw_event_cb))
                     .await;
             });
             logging::info("setup completed");
@@ -5913,6 +6175,18 @@ fn main() {
             mobile_link_cancel_pairing,
             mobile_link_resolve_pairing,
             mobile_link_unpair,
+            remote_workspace_status,
+            remote_workspace_update_host_config,
+            remote_workspace_create_invite,
+            remote_workspace_cancel_invite,
+            remote_workspace_revoke_client,
+            remote_workspace_connect,
+            remote_workspace_disconnect,
+            remote_workspace_remove_profile,
+            remote_workspace_proxy_invoke,
+            remote_workspace_proxy_stream,
+            remote_workspace_get_handoff_snapshot,
+            remote_workspace_save_handoff_snapshot,
         ])
         .build(tauri::generate_context!());
     let app = match result {

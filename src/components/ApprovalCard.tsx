@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/backend";
 import { ShieldAlert } from "lucide-solid";
 import { For, Show, createSignal, onMount } from "solid-js";
 import { t } from "../i18n";

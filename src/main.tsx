@@ -1,4 +1,11 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import {
+  Channel,
+  invoke,
+  localInvoke,
+  refreshRemoteWorkspaceSession,
+  remoteSession,
+  setRemoteWorkspaceSession,
+} from "./lib/backend";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { initPlatform, macDragRegion } from "./lib/platform";
@@ -2176,7 +2183,88 @@ function App() {
     }
   }
 
+  async function handleRemoteConnectionChanged(connected: boolean) {
+    try {
+      await invoke("unsubscribe_conversation", { subscriptionId: null }).catch(() => {});
+    } catch {
+      // ignore if previous transport already closed
+    }
+    for (const h of hosts()) {
+      finishDisconnect(h.alias);
+    }
+    await refresh();
+    await restoreStoredDrafts();
+    if (connected) {
+      const snap = await invoke<{
+        activeHost?: string;
+        activeProject?: string;
+        activeCascadeId?: string | null;
+      } | null>("remote_workspace_get_handoff_snapshot").catch(() => null);
+      if (snap?.activeHost && hosts().some((h) => h.alias === snap.activeHost)) {
+        openInWorkspace(snap.activeHost, snap.activeProject || projectPaths(snap.activeHost)[0] || "");
+      }
+      const sess = remoteSession();
+      showToast(`已连接到远程 AntiCode：${sess?.hostName ?? "远端宿主机"}`, "success");
+    } else {
+      showToast("已断开远程连接，切回本机工作区。", "info");
+    }
+  }
+
+  async function disconnectRemoteFromBanner() {
+    try {
+      const st = await localInvoke<{ clientSession?: null }>("remote_workspace_disconnect");
+      setRemoteWorkspaceSession(st?.clientSession ?? null);
+      await handleRemoteConnectionChanged(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  }
+
+  let handoffSaveTimer: number | undefined;
+  createEffect(() => {
+    const activeHost = selectedHost();
+    const activeProject = selectedPath();
+    const activeCascadeId = selectedCascade() || null;
+    if (!activeHost) return;
+    window.clearTimeout(handoffSaveTimer);
+    handoffSaveTimer = window.setTimeout(() => {
+      void invoke("remote_workspace_save_handoff_snapshot", {
+        snapshot: {
+          activeHost,
+          activeProject,
+          activeCascadeId,
+          openFiles: [],
+          activeFile: null,
+          updatedAtMs: Date.now(),
+        },
+      }).catch(() => {});
+    }, 1500);
+  });
+  onCleanup(() => window.clearTimeout(handoffSaveTimer));
+
   onMount(() => {
+    let wasRemoteConnected = false;
+    let unlistenRemoteStatus: UnlistenFn | null = null;
+    void refreshRemoteWorkspaceSession().then((st) => {
+      wasRemoteConnected = Boolean(st?.clientSession?.connected);
+    });
+    void listen("remote-workspace-status-changed", () => {
+      void refreshRemoteWorkspaceSession().then((st) => {
+        const nowConnected = Boolean(st?.clientSession?.connected);
+        if (wasRemoteConnected && !nowConnected) {
+          wasRemoteConnected = false;
+          void handleRemoteConnectionChanged(false);
+        } else {
+          wasRemoteConnected = nowConnected;
+        }
+      });
+    }).then((fn) => {
+      unlistenRemoteStatus = fn;
+    });
+    onCleanup(() => {
+      unlistenRemoteStatus?.();
+    });
+
     const reportFrontendError = (message: string) => {
       void invoke("log_frontend_error", { message }).catch(() => {});
     };
@@ -6833,6 +6921,7 @@ function App() {
                   onAccountLogout={(alias) => logoutHostAccount(alias)}
                   accountBusyHost={accountBusyHost()}
                   runWithHostKeyRetry={runWithHostKeyRetry}
+                  onRemoteConnectionChanged={(connected) => void handleRemoteConnectionChanged(connected)}
                 />
               }
             >
@@ -6875,6 +6964,33 @@ function App() {
           }
         >
           <div class="workspace-shell" inert={compactRailOpen()}>
+            <Show when={remoteSession()}>
+              {(sess) => (
+                <div class="remote-ws-top-bar" role="status">
+                  <div class="remote-ws-top-bar-left">
+                    <span class="remote-ws-top-dot" />
+                    <strong>正在远程操控：{sess().hostName}</strong>
+                    <span>({sess().address} · TLS 1.3 加密)</span>
+                  </div>
+                  <div class="remote-ws-top-bar-actions">
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      onClick={() => void refresh()}
+                    >
+                      刷新同步
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      onClick={() => void disconnectRemoteFromBanner()}
+                    >
+                      切回本机
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
             <header class="topbar" data-tauri-drag-region={macDragRegion()}>
               <div class="breadcrumbs">
                 <button

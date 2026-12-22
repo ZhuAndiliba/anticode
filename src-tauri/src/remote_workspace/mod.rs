@@ -1,0 +1,1512 @@
+//! AntiCode Remote Workspace (Desktop <-> Desktop over TLS 1.3 WebSocket).
+//!
+//! Architecture:
+//! - Home AntiCode enables the encrypted gateway (`bind_host:port`, TLS 1.3 self-signed cert
+//!   with SHA-256 fingerprint pinning, one-time pairing code + per-client hashed device tokens).
+//! - Company AntiCode connects with `IP:port` + pairing code (or pasted `anticode://connect?d=...`
+//!   invite) and transparently proxies frontend `invoke` + streaming `Channel` calls to the
+//!   home backend while keeping UI rendering 100% native on the company machine.
+//! - Protocol reserves a dedicated binary channel with congestion dropping for Phase 2 browser
+//!   tab screencast frames so control RPCs (chat/files/terminal) are never blocked.
+
+pub mod crypto;
+pub mod protocol;
+pub mod store;
+
+use anyhow::{Context, Result, bail};
+use crypto::{
+    HostTlsIdentity, build_pinned_tls_connector, build_tls_acceptor, constant_time_eq_str,
+    generate_pairing_code, load_or_create_host_tls, normalize_fingerprint, normalize_pairing_code,
+    random_token_b64, sha256_hex,
+};
+use futures_util::{SinkExt, StreamExt};
+use protocol::{
+    BinaryPacket, ClientMessage, ConnectionInvite, PROTOCOL_VERSION, ServerMessage,
+    WorkspaceHandoffSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use store::{
+    PersistedRemoteWorkspace, RemoteHostConfig, SavedRemoteProfile, TrustedClientDevice,
+    load_store, save_store,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, RwLock, mpsc, oneshot, watch},
+};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use uuid::Uuid;
+
+use crate::mobile_link::pairing::{
+    default_host_device_name, desktop_system_label, now_epoch_ms,
+};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type StatusCallback = Arc<dyn Fn() + Send + Sync>;
+pub type RemoteEventCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
+
+const PAIR_CODE_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_PAIR_ATTEMPTS: u32 = 5;
+const MAX_MEDIA_QUEUE: usize = 16;
+
+/// Routes incoming remote RPC calls into the host's Tauri `AppState` handlers.
+pub trait RemoteCommandDispatcher: Send + Sync {
+    fn dispatch(
+        &self,
+        command: String,
+        args: Value,
+        stream_tx: Option<mpsc::UnboundedSender<Value>>,
+    ) -> BoxFuture<'_, Result<Value>>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveInviteView {
+    pub code: String,
+    pub uri: String,
+    pub address: String,
+    pub fingerprint: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedRemoteClientView {
+    pub id: String,
+    pub name: String,
+    pub system: String,
+    pub remote_ip: String,
+    pub connected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteClientSessionView {
+    pub connected: bool,
+    pub profile_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub address: String,
+    pub fingerprint: String,
+    pub app_version: String,
+    pub connected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedRemoteProfileView {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    pub address: String,
+    pub fingerprint: String,
+    pub last_connected_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceStatus {
+    pub host_enabled: bool,
+    /// `"offline"` | `"listening"` | `"error"`
+    pub host_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_error: Option<String>,
+    pub host_id: String,
+    pub host_name: String,
+    pub listen_port: u16,
+    pub fingerprint: String,
+    pub local_addrs: Vec<String>,
+    pub host_config: RemoteHostConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_invite: Option<ActiveInviteView>,
+    pub trusted_clients: Vec<TrustedClientDevice>,
+    pub connected_clients: Vec<ConnectedRemoteClientView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<RemoteClientSessionView>,
+    pub saved_profiles: Vec<SavedRemoteProfileView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteConnectInput {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub invite_uri: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub pair_code: Option<String>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+}
+
+struct ActivePairingCode {
+    code_display: String,
+    code_norm: String,
+    expires_at_ms: u64,
+    attempts: u32,
+}
+
+struct ConnectedClientHandle {
+    id: String,
+    name: String,
+    system: String,
+    remote_ip: String,
+    connected_at_ms: u64,
+    control_tx: mpsc::UnboundedSender<ServerMessage>,
+    _media_tx: mpsc::Sender<BinaryPacket>,
+    close_tx: watch::Sender<bool>,
+}
+
+struct RunningServer {
+    bound_port: u16,
+    stop_tx: watch::Sender<bool>,
+}
+
+struct ActiveRemoteClient {
+    view: RemoteClientSessionView,
+    tx: mpsc::UnboundedSender<ClientMessage>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    next_id: AtomicU64,
+    close_tx: watch::Sender<bool>,
+}
+
+struct InnerState {
+    loaded: bool,
+    persisted: PersistedRemoteWorkspace,
+    tls: Option<HostTlsIdentity>,
+    host_status: String,
+    host_error: Option<String>,
+    active_pair: Option<ActivePairingCode>,
+    server: Option<RunningServer>,
+    connected_clients: HashMap<String, ConnectedClientHandle>,
+    active_client: Option<Arc<ActiveRemoteClient>>,
+}
+
+pub struct RemoteWorkspaceManager {
+    config_dir: PathBuf,
+    dispatcher: RwLock<Option<Arc<dyn RemoteCommandDispatcher>>>,
+    on_status_change: RwLock<Option<StatusCallback>>,
+    on_remote_event: RwLock<Option<RemoteEventCallback>>,
+    inner: Mutex<InnerState>,
+}
+
+impl RemoteWorkspaceManager {
+    pub fn new(config_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            config_dir,
+            dispatcher: RwLock::new(None),
+            on_status_change: RwLock::new(None),
+            on_remote_event: RwLock::new(None),
+            inner: Mutex::new(InnerState {
+                loaded: false,
+                persisted: PersistedRemoteWorkspace::default(),
+                tls: None,
+                host_status: "offline".to_owned(),
+                host_error: None,
+                active_pair: None,
+                server: None,
+                connected_clients: HashMap::new(),
+                active_client: None,
+            }),
+        })
+    }
+
+    pub async fn attach(
+        self: &Arc<Self>,
+        dispatcher: Arc<dyn RemoteCommandDispatcher>,
+        on_status_change: Option<StatusCallback>,
+        on_remote_event: Option<RemoteEventCallback>,
+    ) {
+        *self.dispatcher.write().await = Some(dispatcher);
+        *self.on_status_change.write().await = on_status_change;
+        *self.on_remote_event.write().await = on_remote_event;
+        if let Err(err) = self.ensure_loaded().await {
+            crate::logging::error(&format!("remote_workspace load failed: {err:#}"));
+            return;
+        }
+        let auto_start = self.inner.lock().await.persisted.host_config.enabled;
+        if auto_start
+            && let Err(err) = self.start_host_server().await
+        {
+            crate::logging::error(&format!("remote_workspace auto-start failed: {err:#}"));
+        }
+    }
+
+    async fn notify_ui(&self) {
+        if let Some(cb) = self.on_status_change.read().await.clone() {
+            cb();
+        }
+    }
+
+    pub async fn ensure_loaded(&self) -> Result<()> {
+        {
+            if self.inner.lock().await.loaded {
+                return Ok(());
+            }
+        }
+        let persisted = load_store(&self.config_dir).await?;
+        let tls = load_or_create_host_tls(&self.config_dir).await?;
+        let mut inner = self.inner.lock().await;
+        if !inner.loaded {
+            inner.persisted = persisted;
+            inner.tls = Some(tls);
+            inner.loaded = true;
+        }
+        Ok(())
+    }
+
+    async fn persist_locked(&self, inner: &InnerState) -> Result<()> {
+        save_store(&self.config_dir, &inner.persisted).await
+    }
+
+    pub async fn status(self: &Arc<Self>) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let mut inner = self.inner.lock().await;
+        if inner
+            .active_pair
+            .as_ref()
+            .is_some_and(|p| now_epoch_ms() >= p.expires_at_ms)
+        {
+            inner.active_pair = None;
+        }
+        let listen_port = inner
+            .server
+            .as_ref()
+            .map(|s| s.bound_port)
+            .unwrap_or(inner.persisted.host_config.port);
+        let fingerprint = inner
+            .tls
+            .as_ref()
+            .map(|t| t.fingerprint.clone())
+            .unwrap_or_default();
+        let local_addrs = discover_local_tcp_addrs(listen_port);
+        let preferred_addr = preferred_invite_addr(&inner.persisted.host_config, &local_addrs, listen_port);
+        let host_name = inner.persisted.host_config.effective_host_name();
+
+        let active_invite = inner.active_pair.as_ref().and_then(|p| {
+            let invite = ConnectionInvite {
+                v: PROTOCOL_VERSION,
+                name: host_name.clone(),
+                addr: preferred_addr.clone(),
+                fp: fingerprint.clone(),
+                code: p.code_display.clone(),
+                x: p.expires_at_ms / 1000,
+            };
+            let uri = invite.to_uri().ok()?;
+            Some(ActiveInviteView {
+                code: p.code_display.clone(),
+                uri,
+                address: preferred_addr.clone(),
+                fingerprint: fingerprint.clone(),
+                expires_at_ms: p.expires_at_ms,
+            })
+        });
+
+        let connected_clients: Vec<ConnectedRemoteClientView> = inner
+            .connected_clients
+            .values()
+            .map(|c| ConnectedRemoteClientView {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                system: c.system.clone(),
+                remote_ip: c.remote_ip.clone(),
+                connected_at_ms: c.connected_at_ms,
+            })
+            .collect();
+
+        let saved_profiles: Vec<SavedRemoteProfileView> = inner
+            .persisted
+            .saved_profiles
+            .iter()
+            .map(|p| SavedRemoteProfileView {
+                id: p.id.clone(),
+                host_id: p.host_id.clone(),
+                name: p.name.clone(),
+                address: p.address.clone(),
+                fingerprint: p.fingerprint.clone(),
+                last_connected_ms: p.last_connected_ms,
+            })
+            .collect();
+
+        Ok(RemoteWorkspaceStatus {
+            host_enabled: inner.persisted.host_config.enabled,
+            host_status: inner.host_status.clone(),
+            host_error: inner.host_error.clone(),
+            host_id: inner.persisted.host_id.clone(),
+            host_name,
+            listen_port,
+            fingerprint,
+            local_addrs,
+            host_config: inner.persisted.host_config.clone(),
+            active_invite,
+            trusted_clients: inner.persisted.trusted_clients.clone(),
+            connected_clients,
+            client_session: inner.active_client.as_ref().map(|c| c.view.clone()),
+            saved_profiles,
+        })
+    }
+
+    pub async fn update_host_config(
+        self: &Arc<Self>,
+        new_config: RemoteHostConfig,
+    ) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let normalized = new_config.normalized();
+        let (was_enabled, restart_needed) = {
+            let mut inner = self.inner.lock().await;
+            let was_enabled = inner.persisted.host_config.enabled;
+            let restart_needed = inner.persisted.host_config.port != normalized.port
+                || inner.persisted.host_config.bind_host != normalized.bind_host;
+            inner.persisted.host_config = normalized.clone();
+            self.persist_locked(&inner).await?;
+            (was_enabled, restart_needed)
+        };
+
+        if normalized.enabled {
+            if !was_enabled || restart_needed {
+                self.stop_host_server().await;
+                if let Err(err) = self.start_host_server().await {
+                    let mut inner = self.inner.lock().await;
+                    inner.host_status = "error".to_owned();
+                    inner.host_error = Some(format!("{err:#}"));
+                }
+            }
+        } else if was_enabled {
+            self.stop_host_server().await;
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn create_pairing_invite(self: &Arc<Self>) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let need_start = {
+            let mut inner = self.inner.lock().await;
+            if !inner.persisted.host_config.enabled {
+                inner.persisted.host_config.enabled = true;
+                self.persist_locked(&inner).await?;
+            }
+            inner.server.is_none()
+        };
+        if need_start {
+            self.start_host_server().await?;
+        }
+        let code_display = generate_pairing_code()?;
+        let code_norm = normalize_pairing_code(&code_display);
+        {
+            let mut inner = self.inner.lock().await;
+            inner.active_pair = Some(ActivePairingCode {
+                code_display,
+                code_norm,
+                expires_at_ms: now_epoch_ms() + PAIR_CODE_TTL_MS,
+                attempts: 0,
+            });
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn cancel_pairing_invite(self: &Arc<Self>) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        self.inner.lock().await.active_pair = None;
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn revoke_client(self: &Arc<Self>, client_id: &str) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let kicked = {
+            let mut inner = self.inner.lock().await;
+            inner.persisted.trusted_clients.retain(|c| c.id != client_id);
+            self.persist_locked(&inner).await?;
+            inner.connected_clients.remove(client_id)
+        };
+        if let Some(conn) = kicked {
+            let _ = conn.close_tx.send(true);
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn get_handoff_snapshot(&self) -> Result<Option<WorkspaceHandoffSnapshot>> {
+        self.ensure_loaded().await?;
+        let inner = self.inner.lock().await;
+        if !inner.persisted.host_config.allow_snapshot_handoff {
+            return Ok(None);
+        }
+        Ok(inner.persisted.handoff_snapshot.clone())
+    }
+
+    pub async fn save_handoff_snapshot(&self, mut snapshot: WorkspaceHandoffSnapshot) -> Result<()> {
+        self.ensure_loaded().await?;
+        snapshot.updated_at_ms = now_epoch_ms();
+        let mut inner = self.inner.lock().await;
+        if !inner.persisted.host_config.allow_snapshot_handoff {
+            return Ok(());
+        }
+        inner.persisted.handoff_snapshot = Some(snapshot);
+        self.persist_locked(&inner).await
+    }
+
+    pub async fn start_host_server(self: &Arc<Self>) -> Result<()> {
+        self.ensure_loaded().await?;
+        self.stop_host_server().await;
+
+        let (bind_addr, tls) = {
+            let inner = self.inner.lock().await;
+            let tls = inner
+                .tls
+                .clone()
+                .context("Host TLS certificate not initialized")?;
+            let addr = format!(
+                "{}:{}",
+                inner.persisted.host_config.bind_host, inner.persisted.host_config.port
+            );
+            (addr, tls)
+        };
+
+        let acceptor = build_tls_acceptor(&tls)?;
+        let listener = TcpListener::bind(&bind_addr)
+            .await
+            .with_context(|| format!("无法监听远程工作区端口 {bind_addr}（端口可能被占用）。"))?;
+        let bound_port = listener.local_addr()?.port();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.host_status = "listening".to_owned();
+            inner.host_error = None;
+            inner.server = Some(RunningServer {
+                bound_port,
+                stop_tx,
+            });
+        }
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() { break; }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, peer_addr)) = accepted else { break };
+                        let mgr_conn = Arc::clone(&mgr);
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            mgr_conn.handle_host_connection(stream, peer_addr, acc).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        self.notify_ui().await;
+        Ok(())
+    }
+
+    pub async fn stop_host_server(&self) {
+        let (server, clients) = {
+            let mut inner = self.inner.lock().await;
+            inner.host_status = "offline".to_owned();
+            inner.host_error = None;
+            inner.active_pair = None;
+            (
+                inner.server.take(),
+                std::mem::take(&mut inner.connected_clients),
+            )
+        };
+        if let Some(s) = server {
+            let _ = s.stop_tx.send(true);
+        }
+        for (_, c) in clients {
+            let _ = c.close_tx.send(true);
+        }
+    }
+
+    pub async fn broadcast_host_event(&self, event: &str, payload: Value) {
+        let inner = self.inner.lock().await;
+        for client in inner.connected_clients.values() {
+            let _ = client.control_tx.send(ServerMessage::Event {
+                event: event.to_owned(),
+                payload: payload.clone(),
+            });
+        }
+    }
+
+    async fn handle_host_connection(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) {
+        let Ok(Ok(tls_stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await else {
+            return;
+        };
+        let Ok(Ok(ws)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::accept_async(tls_stream),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let (mut ws_sink, mut ws_stream) = ws.split();
+
+        // Step 1: Must receive Hello within 10s
+        let first_msg = tokio::time::timeout(Duration::from_secs(10), ws_stream.next()).await;
+        let Ok(Some(Ok(WsMessage::Text(hello_text)))) = first_msg else {
+            return;
+        };
+        let Ok(ClientMessage::Hello {
+            version,
+            client_name,
+            system,
+            pair_code,
+            token,
+        }) = serde_json::from_str::<ClientMessage>(&hello_text)
+        else {
+            let _ = send_ws_server(
+                &mut ws_sink,
+                &ServerMessage::HelloErr {
+                    code: "bad_hello".into(),
+                    message: "无效的握手请求。".into(),
+                },
+            )
+            .await;
+            return;
+        };
+        if version != PROTOCOL_VERSION {
+            let _ = send_ws_server(
+                &mut ws_sink,
+                &ServerMessage::HelloErr {
+                    code: "version_mismatch".into(),
+                    message: format!("协议版本不匹配（服务端 v{PROTOCOL_VERSION}，客户端 v{version}）。"),
+                },
+            )
+            .await;
+            return;
+        }
+
+        let remote_ip = peer_addr.ip().to_string();
+        let auth_res = self
+            .authenticate_client(client_name, system, pair_code, token, remote_ip.clone())
+            .await;
+        let (client_id, clean_name, clean_system, hello_ok) = match auth_res {
+            Ok(ok) => ok,
+            Err((code, message)) => {
+                let _ = send_ws_server(&mut ws_sink, &ServerMessage::HelloErr { code, message }).await;
+                return;
+            }
+        };
+
+        if send_ws_server(&mut ws_sink, &hello_ok).await.is_err() {
+            return;
+        }
+
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ServerMessage>();
+        let (media_tx, mut media_rx) = mpsc::channel::<BinaryPacket>(MAX_MEDIA_QUEUE);
+        let (close_tx, mut close_rx) = watch::channel(false);
+
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(prev) = inner.connected_clients.remove(&client_id) {
+                let _ = prev.close_tx.send(true);
+            }
+            inner.connected_clients.insert(
+                client_id.clone(),
+                ConnectedClientHandle {
+                    id: client_id.clone(),
+                    name: clean_name,
+                    system: clean_system,
+                    remote_ip,
+                    connected_at_ms: now_epoch_ms(),
+                    control_tx: control_tx.clone(),
+                    _media_tx: media_tx,
+                    close_tx,
+                },
+            );
+        }
+        self.notify_ui().await;
+
+        // Writer loop prioritizes control frames over droppable media frames
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = close_rx.changed() => {
+                        if *close_rx.borrow() {
+                            let _ = ws_sink.send(WsMessage::Close(None)).await;
+                            break;
+                        }
+                    }
+                    maybe_ctrl = control_rx.recv() => {
+                        let Some(msg) = maybe_ctrl else { break };
+                        if send_ws_server(&mut ws_sink, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_media = media_rx.recv() => {
+                        let Some(pkt) = maybe_media else { break };
+                        if ws_sink.send(WsMessage::Binary(pkt.encode().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let active_streams: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        while let Some(Ok(frame)) = ws_stream.next().await {
+            match frame {
+                WsMessage::Text(txt) => {
+                    if txt.len() > protocol::MAX_CONTROL_FRAME_BYTES {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<ClientMessage>(&txt) else {
+                        continue;
+                    };
+                    match msg {
+                        ClientMessage::Ping { ts } => {
+                            let _ = control_tx.send(ServerMessage::Pong { ts });
+                        }
+                        ClientMessage::CancelStream { stream_id } => {
+                            if let Some(h) = active_streams.lock().await.remove(&stream_id) {
+                                h.abort();
+                            }
+                        }
+                        ClientMessage::Invoke {
+                            id,
+                            command,
+                            args,
+                            stream_id,
+                        } => {
+                            let mgr = Arc::clone(self);
+                            let tx = control_tx.clone();
+                            let streams_ref = Arc::clone(&active_streams);
+                            let sid_for_map = stream_id.clone();
+                            let handle = tokio::spawn(async move {
+                                let dispatcher = mgr.dispatcher.read().await.clone();
+                                let Some(dispatcher) = dispatcher else {
+                                    let _ = tx.send(ServerMessage::Result {
+                                        id,
+                                        ok: false,
+                                        data: None,
+                                        error: Some("宿主机后端尚未就绪。".into()),
+                                    });
+                                    return;
+                                };
+                                let stream_tx = stream_id.as_ref().map(|sid| {
+                                    let (stx, mut srx) = mpsc::unbounded_channel::<Value>();
+                                    let tx_chunk = tx.clone();
+                                    let sid_owned = sid.clone();
+                                    let streams_cleanup = Arc::clone(&streams_ref);
+                                    tokio::spawn(async move {
+                                        while let Some(payload) = srx.recv().await {
+                                            if tx_chunk
+                                                .send(ServerMessage::StreamChunk {
+                                                    stream_id: sid_owned.clone(),
+                                                    payload,
+                                                })
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        let _ = tx_chunk.send(ServerMessage::StreamEnd {
+                                            stream_id: sid_owned.clone(),
+                                            error: None,
+                                        });
+                                        streams_cleanup.lock().await.remove(&sid_owned);
+                                    });
+                                    stx
+                                });
+
+                                match dispatcher.dispatch(command, args, stream_tx).await {
+                                    Ok(data) => {
+                                        let _ = tx.send(ServerMessage::Result {
+                                            id,
+                                            ok: true,
+                                            data: Some(data),
+                                            error: None,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("{err:#}");
+                                        let _ = tx.send(ServerMessage::Result {
+                                            id,
+                                            ok: false,
+                                            data: None,
+                                            error: Some(msg),
+                                        });
+                                    }
+                                }
+                            });
+                            if let Some(sid) = sid_for_map {
+                                active_streams.lock().await.insert(sid, handle);
+                            }
+                        }
+                        ClientMessage::Hello { .. } => {}
+                    }
+                }
+                WsMessage::Binary(_bytes) => {
+                    // Reserved for Phase 2 browser media input & binary transfers.
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+
+        for (_, h) in active_streams.lock().await.drain() {
+            h.abort();
+        }
+        writer_task.abort();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.connected_clients.remove(&client_id);
+        }
+        self.notify_ui().await;
+    }
+
+    async fn authenticate_client(
+        &self,
+        client_name: String,
+        system: String,
+        pair_code: Option<String>,
+        token: Option<String>,
+        remote_ip: String,
+    ) -> std::result::Result<(String, String, String, ServerMessage), (String, String)> {
+        let clean_name = if client_name.trim().is_empty() {
+            "远端 AntiCode".to_owned()
+        } else {
+            client_name.trim().chars().take(64).collect()
+        };
+        let clean_system = system.trim().chars().take(64).collect::<String>();
+        let now = now_epoch_ms();
+
+        let mut inner = self.inner.lock().await;
+        let host_id = inner.persisted.host_id.clone();
+        let host_name = inner.persisted.host_config.effective_host_name();
+        let fingerprint = inner
+            .tls
+            .as_ref()
+            .map(|t| t.fingerprint.clone())
+            .unwrap_or_default();
+
+        // Path 1: Returning trusted device with token
+        if let Some(raw_token) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let hash = sha256_hex(raw_token.as_bytes());
+            if let Some(dev) = inner
+                .persisted
+                .trusted_clients
+                .iter_mut()
+                .find(|c| constant_time_eq_str(&c.token_hash, &hash))
+            {
+                dev.last_seen_ms = Some(now);
+                dev.last_ip = Some(remote_ip);
+                if !clean_name.is_empty() {
+                    dev.name = clean_name.clone();
+                }
+                let client_id = dev.id.clone();
+                let _ = self.persist_locked(&inner).await;
+                return Ok((
+                    client_id.clone(),
+                    clean_name,
+                    clean_system,
+                    ServerMessage::HelloOk {
+                        version: PROTOCOL_VERSION,
+                        host_id,
+                        host_name,
+                        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        fingerprint,
+                        client_id,
+                        issued_token: None,
+                    },
+                ));
+            }
+            return Err((
+                "unauthorized".into(),
+                "设备令牌已失效或已被宿主机移除，请重新配对。".into(),
+            ));
+        }
+
+        // Path 2: First-time pairing with one-time pairing code
+        let Some(raw_code) = pair_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(("unauthorized".into(), "缺少配对码或设备令牌。".into()));
+        };
+        if inner
+            .active_pair
+            .as_ref()
+            .is_some_and(|p| now >= p.expires_at_ms)
+        {
+            inner.active_pair = None;
+        }
+        let Some(active) = inner.active_pair.as_mut() else {
+            return Err((
+                "not_pairing".into(),
+                "宿主机当前未开启配对码，请在家里 AntiCode 中点击「生成配对码」。".into(),
+            ));
+        };
+        let provided_norm = normalize_pairing_code(raw_code);
+        if !constant_time_eq_str(&active.code_norm, &provided_norm) {
+            active.attempts += 1;
+            if active.attempts >= MAX_PAIR_ATTEMPTS {
+                inner.active_pair = None;
+                return Err((
+                    "code_locked".into(),
+                    "配对码错误次数过多，已自动失效，请重新生成。".into(),
+                ));
+            }
+            return Err(("bad_code".into(), "配对码不正确。".into()));
+        }
+
+        // Code matched: consume it and issue a dedicated device token
+        inner.active_pair = None;
+        let issued_token = random_token_b64()
+            .map_err(|e| ("internal".into(), format!("生成设备令牌失败：{e}")))?;
+        let token_hash = sha256_hex(issued_token.as_bytes());
+        let client_id = Uuid::new_v4().to_string();
+        inner.persisted.trusted_clients.push(TrustedClientDevice {
+            id: client_id.clone(),
+            name: clean_name.clone(),
+            system: clean_system.clone(),
+            token_hash,
+            paired_at_ms: now,
+            last_seen_ms: Some(now),
+            last_ip: Some(remote_ip),
+        });
+        let _ = self.persist_locked(&inner).await;
+
+        Ok((
+            client_id.clone(),
+            clean_name,
+            clean_system,
+            ServerMessage::HelloOk {
+                version: PROTOCOL_VERSION,
+                host_id,
+                host_name,
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                fingerprint,
+                client_id,
+                issued_token: Some(issued_token),
+            },
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Company Client Mode: connect, proxy invoke + streams, disconnect
+    // -----------------------------------------------------------------------
+
+    pub async fn connect_remote(
+        self: &Arc<Self>,
+        input: RemoteConnectInput,
+    ) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        self.disconnect_remote().await;
+
+        let (address, pair_code, existing_token, expected_fp, existing_profile_id) =
+            if let Some(pid) = input
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let inner = self.inner.lock().await;
+                let profile = inner
+                    .persisted
+                    .saved_profiles
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .cloned()
+                    .context("未找到已保存的远程主机配置。")?;
+                (
+                    profile.address,
+                    None,
+                    Some(profile.token),
+                    Some(profile.fingerprint),
+                    Some(profile.id),
+                )
+            } else if let Some(uri) = input
+                .invite_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let invite = ConnectionInvite::parse_uri(uri)?;
+                (
+                    invite.addr,
+                    Some(invite.code),
+                    None,
+                    (!invite.fp.is_empty()).then_some(invite.fp),
+                    None,
+                )
+            } else {
+                let addr = input
+                    .address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("请输入家里 AntiCode 的 IP:端口 地址。")?
+                    .to_owned();
+                let code = input
+                    .pair_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let fp = input
+                    .fingerprint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (addr, code, None, fp, None)
+            };
+
+        let normalized_addr = normalize_remote_addr(&address)?;
+        let (connector, observed_fp) = build_pinned_tls_connector(expected_fp.as_deref())?;
+
+        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&normalized_addr))
+            .await
+            .context("连接家里 AntiCode 超时，请检查 IP、端口转发或防火墙。")?
+            .with_context(|| format!("无法连接到 {normalized_addr}"))?;
+
+        let server_name = rustls::pki_types::ServerName::try_from("anticode.local")
+            .context("Invalid TLS SNI")?;
+        let tls_stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .context("TLS 加密握手超时。")?
+        .context("TLS 加密握手或证书指纹校验失败")?;
+
+        let ws_url = format!("wss://{normalized_addr}/ws");
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::client_async(ws_url, tls_stream),
+        )
+        .await
+        .context("WebSocket 握手超时。")?
+        .context("WebSocket 握手失败")?;
+
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let client_name = input
+            .client_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(default_host_device_name);
+
+        let hello = ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client_name,
+            system: desktop_system_label(),
+            pair_code,
+            token: existing_token.clone(),
+        };
+        ws_sink
+            .send(WsMessage::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+
+        let reply = tokio::time::timeout(Duration::from_secs(10), ws_stream.next())
+            .await
+            .context("等待宿主机认证响应超时。")?
+            .context("连接已关闭。")?
+            .context("读取认证响应失败。")?;
+
+        let WsMessage::Text(reply_text) = reply else {
+            bail!("宿主机返回了无效的握手帧。");
+        };
+        let (host_id, host_name, app_version, server_fp, client_id, issued_token) =
+            match serde_json::from_str::<ServerMessage>(&reply_text)? {
+                ServerMessage::HelloOk {
+                    host_id,
+                    host_name,
+                    app_version,
+                    fingerprint,
+                    client_id,
+                    issued_token,
+                    ..
+                } => (
+                    host_id,
+                    host_name,
+                    app_version,
+                    fingerprint,
+                    client_id,
+                    issued_token,
+                ),
+                ServerMessage::HelloErr { message, .. } => bail!("{message}"),
+                _ => bail!("宿主机返回了意外的握手消息。"),
+            };
+
+        let pinned_fp = observed_fp
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or(server_fp);
+        let final_token = issued_token
+            .or(existing_token)
+            .context("宿主机未签发设备令牌。")?;
+        let now = now_epoch_ms();
+        let profile_id = existing_profile_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.persisted.saved_profiles.retain(|p| {
+                p.id != profile_id && !(p.host_id == host_id && p.address == normalized_addr)
+            });
+            inner.persisted.saved_profiles.insert(
+                0,
+                SavedRemoteProfile {
+                    id: profile_id.clone(),
+                    host_id: host_id.clone(),
+                    name: host_name.clone(),
+                    address: normalized_addr.clone(),
+                    fingerprint: pinned_fp.clone(),
+                    client_id,
+                    token: final_token,
+                    last_connected_ms: now,
+                },
+            );
+            self.persist_locked(&inner).await?;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (close_tx, mut close_rx) = watch::channel(false);
+
+        let view = RemoteClientSessionView {
+            connected: true,
+            profile_id,
+            host_id,
+            host_name,
+            address: normalized_addr,
+            fingerprint: pinned_fp,
+            app_version,
+            connected_at_ms: now,
+        };
+        let active = Arc::new(ActiveRemoteClient {
+            view,
+            tx: tx.clone(),
+            pending: Arc::clone(&pending),
+            streams: Arc::clone(&streams),
+            next_id: AtomicU64::new(1),
+            close_tx,
+        });
+        self.inner.lock().await.active_client = Some(Arc::clone(&active));
+
+        // Writer + heartbeat loop
+        let tx_hb = tx.clone();
+        let mut close_rx_w = close_rx.clone();
+        let writer = tokio::spawn(async move {
+            let mut ping_tick = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = close_rx_w.changed() => {
+                        if *close_rx_w.borrow() {
+                            let _ = ws_sink.send(WsMessage::Close(None)).await;
+                            break;
+                        }
+                    }
+                    _ = ping_tick.tick() => {
+                        let _ = tx_hb.send(ClientMessage::Ping { ts: now_epoch_ms() });
+                    }
+                    maybe_msg = rx.recv() => {
+                        let Some(msg) = maybe_msg else { break };
+                        let Ok(text) = serde_json::to_string(&msg) else { continue };
+                        if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Reader loop
+        let mgr_r = Arc::clone(self);
+        let active_ptr = Arc::clone(&active);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = close_rx.changed() => {
+                        if *close_rx.borrow() { break; }
+                    }
+                    next = ws_stream.next() => {
+                        let Some(Ok(frame)) = next else { break };
+                        match frame {
+                            WsMessage::Text(txt) => {
+                                let Ok(msg) = serde_json::from_str::<ServerMessage>(&txt) else {
+                                    continue;
+                                };
+                                match msg {
+                                    ServerMessage::Result { id, ok, data, error } => {
+                                        if let Some(waiter) = pending.lock().await.remove(&id) {
+                                            if ok {
+                                                let _ = waiter.send(Ok(data.unwrap_or(Value::Null)));
+                                            } else {
+                                                let _ = waiter.send(Err(anyhow::anyhow!(
+                                                    "{}",
+                                                    error.unwrap_or_else(|| "远程调用失败".into())
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    ServerMessage::StreamChunk { stream_id, payload } => {
+                                        if let Some(stx) = streams.lock().await.get(&stream_id) {
+                                            let _ = stx.send(payload);
+                                        }
+                                    }
+                                    ServerMessage::StreamEnd { stream_id, .. } => {
+                                        streams.lock().await.remove(&stream_id);
+                                    }
+                                    ServerMessage::Event { event, payload } => {
+                                        if let Some(cb) = mgr_r.on_remote_event.read().await.clone() {
+                                            cb(event, payload);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WsMessage::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            writer.abort();
+            for (_, waiter) in pending.lock().await.drain() {
+                let _ = waiter.send(Err(anyhow::anyhow!("与远程 AntiCode 的连接已断开。")));
+            }
+            streams.lock().await.clear();
+            let mut inner = mgr_r.inner.lock().await;
+            if inner
+                .active_client
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &active_ptr))
+            {
+                inner.active_client = None;
+            }
+            drop(inner);
+            mgr_r.notify_ui().await;
+        });
+
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn disconnect_remote(&self) {
+        let prev = self.inner.lock().await.active_client.take();
+        if let Some(client) = prev {
+            let _ = client.close_tx.send(true);
+            for (_, waiter) in client.pending.lock().await.drain() {
+                let _ = waiter.send(Err(anyhow::anyhow!("已断开远程 AntiCode 连接。")));
+            }
+            client.streams.lock().await.clear();
+        }
+        self.notify_ui().await;
+    }
+
+    pub async fn remove_saved_profile(
+        self: &Arc<Self>,
+        profile_id: &str,
+    ) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let should_disconnect = {
+            let mut inner = self.inner.lock().await;
+            inner.persisted.saved_profiles.retain(|p| p.id != profile_id);
+            self.persist_locked(&inner).await?;
+            inner
+                .active_client
+                .as_ref()
+                .is_some_and(|c| c.view.profile_id == profile_id)
+        };
+        if should_disconnect {
+            self.disconnect_remote().await;
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
+    pub async fn invoke_remote(
+        &self,
+        command: String,
+        args: Value,
+        stream_tx: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value> {
+        let client = self
+            .inner
+            .lock()
+            .await
+            .active_client
+            .clone()
+            .context("当前未连接到远程 AntiCode。")?;
+
+        let id = client.next_id.fetch_add(1, Ordering::SeqCst);
+        let stream_id = stream_tx.map(|stx| {
+            let sid = format!("s-{id}-{}", Uuid::new_v4());
+            (sid, stx)
+        });
+        let sid_clone = if let Some((sid, stx)) = stream_id {
+            client.streams.lock().await.insert(sid.clone(), stx);
+            Some(sid)
+        } else {
+            None
+        };
+
+        let (res_tx, res_rx) = oneshot::channel();
+        client.pending.lock().await.insert(id, res_tx);
+        if client
+            .tx
+            .send(ClientMessage::Invoke {
+                id,
+                command,
+                args,
+                stream_id: sid_clone.clone(),
+            })
+            .is_err()
+        {
+            client.pending.lock().await.remove(&id);
+            if let Some(sid) = sid_clone {
+                client.streams.lock().await.remove(&sid);
+            }
+            bail!("发送远程请求失败，连接已关闭。");
+        }
+
+        let result = res_rx
+            .await
+            .context("等待远程响应中断，连接已关闭。")?;
+        if let Some(sid) = sid_clone
+            && result.is_err()
+        {
+            client.streams.lock().await.remove(&sid);
+        }
+        result
+    }
+}
+
+async fn send_ws_server<S>(sink: &mut S, msg: &ServerMessage) -> Result<()>
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let text = serde_json::to_string(msg)?;
+    sink.send(WsMessage::Text(text.into())).await?;
+    Ok(())
+}
+
+pub fn normalize_remote_addr(raw: &str) -> Result<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("wss://")
+        .trim_start_matches("https://")
+        .trim_start_matches("ws://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        bail!("请输入有效的 IP:端口 或 域名:端口 地址。");
+    }
+    if trimmed.contains(':') {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(format!("{trimmed}:{}", protocol::DEFAULT_REMOTE_PORT))
+    }
+}
+
+fn discover_local_tcp_addrs(port: u16) -> Vec<String> {
+    let mut addrs = Vec::new();
+    // Standard UDP connect trick finds the primary outbound LAN IP without sending packets
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_loopback()
+        && !local.ip().is_unspecified()
+    {
+        addrs.push(format!("{}:{port}", local.ip()));
+    }
+    if addrs.is_empty() {
+        addrs.push(format!("127.0.0.1:{port}"));
+    }
+    addrs
+}
+
+fn preferred_invite_addr(cfg: &RemoteHostConfig, local_addrs: &[String], port: u16) -> String {
+    if !cfg.public_address.trim().is_empty() {
+        return normalize_remote_addr(&cfg.public_address)
+            .unwrap_or_else(|_| cfg.public_address.trim().to_owned());
+    }
+    local_addrs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"))
+}
+
+pub fn is_valid_fingerprint_pair(expected: &str, actual: &str) -> bool {
+    let e = normalize_fingerprint(expected);
+    let a = normalize_fingerprint(actual);
+    e.len() == 64 && constant_time_eq_str(&e, &a)
+}
+
+#[allow(dead_code)]
+fn _is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct EchoDispatcher;
+    impl RemoteCommandDispatcher for EchoDispatcher {
+        fn dispatch(
+            &self,
+            command: String,
+            args: Value,
+            stream_tx: Option<mpsc::UnboundedSender<Value>>,
+        ) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async move {
+                if let Some(tx) = stream_tx {
+                    let _ = tx.send(json!({ "chunk": 1 }));
+                    let _ = tx.send(json!({ "chunk": 2 }));
+                }
+                Ok(json!({ "echoCommand": command, "args": args }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_tls_wss_pairing_pinning_stream_and_revoke() {
+        let host_dir =
+            std::env::temp_dir().join(format!("anticode-rw-host-{}", Uuid::new_v4()));
+        let client_dir =
+            std::env::temp_dir().join(format!("anticode-rw-client-{}", Uuid::new_v4()));
+
+        let host_mgr = RemoteWorkspaceManager::new(host_dir.clone());
+        let client_mgr = RemoteWorkspaceManager::new(client_dir.clone());
+        host_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+        client_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+
+        let host_st = host_mgr
+            .update_host_config(RemoteHostConfig {
+                enabled: true,
+                port: 47_381,
+                bind_host: "127.0.0.1".into(),
+                public_address: "127.0.0.1:47381".into(),
+                host_name: "家里 Mac Studio".into(),
+                allow_snapshot_handoff: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(host_st.host_status, "listening");
+
+        let invite_st = host_mgr.create_pairing_invite().await.unwrap();
+        let invite = invite_st.active_invite.expect("active invite");
+
+        // 1. Tampered fingerprint must be rejected at TLS handshake
+        let bad_fp = "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000";
+        let err = client_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: None,
+                invite_uri: None,
+                address: Some("127.0.0.1:47381".into()),
+                pair_code: Some(invite.code.clone()),
+                fingerprint: Some(bad_fp.into()),
+                client_name: Some("公司 MacBook".into()),
+            })
+            .await;
+        assert!(err.is_err());
+
+        // 2. Connect cleanly using invite URI (pinned fingerprint + pairing code)
+        let connected = client_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: None,
+                invite_uri: Some(invite.uri.clone()),
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: Some("公司 MacBook".into()),
+            })
+            .await
+            .unwrap();
+        let session_view = connected.client_session.expect("connected session");
+        assert_eq!(session_view.host_name, "家里 Mac Studio");
+        let saved_profile_id = session_view.profile_id.clone();
+
+        // 3. Unary + streaming remote invoke
+        let (stx, mut srx) = mpsc::unbounded_channel();
+        let reply = client_mgr
+            .invoke_remote("sidebar".into(), json!({ "ok": true }), Some(stx))
+            .await
+            .unwrap();
+        assert_eq!(reply["echoCommand"], "sidebar");
+        assert_eq!(srx.recv().await.unwrap()["chunk"], 1);
+        assert_eq!(srx.recv().await.unwrap()["chunk"], 2);
+
+        // 4. Disconnect and reconnect with saved profile (token auth, no pairing code)
+        client_mgr.disconnect_remote().await;
+        let reconnected = client_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: Some(saved_profile_id.clone()),
+                invite_uri: None,
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: None,
+            })
+            .await
+            .unwrap();
+        assert!(reconnected.client_session.is_some());
+
+        // 5. Revoke trusted client from host side -> subsequent reconnect fails
+        let host_after = host_mgr.status().await.unwrap();
+        let cid = host_after.trusted_clients[0].id.clone();
+        host_mgr.revoke_client(&cid).await.unwrap();
+        client_mgr.disconnect_remote().await;
+        let denied = client_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: Some(saved_profile_id),
+                invite_uri: None,
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: None,
+            })
+            .await;
+        assert!(denied.is_err());
+
+        host_mgr.stop_host_server().await;
+        let _ = std::fs::remove_dir_all(host_dir);
+        let _ = std::fs::remove_dir_all(client_dir);
+    }
+}

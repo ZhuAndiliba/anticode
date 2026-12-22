@@ -10,8 +10,14 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{Mutex, broadcast},
+    task::JoinHandle,
+    time::timeout,
+};
 use uuid::Uuid;
+
+const TERMINAL_HISTORY_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -103,6 +109,24 @@ enum SessionBackend {
 pub struct TerminalSession {
     host: String,
     backend: SessionBackend,
+    history: Arc<StdMutex<String>>,
+    broadcaster: broadcast::Sender<TerminalEvent>,
+}
+
+fn push_terminal_history(history: &StdMutex<String>, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Ok(mut buf) = history.lock() {
+        buf.push_str(chunk);
+        if buf.len() > TERMINAL_HISTORY_MAX_BYTES {
+            let mut cut = buf.len() - TERMINAL_HISTORY_MAX_BYTES;
+            while cut < buf.len() && !buf.is_char_boundary(cut) {
+                cut += 1;
+            }
+            buf.drain(..cut);
+        }
+    }
 }
 
 impl TerminalSession {
@@ -182,6 +206,8 @@ impl TerminalSession {
                 writer,
                 killer,
             },
+            history: Arc::new(StdMutex::new(String::new())),
+            broadcaster: broadcast::channel(256).0,
         })
     }
 
@@ -280,6 +306,8 @@ impl TerminalSession {
                 owned_ssh: ssh,
                 reader: StdMutex::new(Some(reader)),
             },
+            history: Arc::new(StdMutex::new(String::new())),
+            broadcaster: broadcast::channel(256).0,
         })
     }
 
@@ -471,12 +499,24 @@ impl TerminalManager {
             });
         };
 
-        let session = match target.transport {
+        let history = Arc::new(StdMutex::new(String::new()));
+        let (broadcaster, _) = broadcast::channel::<TerminalEvent>(256);
+        let history_cb = Arc::clone(&history);
+        let broadcaster_cb = broadcaster.clone();
+        let fanout_event = move |ev: TerminalEvent| {
+            if let TerminalEvent::Output { ref data } = ev {
+                push_terminal_history(&history_cb, data);
+            }
+            let _ = broadcaster_cb.send(ev.clone());
+            on_event(ev);
+        };
+
+        let mut session = match target.transport {
             TargetTransport::Local => {
                 let cmd = build_local_shell_command(cwd);
                 let host_clone = host.clone();
                 tokio::task::spawn_blocking(move || {
-                    TerminalSession::open_pty(host_clone, cmd, cols, rows, on_event, on_done)
+                    TerminalSession::open_pty(host_clone, cmd, cols, rows, fanout_event, on_done)
                 })
                 .await
                 .context("Opening local terminal task failed")??
@@ -485,18 +525,20 @@ impl TerminalManager {
                 let cmd = build_wsl_shell_command(&distro, cwd);
                 let host_clone = host.clone();
                 tokio::task::spawn_blocking(move || {
-                    TerminalSession::open_pty(host_clone, cmd, cols, rows, on_event, on_done)
+                    TerminalSession::open_pty(host_clone, cmd, cols, rows, fanout_event, on_done)
                 })
                 .await
                 .context("Opening WSL terminal task failed")??
             }
             TargetTransport::Ssh(settings) => {
                 TerminalSession::open_dedicated_ssh(
-                    host, *settings, cwd, cols, rows, on_event, on_done,
+                    host, *settings, cwd, cols, rows, fanout_event, on_done,
                 )
                 .await?
             }
         };
+        session.history = history;
+        session.broadcaster = broadcaster;
 
         let mut sessions = self.sessions.lock().await;
         // The shell may already have exited before the session was registered.
@@ -514,6 +556,27 @@ impl TerminalManager {
     pub async fn resize(&self, id: &str, cols: u32, rows: u32) -> Result<()> {
         let session = self.get(id).await?;
         session.resize(cols, rows).await
+    }
+
+    /// Attaches an additional subscriber to an active terminal session, returning the
+    /// buffered tail (up to 64 KiB) and a live broadcast receiver.
+    pub async fn attach(&self, id: &str) -> Result<(String, broadcast::Receiver<TerminalEvent>)> {
+        let session = self.get(id).await?;
+        let backlog = session
+            .history
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Ok((backlog, session.broadcaster.subscribe()))
+    }
+
+    pub async fn list_active(&self) -> Vec<(String, String)> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|(id, sess)| (id.clone(), sess.host.clone()))
+            .collect()
     }
 
     pub async fn close(&self, id: &str) -> Result<()> {

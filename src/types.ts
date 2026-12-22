@@ -555,6 +555,87 @@ export type MobileLinkStatus = {
   connectedPhones: ConnectedPhoneView[];
 };
 
+export type RemoteHostConfig = {
+  enabled: boolean;
+  port: number;
+  bindHost: string;
+  publicAddress: string;
+  hostName: string;
+  allowSnapshotHandoff: boolean;
+};
+
+export type ActiveRemoteInviteView = {
+  code: string;
+  uri: string;
+  address: string;
+  fingerprint: string;
+  expiresAtMs: number;
+};
+
+export type TrustedRemoteClientDevice = {
+  id: string;
+  name: string;
+  system: string;
+  tokenHash: string;
+  pairedAtMs: number;
+  lastSeenMs?: number | null;
+  lastIp?: string | null;
+};
+
+export type ConnectedRemoteClientView = {
+  id: string;
+  name: string;
+  system: string;
+  remoteIp: string;
+  connectedAtMs: number;
+};
+
+export type RemoteClientSessionView = {
+  connected: boolean;
+  profileId: string;
+  hostId: string;
+  hostName: string;
+  address: string;
+  fingerprint: string;
+  appVersion: string;
+  connectedAtMs: number;
+};
+
+export type SavedRemoteProfileView = {
+  id: string;
+  hostId: string;
+  name: string;
+  address: string;
+  fingerprint: string;
+  lastConnectedMs: number;
+};
+
+export type RemoteWorkspaceStatus = {
+  hostEnabled: boolean;
+  hostStatus: "offline" | "listening" | "error" | string;
+  hostError?: string | null;
+  hostId: string;
+  hostName: string;
+  listenPort: number;
+  fingerprint: string;
+  localAddrs: string[];
+  hostConfig: RemoteHostConfig;
+  activeInvite?: ActiveRemoteInviteView | null;
+  trustedClients: TrustedRemoteClientDevice[];
+  connectedClients: ConnectedRemoteClientView[];
+  clientSession?: RemoteClientSessionView | null;
+  savedProfiles: SavedRemoteProfileView[];
+};
+
+export type WorkspaceHandoffSnapshot = {
+  activeHost: string;
+  activeProject: string;
+  activeCascadeId?: string | null;
+  openFiles: string[];
+  activeFile?: string | null;
+  updatedAtMs: number;
+};
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;

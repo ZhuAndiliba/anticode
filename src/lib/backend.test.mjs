@@ -1,0 +1,24 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { LOCAL_ONLY_COMMANDS, extractStreamChannel } from "./backend.ts";
+
+test("LOCAL_ONLY_COMMANDS keeps remote control and window shell commands local", () => {
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_connect"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_disconnect"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_status"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("claim_close_request"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("sidebar"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("send_message"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("terminal_open"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("git_status"), false);
+});
+
+test("extractStreamChannel preserves plain arguments when no Channel is present", () => {
+  const { plainArgs, streamChannel } = extractStreamChannel({
+    host: "local",
+    project: "/repo",
+    count: 10,
+  });
+  assert.equal(streamChannel, null);
+  assert.deepEqual(plainArgs, { host: "local", project: "/repo", count: 10 });
+});
