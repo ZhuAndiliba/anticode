@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 pub use crate::chat_ops::{
     BtwMessage, BtwSideThread, EditResendResult, ErrorDiagnosis, ForkResult, ImageAttachment,
-    LiveActivityEvent, PlanStepItem, SendOptions, SlashCommandItem, StreamTelemetry, TokenGroup,
+    LiveActivityEvent, PlanStepItem, SendOptions, SlashCommandItem, StreamTelemetry,
+    SuggestedUserInputResult, TokenGroup,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

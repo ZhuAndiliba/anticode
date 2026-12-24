@@ -46,6 +46,7 @@ import { createStore } from "solid-js/store";
 import { Portal } from "solid-js/web";
 import { commonText, messages as t } from "../locales/zh-CN";
 import { normalizeApprovalPolicy } from "../lib/conversationApproval";
+import { normalizeReplySuggestionSource } from "../lib/replySuggestions";
 import {
   authMethodLabel,
   effectiveDataDirMode,
@@ -150,6 +151,24 @@ const APPROVAL_POLICY_OPTIONS = [
   { value: "ask", label: zh.approvalPolicyOptionsLabel, description: zh.approvalPolicyOptionsDescription },
   { value: "auto_safe", label: zh.approvalPolicyOptionsLabel2, description: zh.approvalPolicyOptionsDescription2 },
   { value: "auto_all", label: zh.approvalPolicyOptionsLabel3, description: zh.approvalPolicyOptionsDescription3 },
+] as const;
+
+const REPLY_SUGGESTION_SOURCE_OPTIONS = [
+  {
+    value: "auto",
+    label: zh.replySuggestionSourceAutoLabel,
+    description: zh.replySuggestionSourceAutoDesc,
+  },
+  {
+    value: "builtin",
+    label: zh.replySuggestionSourceBuiltinLabel,
+    description: zh.replySuggestionSourceBuiltinDesc,
+  },
+  {
+    value: "native",
+    label: zh.replySuggestionSourceNativeLabel,
+    description: zh.replySuggestionSourceNativeDesc,
+  },
 ] as const;
 
 const PASTE_COLLAPSE_PRESETS = [
@@ -2503,6 +2522,29 @@ export function SettingsView(props: SettingsViewProps) {
                     <span class="switch-slider" />
                   </label>
                 </div>
+
+                <Show when={props.settings.showReplySuggestions !== false}>
+                  <div class="general-divider" />
+
+                  <div class="general-setting-row">
+                    <div class="general-setting-info">
+                      <strong>{zh.replySuggestionSourceLabel}</strong>
+                      <p>{zh.replySuggestionSourceDesc}</p>
+                    </div>
+                    <CustomSelect
+                      class="settings-select"
+                      ariaLabel={zh.replySuggestionSourceLabel}
+                      value={normalizeReplySuggestionSource(props.settings.replySuggestionSource)}
+                      options={REPLY_SUGGESTION_SOURCE_OPTIONS}
+                      disabled={savingSettings()}
+                      onChange={(value) =>
+                        void updateSettings({
+                          replySuggestionSource: normalizeReplySuggestionSource(value),
+                        })
+                      }
+                    />
+                  </div>
+                </Show>
 
                 <div class="general-divider" />
 

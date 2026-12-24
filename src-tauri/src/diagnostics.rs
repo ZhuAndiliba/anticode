@@ -75,6 +75,134 @@ pub struct McpProbeResult {
     pub resolved_path: String,
     pub message: String,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_requirement: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAuthRequirement {
+    Unspecified,
+    None,
+    OAuth,
+}
+
+impl McpAuthRequirement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::None => "none",
+            Self::OAuth => "oauth",
+        }
+    }
+}
+
+/// Parse `ProbeMcpServerAuthResponse.requirement` (supports string enum and numeric 0/1/2).
+pub fn parse_probe_mcp_server_auth_response(response: &Value) -> McpAuthRequirement {
+    let Some(raw) = response.get("requirement") else {
+        return McpAuthRequirement::Unspecified;
+    };
+    if let Some(s) = raw.as_str() {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "MCP_SERVER_AUTH_REQUIREMENT_NONE" | "NONE" => McpAuthRequirement::None,
+            "MCP_SERVER_AUTH_REQUIREMENT_OAUTH" | "OAUTH" => McpAuthRequirement::OAuth,
+            _ => McpAuthRequirement::Unspecified,
+        }
+    } else if let Some(n) = raw.as_i64() {
+        match n {
+            1 => McpAuthRequirement::None,
+            2 => McpAuthRequirement::OAuth,
+            _ => McpAuthRequirement::Unspecified,
+        }
+    } else {
+        McpAuthRequirement::Unspecified
+    }
+}
+
+/// Returns true when an RPC error message indicates the method is unimplemented on an older LS.
+pub fn is_rpc_unimplemented_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unimplemented")
+        || lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("unknown method")
+}
+
+pub fn is_rpc_unimplemented_error(err: &anyhow::Error) -> bool {
+    is_rpc_unimplemented_message(&format!("{err:#}"))
+}
+
+/// Convert a `ProbeMcpServerAuth` RPC payload into a `McpProbeResult`.
+/// Returns `None` for `Unspecified` so callers fall back to HTTP HEAD probing.
+pub fn build_mcp_auth_probe_result(
+    server_url: &str,
+    response: &Value,
+    latency_ms: u64,
+) -> Option<McpProbeResult> {
+    match parse_probe_mcp_server_auth_response(response) {
+        McpAuthRequirement::OAuth => Some(McpProbeResult {
+            ok: true,
+            resolved_path: server_url.to_owned(),
+            message: "HTTP 端点可达，需要 OAuth 授权登录".into(),
+            latency_ms,
+            auth_requirement: Some(McpAuthRequirement::OAuth.as_str().to_owned()),
+        }),
+        McpAuthRequirement::None => Some(McpProbeResult {
+            ok: true,
+            resolved_path: server_url.to_owned(),
+            message: "HTTP 端点可达（无需额外认证）".into(),
+            latency_ms,
+            auth_requirement: Some(McpAuthRequirement::None.as_str().to_owned()),
+        }),
+        McpAuthRequirement::Unspecified => None,
+    }
+}
+
+pub fn format_http_head_probe_message(status: u16) -> String {
+    if matches!(status, 401 | 403) {
+        format!("HTTP 端点可达，但需要认证（状态码 {status}）")
+    } else {
+        format!("HTTP 端点可达（状态码 {status}）")
+    }
+}
+
+/// Probe a remote HTTP/HTTPS MCP server via an already-active LS session's `ProbeMcpServerAuth` RPC.
+/// Silently returns `None` on `< 2.43.0` (`unimplemented`/404), `unspecified`, timeout, or errors
+/// so the caller falls back to the standard HTTP HEAD probe without surfacing an error.
+pub async fn probe_mcp_server_auth_via_ls(
+    remote: &crate::remote::Remote,
+    server_url: &str,
+) -> Option<McpProbeResult> {
+    let started = std::time::Instant::now();
+    let rpc_timeout = Duration::from_secs(6);
+    let resp = match tokio::time::timeout(
+        rpc_timeout,
+        remote.unary_with_timeout(
+            "ProbeMcpServerAuth",
+            json!({ "serverUrl": server_url }),
+            rpc_timeout,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(val)) => val,
+        Ok(Err(err)) => {
+            if !is_rpc_unimplemented_error(&err) {
+                crate::logging::info(&format!(
+                    "ProbeMcpServerAuth fallback to HTTP HEAD for {server_url}: {err:#}"
+                ));
+            }
+            return None;
+        }
+        Err(_) => {
+            crate::logging::info(&format!(
+                "ProbeMcpServerAuth timed out after {}s for {server_url}, falling back to HTTP HEAD",
+                rpc_timeout.as_secs()
+            ));
+            return None;
+        }
+    };
+    let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    build_mcp_auth_probe_result(server_url, &resp, latency_ms)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2975,6 +3103,7 @@ pub async fn probe_mcp_server(
             resolved_path: String::new(),
             message: "未配置启动命令或服务地址".into(),
             latency_ms: 0,
+            auth_requirement: None,
         });
     }
 
@@ -2986,17 +3115,22 @@ pub async fn probe_mcp_server(
         let resp = client.head(cmd).send().await;
         let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         return match resp {
-            Ok(r) => Ok(McpProbeResult {
-                ok: r.status().as_u16() < 500,
-                resolved_path: cmd.to_owned(),
-                message: format!("HTTP 端点可达（状态码 {}）", r.status().as_u16()),
-                latency_ms,
-            }),
+            Ok(r) => {
+                let code = r.status().as_u16();
+                Ok(McpProbeResult {
+                    ok: code < 500,
+                    resolved_path: cmd.to_owned(),
+                    message: format_http_head_probe_message(code),
+                    latency_ms,
+                    auth_requirement: None,
+                })
+            }
             Err(err) => Ok(McpProbeResult {
                 ok: false,
                 resolved_path: cmd.to_owned(),
                 message: format!("HTTP 端点不可达：{err}"),
                 latency_ms,
+                auth_requirement: None,
             }),
         };
     }
@@ -3020,6 +3154,7 @@ pub async fn probe_mcp_server(
                         "未找到指定路径的可执行文件".into()
                     },
                     latency_ms,
+                    auth_requirement: None,
                 });
             }
 
@@ -3049,6 +3184,7 @@ pub async fn probe_mcp_server(
                             "命令在 PATH 中可用".into()
                         },
                         latency_ms,
+                        auth_requirement: None,
                     })
                 }
                 Ok(_) => Ok(McpProbeResult {
@@ -3056,12 +3192,14 @@ pub async fn probe_mcp_server(
                     resolved_path: String::new(),
                     message: format!("本机 PATH 中未找到命令 '{cmd}'"),
                     latency_ms,
+                    auth_requirement: None,
                 }),
                 Err(err) => Ok(McpProbeResult {
                     ok: false,
                     resolved_path: String::new(),
                     message: format!("探测命令失败：{err}"),
                     latency_ms,
+                    auth_requirement: None,
                 }),
             }
         }
@@ -3097,6 +3235,7 @@ exit 1
                     format!("目标主机未找到命令 '{cmd}'")
                 },
                 latency_ms,
+                auth_requirement: None,
             })
         }
     }
@@ -4317,5 +4456,118 @@ sys.stdin.read()
         assert!(dir_res.is_dir);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_probe_mcp_server_auth_enums_and_errors() {
+        // String enum forms
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({
+                "requirement": "MCP_SERVER_AUTH_REQUIREMENT_NONE"
+            })),
+            McpAuthRequirement::None
+        );
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({
+                "requirement": "MCP_SERVER_AUTH_REQUIREMENT_OAUTH"
+            })),
+            McpAuthRequirement::OAuth
+        );
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({
+                "requirement": "MCP_SERVER_AUTH_REQUIREMENT_UNSPECIFIED"
+            })),
+            McpAuthRequirement::Unspecified
+        );
+
+        // Numeric enum forms (0 / 1 / 2) and empty object {}
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({ "requirement": 0 })),
+            McpAuthRequirement::Unspecified
+        );
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({ "requirement": 1 })),
+            McpAuthRequirement::None
+        );
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({ "requirement": 2 })),
+            McpAuthRequirement::OAuth
+        );
+        assert_eq!(
+            parse_probe_mcp_server_auth_response(&json!({})),
+            McpAuthRequirement::Unspecified
+        );
+
+        // Build probe result & camelCase JSON serialization
+        let oauth_res = build_mcp_auth_probe_result(
+            "https://mcp.notion.com/mcp",
+            &json!({ "requirement": "MCP_SERVER_AUTH_REQUIREMENT_OAUTH" }),
+            42,
+        )
+        .expect("oauth result");
+        assert!(oauth_res.ok);
+        assert_eq!(oauth_res.auth_requirement.as_deref(), Some("oauth"));
+        assert_eq!(oauth_res.message, "HTTP 端点可达，需要 OAuth 授权登录");
+        assert_eq!(oauth_res.latency_ms, 42);
+        let oauth_json = serde_json::to_value(&oauth_res).unwrap();
+        assert_eq!(oauth_json["authRequirement"], "oauth");
+
+        let none_res = build_mcp_auth_probe_result(
+            "https://mcp.example.com/sse",
+            &json!({ "requirement": 1 }),
+            15,
+        )
+        .expect("none result");
+        assert!(none_res.ok);
+        assert_eq!(none_res.auth_requirement.as_deref(), Some("none"));
+        assert_eq!(none_res.message, "HTTP 端点可达（无需额外认证）");
+        let none_json = serde_json::to_value(&none_res).unwrap();
+        assert_eq!(none_json["authRequirement"], "none");
+
+        // Unspecified falls back to HTTP HEAD (returns None)
+        assert!(build_mcp_auth_probe_result("https://example.com", &json!({}), 10).is_none());
+        assert!(
+            build_mcp_auth_probe_result(
+                "https://example.com",
+                &json!({ "requirement": "MCP_SERVER_AUTH_REQUIREMENT_UNSPECIFIED" }),
+                10,
+            )
+            .is_none()
+        );
+
+        // `auth_requirement: None` is omitted from serialized JSON
+        let plain = McpProbeResult {
+            ok: true,
+            resolved_path: "https://example.com".into(),
+            message: format_http_head_probe_message(200),
+            latency_ms: 8,
+            auth_requirement: None,
+        };
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("authRequirement").is_none());
+
+        // 404 / unimplemented detection
+        assert!(is_rpc_unimplemented_message(
+            "exa.language_server_pb.LanguageServerService/ProbeMcpServerAuth returned HTTP 404 Not Found"
+        ));
+        assert!(is_rpc_unimplemented_message(
+            "unimplemented: method ProbeMcpServerAuth not implemented"
+        ));
+        assert!(is_rpc_unimplemented_message("unknown method ProbeMcpServerAuth"));
+        assert!(!is_rpc_unimplemented_message("connection refused"));
+
+        // HTTP HEAD fallback wording for 401 / 403 / 200
+        assert_eq!(
+            format_http_head_probe_message(401),
+            "HTTP 端点可达，但需要认证（状态码 401）"
+        );
+        assert_eq!(
+            format_http_head_probe_message(403),
+            "HTTP 端点可达，但需要认证（状态码 403）"
+        );
+        assert_eq!(
+            format_http_head_probe_message(200),
+            "HTTP 端点可达（状态码 200）"
+        );
     }
 }

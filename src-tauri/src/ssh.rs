@@ -74,6 +74,19 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
+fn default_reply_suggestion_source() -> String {
+    "auto".to_owned()
+}
+
+fn sanitize_reply_suggestion_source(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if matches!(lowered.as_str(), "auto" | "builtin" | "native") {
+        lowered
+    } else {
+        default_reply_suggestion_source()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -98,6 +111,8 @@ pub struct AppSettings {
     pub default_model: String,
     pub default_effort: String,
     pub show_reply_suggestions: bool,
+    #[serde(default = "default_reply_suggestion_source")]
+    pub reply_suggestion_source: String,
     pub approval_policy: String,
     pub paste_collapse_threshold: u32,
     pub persist_composer_drafts: bool,
@@ -450,6 +465,8 @@ impl AppSettings {
         } else {
             String::new()
         };
+        self.reply_suggestion_source =
+            sanitize_reply_suggestion_source(&self.reply_suggestion_source);
         let policy = self.approval_policy.trim().to_ascii_lowercase();
         self.approval_policy = if matches!(policy.as_str(), "ask" | "auto_safe" | "auto_all") {
             policy
@@ -502,6 +519,7 @@ impl Default for AppSettings {
             default_model: String::new(),
             default_effort: String::new(),
             show_reply_suggestions: true,
+            reply_suggestion_source: default_reply_suggestion_source(),
             approval_policy: "ask".to_owned(),
             paste_collapse_threshold: 600,
             persist_composer_drafts: false,
@@ -2521,6 +2539,8 @@ mod tests {
         assert_eq!(legacy.low_quota_alert_percent, 15);
         assert_eq!(legacy.stall_hint_minutes, 5);
         assert_eq!(legacy.theme_preset, "default");
+        assert!(legacy.show_reply_suggestions);
+        assert_eq!(legacy.reply_suggestion_source, "auto");
         assert_eq!(legacy.code_font_family, "");
         assert_eq!(legacy.code_font_size, 13.0);
         assert_eq!(legacy.code_line_height, 1.5);
@@ -2566,6 +2586,7 @@ mod tests {
             default_model: "gemini-4-neon".into(),
             default_effort: "high".into(),
             show_reply_suggestions: false,
+            reply_suggestion_source: "native".into(),
             approval_policy: "auto_safe".into(),
             paste_collapse_threshold: 1200,
             persist_composer_drafts: true,
@@ -2586,6 +2607,7 @@ mod tests {
         assert_eq!(value["sendShortcut"], "ctrl_enter");
         assert_eq!(value["defaultEffort"], "high");
         assert_eq!(value["showReplySuggestions"], false);
+        assert_eq!(value["replySuggestionSource"], "native");
         assert_eq!(value["approvalPolicy"], "auto_safe");
         assert_eq!(value["pasteCollapseThreshold"], 1200);
         assert_eq!(value["customKeybindings"]["openBtw"], "Ctrl+Shift+B");
@@ -2660,10 +2682,16 @@ mod tests {
         s.terminal_cursor_style = "invalid".into();
         s.terminal_scrollback = 999_999;
         s.code_font_size = f64::INFINITY;
+        s.reply_suggestion_source = "  Builtin ".into();
         s.sanitize();
         assert_eq!(s.terminal_cursor_style, "block");
         assert_eq!(s.terminal_scrollback, 50_000);
         assert_eq!(s.code_font_size, 13.0);
+        assert_eq!(s.reply_suggestion_source, "builtin");
+
+        s.reply_suggestion_source = "unknown-mode".into();
+        s.sanitize();
+        assert_eq!(s.reply_suggestion_source, "auto");
     }
 
     #[test]

@@ -3154,6 +3154,21 @@ async fn fork_conversation(
 }
 
 #[tauri::command]
+async fn get_suggested_user_input(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+) -> CommandResult<chat_ops::SuggestedUserInputResult> {
+    Box::pin(async {
+        let cascade_id = chat::validate_cascade_id(&cascade_id)?.to_owned();
+        let session = session(&state, &host).await?;
+        chat_ops::get_suggested_user_input(&session.remote, &cascade_id).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn move_conversation_project(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3544,6 +3559,54 @@ async fn list_project_dir(
         .map_err(error)
 }
 
+const MAX_BINARY_PREVIEW_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ProjectBinaryFile {
+    path: String,
+    base64: String,
+    size_bytes: u64,
+    too_large: bool,
+    mime_type: String,
+}
+
+fn clamp_binary_preview_max_bytes(max_bytes: Option<u64>) -> usize {
+    match max_bytes {
+        Some(v) if v > 0 => v.min(MAX_BINARY_PREVIEW_BYTES as u64) as usize,
+        _ => MAX_BINARY_PREVIEW_BYTES,
+    }
+}
+
+fn guess_binary_preview_mime(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("avif") => "image/avif",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("ogv") => "video/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
 #[tauri::command]
 async fn read_project_file(
     state: State<'_, AppState>,
@@ -3557,6 +3620,45 @@ async fn read_project_file(
     files::read(&session.remote, &project, &path)
         .await
         .map_err(error)
+}
+
+#[tauri::command]
+async fn read_project_file_binary(
+    state: State<'_, AppState>,
+    host: String,
+    project: String,
+    path: String,
+    max_bytes: Option<u64>,
+) -> CommandResult<ProjectBinaryFile> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let session = project_session(&state, &host, &project)
+        .await
+        .map_err(error)?;
+    let limit = clamp_binary_preview_max_bytes(max_bytes);
+    let mime_type = guess_binary_preview_mime(&path).to_owned();
+    match files::read_binary(&session.remote, &project, &path, limit)
+        .await
+        .map_err(error)?
+    {
+        files::BinaryReadResult::Bytes(bytes) => {
+            let size_bytes = bytes.len() as u64;
+            Ok(ProjectBinaryFile {
+                path,
+                base64: STANDARD.encode(&bytes),
+                size_bytes,
+                too_large: false,
+                mime_type,
+            })
+        }
+        files::BinaryReadResult::TooLarge(size_bytes) => Ok(ProjectBinaryFile {
+            path,
+            base64: String::new(),
+            size_bytes,
+            too_large: true,
+            mime_type,
+        }),
+    }
 }
 
 #[tauri::command]
@@ -4305,6 +4407,14 @@ async fn probe_mcp_server(
     args: Option<Vec<String>>,
 ) -> CommandResult<diagnostics::McpProbeResult> {
     Box::pin(async {
+        let cmd = command.trim();
+        if (cmd.starts_with("http://") || cmd.starts_with("https://"))
+            && let Ok(active) = session(&state, &host).await
+            && let Some(result) =
+                diagnostics::probe_mcp_server_auth_via_ls(&active.remote, cmd).await
+        {
+            return Ok(result);
+        }
         let target = state.ssh.resolve_target(&host).await?;
         diagnostics::probe_mcp_server(&target, &command, &args.unwrap_or_default()).await
     })
@@ -6083,6 +6193,7 @@ fn main() {
             subscribe_conversation,
             unsubscribe_conversation,
             fork_conversation,
+            get_suggested_user_input,
             move_conversation_project,
             edit_and_resend,
             export_conversation_markdown,
@@ -6095,6 +6206,7 @@ fn main() {
             swarm_stop,
             list_project_dir,
             read_project_file,
+            read_project_file_binary,
             save_project_file,
             create_project_entry,
             rename_project_entry,
@@ -6481,5 +6593,39 @@ mod tests {
                 .unwrap(),
             vec!["/home/me/app".to_owned(), "/home/me/shared".to_owned()]
         );
+    }
+
+    #[test]
+    fn binary_preview_helpers_clamp_limit_and_detect_mime() {
+        assert_eq!(clamp_binary_preview_max_bytes(None), MAX_BINARY_PREVIEW_BYTES);
+        assert_eq!(clamp_binary_preview_max_bytes(Some(0)), MAX_BINARY_PREVIEW_BYTES);
+        assert_eq!(clamp_binary_preview_max_bytes(Some(1024)), 1024);
+        assert_eq!(
+            clamp_binary_preview_max_bytes(Some(u64::MAX)),
+            MAX_BINARY_PREVIEW_BYTES
+        );
+
+        assert_eq!(guess_binary_preview_mime("assets/logo.PNG"), "image/png");
+        assert_eq!(guess_binary_preview_mime("docs/spec.pdf"), "application/pdf");
+        assert_eq!(guess_binary_preview_mime("media/clip.mp4"), "video/mp4");
+        assert_eq!(guess_binary_preview_mime("media/voice.m4a"), "audio/mp4");
+        assert_eq!(
+            guess_binary_preview_mime("bin/unknown.dat"),
+            "application/octet-stream"
+        );
+
+        let payload = serde_json::to_value(ProjectBinaryFile {
+            path: "img/demo.png".into(),
+            base64: "AQID".into(),
+            size_bytes: 3,
+            too_large: false,
+            mime_type: "image/png".into(),
+        })
+        .unwrap();
+        assert_eq!(payload["path"], "img/demo.png");
+        assert_eq!(payload["base64"], "AQID");
+        assert_eq!(payload["sizeBytes"], 3);
+        assert_eq!(payload["tooLarge"], false);
+        assert_eq!(payload["mimeType"], "image/png");
     }
 }

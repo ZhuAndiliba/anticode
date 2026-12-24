@@ -1580,3 +1580,27 @@ All methods in this appendix returned HTTP 404 on the tested standalone HTTPS li
 | Method | Stream | Request | Response |
 |---|---|---|---|
 | `SetUpSession` | B | `s2a.proto.v2.SessionReq` | `s2a.proto.v2.SessionResp` |
+
+---
+
+## LS 2.43.0 新增已接入 RPC（实测记录）
+
+- 发布元数据：`version = 2.43.0`，`execution_id = 5263520628080640`。
+- Standalone 启动：`--https_server_port=<non-zero>` 规避逻辑继续生效，隔离探测 `GetStatus` 返回 `HTTP 200 {}`。
+
+### 1. `exa.language_server_pb.LanguageServerService/ProbeMcpServerAuth` (Unary)
+- **Request**：`{"serverUrl": "<absolute https URL>"}`
+- **Response**：`{"requirement": "MCP_SERVER_AUTH_REQUIREMENT_UNSPECIFIED" | "MCP_SERVER_AUTH_REQUIREMENT_NONE" | "MCP_SERVER_AUTH_REQUIREMENT_OAUTH"}`（兼容数字枚举 `0 / 1 / 2`；proto3 默认值 `UNSPECIFIED` 时返回 `{}`）。
+- **2.43.0 Standalone 实测**：
+  - `https://mcp.notion.com/mcp` → `HTTP 200 {"requirement":"MCP_SERVER_AUTH_REQUIREMENT_OAUTH"}`
+  - `https://example.com` → `HTTP 200 {}`（视为 `UNSPECIFIED`，桌面端自动回退 HTTP HEAD 探测）
+  - `http://127.0.0.1:...` → `HTTP 400 invalid_argument`（LS 2.43.0 校验要求绝对 `https://` URL 且不含 userinfo/fragment；桌面端静默回退 HTTP HEAD 探测）
+  - `< 2.43.0` 旧版 LS 返回 `404` / `unimplemented` 时静默回退 HTTP HEAD 探测。
+
+### 2. `exa.language_server_pb.LanguageServerService/GetSuggestedUserInput` (Unary)
+- **Request**：`{"cascadeId": "<uuid>"}`
+- **Response**：`{"suggestedUserInput": "<string>", "stepIndex": <int32>}`
+- **2.43.0 Standalone 实测**：
+  - 无建议/空会话 → `HTTP 200 {}`（桌面端解析为 `suggestedUserInput: "", stepIndex: -1, supported: true`）
+  - `< 2.43.0` 旧版 LS 返回 `404` / `unimplemented` 时，桌面端返回 `supported: false` 且不抛错弹窗。
+  - 有真实登录态及已完成回复对话时的非空 `suggestedUserInput` 形态留待手工联调复测。

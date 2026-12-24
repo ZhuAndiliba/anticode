@@ -5,7 +5,11 @@ import {
   normalizeEditorTerminalSettings,
   type TerminalCursorStyle,
 } from "./lib/editorTerminalSettings";
-export type { TerminalCursorStyle };
+import {
+  normalizeReplySuggestionSource,
+  type ReplySuggestionSource,
+} from "./lib/replySuggestions";
+export type { ReplySuggestionSource, TerminalCursorStyle };
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -50,6 +54,7 @@ export type AppSettings = {
   defaultModel?: string;
   defaultEffort?: string;
   showReplySuggestions?: boolean;
+  replySuggestionSource?: ReplySuggestionSource;
   approvalPolicy?: ApprovalPolicy | string;
   pasteCollapseThreshold?: number;
   persistComposerDrafts?: boolean;
@@ -88,6 +93,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultModel: "",
   defaultEffort: "",
   showReplySuggestions: true,
+  replySuggestionSource: "auto",
   approvalPolicy: "ask",
   pasteCollapseThreshold: 600,
   customKeybindings: {},
@@ -101,6 +107,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     ...DEFAULT_APP_SETTINGS,
     ...(raw ?? {}),
     ...normalizeEditorTerminalSettings(raw),
+    replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
     hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
@@ -111,11 +118,20 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
   };
 }
 
+export type McpAuthRequirement = "none" | "oauth" | "unspecified";
+
 export type McpProbeResult = {
   ok: boolean;
   resolvedPath: string;
   message: string;
   latencyMs: number;
+  authRequirement?: McpAuthRequirement;
+};
+
+export type SuggestedUserInputResult = {
+  suggestedUserInput: string;
+  stepIndex: number;
+  supported: boolean;
 };
 
 export type StorageStats = {

@@ -29,6 +29,14 @@ pub struct ForkResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SuggestedUserInputResult {
+    pub suggested_user_input: String,
+    pub step_index: i32,
+    pub supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditResendResult {
     pub cascade_id: String,
     pub strategy: String,
@@ -399,6 +407,71 @@ fn format_fork_fallback_error(err: &anyhow::Error) -> anyhow::Error {
     } else {
         anyhow::anyhow!("会话分叉失败：{msg}")
     }
+}
+
+// Suggested user input (LS >= 2.43.0)
+
+pub fn unsupported_suggested_user_input() -> SuggestedUserInputResult {
+    SuggestedUserInputResult {
+        suggested_user_input: String::new(),
+        step_index: -1,
+        supported: false,
+    }
+}
+
+pub fn is_suggested_user_input_unsupported_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unimplemented")
+        || lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("unknown method")
+}
+
+pub fn parse_suggested_user_input_response(response: &Value) -> SuggestedUserInputResult {
+    let suggested_user_input = response
+        .get("suggestedUserInput")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let step_index = response
+        .get("stepIndex")
+        .and_then(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+        })
+        .unwrap_or(-1);
+    SuggestedUserInputResult {
+        suggested_user_input,
+        step_index,
+        supported: true,
+    }
+}
+
+pub async fn get_suggested_user_input(
+    remote: &Remote,
+    cascade_id: &str,
+) -> Result<SuggestedUserInputResult> {
+    let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let resp = match remote
+        .unary_with_timeout(
+            "GetSuggestedUserInput",
+            json!({ "cascadeId": cascade_id }),
+            Duration::from_secs(8),
+        )
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if is_suggested_user_input_unsupported_message(&msg) {
+                return Ok(unsupported_suggested_user_input());
+            }
+            return Err(err);
+        }
+    };
+    Ok(parse_suggested_user_input_response(&resp))
 }
 
 // Move conversation project
@@ -3137,5 +3210,71 @@ side_question_cascade_ids: "../evil"
             payload["items"][0]["item"]["slashCommand"]["info"]["name"],
             "compact"
         );
+    }
+
+    #[test]
+    fn parses_suggested_user_input_and_handles_unsupported_errors() {
+        let parsed = parse_suggested_user_input_response(&json!({
+            "suggestedUserInput": "  继续运行单元测试验证改动  \n",
+            "stepIndex": 12
+        }));
+        assert_eq!(
+            parsed,
+            SuggestedUserInputResult {
+                suggested_user_input: "继续运行单元测试验证改动".into(),
+                step_index: 12,
+                supported: true,
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["suggestedUserInput"], "继续运行单元测试验证改动");
+        assert_eq!(serialized["stepIndex"], 12);
+        assert_eq!(serialized["supported"], true);
+
+        // Empty response `{}` (proto3 default / no suggestion)
+        let empty = parse_suggested_user_input_response(&json!({}));
+        assert_eq!(
+            empty,
+            SuggestedUserInputResult {
+                suggested_user_input: String::new(),
+                step_index: -1,
+                supported: true,
+            }
+        );
+
+        // Stringified stepIndex and whitespace-only input
+        let str_step = parse_suggested_user_input_response(&json!({
+            "suggestedUserInput": "   ",
+            "stepIndex": "0"
+        }));
+        assert_eq!(str_step.suggested_user_input, "");
+        assert_eq!(str_step.step_index, 0);
+        assert!(str_step.supported);
+
+        // Unimplemented / 404 error classification & fallback value
+        assert!(is_suggested_user_input_unsupported_message(
+            "exa.language_server_pb.LanguageServerService/GetSuggestedUserInput returned HTTP 404 Not Found"
+        ));
+        assert!(is_suggested_user_input_unsupported_message(
+            "unimplemented: local: GetSuggestedUserInput: unimplemented"
+        ));
+        assert!(is_suggested_user_input_unsupported_message(
+            "unknown method GetSuggestedUserInput"
+        ));
+        assert!(!is_suggested_user_input_unsupported_message("deadline exceeded"));
+
+        let unsupported = unsupported_suggested_user_input();
+        assert_eq!(
+            unsupported,
+            SuggestedUserInputResult {
+                suggested_user_input: String::new(),
+                step_index: -1,
+                supported: false,
+            }
+        );
+        let unsupported_json = serde_json::to_value(&unsupported).unwrap();
+        assert_eq!(unsupported_json["suggestedUserInput"], "");
+        assert_eq!(unsupported_json["stepIndex"], -1);
+        assert_eq!(unsupported_json["supported"], false);
     }
 }

@@ -19,6 +19,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
 import { CustomSelect } from "./CustomSelect";
+import { Badge } from "./ui";
 import { commonText, settingsExtensionsTabText as zh } from "../locales/zh-CN";
 
 type McpServerItem = {
@@ -558,18 +559,24 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                           <div class="ext-row-path">{srv.sourcePath}</div>
                         </Show>
                         <Show when={probe()}>
-                          {(res) => (
-                            <div class="ext-probe-banner" classList={{ ok: res().ok, bad: !res().ok }}>
-                              <Show when={res().ok} fallback={<XCircle size={13} />}>
-                                <CheckCircle2 size={13} />
-                              </Show>
-                              <span>{res().message}</span>
-                              <Show when={res().resolvedPath}>
-                                <code>{res().resolvedPath}</code>
-                              </Show>
-                              <span class="ext-probe-ms">{res().latencyMs} ms</span>
-                            </div>
-                          )}
+                          {(res) => {
+                            const requiresOAuth = () => res().authRequirement === "oauth";
+                            return (
+                              <div class="ext-probe-banner" classList={{ ok: res().ok, bad: !res().ok }}>
+                                <Show when={res().ok} fallback={<XCircle size={13} />}>
+                                  <CheckCircle2 size={13} />
+                                </Show>
+                                <Show when={requiresOAuth()}>
+                                  <Badge tone="warn">{zh.mcpOAuthBadge}</Badge>
+                                </Show>
+                                <span>{res().message}</span>
+                                <Show when={res().resolvedPath}>
+                                  <code>{res().resolvedPath}</code>
+                                </Show>
+                                <span class="ext-probe-ms">{res().latencyMs} ms</span>
+                              </div>
+                            );
+                          }}
                         </Show>
                       </div>
                       <div class="ext-row-actions">

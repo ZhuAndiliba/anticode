@@ -362,6 +362,9 @@ async fn dispatch_inner(
             )
             .await,
         ),
+        "get_suggested_user_input" => to_json(
+            get_suggested_user_input(state, arg(args, "host")?, arg(args, "cascadeId")?).await,
+        ),
         "move_conversation_project" => to_json(
             move_conversation_project(
                 app.clone(),
@@ -453,6 +456,16 @@ async fn dispatch_inner(
         ),
         "read_project_file" => to_json(
             read_project_file(state, arg(args, "host")?, arg(args, "project")?, arg(args, "path")?).await,
+        ),
+        "read_project_file_binary" => to_json(
+            read_project_file_binary(
+                state,
+                arg(args, "host")?,
+                arg(args, "project")?,
+                arg(args, "path")?,
+                opt_arg(args, "maxBytes")?,
+            )
+            .await,
         ),
         "save_project_file" => to_json(
             save_project_file(
@@ -739,5 +752,114 @@ async fn dispatch_inner(
             Ok(Value::Null)
         }
         other => bail!("远程宿主机不支持命令：{other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    fn extract_dispatched_commands(src: &str) -> Vec<&str> {
+        let body = src
+            .split_once("async fn dispatch_inner(")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let match_body = body
+            .split_once("match command {")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let mut cmds = Vec::new();
+        for line in match_body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("other =>") {
+                break;
+            }
+            if !trimmed.starts_with('"') || !trimmed.contains("=>") {
+                continue;
+            }
+            let arm_lhs = trimmed.split_once("=>").map(|(lhs, _)| lhs).unwrap_or("");
+            for part in arm_lhs.split('|') {
+                let p = part.trim();
+                if let Some(name) = p.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    cmds.push(name);
+                }
+            }
+        }
+        cmds
+    }
+
+    fn extract_invoke_handler_commands(main_src: &str) -> HashSet<&str> {
+        let after = main_src
+            .split_once("tauri::generate_handler![")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let block = after.split_once("])").map(|(b, _)| b).unwrap_or("");
+        block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim().trim_end_matches(',');
+                if trimmed.is_empty() || trimmed.starts_with("//") {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn remote_dispatch_registers_required_commands_without_duplicates() {
+        let dispatch_src = include_str!("remote_dispatch.rs");
+        let main_src = include_str!("main.rs");
+
+        let dispatched = extract_dispatched_commands(dispatch_src);
+        let registered = extract_invoke_handler_commands(main_src);
+
+        // No duplicate arms in remote_dispatch
+        let mut seen = HashSet::new();
+        for &cmd in &dispatched {
+            assert!(
+                seen.insert(cmd),
+                "Duplicate remote_dispatch route for '{cmd}'"
+            );
+        }
+
+        // Key LS 2.43 and core commands must exist in both invoke_handler! and remote_dispatch
+        for required in [
+            "probe_mcp_server",
+            "get_suggested_user_input",
+            "fork_conversation",
+            "get_slash_commands",
+            "ls_status",
+            "ls_fetch_official_releases",
+            "read_project_file_binary",
+        ] {
+            assert!(
+                seen.contains(required),
+                "remote_dispatch is missing required command '{required}'"
+            );
+            assert!(
+                registered.contains(required),
+                "main.rs invoke_handler! is missing required command '{required}'"
+            );
+        }
+
+        // Every dispatched command (except host-internal remote helpers) must exist in invoke_handler!
+        let internal_only: HashSet<&str> = [
+            "terminal_attach",
+            "remote_workspace_get_handoff_snapshot",
+            "remote_workspace_save_handoff_snapshot",
+        ]
+        .into_iter()
+        .collect();
+        for &cmd in &dispatched {
+            if internal_only.contains(cmd) {
+                continue;
+            }
+            assert!(
+                registered.contains(cmd),
+                "remote_dispatch route '{cmd}' is not registered in main.rs invoke_handler!"
+            );
+        }
     }
 }
