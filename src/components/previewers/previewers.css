@@ -109,8 +109,7 @@
   min-width: 0;
   min-height: 0;
   border: 0;
-  color-scheme: light;
-  /* 默认以宿主表面底过渡避免首帧刺眼闪白，color-scheme: light 保障常规白底黑字文档可读 */
+  /* 继承宿主 color-scheme：首帧以宿主表面底过渡不闪白；暗色下普通 light HTML 自动获不透明白底，dark HTML 透出宿主暗底 */
   background: var(--bg-surface);
 }
 
