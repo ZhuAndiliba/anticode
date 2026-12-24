@@ -8,9 +8,6 @@
     "nonstandard-icon-size"
   ],
   "files": {
-    "src/SwarmBoard.tsx": {
-      "nonstandard-icon-size": 14
-    },
     "src/components/AccountAuthModal.tsx": {
       "nonstandard-icon-size": 2
     },
@@ -31,9 +28,6 @@
     },
     "src/components/ContextMenu.tsx": {
       "nonstandard-icon-size": 3
-    },
-    "src/components/CustomSelect.tsx": {
-      "nonstandard-icon-size": 2
     },
     "src/components/DiagnosticsPanel.tsx": {
       "nonstandard-icon-size": 15
@@ -81,7 +75,7 @@
       "nonstandard-icon-size": 12
     },
     "src/components/SettingsShortcutsDataTab.tsx": {
-      "nonstandard-icon-size": 3
+      "nonstandard-icon-size": 2
     },
     "src/components/SettingsView.tsx": {
       "nonstandard-icon-size": 30
