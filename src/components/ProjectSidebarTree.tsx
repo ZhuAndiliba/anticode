@@ -27,16 +27,29 @@ import {
   Trash2,
   X,
 } from "lucide-solid";
-import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import type { ConversationSummary } from "../types";
 import {
   ContextMenu,
   type ContextMenuAnchor,
   type ContextMenuEntry,
 } from "./ContextMenu";
+import { ICON_SIZE } from "./ui";
 import "./ProjectSidebarTree.css";
 import { commonText, compactRelativeTime, projectSidebarTreeText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
+import {
+  clearOrderedSelection,
+  EMPTY_ORDERED_SELECTION,
+  isToggleModifier,
+  navigateOrderedSelection,
+  pruneOrderedSelection,
+  resolveOrderedContextMenu,
+  selectAllOrderedItems,
+  selectOrderedItems,
+  type OrderedNavigationDirection,
+  type OrderedSelection,
+} from "../lib/fileTreeSelection";
 import { pathBasename } from "../lib/paths";
 import { resolveSidebarSwarmPill } from "../lib/sidebarSwarmPill";
 import { formatRelativeTime } from "../lib/time";
@@ -127,6 +140,7 @@ export type ProjectSidebarTreeProps = {
 type MenuTarget =
   | { kind: "project"; project: SidebarProjectItem }
   | { kind: "conversation"; projectPath: string; workspaceId?: string; conv: ConversationSummary }
+  | { kind: "conversation-batch"; cascadeIds: string[] }
   | { kind: "archived"; conv: ConversationSummary };
 
 function workspaceItemKey(project: SidebarProjectItem): string {
@@ -166,15 +180,19 @@ function setHas(
 }
 
 export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element {
+  let treeRootRef: HTMLDivElement | undefined;
+  let lastHostAlias = props.hostAlias;
+  let lastControlledMultiSelect = props.multiSelectMode;
+
   const [localCollapsed, setLocalCollapsed] = createSignal<Set<string>>(new Set());
   const [expandedOverflow, setExpandedOverflow] = createSignal<Set<string>>(new Set());
   const [unmappedCollapsed, setUnmappedCollapsed] = createSignal(false);
   const [archivedOpen, setArchivedOpen] = createSignal(false);
   const [archivedFilter, setArchivedFilter] = createSignal("");
 
-  // Multi-select state
+  // Multi-select & keyboard cursor state
   const [internalMultiSelect, setInternalMultiSelect] = createSignal(false);
-  const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set());
+  const [selection, setSelection] = createSignal<OrderedSelection>(EMPTY_ORDERED_SELECTION);
 
   // Inline editing state
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
@@ -195,13 +213,15 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     props.multiSelectMode !== undefined ? props.multiSelectMode : internalMultiSelect(),
   );
 
+  const selectedIdSet = createMemo(() => new Set(selection().selectedIds));
+
   function setMultiSelect(next: boolean): void {
     if (props.multiSelectMode === undefined) {
       setInternalMultiSelect(next);
     }
     props.onMultiSelectModeChange?.(next);
     if (!next) {
-      setSelectedIds(new Set<string>());
+      setSelection((prev) => clearOrderedSelection(prev));
     }
   }
 
@@ -279,6 +299,19 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     });
   });
 
+  const activeConversationMap = createMemo(() => {
+    const map = new Map<string, ConversationSummary>();
+    for (const proj of orderedProjects()) {
+      for (const conv of sortConversations(proj.conversations)) {
+        map.set(conv.cascadeId, conv);
+      }
+    }
+    for (const conv of unmappedActive()) {
+      map.set(conv.cascadeId, conv);
+    }
+    return map;
+  });
+
   const allSelectableIds = createMemo(() => {
     const ids: string[] = [];
     for (const proj of orderedProjects()) {
@@ -292,52 +325,161 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
     return ids;
   });
 
+  const visibleConversationIds = createMemo(() => {
+    const ids: string[] = [];
+    const limit = overflowLimit();
+    for (const proj of orderedProjects()) {
+      if (isProjectCollapsed(proj)) continue;
+      const list = sortConversations(proj.conversations);
+      const shown =
+        isOverflowExpanded(workspaceItemKey(proj)) || list.length <= limit
+          ? list
+          : list.slice(0, limit);
+      for (const conv of shown) {
+        ids.push(conv.cascadeId);
+      }
+    }
+    if (!unmappedCollapsed()) {
+      const list = unmappedActive();
+      const shown =
+        isOverflowExpanded("__unmapped__") || list.length <= limit
+          ? list
+          : list.slice(0, limit);
+      for (const conv of shown) {
+        ids.push(conv.cascadeId);
+      }
+    }
+    return ids;
+  });
+
+  createEffect(() => {
+    const host = props.hostAlias;
+    if (host !== lastHostAlias) {
+      lastHostAlias = host;
+      setSelection(EMPTY_ORDERED_SELECTION);
+      if (props.multiSelectMode === undefined) {
+        setInternalMultiSelect(false);
+      }
+    }
+  });
+
+  createEffect(() => {
+    const mode = props.multiSelectMode;
+    if (lastControlledMultiSelect === true && mode === false) {
+      setSelection((prev) => clearOrderedSelection(prev));
+    }
+    lastControlledMultiSelect = mode;
+  });
+
+  createEffect(() => {
+    const validIds = allSelectableIds();
+    setSelection((prev) => pruneOrderedSelection(prev, validIds));
+  });
+
   const selectedCount = createMemo(() => {
     const activeSet = new Set(allSelectableIds());
     let count = 0;
-    for (const id of selectedIds()) {
+    for (const id of selection().selectedIds) {
       if (activeSet.has(id)) count += 1;
     }
     return count;
   });
 
+  const showBatchBar = createMemo(() => multiSelectActive() || selectedCount() > 1);
+
   function getSelectedValidIds(): string[] {
     const activeSet = new Set(allSelectableIds());
     const result: string[] = [];
-    for (const id of selectedIds()) {
+    for (const id of selection().selectedIds) {
       if (activeSet.has(id)) result.push(id);
     }
     return result;
   }
 
-  function toggleSelectId(cascadeId: string): void {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(cascadeId)) next.delete(cascadeId);
-      else next.add(cascadeId);
-      return next;
-    });
+  function focusConversationRow(cascadeId: string | null): void {
+    if (!cascadeId || !treeRootRef) return;
+    const rows = treeRootRef.querySelectorAll<HTMLElement>(".ag-tree-conv-row[data-conv-id]");
+    for (const row of rows) {
+      if (row.dataset.convId === cascadeId) {
+        row.focus();
+        row.scrollIntoView({ block: "nearest" });
+        return;
+      }
+    }
+  }
+
+  function toggleSelectId(cascadeId: string, range = false): void {
+    setSelection((prev) =>
+      selectOrderedItems(prev, visibleConversationIds(), cascadeId, {
+        range,
+        toggle: !range,
+        defaultAnchorId: props.selectedCascadeId ?? null,
+      }),
+    );
   }
 
   function toggleSelectAll(): void {
     const all = allSelectableIds();
     if (all.length === 0) return;
     if (selectedCount() >= all.length) {
-      setSelectedIds(new Set<string>());
+      setSelection((prev) => clearOrderedSelection(prev));
     } else {
-      setSelectedIds(new Set<string>(all));
+      setSelection((prev) => selectAllOrderedItems(prev, all));
     }
   }
 
   function enterMultiSelectWith(cascadeId?: string): void {
     setMultiSelect(true);
     if (cascadeId) {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        next.add(cascadeId);
-        return next;
+      setSelection((prev) => {
+        if (prev.selectedIds.includes(cascadeId)) {
+          return { ...prev, focusedId: cascadeId, anchorId: cascadeId };
+        }
+        return selectOrderedItems(prev, visibleConversationIds(), cascadeId, { toggle: true });
       });
     }
+  }
+
+  function runBatchArchive(cascadeIds: string[]): void {
+    if (cascadeIds.length === 0) return;
+    if (props.onBatchArchiveConversations) {
+      void props.onBatchArchiveConversations(cascadeIds);
+    } else if (props.onArchiveConversation) {
+      const map = activeConversationMap();
+      for (const id of cascadeIds) {
+        const conv = map.get(id);
+        if (conv) void props.onArchiveConversation(conv, true);
+      }
+    }
+    setMultiSelect(false);
+  }
+
+  function runBatchDelete(cascadeIds: string[]): void {
+    if (cascadeIds.length === 0) return;
+    if (props.onBatchDeleteConversations) {
+      void props.onBatchDeleteConversations(cascadeIds);
+    } else if (props.onDeleteConversation) {
+      const map = activeConversationMap();
+      for (const id of cascadeIds) {
+        const conv = map.get(id);
+        if (conv) void props.onDeleteConversation(conv);
+      }
+    }
+    setMultiSelect(false);
+  }
+
+  function resolveConversationMenuTarget(
+    projectPath: string,
+    conv: ConversationSummary,
+    workspaceId?: string,
+  ): MenuTarget {
+    const scopeIds = multiSelectActive() ? allSelectableIds() : visibleConversationIds();
+    const res = resolveOrderedContextMenu(selection(), scopeIds, conv.cascadeId);
+    setSelection(res.selection);
+    if (res.isBatch) {
+      return { kind: "conversation-batch", cascadeIds: res.targetIds };
+    }
+    return { kind: "conversation", projectPath, workspaceId, conv };
   }
 
   function resolveConversationStatus(conv: ConversationSummary): ConversationStatusBadge {
@@ -598,6 +740,33 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
       ];
     }
 
+    if (target.kind === "conversation-batch") {
+      const ids = target.cascadeIds;
+      const count = ids.length;
+      return [
+        {
+          id: "conv-batch-archive",
+          label: `${zh.span3}（${count} 项）`,
+          icon: <Archive size={ICON_SIZE.sm} />,
+          onSelect: () => runBatchArchive(ids),
+        },
+        {
+          id: "conv-batch-delete",
+          label: `${zh.span4}（${count} 项）`,
+          icon: <Trash2 size={ICON_SIZE.sm} />,
+          tone: "danger",
+          onSelect: () => runBatchDelete(ids),
+        },
+        { type: "divider", id: "div-conv-batch-1" },
+        {
+          id: "conv-batch-clear",
+          label: multiSelectActive() ? zh.contextMenuItems6 : "取消多选",
+          icon: <X size={ICON_SIZE.sm} />,
+          onSelect: () => setMultiSelect(false),
+        },
+      ];
+    }
+
     const { conv, projectPath, workspaceId } = target;
     const currentKey = normalizePathKey(projectPath);
     const moveTargets: ContextMenuEntry[] = orderedProjects().map((proj) => {
@@ -697,27 +866,115 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
   function renderConversationRow(projectPath: string, conv: ConversationSummary, workspaceId?: string): JSX.Element {
     const isActive = () => props.selectedCascadeId === conv.cascadeId;
     const isEditing = () => editingConvId() === conv.cascadeId;
-    const isChecked = () => selectedIds().has(conv.cascadeId);
+    const isChecked = () => selectedIdSet().has(conv.cascadeId);
     const badge = () => resolveConversationStatus(conv);
     const displayTitle = () => conv.title || UNTITLED_LABEL;
     const timeText = () => formatRelativeTime(conv.updatedAt ?? conv.createdAt, compactRelativeTime, 30);
 
-    function handleRowClick(): void {
-      if (isEditing()) return;
-      if (multiSelectActive()) {
-        toggleSelectId(conv.cascadeId);
-        return;
+    function openConversation(): void {
+      if (!multiSelectActive()) {
+        setSelection({
+          selectedIds: [],
+          focusedId: conv.cascadeId,
+          anchorId: conv.cascadeId,
+        });
       }
       props.onSelectConversation?.(projectPath, conv, workspaceId);
+    }
+
+    function handleRowClick(event: MouseEvent): void {
+      if (isEditing()) return;
+      const range = event.shiftKey;
+      const toggle = isToggleModifier(event);
+      if (range || toggle) {
+        (event.currentTarget as HTMLElement).focus({ preventScroll: true });
+        setSelection((prev) =>
+          selectOrderedItems(prev, visibleConversationIds(), conv.cascadeId, {
+            range,
+            toggle,
+            defaultAnchorId: props.selectedCascadeId ?? null,
+          }),
+        );
+        return;
+      }
+      if (multiSelectActive()) {
+        toggleSelectId(conv.cascadeId, false);
+        return;
+      }
+      openConversation();
+    }
+
+    function handleRowKeyDown(e: KeyboardEvent): void {
+      if (isEditing() || e.target !== e.currentTarget) return;
+
+      let navDir: OrderedNavigationDirection | null = null;
+      if (e.key === "ArrowDown") navDir = "down";
+      else if (e.key === "ArrowUp") navDir = "up";
+      else if (e.key === "Home") navDir = "first";
+      else if (e.key === "End") navDir = "last";
+
+      if (navDir) {
+        e.preventDefault();
+        const next = navigateOrderedSelection(selection(), visibleConversationIds(), navDir, {
+          extend: e.shiftKey,
+          fallbackFocusId: conv.cascadeId,
+          preserveSelection: multiSelectActive(),
+        });
+        setSelection(next);
+        focusConversationRow(next.focusedId);
+        return;
+      }
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        openConversation();
+        return;
+      }
+
+      if (e.key === " ") {
+        e.preventDefault();
+        if (multiSelectActive() || isToggleModifier(e) || selectedCount() > 0) {
+          toggleSelectId(conv.cascadeId, e.shiftKey);
+        } else {
+          openConversation();
+        }
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (!menuOpen() && (selectedCount() > 0 || multiSelectActive())) {
+          e.preventDefault();
+          e.stopPropagation();
+          setMultiSelect(false);
+        }
+        return;
+      }
+
+      if ((e.key === "a" || e.key === "A") && isToggleModifier(e)) {
+        e.preventDefault();
+        setSelection((prev) => selectAllOrderedItems(prev, visibleConversationIds()));
+        return;
+      }
+
+      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        openMenuAt(
+          { x: Math.round(rect.left + 24), y: Math.round(rect.bottom + 2), trigger: e.currentTarget as HTMLElement },
+          resolveConversationMenuTarget(projectPath, conv, workspaceId),
+        );
+      }
     }
 
     return (
       <div
         class="ag-tree-conv-row"
+        data-conv-id={conv.cascadeId}
         classList={{
           "is-active": isActive(),
           "is-offline": !props.hostOnline,
-          "is-checked": multiSelectActive() && isChecked(),
+          "is-checked": isChecked(),
           "is-editing": isEditing(),
           "is-unread": badge() === "unread",
           "is-approval": badge() === "awaitingApproval",
@@ -740,16 +997,29 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
           e.dataTransfer.setData("text/plain", zh.renderConversationRow(displayTitle(), conv.cascadeId));
         }}
         role="button"
+        aria-selected={isChecked()}
         tabIndex={0}
-        onClick={handleRowClick}
-        onContextMenu={(e) => openMenuFromMouse(e, { kind: "conversation", projectPath, workspaceId, conv })}
-        onKeyDown={(e) => {
-          if (isEditing() || e.target !== e.currentTarget) return;
-          if (e.key === "Enter" || e.key === " ") {
+        onMouseDown={(e) => {
+          if (!isEditing() && (e.shiftKey || isToggleModifier(e))) {
             e.preventDefault();
-            handleRowClick();
           }
         }}
+        onFocus={() => {
+          setSelection((prev) =>
+            prev.focusedId === conv.cascadeId
+              ? prev
+              : {
+                  ...prev,
+                  focusedId: conv.cascadeId,
+                  anchorId: prev.anchorId ?? conv.cascadeId,
+                },
+          );
+        }}
+        onClick={(e) => handleRowClick(e)}
+        onContextMenu={(e) =>
+          openMenuFromMouse(e, resolveConversationMenuTarget(projectPath, conv, workspaceId))
+        }
+        onKeyDown={(e) => handleRowKeyDown(e)}
       >
         <Show when={multiSelectActive()}>
           <button
@@ -760,7 +1030,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
             aria-pressed={isChecked()}
             onClick={(e) => {
               e.stopPropagation();
-              toggleSelectId(conv.cascadeId);
+              toggleSelectId(conv.cascadeId, e.shiftKey);
             }}
           >
             <Show when={isChecked()} fallback={<Square size={13} />}>
@@ -862,7 +1132,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 title={commonText.moreActions}
                 aria-label={commonText.moreActions}
                 onClick={(e) =>
-                  openMenuFromButton(e, { kind: "conversation", projectPath, conv })
+                  openMenuFromButton(e, resolveConversationMenuTarget(projectPath, conv, workspaceId))
                 }
               >
                 <MoreHorizontal size={12} />
@@ -875,8 +1145,29 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
   }
 
   return (
-    <div class="ag-project-tree" data-host={props.hostAlias}>
-      <Show when={multiSelectActive()}>
+    <div
+      ref={treeRootRef}
+      class="ag-project-tree"
+      data-host={props.hostAlias}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || menuOpen()) return;
+        const targetEl = e.target as HTMLElement | null;
+        if (
+          targetEl &&
+          (targetEl.tagName === "INPUT" ||
+            targetEl.tagName === "TEXTAREA" ||
+            targetEl.isContentEditable)
+        ) {
+          return;
+        }
+        if (selectedCount() > 0 || multiSelectActive()) {
+          e.preventDefault();
+          e.stopPropagation();
+          setMultiSelect(false);
+        }
+      }}
+    >
+      <Show when={showBatchBar()}>
         <div class="ag-tree-batch-bar" role="toolbar" aria-label={zh.ariaLabel}>
           <div class="ag-tree-batch-top">
             <button
@@ -905,12 +1196,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               type="button"
               class="ag-tree-batch-btn"
               disabled={selectedCount() === 0}
-              onClick={() => {
-                const ids = getSelectedValidIds();
-                if (ids.length === 0) return;
-                void props.onBatchArchiveConversations?.(ids);
-                setMultiSelect(false);
-              }}
+              onClick={() => runBatchArchive(getSelectedValidIds())}
             >
               <Archive size={12} />
               <span>{zh.span3}</span>
@@ -919,12 +1205,7 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
               type="button"
               class="ag-tree-batch-btn is-danger"
               disabled={selectedCount() === 0}
-              onClick={() => {
-                const ids = getSelectedValidIds();
-                if (ids.length === 0) return;
-                void props.onBatchDeleteConversations?.(ids);
-                setMultiSelect(false);
-              }}
+              onClick={() => runBatchDelete(getSelectedValidIds())}
             >
               <Trash2 size={12} />
               <span>{zh.span4}</span>

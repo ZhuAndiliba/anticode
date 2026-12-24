@@ -8,8 +8,10 @@ import {
   Columns2,
   Copy,
   ExternalLink,
+  Eye,
   FileCode,
   FilePlus,
+  FileWarning,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -25,11 +27,15 @@ import {
 import type { editor } from "monaco-editor";
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
+import { Dynamic } from "solid-js/web";
 import { askConfirm } from "./components/ConfirmDialog";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./components/ContextMenu";
 import { FileTypeIcon } from "./components/FileTypeIcon";
-import { MarkdownMessage } from "./components/MarkdownMessage";
+import type { LightboxItem } from "./components/LightboxModal";
+import type { MermaidBlockLabels } from "./components/MermaidBlock";
+import { BINARY_PREVIEW_MAX_BYTES, defaultPreviewRegistry } from "./components/previewers";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { Button, EmptyState, ICON_SIZE } from "./components/ui";
 import { commonText, editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
 import "./project-files.css";
@@ -37,6 +43,7 @@ import { projectFilesText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
 import { formatFileCitation } from "./lib/droppedFiles";
 import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
+import type { PreviewFileDescriptor, PreviewMatchResult, Previewer } from "./lib/previewRegistry";
 import { workspaceSearchColumns } from "./lib/workspaceSearch";
 import { toProjectRelativePath } from "./lib/paths";
 import { buildMonacoEditorOptions, type CodeFontSettings } from "./lib/editorTerminalSettings";
@@ -44,20 +51,38 @@ import { buildWorkspaceRootEntries, resolveWorkspaceTargetPath } from "./lib/wor
 
 type Entry = { name: string; directory: boolean };
 type Directory = { entries?: Entry[]; loading?: boolean; error?: string };
+type ProjectBinaryFile = {
+  path: string;
+  base64: string;
+  sizeBytes: number;
+  tooLarge: boolean;
+  mimeType: string;
+};
+
+type TabViewMode = "code" | "split" | "preview";
+
 type Tab = {
   key: string;
   rootPath: string;
   path: string;
-  saved: string;
-  model: editor.ITextModel;
-  listener: { dispose(): void };
+  kind: "text" | "binary";
+  /** 文本 Tab 专属字段 */
+  saved?: string;
+  model?: editor.ITextModel;
+  listener?: { dispose(): void };
   view?: editor.ICodeEditorViewState | null;
+  sizeBytes?: number;
+  /** 二进制预览 Tab 专属字段 */
+  binaryUrl?: string | null;
+  binaryData?: Uint8Array | null;
+  binaryTooLarge?: boolean;
+  binarySizeBytes?: number;
+  mimeType?: string;
 };
 type Action = { rootPath: string; directory: boolean; path: string } & (
   | { kind: "create" }
   | { kind: "delete" | "rename"; name: string }
 );
-type MdViewMode = "code" | "split" | "preview";
 type RowMenuState = ContextMenuAnchor & {
   key: string;
   rootPath: string;
@@ -108,6 +133,8 @@ export type ProjectFilesProps = {
   onRevealInExplorer?: (path: string) => void;
   onOpenInExternalEditor?: (path: string, line?: number) => void;
   onPreviewHtml?: (path: string) => void;
+  onOpenLightbox?: (item: LightboxItem) => void;
+  mermaidLabels?: MermaidBlockLabels;
   codeFont?: Partial<CodeFontSettings>;
   closeActiveTabSeq?: number;
 };
@@ -243,10 +270,46 @@ const toFullProjectPath = (project: string, relPath: string) => {
 };
 const filename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 const inEntry = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
-const isMarkdownPath = (path: string) => /\.(md|mdx|markdown)$/i.test(path);
 const actionTitle = (action: Action) =>
   action.kind === "rename" ? commonText.rename : action.kind === "delete" ? commonText.delete : action.directory ? t.newFolder : t.newFile;
 const describeError = (message: string, error: unknown) => `${message}：${t.errors[String(error)] ?? String(error)}`;
+
+const utf8Encoder = new TextEncoder();
+const measureUtf8Bytes = (text: string) => utf8Encoder.encode(text).byteLength;
+
+function decodeBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const clean = base64.replace(/\s+/g, "");
+  if (!clean) return new Uint8Array(new ArrayBuffer(0));
+  const binary = atob(clean);
+  const len = binary.length;
+  const buffer = new ArrayBuffer(len);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function createBinaryBlobUrl(base64: string, mimeType: string): { bytes: Uint8Array<ArrayBuffer>; url: string } {
+  const bytes = decodeBase64ToBytes(base64);
+  const blob = new Blob([bytes], { type: mimeType || "application/octet-stream" });
+  return { bytes, url: URL.createObjectURL(blob) };
+}
+
+function revokeTabBinaryUrl(tab: Tab) {
+  if (tab.binaryUrl) {
+    URL.revokeObjectURL(tab.binaryUrl);
+    tab.binaryUrl = null;
+  }
+  tab.binaryData = null;
+}
+
+function formatByteSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 
 export default function ProjectFiles(props: ProjectFilesProps) {
@@ -284,8 +347,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const [mutating, setMutating] = createSignal(false);
   const [editorReady, setEditorReady] = createSignal(false);
   const [explorerWidth, setExplorerWidth] = createSignal<number>(readExplorerWidth());
-  const [mdMode, setMdMode] = createSignal<MdViewMode>("code");
-  const [mdContent, setMdContent] = createSignal("");
+  const [tabViewModes, setTabViewModes] = createSignal<Record<string, TabViewMode>>({});
+  const [activeContent, setActiveContent] = createSignal("");
   const [rowMenu, setRowMenu] = createSignal<RowMenuState | null>(null);
   const [directoryRevealPath, setDirectoryRevealPath] = createSignal<string>();
 
@@ -316,17 +379,72 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     return () => sameConnection() && intent === openIntent && (!request || props.openFileRequest?.nonce === request.nonce);
   }
 
-  const activeIsMarkdown = createMemo(() => {
+  function buildTabFileDescriptor(tab: Tab): PreviewFileDescriptor {
+    return {
+      path: tab.path,
+      name: filename(tab.path),
+      sizeBytes: tab.kind === "binary" ? tab.binarySizeBytes : tab.sizeBytes,
+      mimeType: tab.mimeType,
+      isBinary: tab.kind === "binary",
+    };
+  }
+
+  function matchTabPreviewer(tab: Tab): PreviewMatchResult {
+    return defaultPreviewRegistry.match(buildTabFileDescriptor(tab));
+  }
+
+  function resolveTabViewMode(tab: Tab, previewer: Previewer | null): TabViewMode {
+    if (tab.kind === "binary") return "preview";
+    if (!previewer) return "code";
+    if (previewer.binary) return "preview";
+    const stored = tabViewModes()[tab.key];
+    if (stored) {
+      if (stored === "split" && !previewer.supportsSplit) return "preview";
+      return stored;
+    }
+    return previewer.defaultMode;
+  }
+
+  function setTabViewMode(tabKey: string, mode: TabViewMode) {
+    setTabViewModes((old) => (old[tabKey] === mode ? old : { ...old, [tabKey]: mode }));
+  }
+
+  function setActiveViewMode(mode: TabViewMode) {
     const tab = active();
-    return tab ? isMarkdownPath(tab.path) : false;
+    if (!tab || tab.kind === "binary") return;
+    setTabViewMode(tab.key, mode);
+  }
+
+  const activePreviewMatch = createMemo<PreviewMatchResult | null>(() => {
+    const tab = active();
+    if (!tab) return null;
+    return matchTabPreviewer(tab);
   });
+
+  const activePreviewer = createMemo<Previewer | null>(() => {
+    const tab = active();
+    if (!tab) return null;
+    if (tab.kind === "binary" && tab.binaryTooLarge) return null;
+    return activePreviewMatch()?.previewer ?? null;
+  });
+
+  const activeIsBinary = createMemo(() => active()?.kind === "binary");
 
   const activeIsHtml = createMemo(() => {
     const tab = active();
     return tab ? /\.html?$/i.test(tab.path) : false;
   });
 
-  const effectiveMdMode = createMemo<MdViewMode>(() => (activeIsMarkdown() ? mdMode() : "code"));
+  const effectiveViewMode = createMemo<TabViewMode>(() => {
+    const tab = active();
+    if (!tab) return "code";
+    return resolveTabViewMode(tab, activePreviewer());
+  });
+
+  const activeFileDescriptor = createMemo<PreviewFileDescriptor | null>(() => {
+    const tab = active();
+    return tab ? buildTabFileDescriptor(tab) : null;
+  });
 
   function flashHint(message: string) {
     setStatusHint(message);
@@ -443,26 +561,28 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     const tab = active();
     if (!tab) return;
     const citedPath = displayRelPath(tab.rootPath, tab.path);
-    const sel = instance?.getSelection();
-    if (sel && !sel.isEmpty()) {
-      const startLine = sel.startLineNumber;
-      const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
-      const citation = startLine === endLine ? `@${citedPath}#L${startLine}` : `@${citedPath}#L${startLine}-L${endLine}`;
-      emitCitation(citation);
-      return;
+    if (tab.kind === "text" && tab.model && effectiveViewMode() !== "preview" && instance?.getModel() === tab.model) {
+      const sel = instance.getSelection();
+      if (sel && !sel.isEmpty()) {
+        const startLine = sel.startLineNumber;
+        const endLine = sel.endColumn === 1 && sel.endLineNumber > startLine ? sel.endLineNumber - 1 : sel.endLineNumber;
+        const citation = startLine === endLine ? `@${citedPath}#L${startLine}` : `@${citedPath}#L${startLine}-L${endLine}`;
+        emitCitation(citation);
+        return;
+      }
+      const pos = instance.getPosition();
+      if (pos) {
+        emitCitation(`@${citedPath}#L${pos.lineNumber}`);
+        return;
+      }
     }
-    const pos = instance?.getPosition();
-    if (pos) {
-      emitCitation(`@${citedPath}#L${pos.lineNumber}`);
-    } else {
-      emitCitation(`@${citedPath}`);
-    }
+    emitCitation(`@${citedPath}`);
   }
 
   function citeSelectedCode() {
     const tab = active();
     const model = instance?.getModel();
-    if (!tab || !model || !props.onCiteSelectedCode) return;
+    if (!tab || tab.kind !== "text" || !tab.model || model !== tab.model || !props.onCiteSelectedCode) return;
     const selections = (instance?.getSelections() ?? []).filter((selection) => !selection.isEmpty())
       .sort((a, b) => a.startLineNumber - b.startLineNumber || a.startColumn - b.startColumn);
     if (!selections.length) {
@@ -584,47 +704,69 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     if (!editorReady() || !instance) return;
     const next = active();
     if (current !== next) {
-      if (current) current.view = instance.saveViewState();
+      if (current?.kind === "text" && current.model) current.view = instance.saveViewState();
       highlightDecorations?.clear();
-      instance.setModel(next?.model ?? null);
-      if (next?.view) instance.restoreViewState(next.view);
+      instance.setModel(next?.kind === "text" ? (next.model ?? null) : null);
+      if (next?.kind === "text" && next.model && next.view) instance.restoreViewState(next.view);
       current = next;
-    }
-    if (next && isMarkdownPath(next.path)) {
-      setMdContent(next.model.getValue());
-    } else {
-      setMdContent("");
     }
   });
 
-  // Relayout Monaco when toggling Markdown preview modes or becoming visible
+  // 同步文本预览内容（切入预览/分屏或切换 Tab 时立即同步最新文本，纯源码编辑时不额外拷贝）
   createEffect(() => {
-    const mode = effectiveMdMode();
+    const next = active();
+    const mode = effectiveViewMode();
+    if (next?.kind === "text" && next.model && mode !== "code") {
+      setActiveContent(next.model.getValue());
+    } else if (!next || next.kind !== "text") {
+      setActiveContent("");
+    }
+  });
+
+  // Relayout Monaco when toggling preview modes or becoming visible
+  createEffect(() => {
+    const mode = effectiveViewMode();
     const isVis = props.visible;
-    const hasTab = !!active();
-    if (isVis && hasTab && mode !== "preview" && instance) {
+    const tab = active();
+    if (isVis && tab && tab.kind === "text" && mode !== "preview" && instance) {
       requestAnimationFrame(() => instance?.layout());
     }
   });
 
+  function ensureCodeVisibleForLine(tab: Tab) {
+    if (tab.kind !== "text") return;
+    const previewer = matchTabPreviewer(tab).previewer;
+    const currentMode = resolveTabViewMode(tab, previewer);
+    if (currentMode === "preview") {
+      setTabViewMode(tab.key, previewer?.supportsSplit ? "split" : "code");
+    }
+  }
+
   function activate(tab: Tab, stillCurrent: () => boolean, location?: FileLocation) {
     if (!stillCurrent() || !tabs().includes(tab)) return;
     const focus = props.visible;
-    setActive(tab);
+    batch(() => {
+      if (location?.startLine !== undefined) {
+        ensureCodeVisibleForLine(tab);
+      }
+      setActive(tab);
+    });
+    if (tab.kind !== "text" || !tab.model) return;
     if (!focus && location?.startLine === undefined) return;
 
     requestAnimationFrame(() => {
       // The active-tab effect owns model changes and view-state restoration.
       if (!stillCurrent() || active() !== tab || !instance || instance.getModel() !== tab.model) return;
       if (location) revealAndHighlight(instance, tab, location);
-      if (focus && props.visible && effectiveMdMode() !== "preview") instance.focus();
+      if (focus && props.visible && effectiveViewMode() !== "preview") instance.focus();
     });
   }
 
   function updateDirty(tab: Tab) {
+    if (tab.kind !== "text" || !tab.model) return;
     setDirty((old) => {
       const next = new Set(old);
-      if (value(tab) !== tab.saved) next.add(tab);
+      if (value(tab) !== (tab.saved ?? "")) next.add(tab);
       else next.delete(tab);
       return next;
     });
@@ -632,7 +774,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   // Monaco's TextDefined preference preserves the buffer's EOL and the second argument its BOM.
   const editorTextPreference = 0;
-  const value = (tab: Tab) => tab.model.getValue(editorTextPreference, true);
+  const value = (tab: Tab) => (tab.model ? tab.model.getValue(editorTextPreference, true) : "");
 
   function makeTab(
     monaco: Awaited<ReturnType<typeof startEditor>>,
@@ -640,6 +782,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     path: string,
     content: string,
     saved = content,
+    sizeBytes = measureUtf8Bytes(content),
   ): Tab {
     const uri = monaco.Uri.from({
       scheme: "ssh",
@@ -656,16 +799,47 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       key,
       rootPath,
       path,
+      kind: "text",
       model,
       saved,
+      sizeBytes,
       listener: model.onDidChangeContent(() => {
         updateDirty(tab);
-        if (untrack(active) === tab && isMarkdownPath(tab.path)) {
-          setMdContent(tab.model.getValue());
+        if (untrack(active) === tab && untrack(effectiveViewMode) !== "code" && tab.model) {
+          setActiveContent(tab.model.getValue());
         }
       }),
     };
     return tab;
+  }
+
+  function makeBinaryTab(rootPath: string, path: string, payload: ProjectBinaryFile): Tab {
+    const key = scopedKey(rootPath, path);
+    if (payload.tooLarge) {
+      return {
+        key,
+        rootPath,
+        path,
+        kind: "binary",
+        binaryUrl: null,
+        binaryData: null,
+        binaryTooLarge: true,
+        binarySizeBytes: payload.sizeBytes,
+        mimeType: payload.mimeType,
+      };
+    }
+    const { bytes, url } = createBinaryBlobUrl(payload.base64, payload.mimeType);
+    return {
+      key,
+      rootPath,
+      path,
+      kind: "binary",
+      binaryUrl: url,
+      binaryData: bytes,
+      binaryTooLarge: false,
+      binarySizeBytes: payload.sizeBytes,
+      mimeType: payload.mimeType,
+    };
   }
 
   function loadTab(rootPath: string, path: string): Promise<Tab | undefined> {
@@ -677,23 +851,98 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
     // Share only the read/model creation, not the caller's navigation intent.
     const sameConnection = captureConnection();
+    const preMatch = defaultPreviewRegistry.match({ path });
+    const wantsBinary = Boolean(preMatch.previewer?.binary);
     awaiting(key, true);
-    const read = callRoot<string>(rootPath, "read_project_file", { path }).then(async (content) => {
-      if (!sameConnection()) return;
-      const monaco = await startEditor();
-      if (!sameConnection()) return;
-      const already = tabs().find((tab) => tab.key === key);
-      if (already) return already;
-      const tab = makeTab(monaco, rootPath, path, content);
-      setTabs((old) => [...old, tab]);
-      return tab;
-    }).finally(() => {
-      if (reads.get(key) !== read) return;
-      reads.delete(key);
-      if (alive) awaiting(key, false);
-    });
+
+    const read: Promise<Tab | undefined> = wantsBinary
+      ? callRoot<ProjectBinaryFile>(rootPath, "read_project_file_binary", {
+          path,
+          maxBytes: preMatch.previewer?.maxBytes ?? BINARY_PREVIEW_MAX_BYTES,
+        })
+          .then((payload) => {
+            if (!sameConnection()) return;
+            const already = tabs().find((tab) => tab.key === key);
+            if (already) return already;
+            const tab = makeBinaryTab(rootPath, path, payload);
+            setTabs((old) => [...old, tab]);
+            return tab;
+          })
+          .finally(() => {
+            if (reads.get(key) !== read) return;
+            reads.delete(key);
+            if (alive) awaiting(key, false);
+          })
+      : callRoot<string>(rootPath, "read_project_file", { path })
+          .then(async (content) => {
+            if (!sameConnection()) return;
+            const monaco = await startEditor();
+            if (!sameConnection()) return;
+            const already = tabs().find((tab) => tab.key === key);
+            if (already) return already;
+            const tab = makeTab(monaco, rootPath, path, content);
+            setTabs((old) => [...old, tab]);
+            return tab;
+          })
+          .finally(() => {
+            if (reads.get(key) !== read) return;
+            reads.delete(key);
+            if (alive) awaiting(key, false);
+          });
     reads.set(key, read);
     return read;
+  }
+
+  async function reloadTab(tab: Tab) {
+    if (!props.connected || busy().has(tab.key) || mutating()) return;
+    const sameConnection = captureConnection();
+    setError("");
+    if (tab.kind === "text") {
+      if (!tab.model) return;
+      if (dirty().has(tab)) {
+        setActiveContent(tab.model.getValue());
+        return;
+      }
+      awaiting(tab.key, true);
+      try {
+        const content = await callRoot<string>(tab.rootPath, "read_project_file", { path: tab.path });
+        if (!sameConnection() || !tabs().includes(tab) || !tab.model) return;
+        tab.saved = content;
+        tab.sizeBytes = measureUtf8Bytes(content);
+        if (tab.model.getValue() !== content) {
+          tab.model.setValue(content);
+        }
+        updateDirty(tab);
+        if (active() === tab) {
+          setActiveContent(content);
+        }
+      } catch (err) {
+        if (sameConnection()) setError(describeError(t.openError, err));
+      } finally {
+        if (alive) awaiting(tab.key, false);
+      }
+      return;
+    }
+
+    awaiting(tab.key, true);
+    try {
+      const preMatch = defaultPreviewRegistry.match({ path: tab.path });
+      const payload = await callRoot<ProjectBinaryFile>(tab.rootPath, "read_project_file_binary", {
+        path: tab.path,
+        maxBytes: preMatch.previewer?.maxBytes ?? BINARY_PREVIEW_MAX_BYTES,
+      });
+      if (!sameConnection() || !tabs().includes(tab)) return;
+      const refreshed = makeBinaryTab(tab.rootPath, tab.path, payload);
+      batch(() => {
+        setTabs((old) => old.map((item) => (item === tab ? refreshed : item)));
+        if (active() === tab) setActive(refreshed);
+      });
+      revokeTabBinaryUrl(tab);
+    } catch (err) {
+      if (sameConnection()) setError(describeError(t.openError, err));
+    } finally {
+      if (alive) awaiting(tab.key, false);
+    }
   }
 
   async function open(rootPath: string, location: FileLocation, stillCurrent: () => boolean) {
@@ -711,7 +960,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   function revealAndHighlight(editor: editor.IStandaloneCodeEditor, tab: Tab, location: FileLocation) {
     const { startLine, endLine, column, searchMatch } = location;
-    if (!loadedMonaco || startLine === undefined) return;
+    if (!loadedMonaco || startLine === undefined || tab.kind !== "text" || !tab.model) return;
     const maxLine = tab.model.getLineCount();
     const from = Number.isSafeInteger(startLine) ? Math.max(1, Math.min(startLine, maxLine)) : 1;
     const to = endLine !== undefined && Number.isSafeInteger(endLine)
@@ -730,7 +979,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       }
     }
 
-    if (effectiveMdMode() === "preview") setMdMode("split");
+    ensureCodeVisibleForLine(tab);
     editor.layout();
     if (endColumn !== undefined) {
       const range = new loadedMonaco.Range(from, col, from, endColumn);
@@ -822,14 +1071,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   async function save() {
     const tab = active();
-    if (!tab || !props.connected || !dirty().has(tab) || busy().has(tab.key) || mutating()) return;
+    if (!tab || tab.kind !== "text" || !tab.model || !props.connected || !dirty().has(tab) || busy().has(tab.key) || mutating()) return;
     const content = value(tab);
     setError("");
     awaiting(tab.key, true);
     try {
-      await callRoot(tab.rootPath, "save_project_file", { path: tab.path, content, previous: tab.saved });
+      await callRoot(tab.rootPath, "save_project_file", { path: tab.path, content, previous: tab.saved ?? "" });
       if (!alive) return;
       tab.saved = content;
+      tab.sizeBytes = measureUtf8Bytes(content);
       updateDirty(tab);
     } catch (err) {
       setError(describeError(t.saveError, err));
@@ -839,11 +1089,18 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   function disposeTab(tab: Tab) {
-    tab.listener.dispose();
-    tab.model.dispose();
+    tab.listener?.dispose();
+    tab.model?.dispose();
+    revokeTabBinaryUrl(tab);
     setDirty((old) => {
       const next = new Set(old);
       next.delete(tab);
+      return next;
+    });
+    setTabViewModes((old) => {
+      if (!(tab.key in old)) return old;
+      const next = { ...old };
+      delete next[tab.key];
       return next;
     });
   }
@@ -905,19 +1162,51 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         : key;
     };
     const oldTabs = tabs().filter((tab) => tab.rootPath === rootPath && inEntry(tab.path, source));
-    const monaco = oldTabs.length ? (await editorModule()).monaco : undefined;
+    const hasTextTabs = oldTabs.some((tab) => tab.kind === "text");
+    const monaco = hasTextTabs ? (await editorModule()).monaco : undefined;
     await callRoot(rootPath, "rename_project_entry", { path: source, name: entryName, directory: next.directory });
     if (!alive) return;
-    if (monaco) {
-      const replacements = new Map(
-        oldTabs.map((tab) => {
-          const renamed = makeTab(monaco, rootPath, movePath(tab.path), value(tab), tab.saved);
+    if (oldTabs.length) {
+      const replacements = new Map<Tab, Tab>();
+      for (const tab of oldTabs) {
+        const nextPath = movePath(tab.path);
+        if (tab.kind === "text" && tab.model && monaco) {
+          const renamed = makeTab(monaco, rootPath, nextPath, value(tab), tab.saved ?? "", tab.sizeBytes);
           renamed.view = current === tab ? instance?.saveViewState() : tab.view;
-          return [tab, renamed] as const;
-        }),
-      );
+          replacements.set(tab, renamed);
+        } else if (tab.kind === "binary") {
+          const transferredUrl = tab.binaryUrl ?? null;
+          const transferredData = tab.binaryData ?? null;
+          // 转移 ObjectURL 所有权到新 Tab，避免后续 disposeTab 误释放仍在使用的 URL
+          tab.binaryUrl = null;
+          tab.binaryData = null;
+          replacements.set(tab, {
+            key: scopedKey(rootPath, nextPath),
+            rootPath,
+            path: nextPath,
+            kind: "binary",
+            binaryUrl: transferredUrl,
+            binaryData: transferredData,
+            binaryTooLarge: tab.binaryTooLarge,
+            binarySizeBytes: tab.binarySizeBytes,
+            mimeType: tab.mimeType,
+          });
+        }
+      }
       batch(() => {
         const selected = active();
+        setTabViewModes((old) => {
+          let changed = false;
+          const nextModes = { ...old };
+          for (const [oldTab, newTab] of replacements) {
+            if (oldTab.key in nextModes) {
+              nextModes[newTab.key] = nextModes[oldTab.key];
+              delete nextModes[oldTab.key];
+              changed = true;
+            }
+          }
+          return changed ? nextModes : old;
+        });
         setTabs((old) => old.map((tab) => replacements.get(tab) ?? tab));
         if (selected && replacements.has(selected)) setActive(replacements.get(selected));
         for (const tab of replacements.values()) updateDirty(tab);
@@ -1266,8 +1555,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     highlightDecorations?.clear();
     instance?.dispose();
     for (const tab of tabs()) {
-      tab.listener.dispose();
-      tab.model.dispose();
+      tab.listener?.dispose();
+      tab.model?.dispose();
+      revokeTabBinaryUrl(tab);
     }
   });
 
@@ -1459,14 +1749,14 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               )}
             </For>
           </div>
-          <Show when={activeIsMarkdown()}>
+          <Show when={activePreviewer()?.supportsSplit}>
             <div class="remote-md-toggle" role="group" aria-label={zh.ariaLabel3}>
               <button
                 type="button"
                 class="remote-md-btn"
-                classList={{ active: mdMode() === "code" }}
+                classList={{ active: effectiveViewMode() === "code" }}
                 title={zh.title3}
-                onClick={() => setMdMode("code")}
+                onClick={() => setActiveViewMode("code")}
               >
                 <Code2 size={13} />
                 <span>{zh.span}</span>
@@ -1474,9 +1764,9 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               <button
                 type="button"
                 class="remote-md-btn"
-                classList={{ active: mdMode() === "split" }}
+                classList={{ active: effectiveViewMode() === "split" }}
                 title={zh.title4}
-                onClick={() => setMdMode("split")}
+                onClick={() => setActiveViewMode("split")}
               >
                 <Columns2 size={13} />
                 <span>{zh.span2}</span>
@@ -1484,12 +1774,36 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               <button
                 type="button"
                 class="remote-md-btn"
-                classList={{ active: mdMode() === "preview" }}
+                classList={{ active: effectiveViewMode() === "preview" }}
                 title={zh.title5}
-                onClick={() => setMdMode("preview")}
+                onClick={() => setActiveViewMode("preview")}
               >
                 <BookOpen size={13} />
                 <span>{zh.span3}</span>
+              </button>
+            </div>
+          </Show>
+          <Show when={activePreviewer() && !activePreviewer()!.supportsSplit && !activePreviewer()!.binary}>
+            <div class="remote-md-toggle" role="group" aria-label="预览与源码切换">
+              <button
+                type="button"
+                class="remote-md-btn"
+                classList={{ active: effectiveViewMode() === "preview" }}
+                title={zh.title5}
+                onClick={() => setActiveViewMode("preview")}
+              >
+                <Eye size={ICON_SIZE.xs} />
+                <span>{zh.span3}</span>
+              </button>
+              <button
+                type="button"
+                class="remote-md-btn"
+                classList={{ active: effectiveViewMode() === "code" }}
+                title={zh.title3}
+                onClick={() => setActiveViewMode("code")}
+              >
+                <Code2 size={ICON_SIZE.xs} />
+                <span>{zh.span}</span>
               </button>
             </div>
           </Show>
@@ -1511,22 +1825,30 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               </button>
             </div>
           </Show>
-          <button
-            type="button"
-            class="remote-icon remote-save"
-            title={t.save}
-            aria-label={t.save}
-            disabled={!active() || !dirty().has(active()!) || busy().has(active()!.key) || mutating()}
-            onClick={save}
-          >
-            <Save size={15} />
-          </button>
+          <Show when={!activeIsBinary()}>
+            <button
+              type="button"
+              class="remote-icon remote-save"
+              title={t.save}
+              aria-label={t.save}
+              disabled={!active() || !dirty().has(active()!) || busy().has(active()!.key) || mutating()}
+              onClick={save}
+            >
+              <Save size={15} />
+            </button>
+          </Show>
         </div>
         <Show when={active()}>
           {(tab) => (
             <div class="remote-editor-path" title={toFullProjectPath(tab().rootPath, tab().path)}>
               <span class="remote-editor-path-text">{displayRelPath(tab().rootPath, tab().path)}</span>
               <div class="remote-editor-path-actions">
+                <Show when={tab().kind === "binary" && tab().binarySizeBytes != null}>
+                  <span class="remote-editor-path-badge">{formatByteSize(tab().binarySizeBytes)}</span>
+                </Show>
+                <Show when={tab().kind === "text" && activePreviewMatch()?.fallbackReason === "exceeds-max-bytes"}>
+                  <span class="remote-editor-path-badge">超出预览上限，已切回源码</span>
+                </Show>
                 <Show when={statusHint()}>
                   <span class="remote-status-hint" role="status">
                     {statusHint()}
@@ -1562,7 +1884,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   class="remote-icon"
                   title={commonText.openInExternalEditor}
                   aria-label={commonText.openInExternalEditor}
-                  onClick={() => void openExternal(tab().rootPath, tab().path, instance?.getPosition()?.lineNumber)}
+                  onClick={() =>
+                    void openExternal(
+                      tab().rootPath,
+                      tab().path,
+                      tab().kind === "text" && instance?.getModel() === tab().model
+                        ? instance?.getPosition()?.lineNumber
+                        : undefined,
+                    )
+                  }
                 >
                   <ExternalLink size={13} />
                 </button>
@@ -1599,24 +1929,88 @@ export default function ProjectFiles(props: ProjectFilesProps) {
         <div
           class="remote-editor-stage"
           classList={{
-            "md-split": effectiveMdMode() === "split",
-            "md-preview-only": effectiveMdMode() === "preview",
+            "md-split": effectiveViewMode() === "split",
+            "md-preview-only": effectiveViewMode() === "preview",
           }}
           hidden={!active()}
         >
           <div
             class="remote-monaco"
-            hidden={!active() || effectiveMdMode() === "preview"}
+            hidden={!active() || activeIsBinary() || effectiveViewMode() === "preview"}
             ref={container}
           />
-          <Show when={active() && effectiveMdMode() !== "code"}>
-            <div class="remote-md-preview" aria-label={zh.ariaLabel5}>
-              <div class="remote-md-preview-inner">
-                <MarkdownMessage
-                  text={mdContent()}
-                  onOpenFileAtLine={(location) => openLocation({ ...location, rootPath: active()?.rootPath })}
-                />
-              </div>
+          <Show when={active() && active()!.kind === "binary" && active()!.binaryTooLarge}>
+            <div class="remote-preview-too-large">
+              <EmptyState
+                icon={<FileWarning size={ICON_SIZE.lg} aria-hidden="true" />}
+                title="文件体积超出内置预览上限"
+                description={`当前文件大小 ${formatByteSize(active()?.binarySizeBytes)}，已超过 ${formatByteSize(BINARY_PREVIEW_MAX_BYTES)} 预览上限，请使用外部应用打开。`}
+                actions={
+                  <div class="remote-preview-too-large-actions">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        const tab = active();
+                        if (tab) void openExternal(tab.rootPath, tab.path);
+                      }}
+                    >
+                      <ExternalLink size={ICON_SIZE.sm} aria-hidden="true" />
+                      <span>{commonText.openInExternalEditor}</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        const tab = active();
+                        if (tab) void revealPath(tab.rootPath, tab.path);
+                      }}
+                    >
+                      <FolderOpen size={ICON_SIZE.sm} aria-hidden="true" />
+                      <span>{commonText.revealInFileManager}</span>
+                    </Button>
+                  </div>
+                }
+              />
+            </div>
+          </Show>
+          <Show
+            when={
+              active() &&
+              !(active()!.kind === "binary" && active()!.binaryTooLarge) &&
+              activePreviewer() &&
+              effectiveViewMode() !== "code" &&
+              activeFileDescriptor()
+            }
+          >
+            <div class="remote-preview-pane" aria-label={activePreviewer()?.label ?? zh.ariaLabel5}>
+              <Dynamic
+                component={activePreviewer()!.Component}
+                file={activeFileDescriptor()!}
+                content={active()?.kind === "text" ? activeContent() : null}
+                binaryUrl={active()?.kind === "binary" ? (active()?.binaryUrl ?? null) : null}
+                binaryData={active()?.kind === "binary" ? (active()?.binaryData ?? null) : null}
+                project={active()?.rootPath ?? props.project}
+                host={props.host}
+                onOpenExternal={() => {
+                  const tab = active();
+                  if (tab) void openExternal(tab.rootPath, tab.path);
+                }}
+                onOpenLightbox={props.onOpenLightbox}
+                onOpenFile={(targetPath, line, endLine) =>
+                  openLocation({
+                    path: targetPath,
+                    rootPath: active()?.rootPath,
+                    startLine: line,
+                    endLine,
+                  })
+                }
+                mermaidLabels={props.mermaidLabels}
+                onRefresh={() => {
+                  const tab = active();
+                  if (tab) void reloadTab(tab);
+                }}
+              />
             </div>
           </Show>
         </div>
