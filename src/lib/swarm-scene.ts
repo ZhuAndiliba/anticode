@@ -218,7 +218,8 @@ export class SwarmScene {
     this.renderer.domElement.addEventListener("pointerdown", this.pointerDown);
     this.renderer.domElement.addEventListener("pointerup", this.pointerUp);
     this.renderer.domElement.addEventListener("pointermove", this.pointerMove);
-    this.host.addEventListener("pointerleave", this.hostPointerLeave);
+    this.host.addEventListener("pointerleave", this.clearHover);
+    this.dock.addEventListener("pointerenter", this.clearHover);
     this.failure = onFailure;
     this.labels.className = "swarm-scene-labels";
     this.dock.className = "swarm-message-dock";
@@ -337,7 +338,7 @@ export class SwarmScene {
     }
   };
 
-  private hostPointerLeave = () => {
+  private clearHover = () => {
     const hadHover = this.hoveredId !== null || this.labelHoveredId !== null;
     this.hoveredId = null;
     this.labelHoveredId = null;
@@ -619,7 +620,7 @@ export class SwarmScene {
   }
 
   setSkin(nextSkin: SwarmSkin | null) {
-    if (this.disposed) return;
+    if (this.disposed || this.skin === nextSkin) return;
     this.skin = nextSkin;
     this.twinklers = [];
     this.buildLights();
@@ -1200,7 +1201,8 @@ export class SwarmScene {
     this.renderer.domElement.removeEventListener("pointerdown", this.pointerDown);
     this.renderer.domElement.removeEventListener("pointerup", this.pointerUp);
     this.renderer.domElement.removeEventListener("pointermove", this.pointerMove);
-    this.host.removeEventListener("pointerleave", this.hostPointerLeave);
+    this.host.removeEventListener("pointerleave", this.clearHover);
+    this.dock.removeEventListener("pointerenter", this.clearHover);
     this.disposeObject(this.scene);
     this.renderer.dispose();
     this.renderer.forceContextLoss();
