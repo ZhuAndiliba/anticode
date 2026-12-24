@@ -1987,7 +1987,7 @@ body.is-resizing .topbar {
   flex-direction: column;
   padding: var(--space-4)
     max(calc(var(--chat-gutter, 20px) + 28px), calc((100% - var(--chat-column, 760px)) / 2))
-    var(--space-4)
+    var(--space-6)
     max(var(--chat-gutter, 20px), calc((100% - var(--chat-column, 760px)) / 2));
 }
 

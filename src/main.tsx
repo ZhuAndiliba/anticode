@@ -5343,32 +5343,57 @@ function App() {
     const el = untrack(messageListEl);
     const listTop = el ? getVirtualListOffsetTop(el) : 0;
     const prevScrollTop = el ? Math.max(0, el.scrollTop - listTop) : 0;
+    const isPaused = untrack(readingPaused);
     const res = virtualFeed.updateMeasuredSizesBatch(entries, {
       prevScrollTop,
-      isAnchored: !untrack(readingPaused),
+      isAnchored: !isPaused,
     });
     if (res.changedCount > 0) {
       setVirtualLayoutVersion((v) => v + 1);
-      if (el && res.scrollDelta !== 0) {
-        el.scrollTop += res.scrollDelta;
-        lastReadingViewport = readViewport(el);
-        setVirtualScrollTop(el.scrollTop);
+      if (el) {
+        const currentKey = untrack(readingKey);
+        const pos = readingPositions.get(currentKey);
+        const keepBottom = !isPaused && (!pos || pos.kind === "bottom") && !explicitReadingId;
+        if (keepBottom) {
+          const targetBottom = Math.max(0, el.scrollHeight - el.clientHeight);
+          if (Math.abs(el.scrollTop - targetBottom) >= 1) {
+            el.scrollTop = targetBottom;
+          }
+          lastReadingViewport = readViewport(el);
+          if (el.scrollTop !== untrack(virtualScrollTop)) {
+            setVirtualScrollTop(el.scrollTop);
+          }
+        } else if (res.scrollDelta !== 0) {
+          el.scrollTop += res.scrollDelta;
+          lastReadingViewport = readViewport(el);
+          setVirtualScrollTop(el.scrollTop);
+        } else if (el.scrollTop !== untrack(virtualScrollTop)) {
+          lastReadingViewport = readViewport(el);
+          setVirtualScrollTop(el.scrollTop);
+        }
       }
-      if (!untrack(readingPaused)) {
+      if (!isPaused) {
         scroll();
       }
     }
   }
 
   const pendingInitialMeasures = new Map<string, { index: () => number; el: HTMLElement }>();
-  let initialMeasureScheduled = false;
+  let initialMeasureFrame = 0;
+
+  function cancelInitialMeasureFallback() {
+    if (initialMeasureFrame) {
+      cancelAnimationFrame(initialMeasureFrame);
+      initialMeasureFrame = 0;
+    }
+    pendingInitialMeasures.clear();
+  }
 
   function scheduleInitialMeasureFallback(rowKey: string, index: () => number, el: HTMLElement) {
     pendingInitialMeasures.set(rowKey, { index, el });
-    if (initialMeasureScheduled) return;
-    initialMeasureScheduled = true;
-    queueMicrotask(() => {
-      initialMeasureScheduled = false;
+    if (initialMeasureFrame) return;
+    initialMeasureFrame = requestAnimationFrame(() => {
+      initialMeasureFrame = 0;
       if (pendingInitialMeasures.size === 0) return;
       const batch: { key: string; index: number; size: number }[] = [];
       for (const [key, item] of pendingInitialMeasures) {
@@ -5377,7 +5402,7 @@ function App() {
         if (!off || off.measured) continue;
         const measuredHeight = item.el.getBoundingClientRect().height;
         const idx = untrack(item.index);
-        if (idx >= 0 && Number.isFinite(measuredHeight) && measuredHeight >= 0) {
+        if (idx >= 0 && Number.isFinite(measuredHeight) && measuredHeight > 0) {
           batch.push({ key, index: idx, size: measuredHeight });
         }
       }
@@ -5387,13 +5412,17 @@ function App() {
   }
 
   const heightMotion = createHeightMotionController({
+    reportInitialMeasurements: true,
     onMeasureBatch(entries) {
       applyVirtualMeasuredBatch(
         entries.map((e) => ({ key: e.key, index: e.index, size: e.nextHeight })),
       );
     },
   });
-  onCleanup(() => heightMotion.dispose());
+  onCleanup(() => {
+    cancelInitialMeasureFallback();
+    heightMotion.dispose();
+  });
 
   let longSelectionCtrl: LongSelectionController | undefined;
 
@@ -5476,7 +5505,7 @@ function App() {
       () => [chatKey(), (chat()?.messages.length ?? 0) === 0] as const,
       ([key, isEmpty], prev) => {
         if (!prev || key !== prev[0] || (isEmpty && !prev[1])) {
-          pendingInitialMeasures.clear();
+          cancelInitialMeasureFallback();
           heightMotion.disarm();
           heightMotion.cancelAll();
           longSelectionCtrl?.cancelPendingSelectAll();
@@ -5799,10 +5828,14 @@ function App() {
       const nextWidth = Math.round(content.clientWidth);
       const prevWidth = untrack(virtualContainerWidth);
       if (nextWidth > 0 && Math.abs(nextWidth - prevWidth) >= 16) {
-        if (Math.abs(nextWidth - prevWidth) >= 24) {
+        const invalidated = Math.abs(nextWidth - prevWidth) >= 24;
+        if (invalidated) {
           virtualFeed.invalidateMeasured();
         }
         setVirtualContainerWidth(nextWidth);
+        if (invalidated) {
+          requestAnimationFrame(() => heightMotion.measureAllMounted());
+        }
       }
       if (el.scrollTop !== untrack(virtualScrollTop)) {
         setVirtualScrollTop(el.scrollTop);

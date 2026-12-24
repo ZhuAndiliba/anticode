@@ -153,6 +153,12 @@ export interface HeightMotionControllerOptions {
    * 若必须直接绑定在使用 inline `transform: translateY(...)` 定位的虚拟行节点上，可显式传入 `"add"` 避免覆盖定位偏移。
    */
   composite?: CompositeOperation;
+  /**
+   * 可选：是否在每个元素首次收到 ResizeObserver 回调且 height > 0 时强制通过
+   * `onMeasureBatch` 上报一次真实高度（即使与 observeItem 时同步读取的初始高度相同），
+   * 避免虚拟列表停留在初始估算高度。首次补报不触发 FLIP 动画，默认 false。
+   */
+  reportInitialMeasurements?: boolean;
 }
 
 export interface HeightMotionController {
@@ -163,6 +169,8 @@ export interface HeightMotionController {
    */
   observeItem(index: number, key: string, el: HeightMotionElementLike): void;
   unobserveItem(key: string): void;
+  /** 主动批量读取当前所有已挂载节点的真实高度并回调 onMeasureBatch（不触发 FLIP 动画）。 */
+  measureAllMounted(): void;
   arm(triggerIndex?: number): void;
   disarm(): void;
   isArmed(nowMs?: number): boolean;
@@ -338,6 +346,7 @@ interface ObservedItemRecord {
   index: number;
   element: HeightMotionElementLike;
   lastRect: HeightMotionRect;
+  initialReported: boolean;
   flipAnimation: HeightMotionAnimationLike | null;
   revealAnimation: HeightMotionAnimationLike | null;
 }
@@ -441,6 +450,7 @@ export function createHeightMotionController(
     durationMs = FLIP_DURATION_MS,
     easing = FLIP_EASING,
     composite,
+    reportInitialMeasurements = false,
   } = options;
 
   const itemsByKey = new Map<string, ObservedItemRecord>();
@@ -580,13 +590,24 @@ export function createHeightMotionController(
     }
 
     const batch: HeightMotionMeasureEntry[] = [];
+    let hasRealHeightChange = false;
     for (const { item, entry } of latestByKey.values()) {
       const prevHeight =
         (armed ? armedSnapshot?.get(item.key)?.height : undefined) ?? item.lastRect.height;
       const measured = readElementRect(item.element, measureRect, entry);
       const deltaHeight = measured.height - prevHeight;
-      if (!Number.isFinite(deltaHeight) || Math.abs(deltaHeight) < HEIGHT_CHANGE_EPSILON_PX) {
+      const isRealDelta =
+        Number.isFinite(deltaHeight) && Math.abs(deltaHeight) >= HEIGHT_CHANGE_EPSILON_PX;
+      const isInitialReport =
+        reportInitialMeasurements && !item.initialReported && measured.height > 0;
+      if (!isRealDelta && !isInitialReport) {
         continue;
+      }
+      if (isRealDelta) {
+        hasRealHeightChange = true;
+      }
+      if (measured.height > 0) {
+        item.initialReported = true;
       }
       batch.push({
         key: item.key,
@@ -594,7 +615,7 @@ export function createHeightMotionController(
         element: item.element,
         prevHeight,
         nextHeight: measured.height,
-        deltaHeight,
+        deltaHeight: Number.isFinite(deltaHeight) ? deltaHeight : 0,
       });
     }
 
@@ -605,11 +626,16 @@ export function createHeightMotionController(
 
     batch.sort((a, b) => a.index - b.index);
 
-    // 若已指定 triggerIndex，仅当本批变动包含目标项时才认定命中武装；
-    // 流式输出等无关项先触发回调时按未武装同步更新，并保留武装态等待目标项变更。
+    // 若已指定 triggerIndex，仅当本批变动包含目标项且存在真实高度变化时才认定命中武装；
+    // 纯首次高度补报与流式输出均按未武装同步更新，不误触 FLIP 或误消耗武装态。
     const effectiveArmed =
       armed &&
-      (triggerIndex === undefined || batch.some((entry) => entry.index === triggerIndex));
+      hasRealHeightChange &&
+      (triggerIndex === undefined ||
+        batch.some(
+          (entry) =>
+            entry.index === triggerIndex && Math.abs(entry.deltaHeight) >= HEIGHT_CHANGE_EPSILON_PX,
+        ));
 
     const reducedMotion = effectiveArmed ? checkReducedMotion() : false;
 
@@ -744,12 +770,42 @@ export function createHeightMotionController(
         top: measured.top,
         height: measured.height,
       },
+      initialReported: false,
       flipAnimation: null,
       revealAnimation: null,
     };
     itemsByKey.set(key, record);
     keyByElement.set(el, key);
     observer?.observe(el);
+  };
+
+  const measureAllMounted = (): void => {
+    if (disposed || itemsByKey.size === 0) return;
+    const batch: HeightMotionMeasureEntry[] = [];
+    for (const item of itemsByKey.values()) {
+      const measured = readElementRect(item.element, measureRect);
+      if (!Number.isFinite(measured.height) || measured.height <= 0) continue;
+      const prevHeight = item.lastRect.height;
+      const deltaHeight = measured.height - prevHeight;
+      item.lastRect = {
+        key: item.key,
+        index: item.index,
+        top: measured.top,
+        height: measured.height,
+      };
+      item.initialReported = true;
+      batch.push({
+        key: item.key,
+        index: item.index,
+        element: item.element,
+        prevHeight,
+        nextHeight: measured.height,
+        deltaHeight: Number.isFinite(deltaHeight) ? deltaHeight : 0,
+      });
+    }
+    if (batch.length === 0) return;
+    batch.sort((a, b) => a.index - b.index);
+    onMeasureBatch(batch);
   };
 
   const unobserveItem = (key: string): void => {
@@ -794,6 +850,7 @@ export function createHeightMotionController(
   return {
     observeItem,
     unobserveItem,
+    measureAllMounted,
     arm,
     disarm,
     isArmed,

@@ -410,6 +410,7 @@ export function estimateMessageHeight(
 
   if (msg.segments && msg.segments.length > 0) {
     let segTextHeight = 0;
+    let lastNonEmptyTextHeight = 0;
     let collapsedStepBatches = 0;
     let inStepBatch = false;
     let runningSteps = 0;
@@ -419,8 +420,10 @@ export function estimateMessageHeight(
       const seg = msg.segments[i];
       if (seg.kind === "text") {
         inStepBatch = false;
-        if (seg.text) {
-          segTextHeight += estimateMarkdownBlockHeight(seg.text, contentWidth, 25).height + 8;
+        if (seg.text && seg.text.trim().length > 0) {
+          const h = estimateMarkdownBlockHeight(seg.text, contentWidth, 25).height + 8;
+          segTextHeight += h;
+          lastNonEmptyTextHeight = h;
         }
       } else {
         if (!inStepBatch) {
@@ -435,16 +438,26 @@ export function estimateMessageHeight(
       }
     }
 
-    // Consecutive tool/event segments fold into compact summary rows by default;
-    // running steps keep an expanded/live slot.
-    const stepsHeight =
-      collapsedStepBatches * 32 +
-      Math.min(180, Math.floor(totalSteps / 3) * 14) +
-      runningSteps * 48;
-    const fallbackTextHeight = rawText
-      ? estimateMarkdownBlockHeight(rawText, contentWidth, 25).height
-      : 0;
-    bodyHeight = Math.max(segTextHeight, fallbackTextHeight) + stepsHeight;
+    if (runningSteps === 0 && totalSteps > 0) {
+      // Completed turns fold intermediate steps/commentary into a single summary row by default,
+      // leaving only the final answer text visible.
+      const finalTextHeight =
+        lastNonEmptyTextHeight > 0
+          ? lastNonEmptyTextHeight
+          : rawText
+            ? estimateMarkdownBlockHeight(rawText, contentWidth, 25).height
+            : 0;
+      bodyHeight = finalTextHeight + 36;
+    } else {
+      const stepsHeight =
+        collapsedStepBatches * 32 +
+        Math.min(180, Math.floor(totalSteps / 3) * 14) +
+        runningSteps * 48;
+      const fallbackTextHeight = rawText
+        ? estimateMarkdownBlockHeight(rawText, contentWidth, 25).height
+        : 0;
+      bodyHeight = Math.max(segTextHeight, fallbackTextHeight) + stepsHeight;
+    }
   } else {
     const textEst = estimateMarkdownBlockHeight(rawText, contentWidth, 25);
     bodyHeight = textEst.height;

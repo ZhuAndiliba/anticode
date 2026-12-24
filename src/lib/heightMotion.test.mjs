@@ -735,3 +735,73 @@ test("17. optional composite option passes through to sibling FLIP WAAPI animati
   assert.equal(row0.animations.length, 1);
   assert.equal(row0.animations[0].options.composite, undefined);
 });
+
+test("18. reportInitialMeasurements reports initial height once even with zero delta without triggering FLIP", () => {
+  const { FakeResizeObserver, instances } = createFakeResizeObserverEnv();
+  const batches = [];
+  const plans = [];
+  const now = 100;
+
+  const row0 = createFakeRowElement("t0", 0, 128);
+  const row1 = createFakeRowElement("t1", 128, 96);
+
+  const controller = createHeightMotionController({
+    ResizeObserverCtor: FakeResizeObserver,
+    now: () => now,
+    isReducedMotion: () => false,
+    reportInitialMeasurements: true,
+    onMeasureBatch(entries) {
+      batches.push(entries.map((e) => ({ key: e.key, nextHeight: e.nextHeight })));
+    },
+    onPlanApplied(plan) {
+      plans.push(plan);
+    },
+  });
+
+  controller.observeItem(0, "t0", row0);
+  controller.observeItem(1, "t1", row1);
+
+  // First ResizeObserver callback has delta === 0 vs observeItem(), must still report initial size once.
+  controller.arm(0);
+  instances[0].emit([row0, row1]);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0], [
+    { key: "t0", nextHeight: 128 },
+    { key: "t1", nextHeight: 96 },
+  ]);
+  assert.equal(row0.animations.length, 0);
+  assert.equal(row1.animations.length, 0);
+  assert.equal(controller.isArmed(now), true);
+
+  // Second callback with unchanged heights must be ignored.
+  instances[0].emit([row0, row1]);
+  assert.equal(batches.length, 1);
+  assert.equal(plans.length, 1);
+});
+
+test("19. measureAllMounted batch-reports all observed non-zero heights for width invalidation recovery", () => {
+  const { FakeResizeObserver } = createFakeResizeObserverEnv();
+  const batches = [];
+
+  const row0 = createFakeRowElement("t0", 0, 84);
+  const row1 = createFakeRowElement("t1", 84, 210);
+  const rowZero = createFakeRowElement("t2", 294, 0);
+
+  const controller = createHeightMotionController({
+    ResizeObserverCtor: FakeResizeObserver,
+    onMeasureBatch(entries) {
+      batches.push(entries.map((e) => ({ index: e.index, key: e.key, nextHeight: e.nextHeight })));
+    },
+  });
+
+  controller.observeItem(1, "t1", row1);
+  controller.observeItem(0, "t0", row0);
+  controller.observeItem(2, "t2", rowZero);
+
+  controller.measureAllMounted();
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0], [
+    { index: 0, key: "t0", nextHeight: 84 },
+    { index: 1, key: "t1", nextHeight: 210 },
+  ]);
+});
