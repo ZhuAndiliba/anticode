@@ -52,6 +52,7 @@ export type MessageImage = {
   name: string;
   mimeType: string;
   dataUrl: string;
+  path?: string;
 };
 
 export type MarkdownMessageProps = {
@@ -1733,6 +1734,7 @@ function InlineImageChip(props: {
 }): JSX.Element {
   type HoverState = { left: number; top: number; anchor: HTMLButtonElement };
   const [hoverPos, setHoverPos] = createSignal<HoverState | null>(null);
+  const [loadedDataUrl, setLoadedDataUrl] = createSignal("");
   const hoverCtrl = createHoverPreviewController<HoverState>({ onChange: setHoverPos });
   const matched = createMemo(() => {
     const list = props.handlers?.images;
@@ -1740,11 +1742,90 @@ function InlineImageChip(props: {
     return list.find((img) => img.index === props.index) ?? list[props.index - 1];
   });
 
+  function inlineCacheKey(path: string): string {
+    const host = props.handlers?.host?.trim() ?? "";
+    const project = props.handlers?.project?.trim() ?? "";
+    return `${host}::${project}::${path}`;
+  }
+
+  async function resolveImageDataUrl(img: MessageImage): Promise<string> {
+    const path = img.path?.trim() ?? "";
+    const host = props.handlers?.host?.trim() ?? "";
+    const project = props.handlers?.project?.trim() ?? "";
+    if (path && host) {
+      const cacheKey = inlineCacheKey(path);
+      const cached = getCachedInlineImage(cacheKey);
+      if (cached?.dataUrl) {
+        setLoadedDataUrl(cached.dataUrl);
+        return cached.dataUrl;
+      }
+      try {
+        const res = await invoke<InlineImagePayload>("read_inline_image", {
+          host,
+          path,
+          project: project || null,
+        });
+        if (res?.dataUrl) {
+          putCachedInlineImage(cacheKey, res);
+          setLoadedDataUrl(res.dataUrl);
+          return res.dataUrl;
+        }
+      } catch {
+        // Fallback to inline/thumbnail dataUrl below when disk read fails
+      }
+    }
+    return img.dataUrl || loadedDataUrl() || "";
+  }
+
+  const displayDataUrl = createMemo(() => {
+    const img = matched();
+    if (!img) return "";
+    const loaded = loadedDataUrl();
+    if (loaded) return loaded;
+    if (img.path?.trim()) {
+      const cached = getCachedInlineImage(inlineCacheKey(img.path.trim()));
+      if (cached?.dataUrl) return cached.dataUrl;
+    }
+    return img.dataUrl || "";
+  });
+
+  const canPreview = createMemo(() => {
+    const img = matched();
+    return Boolean(img && (displayDataUrl() || img.path?.trim()));
+  });
+
   createEffect(() => {
     const img = matched();
+    setLoadedDataUrl("");
     if (!img) {
       hoverCtrl.clear();
       return;
+    }
+    const path = img.path?.trim() ?? "";
+    const host = props.handlers?.host?.trim() ?? "";
+    const project = props.handlers?.project?.trim() ?? "";
+    if (path && host && !img.dataUrl) {
+      const cacheKey = inlineCacheKey(path);
+      const cached = getCachedInlineImage(cacheKey);
+      if (cached?.dataUrl) {
+        setLoadedDataUrl(cached.dataUrl);
+      } else {
+        let cancelled = false;
+        void invoke<InlineImagePayload>("read_inline_image", {
+          host,
+          path,
+          project: project || null,
+        })
+          .then((res) => {
+            if (cancelled || !res?.dataUrl) return;
+            putCachedInlineImage(cacheKey, res);
+            setLoadedDataUrl(res.dataUrl);
+          })
+          .catch(() => {});
+        onCleanup(() => {
+          cancelled = true;
+        });
+      }
     }
     if (hoverPos() || hoverCtrl.hasPendingTimer()) {
       hoverCtrl.syncLiveness();
@@ -1774,7 +1855,7 @@ function InlineImageChip(props: {
   function handleMouseEnter(event: MouseEvent) {
     const img = matched();
     const anchor = event.currentTarget as HTMLButtonElement;
-    if (!img || !anchor.isConnected) return;
+    if (!img || !displayDataUrl() || !anchor.isConnected) return;
     const rect = anchor.getBoundingClientRect();
     const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260));
     const top = Math.max(12, rect.top - 10);
@@ -1786,8 +1867,8 @@ function InlineImageChip(props: {
       <button
         type="button"
         class="md-inline-img-chip"
-        classList={{ "has-preview": Boolean(matched()) }}
-        title={matched() ? zh.mdInlineImgChip(matched()!.name) : zh.mdInlineImgChip2(props.index)}
+        classList={{ "has-preview": canPreview() }}
+        title={canPreview() ? zh.mdInlineImgChip(matched()!.name) : zh.mdInlineImgChip2(props.index)}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={() => hoverCtrl.hide()}
         onBlur={() => hoverCtrl.clear()}
@@ -1795,28 +1876,31 @@ function InlineImageChip(props: {
           hoverCtrl.clear();
           const img = matched();
           if (!img) return;
-          if (props.handlers?.onOpenLightbox) {
-            props.handlers.onOpenLightbox({
-              kind: "image",
-              src: img.dataUrl,
-              alt: img.name,
-              title: img.index > 0 ? zh.span9(img.index, img.name) : img.name,
-              filename: img.name,
-            });
-            return;
-          }
-          props.handlers?.onPreviewImage?.(img);
+          void resolveImageDataUrl(img).then((src) => {
+            if (!src) return;
+            if (props.handlers?.onOpenLightbox) {
+              props.handlers.onOpenLightbox({
+                kind: "image",
+                src,
+                alt: img.name,
+                title: img.index > 0 ? zh.span9(img.index, img.name) : img.name,
+                filename: img.name,
+              });
+              return;
+            }
+            props.handlers?.onPreviewImage?.({ ...img, dataUrl: src });
+          });
         }}
       >
         <Show
-          when={matched()?.dataUrl}
+          when={displayDataUrl()}
           fallback={<ImageIcon size={12} class="md-inline-img-icon" />}
         >
           {(src) => <img class="md-inline-img-thumb" src={src()} alt={matched()?.name ?? zh.mdInlineImgChip2(props.index)} />}
         </Show>
         <span>{zh.span2}{props.index}</span>
       </button>
-      <Show when={matched() ? hoverPos() : null}>
+      <Show when={displayDataUrl() ? hoverPos() : null}>
         {(pos) => (
           <Portal>
             <div
@@ -1826,10 +1910,10 @@ function InlineImageChip(props: {
                 top: `${pos().top}px`,
               }}
             >
-              <img src={matched()!.dataUrl} alt={matched()!.name} />
+              <img src={displayDataUrl()} alt={matched()?.name ?? zh.mdInlineImgChip2(props.index)} />
               <div class="md-img-hover-meta">
                 <span>{zh.span2}{props.index}</span>
-                <span>{matched()!.name}</span>
+                <span>{matched()?.name ?? ""}</span>
               </div>
             </div>
           </Portal>
@@ -2725,7 +2809,14 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
 
   function startInlineEdit() {
     let nextId = 0;
-    const draft = composerDraftFromMessageEdit(skillExtract().plainCopy, props.images ?? [], () => `history-image-${++nextId}`);
+    const host = props.host?.trim() ?? "";
+    const project = props.project?.trim() ?? "";
+    const hydratedImages = (props.images ?? []).map((img) => {
+      if (img.dataUrl || !img.path?.trim() || !host) return img;
+      const cached = getCachedInlineImage(`${host}::${project}::${img.path.trim()}`);
+      return cached?.dataUrl ? { ...img, dataUrl: cached.dataUrl } : img;
+    });
+    const draft = composerDraftFromMessageEdit(skillExtract().plainCopy, hydratedImages, () => `history-image-${++nextId}`);
     setEditDraft(draft);
     setEditing(true);
   }

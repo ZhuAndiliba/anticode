@@ -1,9 +1,12 @@
 use crate::{chat_ops, files, remote::Remote};
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::ipc::Channel;
@@ -78,6 +81,8 @@ pub struct HistoryImage {
     pub name: String,
     pub mime_type: String,
     pub data_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +212,8 @@ pub struct UserQuotaSummary {
     pub account_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -717,44 +724,135 @@ fn parse_image_desc_number_and_name(desc: &str, fallback_index: usize) -> (usize
     (fallback_index, name)
 }
 
+fn infer_image_mime_from_path(path: &str) -> Option<&'static str> {
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let ext = clean.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn normalize_media_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        return workspace_path_from_uri(trimmed).or_else(|| Some(trimmed.to_owned()));
+    }
+    Some(trimmed.to_owned())
+}
+
+fn format_media_data_url(raw: &str, mime_type: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("data:") {
+        trimmed.to_owned()
+    } else {
+        format!("data:{mime_type};base64,{trimmed}")
+    }
+}
+
 fn user_input_images(step: &Value) -> Vec<HistoryImage> {
-    let Some(media) = step.pointer("/userInput/media").and_then(Value::as_array) else {
-        return Vec::new();
+    let media_items = step
+        .pointer("/userInput/media")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let legacy_items = if media_items.is_empty() {
+        step.pointer("/userInput/images")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
     };
+    let source_items = if !media_items.is_empty() {
+        media_items
+    } else {
+        legacy_items
+    };
+    if source_items.is_empty() {
+        return Vec::new();
+    }
     let mut images = Vec::new();
-    for item in media {
-        let mime_type = item
+    for item in source_items {
+        let path = item
+            .get("uri")
+            .or_else(|| item.get("sourceUri"))
+            .and_then(Value::as_str)
+            .and_then(normalize_media_path);
+        let raw_mime = item
             .get("mimeType")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
-        if !mime_type.to_ascii_lowercase().starts_with("image/") {
+        let mime_type = if raw_mime.to_ascii_lowercase().starts_with("image/") {
+            raw_mime.to_owned()
+        } else if raw_mime.is_empty()
+            && let Some(inferred) = path.as_deref().and_then(infer_image_mime_from_path)
+        {
+            inferred.to_owned()
+        } else {
             continue;
-        }
-        let inline_data = item
+        };
+        let inline_raw = item
             .get("inlineData")
+            .or_else(|| item.get("base64Data"))
+            .or_else(|| item.get("data"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or_default();
-        if inline_data.is_empty() {
+            .filter(|s| !s.is_empty());
+        let thumb_raw = item
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if inline_raw.is_none() && thumb_raw.is_none() && path.is_none() {
             continue;
         }
+        let data_url = inline_raw
+            .or(thumb_raw)
+            .map(|raw| format_media_data_url(raw, &mime_type))
+            .unwrap_or_default();
         let desc = item
             .get("description")
+            .or_else(|| item.get("caption"))
             .and_then(Value::as_str)
             .unwrap_or_default();
         let fallback_idx = images.len() + 1;
-        let (index, name) = parse_image_desc_number_and_name(desc, fallback_idx);
-        let data_url = if inline_data.starts_with("data:") {
-            inline_data.to_owned()
-        } else {
-            format!("data:{mime_type};base64,{inline_data}")
-        };
+        let (index, mut name) = parse_image_desc_number_and_name(desc, fallback_idx);
+        if desc.trim().is_empty() {
+            if let Some(display) = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                name = display.to_owned();
+            } else if let Some(file_name) = path
+                .as_deref()
+                .and_then(|p| p.rsplit(['/', '\\']).next())
+                .filter(|s| !s.is_empty())
+            {
+                name = file_name.to_owned();
+            }
+        }
         images.push(HistoryImage {
             index,
             name,
-            mime_type: mime_type.to_owned(),
+            mime_type,
             data_url,
+            path,
         });
     }
     images
@@ -3708,6 +3806,263 @@ fn build_quota_pools(
     pools
 }
 
+const MAX_AVATAR_BYTES: usize = 512 * 1024;
+const MAX_AVATAR_INLINE_CHARS: usize = 700_000;
+const AVATAR_CACHE_MAX_ENTRIES: usize = 64;
+const AVATAR_CACHE_HIT_TTL: Duration = Duration::from_secs(6 * 3600);
+const AVATAR_CACHE_MISS_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Debug)]
+struct CachedAvatar {
+    data_url: Option<String>,
+    expires_at: Instant,
+}
+
+static AVATAR_CACHE: OnceLock<Mutex<HashMap<String, CachedAvatar>>> = OnceLock::new();
+
+fn avatar_cache() -> &'static Mutex<HashMap<String, CachedAvatar>> {
+    AVATAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn extract_avatar_from_object(obj: &Value) -> Option<String> {
+    for key in [
+        "profilePictureUrl",
+        "profile_picture_url",
+        "profilePicture",
+        "profile_picture",
+        "photoUrl",
+        "photo_url",
+        "avatarUrl",
+        "avatar_url",
+        "picture",
+    ] {
+        if let Some(val) = obj.get(key).and_then(non_empty_str) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_avatar_source(value: &Value) -> Option<String> {
+    if let Some(found) = extract_avatar_from_object(value) {
+        return Some(found);
+    }
+    for nested in ["userStatus", "user", "profile", "profileData"] {
+        if let Some(sub) = value.get(nested)
+            && let Some(found) = extract_avatar_from_object(sub)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let mime = detect_image_mime(bytes)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+fn normalize_inline_avatar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AVATAR_INLINE_CHARS {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("data:")
+        .or_else(|| trimmed.strip_prefix("DATA:"))
+    {
+        let (meta, payload) = rest.split_once(',')?;
+        let meta_lower = meta.to_ascii_lowercase();
+        let is_base64 = meta_lower.ends_with(";base64");
+        let mime_part = meta_lower.strip_suffix(";base64").unwrap_or(&meta_lower);
+        if !is_base64
+            || !matches!(
+                mime_part,
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+            )
+        {
+            return None;
+        }
+        let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .ok()?;
+        return encode_image_data_url(&bytes);
+    }
+    if trimmed.contains("://") || trimmed.len() < 64 {
+        return None;
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .ok()?;
+    encode_image_data_url(&bytes)
+}
+
+fn is_safe_remote_avatar_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some() {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    let domain = match host {
+        url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return false,
+    };
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.ends_with(".internal")
+        || domain.ends_with(".lan")
+    {
+        return false;
+    }
+    true
+}
+
+async fn fetch_cached_avatar_data_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    if !is_safe_remote_avatar_url(&parsed) {
+        return None;
+    }
+    let cache_key = parsed.as_str().to_owned();
+    let now = Instant::now();
+    if let Ok(cache) = avatar_cache().lock()
+        && let Some(entry) = cache.get(&cache_key)
+        && entry.expires_at > now
+    {
+        return entry.data_url.clone();
+    }
+
+    let fetched = download_remote_avatar_data_url(parsed).await;
+    let ttl = if fetched.is_some() {
+        AVATAR_CACHE_HIT_TTL
+    } else {
+        AVATAR_CACHE_MISS_TTL
+    };
+    if let Ok(mut cache) = avatar_cache().lock() {
+        let now = Instant::now();
+        cache.retain(|_, v| v.expires_at > now);
+        if cache.len() >= AVATAR_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            cache_key,
+            CachedAvatar {
+                data_url: fetched.clone(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+    fetched
+}
+
+async fn download_remote_avatar_data_url(url: Url) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .user_agent(concat!("anticode/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                attempt.stop()
+            } else if is_safe_remote_avatar_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .ok()?;
+
+    let resp = client
+        .get(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5",
+        )
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_AVATAR_BYTES
+    {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(MAX_AVATAR_BYTES))
+            .unwrap_or(16 * 1024),
+    );
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_AVATAR_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    encode_image_data_url(&bytes)
+}
+
+async fn resolve_user_avatar(remote: &Remote, user_status: &Value) -> Option<String> {
+    let status = user_status.get("userStatus").unwrap_or(user_status);
+    let mut raw_source = extract_avatar_source(user_status);
+    if raw_source.is_none() {
+        let signed_in =
+            non_empty_str(&status["name"]).is_some() || non_empty_str(&status["email"]).is_some();
+        if signed_in
+            && let Ok(Ok(profile)) =
+                timeout(Duration::from_secs(3), remote.unary("GetProfileData", json!({}))).await
+        {
+            raw_source = extract_avatar_source(&profile);
+        }
+    }
+    let raw = raw_source?;
+    if let Some(inline) = normalize_inline_avatar(&raw) {
+        return Some(inline);
+    }
+    fetch_cached_avatar_data_url(&raw).await
+}
+
 fn current_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3727,6 +4082,7 @@ fn parse_user_quota_at(
     let status = user_status.get("userStatus").unwrap_or(user_status);
     let account_name = non_empty_str(&status["name"]);
     let email = non_empty_str(&status["email"]);
+    let avatar_url = extract_avatar_source(user_status).and_then(|raw| normalize_inline_avatar(&raw));
     let plan_name = status
         .pointer("/planStatus/planInfo/planName")
         .and_then(non_empty_str)
@@ -3795,6 +4151,7 @@ fn parse_user_quota_at(
     UserQuotaSummary {
         account_name,
         email,
+        avatar_url,
         plan_name,
         tier_name,
         tier_id,
@@ -3811,23 +4168,36 @@ fn parse_user_quota_at(
 
 pub async fn get_user_quota(remote: &Remote) -> Result<UserQuotaSummary> {
     let user_status = remote.unary("GetUserStatus", json!({})).await?;
-    let mut quota_summary: Option<Value> = None;
-    for (method, body) in [
-        ("RetrieveUserQuotaSummary", json!({ "forceRefresh": false })),
-        ("RetrieveUserQuotaSummary", json!({})),
-        ("GetUserQuotaSummary", json!({})),
-    ] {
-        if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), remote.unary(method, body)).await {
-            if quota_summary_has_groups(&resp) {
-                quota_summary = Some(resp);
-                break;
-            }
-            if quota_summary.is_none() {
-                quota_summary = Some(resp);
+    let fetch_quota_summary = async {
+        let mut quota_summary: Option<Value> = None;
+        for (method, body) in [
+            ("RetrieveUserQuotaSummary", json!({ "forceRefresh": false })),
+            ("RetrieveUserQuotaSummary", json!({})),
+            ("GetUserQuotaSummary", json!({})),
+        ] {
+            if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), remote.unary(method, body)).await
+            {
+                if quota_summary_has_groups(&resp) {
+                    quota_summary = Some(resp);
+                    break;
+                }
+                if quota_summary.is_none() {
+                    quota_summary = Some(resp);
+                }
             }
         }
+        quota_summary
+    };
+
+    let (quota_summary, resolved_avatar) = tokio::join!(
+        fetch_quota_summary,
+        resolve_user_avatar(remote, &user_status),
+    );
+    let mut summary = parse_user_quota(&user_status, quota_summary.as_ref());
+    if resolved_avatar.is_some() {
+        summary.avatar_url = resolved_avatar;
     }
-    Ok(parse_user_quota(&user_status, quota_summary.as_ref()))
+    Ok(summary)
 }
 
 pub fn build_workspace_uris(paths: &[String]) -> Result<Vec<String>> {
@@ -4718,18 +5088,35 @@ pub(crate) fn strip_and_cache_step_images(
     step: &mut Value,
     image_cache: &mut BTreeMap<usize, Vec<HistoryImage>>,
 ) {
-    let imgs = user_input_images(step);
+    let mut imgs = user_input_images(step);
     if !imgs.is_empty() {
+        if let Some(prev) = image_cache.get(&index) {
+            for (slot, img) in imgs.iter_mut().enumerate() {
+                let prev_match = prev
+                    .iter()
+                    .find(|p| p.index == img.index)
+                    .or_else(|| prev.get(slot));
+                if let Some(old) = prev_match {
+                    if img.data_url.is_empty() && !old.data_url.is_empty() {
+                        img.data_url = old.data_url.clone();
+                    }
+                    if img.path.is_none() && old.path.is_some() {
+                        img.path = old.path.clone();
+                    }
+                }
+            }
+        }
         image_cache.insert(index, imgs);
     }
-    if let Some(media) = step
-        .pointer_mut("/userInput/media")
-        .and_then(Value::as_array_mut)
-    {
-        for item in media {
-            if let Some(obj) = item.as_object_mut() {
-                obj.remove("inlineData");
-                obj.remove("data");
+    for pointer in ["/userInput/media", "/userInput/images"] {
+        if let Some(items) = step.pointer_mut(pointer).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("inlineData");
+                    obj.remove("base64Data");
+                    obj.remove("data");
+                    obj.remove("thumbnail");
+                }
             }
         }
     }
@@ -7190,6 +7577,85 @@ mod tests {
     }
 
     #[test]
+    fn extracts_and_validates_user_avatar_sources() {
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00,
+            b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let png_data_url = format!("data:image/png;base64,{png_b64}");
+
+        let status_with_https = json!({
+            "userStatus": {
+                "name": "Alice",
+                "email": "alice@example.com",
+                "profilePictureUrl": "https://lh3.googleusercontent.com/a/example=s96-c"
+            }
+        });
+        assert_eq!(
+            extract_avatar_source(&status_with_https).as_deref(),
+            Some("https://lh3.googleusercontent.com/a/example=s96-c")
+        );
+        // Synchronous parser does not leak external https URLs directly past CSP
+        let parsed_https = parse_user_quota(&status_with_https, None);
+        assert_eq!(parsed_https.avatar_url, None);
+
+        let profile_resp = json!({
+            "profilePictureUrl": png_data_url
+        });
+        assert_eq!(
+            extract_avatar_source(&profile_resp).as_deref(),
+            Some(png_data_url.as_str())
+        );
+
+        let status_with_inline = json!({
+            "userStatus": {
+                "name": "Alice",
+                "profilePictureUrl": png_data_url
+            }
+        });
+        let parsed_inline = parse_user_quota(&status_with_inline, None);
+        assert_eq!(
+            parsed_inline.avatar_url.as_deref(),
+            Some(png_data_url.as_str())
+        );
+
+        // Bare base64 PNG also normalizes cleanly
+        assert_eq!(
+            normalize_inline_avatar(&png_b64).as_deref(),
+            Some(png_data_url.as_str())
+        );
+        // SVG data URLs must be rejected
+        assert_eq!(
+            normalize_inline_avatar("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
+            None
+        );
+
+        assert!(is_safe_remote_avatar_url(
+            &Url::parse("https://lh3.googleusercontent.com/a/ACg8oc=s96-c").unwrap()
+        ));
+        assert!(!is_safe_remote_avatar_url(
+            &Url::parse("http://lh3.googleusercontent.com/a/ACg8oc=s96-c").unwrap()
+        ));
+        assert!(!is_safe_remote_avatar_url(
+            &Url::parse("https://127.0.0.1/avatar.png").unwrap()
+        ));
+        assert!(!is_safe_remote_avatar_url(
+            &Url::parse("https://localhost/avatar.png").unwrap()
+        ));
+        assert!(!is_safe_remote_avatar_url(
+            &Url::parse("https://internal.local/avatar.png").unwrap()
+        ));
+        assert!(!is_safe_remote_avatar_url(
+            &Url::parse("https://lh3.googleusercontent.com:8443/a/avatar.png").unwrap()
+        ));
+    }
+
+    #[test]
     fn serializes_extended_chat_events_in_camel_case() {
         let activity = serde_json::to_value(ChatEvent::Activity {
             items: vec![LiveActivityEvent {
@@ -7555,6 +8021,48 @@ mod tests {
         assert!(user_step.pointer("/userInput/media/0/inlineData").is_none());
         assert_eq!(image_cache.get(&0).map(Vec::len), Some(1));
         live_steps.insert(0, user_step);
+
+        // Also verify URI-only and thumbnail+URI media steps (LS 2.43+ uploaded_media_*)
+        let mut uri_step = json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {
+                "items": [{"text": "[Image #1] 这种是期望行为么"}],
+                "media": [{
+                    "mimeType": "image/jpeg",
+                    "uri": "file:///Users/demo/.gemini/antigravity/brain/cid-1/.user_uploaded/uploaded_media_1.jpg",
+                    "thumbnail": "/9j/4AAQSkZJRg==",
+                    "description": ""
+                }]
+            }
+        });
+        let mut uri_cache = BTreeMap::new();
+        strip_and_cache_step_images(0, &mut uri_step, &mut uri_cache);
+        assert!(uri_step.pointer("/userInput/media/0/thumbnail").is_none());
+        let cached_uri = uri_cache.get(&0).expect("uri image cached");
+        assert_eq!(cached_uri.len(), 1);
+        assert_eq!(
+            cached_uri[0].path.as_deref(),
+            Some("/Users/demo/.gemini/antigravity/brain/cid-1/.user_uploaded/uploaded_media_1.jpg")
+        );
+        assert_eq!(cached_uri[0].name, "uploaded_media_1.jpg");
+        assert_eq!(cached_uri[0].data_url, "data:image/jpeg;base64,/9j/4AAQSkZJRg==");
+
+        // Subsequent URI-only update must preserve previously cached data_url
+        let mut uri_only_update = json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {
+                "items": [{"text": "[Image #1] 这种是期望行为么"}],
+                "media": [{
+                    "mimeType": "image/jpeg",
+                    "uri": "file:///Users/demo/.gemini/antigravity/brain/cid-1/.user_uploaded/uploaded_media_1.jpg"
+                }]
+            }
+        });
+        strip_and_cache_step_images(0, &mut uri_only_update, &mut uri_cache);
+        assert_eq!(
+            uri_cache.get(&0).unwrap()[0].data_url,
+            "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+        );
 
         let snap_running = build_conversation_snapshot(
             "cid-1",

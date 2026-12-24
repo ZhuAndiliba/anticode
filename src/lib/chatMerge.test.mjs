@@ -63,3 +63,29 @@ test("clears wire fields the backend omitted so a store merge cannot keep stale 
   assert.equal(replaceMessagePatch(next, unchangedShape), unchangedShape);
   assert.equal(replaceMessagePatch(undefined, next), next);
 });
+
+test("reconcileSnapshotMessages detects image path changes even when dataUrl is empty", () => {
+  const prev = [
+    {
+      role: "you",
+      text: "[Image #1] check",
+      images: [{ index: 1, name: "a.jpg", mimeType: "image/jpeg", dataUrl: "", path: "/tmp/a.jpg" }],
+    },
+  ];
+  const same = [
+    {
+      role: "you",
+      text: "[Image #1] check",
+      images: [{ index: 1, name: "a.jpg", mimeType: "image/jpeg", dataUrl: "", path: "/tmp/a.jpg" }],
+    },
+  ];
+  const changed = [
+    {
+      role: "you",
+      text: "[Image #1] check",
+      images: [{ index: 1, name: "a.jpg", mimeType: "image/jpeg", dataUrl: "", path: "/tmp/b.jpg" }],
+    },
+  ];
+  assert.equal(reconcileSnapshotMessages(prev, same)[0], prev[0]);
+  assert.notEqual(reconcileSnapshotMessages(prev, changed)[0], prev[0]);
+});

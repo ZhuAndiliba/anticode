@@ -3,6 +3,7 @@ export type MergeableMessageImage = {
   name: string;
   mimeType: string;
   dataUrl: string;
+  path?: string;
 };
 
 export type MergeableActivity = {
@@ -52,7 +53,8 @@ function sameImages(
       x.index !== y.index ||
       x.name !== y.name ||
       x.mimeType !== y.mimeType ||
-      x.dataUrl !== y.dataUrl
+      x.dataUrl !== y.dataUrl ||
+      (x.path ?? "") !== (y.path ?? "")
     ) {
       return false;
     }
