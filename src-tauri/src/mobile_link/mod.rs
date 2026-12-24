@@ -1689,7 +1689,7 @@ mod tests {
     }
 
     async fn read_reply_for_id(recv: &mut iroh::endpoint::RecvStream, expected_id: u64) -> Value {
-        for _ in 0..8 {
+        for _ in 0..32 {
             let bytes = frame::read_frame(recv).await.unwrap().unwrap();
             let val: Value = serde_json::from_slice(&bytes).unwrap();
             if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
@@ -1697,5 +1697,595 @@ mod tests {
             }
         }
         panic!("Did not receive reply for id {expected_id}");
+    }
+
+    struct SwarmMockBackend {
+        view_calls: AtomicUsize,
+        worker_step_calls: Mutex<HashMap<String, usize>>,
+        stopped_refs: Mutex<Vec<String>>,
+        worker_running: Mutex<bool>,
+        idle_worker_step_count: Mutex<u32>,
+    }
+
+    impl MobileHostBackend for SwarmMockBackend {
+        fn list_projects(&self) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostProjectRecord>>> {
+            Box::pin(async {
+                Ok(vec![bridge::HostProjectRecord {
+                    host: "local".into(),
+                    host_label: "本机".into(),
+                    path: "/Users/dev/demo".into(),
+                    name: "demo".into(),
+                    pinned: false,
+                }])
+            })
+        }
+
+        fn list_conversations(
+            &self,
+        ) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostConversationRecord>>> {
+            Box::pin(async {
+                let running = *self.worker_running.lock().await;
+                Ok(vec![
+                    bridge::HostConversationRecord {
+                        host: "local".into(),
+                        host_label: "本机".into(),
+                        project_path: "/Users/dev/demo".into(),
+                        summary: crate::chat::ConversationSummary {
+                            cascade_id: "plain-1".into(),
+                            title: "普通对话".into(),
+                            step_count: 1,
+                            status: "idle".into(),
+                            created_at: Some("2026-12-25T00:00:00Z".into()),
+                            updated_at: Some("2026-12-25T00:01:00Z".into()),
+                            workspace_uris: vec![],
+                            workspace_paths: vec!["/Users/dev/demo".into()],
+                            project_id: None,
+                            archived: false,
+                            pinned: false,
+                            swarm: None,
+                        },
+                    },
+                    bridge::HostConversationRecord {
+                        host: "local".into(),
+                        host_label: "本机".into(),
+                        project_path: "/Users/dev/demo".into(),
+                        summary: crate::chat::ConversationSummary {
+                            cascade_id: "swarm-1".into(),
+                            title: "Swarm 会话".into(),
+                            step_count: 3,
+                            status: if running { "background" } else { "idle" }.into(),
+                            created_at: Some("2026-12-25T00:00:00Z".into()),
+                            updated_at: Some("2026-12-25T00:05:00Z".into()),
+                            workspace_uris: vec![],
+                            workspace_paths: vec!["/Users/dev/demo".into()],
+                            project_id: None,
+                            archived: false,
+                            pinned: false,
+                            swarm: Some(crate::chat::SwarmSummaryBadge {
+                                state: if running { "working" } else { "finished" }.into(),
+                                working_count: usize::from(running),
+                                standby_count: 0,
+                                total_workers: 2,
+                                title: Some("Demo Swarm".into()),
+                            }),
+                        },
+                    },
+                ])
+            })
+        }
+
+        fn list_models(&self, _host: String) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::Model>>> {
+            Box::pin(async {
+                Ok(vec![crate::chat::Model {
+                    id: "MODEL_CLAUDE_4_5_SONNET".into(),
+                    label: "Claude Sonnet 4.5".into(),
+                }])
+            })
+        }
+
+        fn get_defaults(&self) -> bridge::BoxFuture<'_, Result<bridge::HostDefaults>> {
+            Box::pin(async {
+                Ok(bridge::HostDefaults {
+                    default_model: "MODEL_CLAUDE_4_5_SONNET".into(),
+                    default_effort: "medium".into(),
+                    approval_policy: "ask".into(),
+                })
+            })
+        }
+
+        fn get_quota(&self, _host: String) -> bridge::BoxFuture<'_, Result<crate::chat::UserQuotaSummary>> {
+            Box::pin(async {
+                Ok(crate::chat::UserQuotaSummary {
+                    account_name: Some("Demo".into()),
+                    email: Some("demo@example.com".into()),
+                    avatar_url: None,
+                    plan_name: Some("Pro".into()),
+                    tier_name: None,
+                    tier_id: None,
+                    tier_description: None,
+                    prompt_credits_remaining: None,
+                    prompt_credits_monthly: None,
+                    flow_credits_remaining: None,
+                    flow_credits_monthly: None,
+                    models: vec![],
+                    quota_pools: vec![],
+                    raw_quota_summary: None,
+                })
+            })
+        }
+
+        fn fetch_trajectory(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::RawTrajectorySnapshot>> {
+            Box::pin(async move {
+                if cascade_id == "plain-1" {
+                    return Ok(bridge::RawTrajectorySnapshot {
+                        cascade_id,
+                        trajectory_id: "t-plain".into(),
+                        status: "idle".into(),
+                        steps: vec![json!({
+                            "userInput": { "items": [{ "text": "普通提问" }] }
+                        })],
+                        waiting_steps: vec![],
+                        workspace_paths: vec!["/Users/dev/demo".into()],
+                    });
+                }
+                Ok(bridge::RawTrajectorySnapshot {
+                    cascade_id,
+                    trajectory_id: "t-swarm".into(),
+                    // Coordinator itself is idle (e.g. sleeping in swarm_wait), while a worker runs!
+                    status: "idle".into(),
+                    steps: vec![
+                        json!({
+                            "userInput": {
+                                "items": [
+                                    { "slashCommand": { "name": "swarm" } },
+                                    { "text": "启动协作" }
+                                ]
+                            }
+                        }),
+                        json!({
+                            "plannerResponse": {
+                                "toolCalls": [{
+                                    "name": "swarm",
+                                    "argumentsJson": json!({
+                                        "action": "add",
+                                        "name": "worker-1",
+                                        "brief": "Run tests"
+                                    }).to_string()
+                                }]
+                            }
+                        }),
+                        json!({
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "generic": {
+                                "result": json!({
+                                    "status": "added",
+                                    "name": "worker-1",
+                                    "conversation_id": "11111111-2222-3333-4444-555555555555",
+                                    "open_board": "[Open](sidecar://swarm/swarm_board/?auto_open=false)"
+                                }).to_string()
+                            }
+                        }),
+                    ],
+                    waiting_steps: vec![],
+                    workspace_paths: vec!["/Users/dev/demo".into()],
+                })
+            })
+        }
+
+        fn get_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::FileDiffItem>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn list_project_files(
+            &self,
+            _host: String,
+            _project_path: String,
+            _limit: usize,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, bool)>> {
+            Box::pin(async { Ok((vec![], false)) })
+        }
+
+        fn list_project_folder(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+
+        fn read_project_file(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectFileRead>> {
+            Box::pin(async { Ok(bridge::ProjectFileRead::Text(String::new())) })
+        }
+
+        fn read_project_image(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+            _max_bytes: usize,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectImageRead>> {
+            Box::pin(async { Ok(bridge::ProjectImageRead::TooLarge(0)) })
+        }
+
+        fn undo_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+            _paths: Option<Vec<String>>,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_conversation(
+            &self,
+            _host: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("new-c".into()) })
+        }
+
+        fn dispatch_message(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _model: String,
+            _text: String,
+            _opts: crate::chat_ops::SendOptions,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _response: crate::chat::ApprovalResponse,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _input: crate::chat::UpdateConversationInput,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fetch_swarm_view(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<Option<bridge::MobileSwarmView>>> {
+            Box::pin(async move {
+                self.view_calls.fetch_add(1, Ordering::SeqCst);
+                if cascade_id != "swarm-1" {
+                    return Ok(None);
+                }
+                let running = *self.worker_running.lock().await;
+                let helper_steps = *self.idle_worker_step_count.lock().await;
+                Ok(Some(bridge::MobileSwarmView {
+                    snapshot: crate::swarm::MobileSwarmSnapshot {
+                        title: Some("Demo Swarm".into()),
+                        members: vec![
+                            crate::swarm::MobileSwarmMember {
+                                id: "swarm-1".into(),
+                                name: "coordinator".into(),
+                                is_coordinator: true,
+                                status: crate::swarm::MobileSwarmStatus::Idle,
+                                model: None,
+                                brief: None,
+                                step_count: Some(3),
+                                started_at: None,
+                                updated_at: None,
+                                last_post_seq: None,
+                                last_post_preview: None,
+                            },
+                            crate::swarm::MobileSwarmMember {
+                                id: "11111111-2222-3333-4444-555555555555".into(),
+                                name: "worker-1".into(),
+                                is_coordinator: false,
+                                status: if running {
+                                    crate::swarm::MobileSwarmStatus::Running
+                                } else {
+                                    crate::swarm::MobileSwarmStatus::Idle
+                                },
+                                model: Some("Claude Sonnet 4.5".into()),
+                                brief: Some("Run tests".into()),
+                                step_count: Some(2),
+                                started_at: Some("2026-12-25T00:01:00Z".into()),
+                                updated_at: Some("2026-12-25T00:02:00Z".into()),
+                                last_post_seq: Some(2),
+                                last_post_preview: Some("Running cargo test".into()),
+                            },
+                            crate::swarm::MobileSwarmMember {
+                                id: "22222222-3333-4444-5555-666666666666".into(),
+                                name: "helper-a".into(),
+                                is_coordinator: false,
+                                status: crate::swarm::MobileSwarmStatus::Idle,
+                                model: Some("Gemini 3.1 Pro".into()),
+                                brief: Some("Audit edge cases".into()),
+                                step_count: Some(helper_steps),
+                                started_at: Some("2026-12-25T00:01:10Z".into()),
+                                updated_at: Some("2026-12-25T00:01:50Z".into()),
+                                last_post_seq: Some(3),
+                                last_post_preview: Some("@coordinator [done] Audited".into()),
+                            },
+                        ],
+                        messages: vec![
+                            crate::swarm::MobileSwarmMessage {
+                                seq: 1,
+                                agent: "coordinator".into(),
+                                text: "@worker-1 Run tests".into(),
+                                time: Some("2026-12-25T00:01:00Z".into()),
+                                is_brief: true,
+                                mentions: vec!["worker-1".into()],
+                                is_all: false,
+                            },
+                            crate::swarm::MobileSwarmMessage {
+                                seq: 2,
+                                agent: "worker-1".into(),
+                                text: "Running cargo test".into(),
+                                time: Some("2026-12-25T00:01:30Z".into()),
+                                is_brief: false,
+                                mentions: vec![],
+                                is_all: false,
+                            },
+                            crate::swarm::MobileSwarmMessage {
+                                seq: 3,
+                                agent: "helper-a".into(),
+                                text: "@coordinator [done] Audited".into(),
+                                time: Some("2026-12-25T00:01:50Z".into()),
+                                is_brief: false,
+                                mentions: vec!["coordinator".into()],
+                                is_all: false,
+                            },
+                        ],
+                    },
+                    worker_steps: HashMap::new(),
+                }))
+            })
+        }
+
+        fn fetch_swarm_worker_steps(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            member_id: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<Value>>> {
+            Box::pin(async move {
+                *self
+                    .worker_step_calls
+                    .lock()
+                    .await
+                    .entry(member_id.clone())
+                    .or_insert(0) += 1;
+                Ok(vec![json!({
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "runCommand": {
+                        "commandLine": format!("echo {member_id}"),
+                        "combinedOutput": { "full": "ok" }
+                    }
+                })])
+            })
+        }
+
+        fn stop_swarm_member(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            member_ref: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                if member_ref != "worker-1" && member_ref != "helper-a" {
+                    anyhow::bail!("Swarm member '{}' not found.", member_ref);
+                }
+                self.stopped_refs.lock().await.push(member_ref.clone());
+                if member_ref == "worker-1" {
+                    *self.worker_running.lock().await = false;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mobile_swarm_projection_cache_and_stop_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-swarm-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = MobileLinkManager::new(dir.clone());
+        let backend = Arc::new(SwarmMockBackend {
+            view_calls: AtomicUsize::new(0),
+            worker_step_calls: Mutex::new(HashMap::new()),
+            stopped_refs: Mutex::new(Vec::new()),
+            worker_running: Mutex::new(true),
+            idle_worker_step_count: Mutex::new(5),
+        });
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let cfg = MobileLinkConfig {
+            enabled: true,
+            relay_mode: MobileRelayMode::Direct,
+            direct_port: 47_295,
+            ..Default::default()
+        };
+        let _ = mgr.update_config(cfg).await.unwrap();
+        let status = mgr.start_pairing().await.unwrap();
+        let offer = status.offer.unwrap();
+        let encoded = offer.uri.strip_prefix("baocode://pair?d=").unwrap();
+        let payload: Value = serde_json::from_slice(&decode_b64url(encoded).unwrap()).unwrap();
+        let token = payload["t"].as_str().unwrap().to_owned();
+
+        let desktop_addr = {
+            let inner = mgr.inner.lock().await;
+            inner.transport.as_ref().unwrap().endpoint.addr()
+        };
+        let phone_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[9u8; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = phone_ep.connect(desktop_addr, LINK_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        // Pair
+        let hello = json!({"id": 1, "m": "hello", "p": {"name": "Phone", "system": "iOS", "token": token}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&hello).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 1).await;
+        let confirm = json!({"id": 2, "m": "confirm", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&confirm).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 2).await;
+
+        // 1. state RPC maps "background" Swarm session status to "running"
+        let st_req = json!({"id": 3, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_req).unwrap()).await.unwrap();
+        let r3 = read_reply_for_id(&mut recv, 3).await;
+        let sessions = r3["r"]["sessions"].as_array().unwrap();
+        let swarm_summary = sessions.iter().find(|s| s["id"] == "local::swarm-1").unwrap();
+        assert_eq!(swarm_summary["status"], "running");
+
+        // 2. Non-Swarm session incurs ZERO swarm backend calls
+        let open_plain = json!({"id": 4, "m": "open", "p": {"session": "local::plain-1"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_plain).unwrap()).await.unwrap();
+        let r4 = read_reply_for_id(&mut recv, 4).await;
+        assert_eq!(r4["r"]["live"], false);
+        assert!(r4["r"].get("tasks").is_none());
+        assert_eq!(backend.view_calls.load(Ordering::SeqCst), 0);
+        assert!(backend.worker_step_calls.lock().await.is_empty());
+
+        // 3. Open Swarm session: live=true despite idle coordinator, tasks[], AgentItem + helper + AgentMessageCard
+        let open_swarm = json!({"id": 5, "m": "open", "p": {"session": "local::swarm-1"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_swarm).unwrap()).await.unwrap();
+        let r5 = read_reply_for_id(&mut recv, 5).await;
+        assert_eq!(r5["r"]["live"], true);
+        let tasks = r5["r"]["tasks"].as_array().expect("running worker should populate tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], "swarm-worker:worker-1");
+        assert_eq!(tasks[0]["toolUseId"], "swarm-worker:worker-1");
+        assert_eq!(tasks[0]["stoppable"], true);
+
+        let items = r5["r"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["text"], "/swarm 启动协作");
+        assert!(items.iter().any(|i| {
+            i["t"] == "agent"
+                && i["id"] == "swarm-worker:worker-1"
+                && i["status"] == "running"
+                && !i["children"].as_array().unwrap().is_empty()
+        }));
+        assert!(items.iter().any(|i| {
+            i["t"] == "agent"
+                && i["id"] == "swarm-worker:helper-a"
+                && i["status"] == "succeeded"
+                && i["result"] == "@coordinator [done] Audited"
+        }));
+        assert!(items.iter().any(|i| {
+            i["t"] == "user"
+                && i["agent"] == "@helper-a"
+                && i["text"] == "@coordinator [done] Audited"
+                && i.get("agentSession").is_none()
+        }));
+
+        let helper_id = "22222222-3333-4444-5555-666666666666";
+        let worker_id = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(backend.worker_step_calls.lock().await.get(helper_id).copied(), Some(1));
+        assert_eq!(backend.worker_step_calls.lock().await.get(worker_id).copied(), Some(1));
+
+        // 4. Wait for one active poll (~650ms) and confirm Idle helper-a hit cache while Running worker-1 refreshed
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(
+            backend.worker_step_calls.lock().await.get(helper_id).copied(),
+            Some(1),
+            "idle worker with unchanged stepCount should reuse cached children"
+        );
+        assert!(
+            backend.worker_step_calls.lock().await.get(worker_id).copied().unwrap_or(0) >= 2,
+            "running worker should refresh on active poll"
+        );
+
+        // 5. stopTask with missing member returns notFound
+        let stop_missing = json!({
+            "id": 6,
+            "m": "stopTask",
+            "p": {"session": "local::swarm-1", "agent": "swarm-worker:ghost"}
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&stop_missing).unwrap()).await.unwrap();
+        let r6 = read_reply_for_id(&mut recv, 6).await;
+        assert_eq!(r6["e"]["c"], "notFound");
+
+        // 6. Bump idle worker stepCount so cache invalidates on next refresh triggered by stopTask
+        *backend.idle_worker_step_count.lock().await = 7;
+
+        // 7. stopTask strips "swarm-worker:" prefix and stops worker-1
+        let stop_ok = json!({
+            "id": 7,
+            "m": "stopTask",
+            "p": {"session": "local::swarm-1", "agent": "swarm-worker:worker-1"}
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&stop_ok).unwrap()).await.unwrap();
+        let r7 = read_reply_for_id(&mut recv, 7).await;
+        assert!(r7.get("e").is_none());
+        assert_eq!(backend.stopped_refs.lock().await.as_slice(), &["worker-1"]);
+        assert!(
+            backend.worker_step_calls.lock().await.get(helper_id).copied().unwrap_or(0) >= 2,
+            "changing stepCount should invalidate idle worker cache"
+        );
+
+        // 8. stopTask also accepts `task` field
+        let stop_by_task = json!({
+            "id": 8,
+            "m": "stopTask",
+            "p": {"session": "local::swarm-1", "task": "swarm-worker:helper-a"}
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&stop_by_task).unwrap()).await.unwrap();
+        let r8 = read_reply_for_id(&mut recv, 8).await;
+        assert!(r8.get("e").is_none());
+        assert_eq!(backend.stopped_refs.lock().await.as_slice(), &["worker-1", "helper-a"]);
+
+        // 9. After stopping the running worker, reopening shows live=false and no tasks
+        let reopen = json!({"id": 9, "m": "open", "p": {"session": "local::swarm-1"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&reopen).unwrap()).await.unwrap();
+        let r9 = read_reply_for_id(&mut recv, 9).await;
+        assert_eq!(r9["r"]["live"], false);
+        assert!(r9["r"].get("tasks").is_none());
+
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

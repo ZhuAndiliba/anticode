@@ -5259,6 +5259,7 @@ fn log_legacy_migration(kind: &str, migration: &ssh::ConfigMigrationReport) {
 
 struct TauriMobileBackend {
     app: AppHandle,
+    cascade_projects: Mutex<HashMap<(String, String), String>>,
 }
 
 async fn ensure_mobile_host_session(state: &AppState, host: &str) -> Result<Arc<HostSession>> {
@@ -5658,7 +5659,14 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             } else {
                 project_path.as_str()
             };
-            chat::start(&sess.remote, effective).await
+            let cascade_id = chat::start(&sess.remote, effective).await?;
+            if !effective.trim().is_empty() {
+                self.cascade_projects
+                    .lock()
+                    .await
+                    .insert((host, cascade_id.clone()), effective.trim().to_owned());
+            }
+            Ok(cascade_id)
         })
     }
 
@@ -5673,6 +5681,56 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
             let sess = ensure_mobile_host_session(&state, &host).await?;
+            let trimmed_text = text.trim();
+            if trimmed_text.starts_with("/swarm ") || trimmed_text.starts_with("/swarm\n") {
+                let mut uris: Vec<String> = Vec::new();
+                if let Some(path) = self
+                    .cascade_projects
+                    .lock()
+                    .await
+                    .get(&(host.clone(), cascade_id.clone()))
+                    .cloned()
+                    && !path.is_empty()
+                    && let Ok(built) = chat::build_workspace_uris(&[path])
+                {
+                    uris.extend(built);
+                }
+                if uris.is_empty()
+                    && let Ok(meta) = sess
+                        .remote
+                        .unary("GetCascadeTrajectory", json!({"cascadeId": &cascade_id}))
+                        .await
+                {
+                    uris.extend(chat::collect_workspace_uris(&meta));
+                }
+                if uris.is_empty() {
+                    let cache_key = conversation_cache_key(&host, sess.remote.app_data_dir());
+                    let paths = state
+                        .conversations
+                        .lock()
+                        .await
+                        .get(&cache_key)
+                        .and_then(|list| {
+                            list.iter()
+                                .find(|c| c.cascade_id == cascade_id)
+                                .map(|c| c.workspace_paths.clone())
+                        })
+                        .unwrap_or_default();
+                    if !paths.is_empty()
+                        && let Ok(built) = chat::build_workspace_uris(&paths)
+                    {
+                        uris.extend(built);
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                for uri in uris {
+                    if seen.insert(uri.clone()) {
+                        sess.remote
+                            .unary("AddTrackedWorkspace", json!({"workspace": uri}))
+                            .await?;
+                    }
+                }
+            }
             chat::dispatch_message(&sess.remote, &cascade_id, &model, text, opts).await
         })
     }
@@ -5747,6 +5805,51 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             }
             state.ssh.save_settings(settings).await?;
             Ok(())
+        })
+    }
+
+    fn fetch_swarm_view(
+        &self,
+        host: String,
+        cascade_id: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Option<mobile_link::bridge::MobileSwarmView>>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = ensure_mobile_host_session(&state, &host).await?;
+            let Some(snapshot) = swarm::mobile_snapshot(&sess.remote, &cascade_id).await? else {
+                return Ok(None);
+            };
+            Ok(Some(mobile_link::bridge::MobileSwarmView {
+                snapshot,
+                worker_steps: HashMap::new(),
+            }))
+        })
+    }
+
+    fn fetch_swarm_worker_steps(
+        &self,
+        host: String,
+        cascade_id: String,
+        member_id: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<serde_json::Value>>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = ensure_mobile_host_session(&state, &host).await?;
+            swarm::worker_raw_steps(&sess.remote, &cascade_id, &member_id).await
+        })
+    }
+
+    fn stop_swarm_member(
+        &self,
+        host: String,
+        cascade_id: String,
+        member_ref: String,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let sess = ensure_mobile_host_session(&state, &host).await?;
+            swarm::stop_mobile_member(&sess.remote, &cascade_id, &member_ref).await
         })
     }
 }
@@ -6045,6 +6148,7 @@ fn main() {
             });
             let mobile_backend = Arc::new(TauriMobileBackend {
                 app: app.handle().clone(),
+                cascade_projects: Mutex::new(HashMap::new()),
             });
             let notify_app = app.handle().clone();
             let status_cb: mobile_link::StatusChangeCallback = Arc::new(move || {

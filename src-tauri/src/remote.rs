@@ -2732,6 +2732,77 @@ impl Remote {
         }
     }
 
+    /// Reads `~/.gemini/<app_data_dir>/brain/<cascade_id>/.system_generated/swarm/{members.json, board.jsonl}`
+    /// for a single conversation across Local / WSL / SSH. Missing files, permission errors, or timeouts
+    /// degrade gracefully to an empty [`SwarmDiskState`] without blocking.
+    pub async fn read_swarm_disk_state(&self, cascade_id: &str) -> SwarmDiskState {
+        let trimmed = cascade_id.trim();
+        if !is_safe_swarm_cascade_id(trimmed) {
+            return SwarmDiskState::default();
+        }
+        let cid = trimmed.to_owned();
+        let dir_name = self.app_data_dir();
+        let script = r#"dir="$HOME/.gemini/$1/brain/$2/.system_generated/swarm"; [ -d "$dir" ] || exit 0; if [ -f "$dir/members.json" ]; then printf '===ANTICODE_SWARM_MEMBERS_V1===\n'; head -c 2097152 "$dir/members.json" 2>/dev/null; printf '\n'; fi; if [ -f "$dir/board.jsonl" ]; then printf '===ANTICODE_SWARM_BOARD_V1===\n'; tail -c 2097152 "$dir/board.jsonl" 2>/dev/null; printf '\n'; fi"#;
+
+        match &self.transport {
+            RemoteTransport::Local { .. } => {
+                let Some(home) = std::env::home_dir() else {
+                    return SwarmDiskState::default();
+                };
+                let swarm_dir = home
+                    .join(".gemini")
+                    .join(dir_name)
+                    .join("brain")
+                    .join(cid)
+                    .join(".system_generated")
+                    .join("swarm");
+                tokio::task::spawn_blocking(move || read_swarm_disk_dir_local(&swarm_dir))
+                    .await
+                    .unwrap_or_default()
+            }
+            RemoteTransport::Wsl { distro, .. } => {
+                let Ok(Ok(out)) = timeout(
+                    Duration::from_secs(4),
+                    hidden_command("wsl.exe")
+                        .args([
+                            "-d",
+                            distro,
+                            "--exec",
+                            "sh",
+                            "-c",
+                            script,
+                            "antigravity-swarm-one",
+                            dir_name,
+                            &cid,
+                        ])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                else {
+                    return SwarmDiskState::default();
+                };
+                parse_swarm_disk_state_stream(&String::from_utf8_lossy(&out.stdout))
+            }
+            RemoteTransport::Ssh { ssh, .. } => {
+                let cmd = shell_words::join([
+                    "sh",
+                    "-c",
+                    script,
+                    "antigravity-swarm-one",
+                    dir_name,
+                    &cid,
+                ]);
+                let Ok(Ok((_, stdout, _))) =
+                    timeout(Duration::from_secs(4), ssh::exec_output(ssh, &cmd)).await
+                else {
+                    return SwarmDiskState::default();
+                };
+                parse_swarm_disk_state_stream(&stdout)
+            }
+        }
+    }
+
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
         let app_data_dir = self.app_data_dir();
         match &self.transport {
@@ -3106,6 +3177,113 @@ impl Remote {
         )
         .await??
         .error_for_status()?)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SwarmDiskState {
+    pub members_doc: Option<serde_json::Value>,
+    pub board_jsonl: String,
+}
+
+const SWARM_DISK_MEMBERS_MARKER: &str = "===ANTICODE_SWARM_MEMBERS_V1===";
+const SWARM_DISK_BOARD_MARKER: &str = "===ANTICODE_SWARM_BOARD_V1===";
+const MAX_SWARM_DISK_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_safe_swarm_cascade_id(cascade_id: &str) -> bool {
+    let trimmed = cascade_id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn read_swarm_disk_dir_local(swarm_dir: &std::path::Path) -> SwarmDiskState {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut state = SwarmDiskState::default();
+
+    let members_path = swarm_dir.join("members.json");
+    if let Ok(meta) = std::fs::metadata(&members_path)
+        && meta.is_file()
+        && meta.len() <= MAX_SWARM_DISK_FILE_BYTES
+        && let Ok(raw) = std::fs::read_to_string(&members_path)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        state.members_doc = Some(parsed);
+    }
+
+    let board_path = swarm_dir.join("board.jsonl");
+    if let Ok(mut file) = std::fs::File::open(&board_path)
+        && let Ok(meta) = file.metadata()
+        && meta.is_file()
+    {
+        let len = meta.len();
+        let mut buf = Vec::new();
+        let read_ok = if len <= MAX_SWARM_DISK_FILE_BYTES {
+            file.read_to_end(&mut buf).is_ok()
+        } else {
+            file.seek(SeekFrom::End(-(MAX_SWARM_DISK_FILE_BYTES as i64)))
+                .is_ok()
+                && file.read_to_end(&mut buf).is_ok()
+        };
+        if read_ok && !buf.is_empty() {
+            let text = String::from_utf8_lossy(&buf);
+            if len > MAX_SWARM_DISK_FILE_BYTES {
+                if let Some(pos) = text.find('\n') {
+                    state.board_jsonl = text[pos + 1..].to_owned();
+                }
+            } else {
+                state.board_jsonl = text.into_owned();
+            }
+        }
+    }
+
+    state
+}
+
+fn parse_swarm_disk_state_stream(raw: &str) -> SwarmDiskState {
+    enum Section {
+        None,
+        Members,
+        Board,
+    }
+    let mut section = Section::None;
+    let mut members_buf = String::new();
+    let mut board_buf = String::new();
+
+    for line in raw.lines() {
+        match section {
+            Section::None => {
+                if line == SWARM_DISK_MEMBERS_MARKER {
+                    section = Section::Members;
+                } else if line == SWARM_DISK_BOARD_MARKER {
+                    section = Section::Board;
+                }
+            }
+            Section::Members => {
+                if line == SWARM_DISK_BOARD_MARKER {
+                    section = Section::Board;
+                } else {
+                    members_buf.push_str(line);
+                    members_buf.push('\n');
+                }
+            }
+            Section::Board => {
+                board_buf.push_str(line);
+                board_buf.push('\n');
+            }
+        }
+    }
+
+    let members_doc = (!members_buf.trim().is_empty())
+        .then(|| serde_json::from_str::<serde_json::Value>(members_buf.trim()).ok())
+        .flatten();
+    SwarmDiskState {
+        members_doc,
+        board_jsonl: board_buf,
     }
 }
 
@@ -3864,5 +4042,63 @@ RssAnon:\t 200000 kB
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"ok\n");
+    }
+
+    #[test]
+    fn parses_swarm_disk_state_stream_and_degrades_gracefully() {
+        let raw = format!(
+            "{SWARM_DISK_MEMBERS_MARKER}\n\
+            {{\"title\":\"Mobile Swarm\",\"members\":{{\"worker-a\":{{\"conversation_id\":\"11111111-2222-3333-4444-555555555555\"}}}}}}\n\
+            {SWARM_DISK_BOARD_MARKER}\n\
+            {{\"seq\":1,\"agent\":\"coordinator\",\"kind\":\"brief\",\"text\":\"@worker-a do it\"}}\n\
+            {{\"seq\":2,\"agent\":\"worker-a\",\"text\":\"@coordinator [done] finished\\n{SWARM_DISK_MEMBERS_MARKER}\"}}\n"
+        );
+        let parsed = parse_swarm_disk_state_stream(&raw);
+        let doc = parsed.members_doc.expect("members_doc should parse");
+        assert_eq!(doc["title"], "Mobile Swarm");
+        assert!(parsed.board_jsonl.contains("\"seq\":1"));
+        assert!(parsed.board_jsonl.contains("\"seq\":2"));
+        assert!(parsed.board_jsonl.contains(SWARM_DISK_MEMBERS_MARKER));
+
+        // Corrupted members JSON degrades to None while keeping board_jsonl
+        let broken = format!(
+            "{SWARM_DISK_MEMBERS_MARKER}\n{{not-valid-json\n{SWARM_DISK_BOARD_MARKER}\n{{\"seq\":3}}\n"
+        );
+        let parsed_broken = parse_swarm_disk_state_stream(&broken);
+        assert!(parsed_broken.members_doc.is_none());
+        assert!(parsed_broken.board_jsonl.contains("\"seq\":3"));
+
+        // Safe cascade id check rejects path traversal
+        assert!(is_safe_swarm_cascade_id("72b38824-3dff-4c73-a34b-f2a70695e664"));
+        assert!(!is_safe_swarm_cascade_id("../etc/passwd"));
+        assert!(!is_safe_swarm_cascade_id("a/b"));
+        assert!(!is_safe_swarm_cascade_id(""));
+    }
+
+    #[test]
+    fn reads_local_swarm_disk_dir_and_handles_missing() {
+        let missing = std::env::temp_dir().join(format!("anticode-swarm-missing-{}", uuid::Uuid::new_v4()));
+        let empty = read_swarm_disk_dir_local(&missing);
+        assert!(empty.members_doc.is_none());
+        assert!(empty.board_jsonl.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("anticode-swarm-disk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("members.json"),
+            r#"{"title":"Demo","members":{"w1":{"conversation_id":"11111111-2222-3333-4444-555555555555"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("board.jsonl"),
+            "{\"seq\":1,\"agent\":\"w1\",\"text\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        let state = read_swarm_disk_dir_local(&dir);
+        assert_eq!(state.members_doc.as_ref().unwrap()["title"], "Demo");
+        assert!(state.board_jsonl.contains("\"agent\":\"w1\""));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

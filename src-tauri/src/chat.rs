@@ -448,7 +448,7 @@ pub fn validate_cascade_id(cascade_id: &str) -> Result<&str> {
     Ok(id)
 }
 
-fn collect_workspace_uris(entry: &Value) -> Vec<String> {
+pub fn collect_workspace_uris(entry: &Value) -> Vec<String> {
     let mut uris = Vec::new();
     let mut push = |uri: &str| {
         if !uri.is_empty() {
@@ -1071,7 +1071,7 @@ fn join_user_input_items(items: &[Value]) -> Option<(String, bool)> {
     }
 }
 
-fn user_input_text(step: &Value) -> Option<String> {
+pub(crate) fn user_input_text(step: &Value) -> Option<String> {
     let input = step.get("userInput")?;
     if let Some(items) = input["items"].as_array()
         && let Some((reconstructed, saw_structured_slash)) = join_user_input_items(items)

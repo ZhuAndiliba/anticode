@@ -1,8 +1,8 @@
-use crate::remote::Remote;
+use crate::remote::{Remote, SwarmDiskState};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -747,6 +747,745 @@ pub async fn stop(remote: &Remote, cascade: &str, member: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Mobile Link v2 Swarm snapshot & worker helpers (additive; desktop API unchanged)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MobileSwarmStatus {
+    Running,
+    Stopping,
+    Idle,
+    Killed,
+    Unknown,
+}
+
+impl MobileSwarmStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping)
+    }
+
+    fn from_ls(status: &Value) -> Self {
+        match status.as_str() {
+            Some("CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY") => Self::Running,
+            Some("CASCADE_RUN_STATUS_CANCELING") => Self::Stopping,
+            Some("CASCADE_RUN_STATUS_IDLE") => Self::Idle,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn from_desktop(status: Status) -> Self {
+        match status {
+            Status::Running => Self::Running,
+            Status::Stopping => Self::Stopping,
+            Status::Idle => Self::Idle,
+            Status::Killed => Self::Killed,
+            Status::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileSwarmMember {
+    pub id: String,
+    pub name: String,
+    pub is_coordinator: bool,
+    pub status: MobileSwarmStatus,
+    pub model: Option<String>,
+    pub brief: Option<String>,
+    pub step_count: Option<u32>,
+    pub started_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub last_post_seq: Option<u64>,
+    pub last_post_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileSwarmMessage {
+    pub seq: u64,
+    pub agent: String,
+    pub text: String,
+    pub time: Option<String>,
+    pub is_brief: bool,
+    pub mentions: Vec<String>,
+    pub is_all: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MobileSwarmSnapshot {
+    pub title: Option<String>,
+    pub members: Vec<MobileSwarmMember>,
+    pub messages: Vec<MobileSwarmMessage>,
+}
+
+const MAX_MOBILE_BRIEF_CHARS: usize = 4_000;
+
+fn parse_step_count(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value.as_str()?.trim().parse::<u32>().ok())
+}
+
+fn is_mention_boundary_char(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// Extracts `@name` and `@all` mentions against a fixed roster (including shard group
+/// prefixes like `@worker` matching `worker-1`, `worker-2`).
+pub fn parse_board_mentions(text: &str, roster_names: &[String]) -> (Vec<String>, bool) {
+    if !text.contains('@') {
+        return (Vec::new(), false);
+    }
+    let mut lower_to_canonical: HashMap<String, String> = HashMap::new();
+    let mut shard_groups: HashMap<String, Vec<String>> = HashMap::new();
+    for name in roster_names {
+        let lower = name.to_ascii_lowercase();
+        lower_to_canonical.insert(lower, name.clone());
+        if let Some((prefix, suffix)) = name.rsplit_once('-')
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            shard_groups
+                .entry(prefix.to_ascii_lowercase())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+
+    let mut mentions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut is_all = false;
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'@' {
+            let prev_ok = if idx == 0 {
+                true
+            } else {
+                text[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(is_mention_boundary_char)
+            };
+            if prev_ok && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric() {
+                let start = idx + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+                    && end - start < 24
+                {
+                    end += 1;
+                }
+                let next_ok = end == bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'-');
+                if next_ok {
+                    let token_lower = text[start..end].to_ascii_lowercase();
+                    if token_lower == "all" {
+                        is_all = true;
+                    } else if let Some(canonical) = lower_to_canonical.get(&token_lower) {
+                        if seen.insert(canonical.clone()) {
+                            mentions.push(canonical.clone());
+                        }
+                    } else if let Some(shards) = shard_groups.get(&token_lower) {
+                        for shard in shards {
+                            if seen.insert(shard.clone()) {
+                                mentions.push(shard.clone());
+                            }
+                        }
+                    }
+                }
+                idx = end;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    (mentions, is_all)
+}
+
+fn collect_full_brief_args_from_steps(steps: &[Value]) -> HashMap<String, String> {
+    let mut briefs = HashMap::new();
+    let mut record = |args: &Value| {
+        if args["action"].as_str() != Some("add") {
+            return;
+        }
+        let Some(name) = non_empty_str(&args["name"]) else {
+            return;
+        };
+        let Some(brief_raw) = non_empty_str(&args["brief"]) else {
+            return;
+        };
+        let full = truncate_chars(brief_raw, MAX_MOBILE_BRIEF_CHARS);
+        briefs.insert(name.to_owned(), full.clone());
+        if let Some(tasks) = args["tasks"].as_array() {
+            for (i, task) in tasks.iter().enumerate() {
+                let shard_name = format!("{name}-{}", i + 1);
+                let shard_brief = match non_empty_str(task) {
+                    Some(t) => truncate_chars(&format!("{t}\n\n{brief_raw}"), MAX_MOBILE_BRIEF_CHARS),
+                    None => full.clone(),
+                };
+                briefs.insert(shard_name, shard_brief);
+            }
+        } else if let Some(count) = args["n"].as_u64() {
+            for i in 1..=count.min(32) {
+                briefs.insert(format!("{name}-{i}"), full.clone());
+            }
+        }
+    };
+
+    for step in steps {
+        for ptr in [
+            "/generic/arguments",
+            "/generic/args",
+            "/generic/input",
+            "/generic/toolCall/arguments",
+            "/generic/call/arguments",
+            "/metadata/toolCall/argumentsJson",
+            "/generic/toolCall/argumentsJson",
+            "/generic/argumentsJson",
+        ] {
+            if let Some(args) = step.pointer(ptr).and_then(parse_json_arg) {
+                record(&args);
+            }
+        }
+        for call in list(&step["plannerResponse"]["toolCalls"]) {
+            let tool_name = call["name"].as_str().unwrap_or_default();
+            if !tool_name.ends_with("swarm") {
+                continue;
+            }
+            if let Some(args) = call
+                .get("argumentsJson")
+                .and_then(parse_json_arg)
+                .or_else(|| call.get("arguments").and_then(parse_json_arg))
+            {
+                record(&args);
+            }
+        }
+    }
+    briefs
+}
+
+fn extract_disk_member_model(entry: &Value) -> Option<String> {
+    non_empty_str(&entry["model_display_name"])
+        .or_else(|| non_empty_str(&entry["modelDisplayName"]))
+        .or_else(|| non_empty_str(&entry["applied_model"]))
+        .or_else(|| non_empty_str(&entry["model"]))
+        .or_else(|| non_empty_str(&entry["desired_model"]))
+        .map(String::from)
+}
+
+fn infer_disk_member_status(entry: &Value) -> MobileSwarmStatus {
+    let killed = entry["killed"].as_bool() == Some(true)
+        || entry["phase"]
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case("KILLED"))
+        || entry["state"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("killed"));
+    if killed {
+        return MobileSwarmStatus::Killed;
+    }
+    let wake_working = entry["wake_mode"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("working"));
+    let phase_running = entry["phase"]
+        .as_str()
+        .is_some_and(|p| p.eq_ignore_ascii_case("RUNNING"));
+    let state_working = entry["state"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("working") || s.eq_ignore_ascii_case("running"));
+    if wake_working || phase_running || state_working {
+        MobileSwarmStatus::Running
+    } else if entry["wake_mode"].is_string() || entry["phase"].is_string() {
+        MobileSwarmStatus::Idle
+    } else {
+        MobileSwarmStatus::Unknown
+    }
+}
+
+fn has_swarm_step_evidence(steps: &[Value]) -> bool {
+    for step in steps {
+        if let Some(text) = crate::chat::user_input_text(step) {
+            let trimmed = text.trim();
+            if trimmed == "/swarm" || trimmed.starts_with("/swarm ") || trimmed.starts_with("/swarm\n") {
+                return true;
+            }
+        }
+        for ptr in [
+            "/metadata/toolCall/name",
+            "/generic/toolCall/name",
+            "/generic/toolName",
+            "/generic/name",
+        ] {
+            if let Some(name) = step.pointer(ptr).and_then(Value::as_str) {
+                let clean = name.trim().strip_prefix("default_api:").unwrap_or(name.trim());
+                if matches!(clean, "swarm" | "read_board" | "post_message" | "swarm_wait") {
+                    return true;
+                }
+            }
+        }
+        for call in list(&step["plannerResponse"]["toolCalls"]) {
+            if let Some(name) = call["name"].as_str() {
+                let clean = name.trim().strip_prefix("default_api:").unwrap_or(name.trim());
+                if matches!(clean, "swarm" | "read_board" | "post_message" | "swarm_wait") {
+                    return true;
+                }
+            }
+        }
+        let result_str = {
+            let result = &step["generic"]["result"];
+            result.as_str().or_else(|| result["result"].as_str())
+        };
+        if let Some(raw) = result_str
+            && (raw.contains("sidecar://swarm/swarm_board/")
+                || serde_json::from_str::<Value>(raw).ok().is_some_and(|v| {
+                    v["status"].as_str() == Some("added")
+                        && v["open_board"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("sidecar://swarm/"))
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure fusion builder for mobile Swarm snapshots: merges disk `members.json` + `board.jsonl`,
+/// optional coordinator trajectory, and optional `GetAllCascadeTrajectories` live summaries.
+pub fn build_mobile_snapshot(
+    cascade: &str,
+    trajectory: Option<&Value>,
+    disk: &SwarmDiskState,
+    trajectories: Option<&Value>,
+) -> Option<MobileSwarmSnapshot> {
+    let traj_steps = trajectory
+        .and_then(|t| t["trajectory"]["steps"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let traj_board = trajectory
+        .map(|t| board(cascade, t))
+        .unwrap_or_default();
+    let full_briefs = collect_full_brief_args_from_steps(traj_steps);
+
+    let disk_members_map = disk
+        .members_doc
+        .as_ref()
+        .and_then(|doc| doc["members"].as_object());
+    let has_disk_members = disk_members_map.is_some_and(|m| !m.is_empty());
+    let has_traj_swarm = !traj_board.members.is_empty() || has_swarm_step_evidence(traj_steps);
+    if !has_disk_members && !has_traj_swarm {
+        return None;
+    }
+
+    let mut title = disk
+        .members_doc
+        .as_ref()
+        .and_then(|doc| non_empty_str(&doc["title"]))
+        .map(String::from)
+        .or(traj_board.title);
+
+    let mut members: Vec<MobileSwarmMember> = Vec::new();
+    let coord_status = trajectory
+        .map(|t| MobileSwarmStatus::from_ls(&t["status"]))
+        .unwrap_or(MobileSwarmStatus::Unknown);
+    let coord_model = traj_board
+        .members
+        .first()
+        .filter(|m| m.id == cascade)
+        .and_then(|m| m.model.clone());
+    members.push(MobileSwarmMember {
+        id: cascade.to_owned(),
+        name: "coordinator".to_owned(),
+        is_coordinator: true,
+        status: coord_status,
+        model: coord_model,
+        brief: None,
+        step_count: None,
+        started_at: None,
+        updated_at: None,
+        last_post_seq: None,
+        last_post_preview: None,
+    });
+
+    // Seed workers discovered from coordinator trajectory
+    for m in traj_board.members.into_iter().skip(1) {
+        let Some(name) = m.name.filter(|n| !n.trim().is_empty()) else {
+            continue;
+        };
+        let brief = full_briefs.get(&name).cloned().or(m.brief);
+        members.push(MobileSwarmMember {
+            id: m.id,
+            name,
+            is_coordinator: false,
+            status: MobileSwarmStatus::from_desktop(m.status),
+            model: m.model,
+            brief,
+            step_count: None,
+            started_at: None,
+            updated_at: None,
+            last_post_seq: m.last_post_seq,
+            last_post_preview: m.last_post_preview,
+        });
+    }
+
+    // Merge authoritative disk `members.json` (covers helper workers & latest killed/model metadata)
+    if let Some(map) = disk_members_map {
+        let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (raw_name, entry) in entries {
+            let name = raw_name.trim();
+            if name.is_empty() || !entry.is_object() {
+                continue;
+            }
+            let conv_id = non_empty_str(&entry["conversation_id"])
+                .unwrap_or_default()
+                .to_owned();
+            let is_coord = name.eq_ignore_ascii_case("coordinator")
+                || entry["role"]
+                    .as_str()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("coordinator"))
+                || (!conv_id.is_empty() && conv_id == cascade);
+            let disk_model = extract_disk_member_model(entry);
+            let disk_status = infer_disk_member_status(entry);
+
+            if is_coord {
+                if let Some(coord) = members.first_mut() {
+                    if coord.model.is_none() {
+                        coord.model = disk_model;
+                    }
+                    if coord.status == MobileSwarmStatus::Unknown
+                        && disk_status != MobileSwarmStatus::Unknown
+                    {
+                        coord.status = disk_status;
+                    }
+                }
+                continue;
+            }
+
+            let existing = members.iter_mut().find(|m| {
+                !m.is_coordinator
+                    && ((!conv_id.is_empty() && m.id == conv_id)
+                        || m.name.eq_ignore_ascii_case(name))
+            });
+            if let Some(m) = existing {
+                if m.id.is_empty() && !conv_id.is_empty() {
+                    m.id = conv_id;
+                }
+                if let Some(model) = disk_model {
+                    m.model = Some(model);
+                }
+                if disk_status == MobileSwarmStatus::Killed {
+                    m.status = MobileSwarmStatus::Killed;
+                } else if m.status == MobileSwarmStatus::Unknown
+                    && disk_status != MobileSwarmStatus::Unknown
+                {
+                    m.status = disk_status;
+                }
+            } else {
+                let brief = full_briefs.get(name).cloned();
+                members.push(MobileSwarmMember {
+                    id: conv_id,
+                    name: name.to_owned(),
+                    is_coordinator: false,
+                    status: disk_status,
+                    model: disk_model,
+                    brief,
+                    step_count: None,
+                    started_at: None,
+                    updated_at: None,
+                    last_post_seq: None,
+                    last_post_preview: None,
+                });
+            }
+        }
+    }
+
+    // Merge board messages: start with trajectory reads, overlay authoritative disk `board.jsonl`
+    struct RawMsg {
+        seq: u64,
+        agent: String,
+        text: String,
+        time: Option<String>,
+        is_brief: bool,
+    }
+    let mut msg_map: BTreeMap<u64, RawMsg> = BTreeMap::new();
+    for msg in traj_board.messages {
+        msg_map.insert(
+            msg.seq,
+            RawMsg {
+                seq: msg.seq,
+                agent: msg.agent,
+                text: msg.text,
+                time: msg.time,
+                is_brief: false,
+            },
+        );
+    }
+    for line in disk.board_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(seq) = obj.get("seq").and_then(sequence) else {
+            continue;
+        };
+        let Some(agent) = obj.get("agent").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(text) = obj.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if agent.is_empty() {
+            continue;
+        }
+        let time = obj
+            .get("time")
+            .and_then(non_empty_str)
+            .or_else(|| obj.get("timestamp").and_then(non_empty_str))
+            .or_else(|| obj.get("created_at").and_then(non_empty_str))
+            .or_else(|| obj.get("createdAt").and_then(non_empty_str))
+            .map(String::from);
+        let is_brief = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("brief"));
+        msg_map.insert(
+            seq,
+            RawMsg {
+                seq,
+                agent: agent.to_owned(),
+                text: text.to_owned(),
+                time,
+                is_brief,
+            },
+        );
+    }
+
+    // Apply live `GetAllCascadeTrajectories` status, stepCount and timestamps
+    if let Some(summaries) = trajectories.and_then(|t| t["trajectorySummaries"].as_object()) {
+        for member in &mut members {
+            if member.id.is_empty() {
+                continue;
+            }
+            let Some(entry) = summaries.get(&member.id) else {
+                continue;
+            };
+            member.step_count = parse_step_count(&entry["stepCount"]);
+            member.started_at = non_empty_str(&entry["createdTime"])
+                .or_else(|| {
+                    entry
+                        .pointer("/trajectoryMetadata/createdAt")
+                        .and_then(non_empty_str)
+                })
+                .map(String::from);
+            member.updated_at = non_empty_str(&entry["lastModifiedTime"])
+                .or_else(|| non_empty_str(&entry["lastUserInputTime"]))
+                .map(String::from);
+            if member.status != MobileSwarmStatus::Killed {
+                let ls_status = MobileSwarmStatus::from_ls(&entry["status"]);
+                let has_waiting = entry["waitingSteps"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_waiting {
+                    member.status = MobileSwarmStatus::Running;
+                } else if ls_status != MobileSwarmStatus::Unknown {
+                    member.status = ls_status;
+                }
+            }
+        }
+    }
+
+    // Compute mentions & enrich member briefs / latest post previews / fallback started_at
+    let roster_names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+    let messages: Vec<MobileSwarmMessage> = msg_map
+        .into_values()
+        .map(|raw| {
+            let (mentions, is_all) = parse_board_mentions(&raw.text, &roster_names);
+            MobileSwarmMessage {
+                seq: raw.seq,
+                agent: raw.agent,
+                text: raw.text,
+                time: raw.time,
+                is_brief: raw.is_brief,
+                mentions,
+                is_all,
+            }
+        })
+        .collect();
+
+    let mut disk_brief_by_member: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for msg in &messages {
+        if !msg.is_brief {
+            continue;
+        }
+        for target in &msg.mentions {
+            disk_brief_by_member.entry(target.clone()).or_insert_with(|| {
+                let body = strip_mention_prefix(&msg.text, target)
+                    .unwrap_or(&msg.text)
+                    .trim();
+                (truncate_chars(body, MAX_MOBILE_BRIEF_CHARS), msg.time.clone())
+            });
+        }
+    }
+
+    for member in &mut members {
+        if !member.is_coordinator {
+            if let Some((disk_brief, brief_time)) = disk_brief_by_member.get(&member.name) {
+                if !disk_brief.is_empty() {
+                    member.brief = Some(disk_brief.clone());
+                }
+                if member.started_at.is_none() {
+                    member.started_at = brief_time.clone();
+                }
+            } else if member.brief.is_none() {
+                member.brief = full_briefs.get(&member.name).cloned().or_else(|| {
+                    messages.iter().find_map(|msg| {
+                        let body = strip_mention_prefix(&msg.text, &member.name)?;
+                        let trimmed = body.trim();
+                        (!trimmed.is_empty()).then(|| truncate_chars(trimmed, MAX_MOBILE_BRIEF_CHARS))
+                    })
+                });
+            }
+        }
+        let agent_key = member.name.as_str();
+        if let Some(latest) = messages
+            .iter()
+            .rev()
+            .find(|msg| !msg.is_brief && msg.agent == agent_key)
+        {
+            member.last_post_seq = Some(latest.seq);
+            member.last_post_preview = summarize_line(&latest.text, 140);
+        }
+    }
+
+    if title.is_none() {
+        title = traj_board.goal.map(|g| g.title).filter(|s| !s.is_empty());
+    }
+
+    Some(MobileSwarmSnapshot {
+        title,
+        members,
+        messages,
+    })
+}
+
+/// Fetches a mobile Swarm snapshot fusing disk `{members.json, board.jsonl}` + LS live state,
+/// automatically falling back to pure LS RPC when disk files are unavailable.
+pub async fn mobile_snapshot(remote: &Remote, cascade: &str) -> Result<Option<MobileSwarmSnapshot>> {
+    let cascade = crate::chat::validate_cascade_id(cascade)?;
+    let disk = remote.read_swarm_disk_state(cascade).await;
+    let has_disk_members = disk
+        .members_doc
+        .as_ref()
+        .and_then(|d| d["members"].as_object())
+        .is_some_and(|m| !m.is_empty());
+
+    let trajectory = if has_disk_members {
+        None
+    } else {
+        match remote
+            .unary("GetCascadeTrajectory", json!({"cascadeId": cascade}))
+            .await
+        {
+            Ok(resp) => Some(resp),
+            Err(_) if !disk.board_jsonl.is_empty() => None,
+            Err(err) => return Err(err),
+        }
+    };
+
+    // Quick probe before issuing GetAllCascadeTrajectories so non-Swarm sessions do zero extra RPC
+    let preliminary = build_mobile_snapshot(cascade, trajectory.as_ref(), &disk, None);
+    let Some(prelim) = preliminary else {
+        return Ok(None);
+    };
+    let has_workers = prelim
+        .members
+        .iter()
+        .any(|m| !m.is_coordinator && !m.id.is_empty());
+    if !has_workers {
+        return Ok(Some(prelim));
+    }
+
+    let trajectories = remote
+        .unary("GetAllCascadeTrajectories", json!({}))
+        .await
+        .ok();
+    Ok(build_mobile_snapshot(
+        cascade,
+        trajectory.as_ref(),
+        &disk,
+        trajectories.as_ref(),
+    ))
+}
+
+/// Fetches raw trajectory steps for a single Swarm worker via `GetCascadeTrajectorySteps`
+/// (with automatic `load_trajectory` hydration fallback when unloaded).
+pub async fn worker_raw_steps(
+    remote: &Remote,
+    cascade: &str,
+    member_id: &str,
+) -> Result<Vec<Value>> {
+    let _cascade = crate::chat::validate_cascade_id(cascade)?;
+    let member_id = crate::chat::validate_cascade_id(member_id)?;
+    let resp = match remote
+        .unary("GetCascadeTrajectorySteps", json!({"cascadeId": member_id}))
+        .await
+    {
+        Ok(r) if r["steps"].as_array().is_some_and(|arr| !arr.is_empty()) => r,
+        first => match crate::chat::load_trajectory(remote, member_id).await {
+            Ok(()) => {
+                remote
+                    .unary("GetCascadeTrajectorySteps", json!({"cascadeId": member_id}))
+                    .await?
+            }
+            Err(_) => first?,
+        },
+    };
+    Ok(resp["steps"].as_array().cloned().unwrap_or_default())
+}
+
+/// Stops a Swarm worker identified by worker name (with optional `swarm-worker:` / `@` prefix)
+/// or conversation id, supporting both coordinator-spawned workers and helper workers.
+pub async fn stop_mobile_member(remote: &Remote, cascade: &str, member_ref: &str) -> Result<()> {
+    let clean = member_ref
+        .trim()
+        .strip_prefix("swarm-worker:")
+        .unwrap_or(member_ref.trim())
+        .trim_start_matches('@')
+        .trim();
+    if clean.is_empty() {
+        bail!("Swarm member reference is empty.");
+    }
+    let Some(snap) = mobile_snapshot(remote, cascade).await? else {
+        bail!("Conversation is not an active Swarm.");
+    };
+    let Some(target) = snap.members.iter().find(|m| {
+        !m.is_coordinator && (m.name.eq_ignore_ascii_case(clean) || m.id == clean)
+    }) else {
+        bail!("Swarm member '{}' not found.", clean);
+    };
+    if target.id.is_empty() {
+        bail!("Swarm member '{}' has no conversation id.", clean);
+    }
+    let member_id = crate::chat::validate_cascade_id(&target.id)?;
+    remote
+        .unary("CancelCascadeInvocation", json!({"cascadeId": member_id}))
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,5 +1772,186 @@ mod tests {
                 {"role": "error", "text": "failed"}
             ])
         );
+    }
+
+    #[test]
+    fn mobile_snapshot_fuses_disk_helpers_board_jsonl_and_live_trajectories() {
+        let helper_id = "22222222-3333-4444-5555-666666666666";
+        let disk = SwarmDiskState {
+            members_doc: Some(json!({
+                "title": "Mobile Swarm Bridge",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": "root",
+                        "role": "coordinator",
+                        "phase": "IDLE"
+                    },
+                    "worker-1": {
+                        "conversation_id": WORKER,
+                        "role": "worker",
+                        "model": "Gemini 3.1 Pro",
+                        "wake_mode": "working",
+                        "phase": "RUNNING"
+                    },
+                    "helper-a": {
+                        "conversation_id": helper_id,
+                        "role": "worker",
+                        "applied_model": "Claude Sonnet 4.6",
+                        "wake_mode": "mentions",
+                        "phase": "IDLE"
+                    }
+                }
+            })),
+            board_jsonl: [
+                json!({
+                    "seq": 1,
+                    "agent": "coordinator",
+                    "kind": "brief",
+                    "time": "2026-12-25T01:00:00Z",
+                    "text": "@worker-1 Build the mobile swarm projection.\nKeep legacy tests green."
+                })
+                .to_string(),
+                json!({
+                    "seq": 2,
+                    "agent": "worker-1",
+                    "kind": "brief",
+                    "time": "2026-12-25T01:01:00Z",
+                    "text": "@helper-a Check edge cases in session_mirror."
+                })
+                .to_string(),
+                json!({
+                    "seq": 3,
+                    "agent": "helper-a",
+                    "time": "2026-12-25T01:03:00Z",
+                    "text": "@worker-1 @all Verified common_prefix compatibility."
+                })
+                .to_string(),
+                "{truncated trailing line".to_string(),
+            ]
+            .join("\n"),
+        };
+        let trajectories = json!({
+            "trajectorySummaries": {
+                WORKER: {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "stepCount": 14,
+                    "createdTime": "2026-12-25T01:00:01Z",
+                    "lastModifiedTime": "2026-12-25T01:04:00Z"
+                },
+                helper_id: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": "6",
+                    "createdTime": "2026-12-25T01:01:02Z",
+                    "lastModifiedTime": "2026-12-25T01:03:05Z"
+                }
+            }
+        });
+
+        let snap = build_mobile_snapshot("root", None, &disk, Some(&trajectories))
+            .expect("should build mobile snapshot from disk state");
+        assert_eq!(snap.title.as_deref(), Some("Mobile Swarm Bridge"));
+        assert_eq!(snap.members.len(), 3);
+        assert!(snap.members[0].is_coordinator);
+
+        let helper = snap.members.iter().find(|m| m.name == "helper-a").unwrap();
+        assert_eq!(helper.id, helper_id);
+        assert_eq!(helper.status, MobileSwarmStatus::Idle);
+        assert_eq!(helper.step_count, Some(6));
+        assert_eq!(helper.model.as_deref(), Some("Claude Sonnet 4.6"));
+        assert_eq!(
+            helper.brief.as_deref(),
+            Some("Check edge cases in session_mirror.")
+        );
+        assert_eq!(helper.last_post_seq, Some(3));
+
+        let w1 = snap.members.iter().find(|m| m.name == "worker-1").unwrap();
+        assert_eq!(w1.status, MobileSwarmStatus::Running);
+        assert_eq!(w1.step_count, Some(14));
+        assert!(w1.brief.as_deref().unwrap().contains("Keep legacy tests green."));
+
+        assert_eq!(snap.messages.len(), 3);
+        assert!(snap.messages[0].is_brief);
+        assert!(!snap.messages[2].is_brief);
+        assert!(snap.messages[2].is_all);
+        assert_eq!(snap.messages[2].mentions, vec!["worker-1"]);
+    }
+
+    #[test]
+    fn mobile_snapshot_falls_back_to_ls_trajectory_when_disk_missing() {
+        let add = json!({
+            "status": "added",
+            "name": "researcher",
+            "conversation_id": WORKER,
+            "model_display_name": "Gemini 3.1 Pro",
+            "open_board": "[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)"
+        });
+        let read = json!({
+            "head": 2,
+            "messages": [
+                {"seq": 2, "agent": "researcher", "text": "@coordinator [done] All findings posted."}
+            ]
+        });
+        let traj = json!({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "trajectory": {"steps": [
+                {
+                    "plannerResponse": {
+                        "toolCalls": [{
+                            "name": "swarm",
+                            "argumentsJson": json!({
+                                "action": "add",
+                                "name": "researcher",
+                                "brief": "Investigate protocol fields.\nVerify every key."
+                            }).to_string()
+                        }]
+                    }
+                },
+                {"generic": {"result": add.to_string()}},
+                {"generic": {"result": read.to_string()}}
+            ]}
+        });
+        let trajectories = json!({
+            "trajectorySummaries": {
+                WORKER: { "status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 9 }
+            }
+        });
+
+        let snap = build_mobile_snapshot(
+            "root",
+            Some(&traj),
+            &SwarmDiskState::default(),
+            Some(&trajectories),
+        )
+        .expect("should fall back cleanly to LS trajectory");
+        assert_eq!(snap.members.len(), 2);
+        assert_eq!(snap.members[1].name, "researcher");
+        assert_eq!(snap.members[1].status, MobileSwarmStatus::Idle);
+        assert_eq!(snap.members[1].step_count, Some(9));
+        assert!(snap.members[1].brief.as_deref().unwrap().contains("Verify every key."));
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.messages[0].seq, 2);
+
+        // Non-swarm conversation returns None
+        let ordinary = json!({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "trajectory": {"steps": [{"userInput": {"items": [{"text": "hello"}]}}]}
+        });
+        assert!(
+            build_mobile_snapshot("root", Some(&ordinary), &SwarmDiskState::default(), None).is_none()
+        );
+    }
+
+    #[test]
+    fn parses_board_mentions_with_shard_groups_and_boundaries() {
+        let roster = vec![
+            "coordinator".into(),
+            "worker-1".into(),
+            "worker-2".into(),
+            "verifier".into(),
+        ];
+        let (mentions, is_all) =
+            parse_board_mentions("email@worker.com @worker @verifier @all", &roster);
+        assert!(is_all);
+        assert_eq!(mentions, vec!["worker-1", "worker-2", "verifier"]);
     }
 }

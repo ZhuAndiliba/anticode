@@ -16,7 +16,7 @@ use anyhow::Result;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{
@@ -30,6 +30,8 @@ use tokio::sync::{Mutex, RwLock};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 64 * 1024;
+const SWARM_WORKER_ID_PREFIX: &str = "swarm-worker:";
+const MAX_SWARM_WORKER_CHILDREN: usize = 120;
 const MAX_SESSIONS_LISTED: usize = 120;
 const MAX_PROJECT_FILES: usize = 20_000;
 const MAX_MOBILE_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -85,6 +87,13 @@ pub enum ProjectFileRead {
 pub enum ProjectImageRead {
     Data { mime: String, bytes: Vec<u8> },
     TooLarge(u64),
+}
+
+/// Fused Swarm state plus optional pre-populated worker raw steps keyed by worker `conversation_id`.
+#[derive(Debug, Default, Clone)]
+pub struct MobileSwarmView {
+    pub snapshot: crate::swarm::MobileSwarmSnapshot,
+    pub worker_steps: HashMap<String, Vec<Value>>,
 }
 
 /// Abstract host operations backed by Tauri `AppState` in production and a mock in tests.
@@ -168,6 +177,29 @@ pub trait MobileHostBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    fn fetch_swarm_view(
+        &self,
+        _host: String,
+        _cascade_id: String,
+    ) -> BoxFuture<'_, Result<Option<MobileSwarmView>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn fetch_swarm_worker_steps(
+        &self,
+        _host: String,
+        _cascade_id: String,
+        _member_id: String,
+    ) -> BoxFuture<'_, Result<Vec<Value>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn stop_swarm_member(
+        &self,
+        _host: String,
+        _cascade_id: String,
+        _member_ref: String,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(anyhow::anyhow!("Swarm member stop is not supported")) })
+    }
 }
 
 pub fn format_mobile_project_id(host: &str, host_label: &str, project_path: &str) -> String {
@@ -230,6 +262,41 @@ struct CachedQuota {
     summary: UserQuotaSummary,
 }
 
+#[derive(Debug, Clone)]
+struct CachedSwarmWorker {
+    step_count: Option<u32>,
+    related_board_sig: (usize, u64),
+    status: crate::swarm::MobileSwarmStatus,
+    children: Vec<Value>,
+    tool_uses: usize,
+    activity: Option<String>,
+    failure: Option<String>,
+}
+
+/// Ready-to-project Swarm view resolved for one session update.
+#[derive(Debug, Default, Clone)]
+pub struct SwarmProjection {
+    pub workers: Vec<ProjectedSwarmWorker>,
+    pub board_messages: Vec<crate::swarm::MobileSwarmMessage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectedSwarmWorker {
+    pub id: String,
+    pub name: String,
+    pub status: &'static str,
+    pub is_running: bool,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub tool_uses: Option<usize>,
+    pub activity: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub result: Option<String>,
+    pub summary: Option<String>,
+    pub children: Vec<Value>,
+}
+
 struct FollowedSession {
     host: String,
     cascade_id: Option<String>,
@@ -242,6 +309,8 @@ struct FollowedSession {
     pending: Option<PendingInteractionEntry>,
     project_path: String,
     active_diffs: Vec<FileDiffItem>,
+    worker_cache: HashMap<String, CachedSwarmWorker>,
+    worker_first_seen_ms: HashMap<String, u64>,
     force_fast_until_ms: u64,
     cancel_tx: tokio::sync::watch::Sender<bool>,
 }
@@ -254,6 +323,7 @@ pub struct MobileSessionBridge {
     follows: Mutex<HashMap<String, FollowedSession>>,
     prefs: RwLock<HashMap<String, SessionPreferences>>,
     project_routes: RwLock<HashMap<String, (String, String)>>,
+    known_swarm_sessions: RwLock<HashSet<String>>,
     drafts: RwLock<HashMap<String, DraftSession>>,
     real_to_draft: RwLock<HashMap<String, String>>,
     next_draft_seq: AtomicU64,
@@ -280,6 +350,7 @@ impl MobileSessionBridge {
             follows: Mutex::new(HashMap::new()),
             prefs: RwLock::new(HashMap::new()),
             project_routes: RwLock::new(HashMap::new()),
+            known_swarm_sessions: RwLock::new(HashSet::new()),
             drafts: RwLock::new(HashMap::new()),
             real_to_draft: RwLock::new(HashMap::new()),
             next_draft_seq: AtomicU64::new(1),
@@ -361,6 +432,7 @@ impl MobileSessionBridge {
             "close" => self.handle_close(&params).await,
             "send" => self.handle_send(&params).await,
             "stop" => self.handle_stop(&params).await,
+            "stopTask" => self.handle_stop_task(&params).await,
             "answer" => self.handle_answer(&params).await,
             "choose" => self.handle_choose(&params).await,
             "quota" => self.handle_quota(&params).await,
@@ -459,9 +531,17 @@ impl MobileSessionBridge {
         }
 
         let mut sessions = Vec::new();
+        let mut next_swarm_sessions = HashSet::new();
         for c in conversations {
             if c.summary.archived {
                 continue;
+            }
+            let real_sid_for_swarm = encode_session_id(&c.host, &c.summary.cascade_id);
+            if c.summary.swarm.is_some()
+                || c.summary.status.eq_ignore_ascii_case("background")
+                || c.summary.status.eq_ignore_ascii_case("standby")
+            {
+                next_swarm_sessions.insert(real_sid_for_swarm);
             }
             let eff_path = if c.project_path.is_empty() {
                 "standalone".to_owned()
@@ -531,6 +611,10 @@ impl MobileSessionBridge {
         {
             let mut routes_guard = self.project_routes.write().await;
             routes_guard.extend(next_routes);
+        }
+        {
+            let mut swarm_guard = self.known_swarm_sessions.write().await;
+            *swarm_guard = next_swarm_sessions;
         }
 
         sessions.sort_by_key(|entry| std::cmp::Reverse(entry.0));
@@ -624,6 +708,8 @@ impl MobileSessionBridge {
                     pending: None,
                     project_path,
                     active_diffs: Vec::new(),
+                    worker_cache: HashMap::new(),
+                    worker_first_seen_ms: HashMap::new(),
                     force_fast_until_ms: 0,
                     cancel_tx,
                 },
@@ -642,8 +728,19 @@ impl MobileSessionBridge {
             .or_else(|| snapshot.workspace_paths.first().cloned())
             .unwrap_or_default();
 
-        let (update, visible_items, all_items, from_index, pending, active_diffs) = self
-            .build_session_update(&host, &session_id, &project_path, &snapshot, window, None)
+        let empty_cache = HashMap::new();
+        let empty_seen = HashMap::new();
+        let built = self
+            .build_session_update(
+                &host,
+                &session_id,
+                &project_path,
+                &snapshot,
+                window,
+                None,
+                &empty_cache,
+                &empty_seen,
+            )
             .await;
 
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -653,13 +750,15 @@ impl MobileSessionBridge {
                 host: host.clone(),
                 cascade_id: Some(cascade_id.clone()),
                 window,
-                from_index,
-                last_sent_update: Some(update.clone()),
-                last_visible_items: visible_items,
-                all_items,
-                pending,
+                from_index: built.from_index,
+                last_sent_update: Some(built.update.clone()),
+                last_visible_items: built.visible_items,
+                all_items: built.all_items,
+                pending: built.pending,
                 project_path,
-                active_diffs,
+                active_diffs: built.active_diffs,
+                worker_cache: built.worker_cache,
+                worker_first_seen_ms: built.worker_first_seen_ms,
                 force_fast_until_ms: 0,
                 cancel_tx,
             },
@@ -673,7 +772,7 @@ impl MobileSessionBridge {
             cancel_rx,
         );
 
-        Ok(update)
+        Ok(built.update)
     }
 
     async fn handle_earlier(
@@ -874,6 +973,62 @@ impl MobileSessionBridge {
             .cancel_conversation(host.clone(), cascade_id.clone())
             .await
             .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+        self.refresh_followed_session(session_id, &host, &cascade_id)
+            .await;
+        self.emit_state_now().await;
+        Ok(Value::Null)
+    }
+
+    async fn handle_stop_task(
+        self: &Arc<Self>,
+        params: &Map<String, Value>,
+    ) -> std::result::Result<Value, LinkRpcError> {
+        let session_id = params
+            .get("session")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LinkRpcError::new(link_errors::NOT_FOUND, "Missing session"))?;
+        let raw_ref = params
+            .get("agent")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("task").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| LinkRpcError::new(link_errors::NOT_FOUND, "Missing task or agent"))?;
+        let member_ref = raw_ref
+            .strip_prefix(SWARM_WORKER_ID_PREFIX)
+            .unwrap_or(raw_ref)
+            .trim_start_matches('@')
+            .trim()
+            .to_owned();
+        if member_ref.is_empty() {
+            return Err(LinkRpcError::new(
+                link_errors::NOT_FOUND,
+                "Invalid swarm worker reference",
+            ));
+        }
+        let (host, maybe_cascade, _) = self.resolve_session_target(session_id).await?;
+        let Some(cascade_id) = maybe_cascade else {
+            return Err(LinkRpcError::new(
+                link_errors::NOT_FOUND,
+                "Session has no active conversation",
+            ));
+        };
+        self.backend
+            .stop_swarm_member(host.clone(), cascade_id.clone(), member_ref)
+            .await
+            .map_err(|e| {
+                let msg = format!("{e:#}");
+                let lower = msg.to_ascii_lowercase();
+                let code = if lower.contains("not found") || lower.contains("not an active swarm") {
+                    link_errors::NOT_FOUND
+                } else {
+                    link_errors::FAILED
+                };
+                LinkRpcError::new(code, msg)
+            })?;
+        if let Some(f) = self.follows.lock().await.get_mut(session_id) {
+            f.force_fast_until_ms = now_epoch_ms() + 8_000;
+        }
         self.refresh_followed_session(session_id, &host, &cascade_id)
             .await;
         self.emit_state_now().await;
@@ -1651,7 +1806,318 @@ impl MobileSessionBridge {
             fetched_at_ms,
         ))
     }
+}
 
+struct BuiltSessionUpdate {
+    update: Value,
+    visible_items: Vec<Value>,
+    all_items: Vec<Value>,
+    from_index: usize,
+    pending: Option<PendingInteractionEntry>,
+    active_diffs: Vec<FileDiffItem>,
+    worker_cache: HashMap<String, CachedSwarmWorker>,
+    worker_first_seen_ms: HashMap<String, u64>,
+}
+
+async fn join_all_boxed<T>(futs: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+    if futs.is_empty() {
+        return Vec::new();
+    }
+    let mut pinned = futs;
+    let mut done: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_ready = true;
+        for (idx, fut) in pinned.iter_mut().enumerate() {
+            if done[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => done[idx] = Some(val),
+                std::task::Poll::Pending => all_ready = false,
+            }
+        }
+        if all_ready {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
+impl MobileSessionBridge {
+    async fn resolve_swarm_projection(
+        &self,
+        host: &str,
+        cascade_id: &str,
+        project_path: &str,
+        snapshot: &RawTrajectorySnapshot,
+        prev_cache: &HashMap<String, CachedSwarmWorker>,
+        prev_first_seen: &HashMap<String, u64>,
+    ) -> (
+        Option<SwarmProjection>,
+        HashMap<String, CachedSwarmWorker>,
+        HashMap<String, u64>,
+    ) {
+        let real_sid = encode_session_id(host, cascade_id);
+        let known_from_summary = self.known_swarm_sessions.read().await.contains(&real_sid);
+        if !session_has_swarm_hint(&snapshot.steps, known_from_summary) {
+            return (None, HashMap::new(), HashMap::new());
+        }
+
+        let fetched = self
+            .backend
+            .fetch_swarm_view(host.to_owned(), cascade_id.to_owned())
+            .await
+            .ok()
+            .flatten();
+
+        let (mut swarm_snap, preloaded_steps) = match fetched {
+            Some(view) => (view.snapshot, view.worker_steps),
+            None => {
+                // Graceful fallback to pure coordinator steps if backend did not return a view
+                let synthetic_traj = json!({
+                    "status": snapshot.status,
+                    "trajectory": { "steps": snapshot.steps }
+                });
+                let Some(fallback) = crate::swarm::build_mobile_snapshot(
+                    cascade_id,
+                    Some(&synthetic_traj),
+                    &crate::remote::SwarmDiskState::default(),
+                    None,
+                ) else {
+                    return (None, HashMap::new(), HashMap::new());
+                };
+                (fallback, HashMap::new())
+            }
+        };
+
+        // Enrich with coordinator steps metadata (full briefs / title / trajectory reads) if missing
+        let synthetic_traj = json!({
+            "status": snapshot.status,
+            "trajectory": { "steps": snapshot.steps }
+        });
+        if let Some(traj_snap) = crate::swarm::build_mobile_snapshot(
+            cascade_id,
+            Some(&synthetic_traj),
+            &crate::remote::SwarmDiskState::default(),
+            None,
+        ) {
+            merge_coordinator_fallback_into_snapshot(&mut swarm_snap, traj_snap);
+        }
+
+        let workers_meta: Vec<&crate::swarm::MobileSwarmMember> = swarm_snap
+            .members
+            .iter()
+            .filter(|m| !m.is_coordinator && !m.name.trim().is_empty())
+            .collect();
+
+        // Compute per-worker board signatures and decide which workers need fresh step fetches.
+        let mut board_sigs: HashMap<String, (usize, u64)> = HashMap::new();
+        let mut to_fetch_indices: Vec<usize> = Vec::new();
+        for (idx, member) in workers_meta.iter().enumerate() {
+            let sig = worker_related_board_sig(&swarm_snap.messages, &member.name);
+            let cache_key = worker_cache_key(member);
+            board_sigs.insert(cache_key.clone(), sig);
+
+            if !member.id.is_empty() && preloaded_steps.contains_key(&member.id) {
+                continue;
+            }
+            if !member.status.is_active()
+                && let Some(cached) = prev_cache.get(&cache_key)
+                && cached.step_count == member.step_count
+                && cached.related_board_sig == sig
+                && cached.status == member.status
+            {
+                continue;
+            }
+            if !member.id.is_empty() {
+                to_fetch_indices.push(idx);
+            }
+        }
+
+        let fetched_results: HashMap<usize, Vec<Value>> = if to_fetch_indices.is_empty() {
+            HashMap::new()
+        } else {
+            let futs: Vec<BoxFuture<'_, (usize, Vec<Value>)>> = to_fetch_indices
+                .into_iter()
+                .map(|idx| {
+                    let member_id = workers_meta[idx].id.clone();
+                    let h = host.to_owned();
+                    let cid = cascade_id.to_owned();
+                    let backend = Arc::clone(&self.backend);
+                    Box::pin(async move {
+                        let steps = backend
+                            .fetch_swarm_worker_steps(h, cid, member_id)
+                            .await
+                            .unwrap_or_default();
+                        (idx, steps)
+                    }) as BoxFuture<'_, (usize, Vec<Value>)>
+                })
+                .collect();
+            join_all_boxed(futs).await.into_iter().collect()
+        };
+
+        let mut next_cache = HashMap::new();
+        let mut next_first_seen = prev_first_seen.clone();
+        let mut projected_workers = Vec::with_capacity(workers_meta.len());
+
+        for (idx, member) in workers_meta.iter().enumerate() {
+            let cache_key = worker_cache_key(member);
+            let sig = board_sigs.get(&cache_key).copied().unwrap_or((0, 0));
+            let is_active = member.status.is_active();
+
+            let own_posts: Vec<&crate::swarm::MobileSwarmMessage> = swarm_snap
+                .messages
+                .iter()
+                .filter(|msg| {
+                    !msg.is_brief
+                        && msg.agent.eq_ignore_ascii_case(&member.name)
+                        && !msg.text.trim().is_empty()
+                })
+                .collect();
+
+            let (children, tool_uses, activity, failure) = if let Some(raw_steps) =
+                preloaded_steps
+                    .get(&member.id)
+                    .or_else(|| fetched_results.get(&idx))
+            {
+                let (children, tool_uses, activity, failure) = build_worker_children_and_stats(
+                    member,
+                    raw_steps,
+                    &swarm_snap.messages,
+                    &own_posts,
+                    project_path,
+                );
+                next_cache.insert(
+                    cache_key,
+                    CachedSwarmWorker {
+                        step_count: member.step_count,
+                        related_board_sig: sig,
+                        status: member.status,
+                        children: children.clone(),
+                        tool_uses,
+                        activity: activity.clone(),
+                        failure: failure.clone(),
+                    },
+                );
+                (children, tool_uses, activity, failure)
+            } else if let Some(cached) = prev_cache.get(&cache_key) {
+                next_cache.insert(cache_key, cached.clone());
+                (
+                    cached.children.clone(),
+                    cached.tool_uses,
+                    cached.activity.clone(),
+                    cached.failure.clone(),
+                )
+            } else {
+                let (children, tool_uses, activity, failure) = build_worker_children_and_stats(
+                    member,
+                    &[],
+                    &swarm_snap.messages,
+                    &own_posts,
+                    project_path,
+                );
+                next_cache.insert(
+                    cache_key,
+                    CachedSwarmWorker {
+                        step_count: member.step_count,
+                        related_board_sig: sig,
+                        status: member.status,
+                        children: children.clone(),
+                        tool_uses,
+                        activity: activity.clone(),
+                        failure: failure.clone(),
+                    },
+                );
+                (children, tool_uses, activity, failure)
+            };
+
+            let status_str = if is_active {
+                "running"
+            } else if failure.is_some() && member.status != crate::swarm::MobileSwarmStatus::Killed
+            {
+                "failed"
+            } else {
+                "succeeded"
+            };
+
+            let latest_post = own_posts.last().map(|p| p.text.trim().to_owned());
+            let result = match status_str {
+                "failed" => failure.clone().or(latest_post),
+                "succeeded" => latest_post,
+                _ => None,
+            };
+
+            let started_at_ms = member
+                .started_at
+                .as_deref()
+                .and_then(parse_timestamp_ms)
+                .or_else(|| {
+                    if is_active {
+                        let ts = *next_first_seen
+                            .entry(member.name.clone())
+                            .or_insert_with(now_epoch_ms);
+                        Some(ts)
+                    } else {
+                        next_first_seen.get(&member.name).copied()
+                    }
+                });
+
+            let duration_ms = if is_active {
+                None
+            } else if let Some(start_ms) = started_at_ms {
+                let end_ms = member
+                    .updated_at
+                    .as_deref()
+                    .and_then(parse_timestamp_ms)
+                    .or_else(|| {
+                        own_posts
+                            .last()
+                            .and_then(|p| p.time.as_deref())
+                            .and_then(parse_timestamp_ms)
+                    });
+                end_ms.filter(|&e| e >= start_ms).map(|e| e - start_ms)
+            } else {
+                None
+            };
+
+            let summary = activity
+                .clone()
+                .or_else(|| member.last_post_preview.clone())
+                .or_else(|| {
+                    member
+                        .brief
+                        .as_deref()
+                        .and_then(|b| first_non_empty_line(b, 100))
+                });
+
+            projected_workers.push(ProjectedSwarmWorker {
+                id: format!("{SWARM_WORKER_ID_PREFIX}{}", member.name),
+                name: member.name.clone(),
+                status: status_str,
+                is_running: is_active,
+                model: member.model.clone().filter(|s| !s.trim().is_empty()),
+                prompt: member.brief.clone().filter(|s| !s.trim().is_empty()),
+                tool_uses: (tool_uses > 0).then_some(tool_uses),
+                activity: is_active.then_some(activity).flatten(),
+                started_at_ms,
+                duration_ms,
+                result: result.map(|r| truncate_chars(&r, MAX_TOOL_OUTPUT_CHARS)),
+                summary,
+                children,
+            });
+        }
+
+        let projection = SwarmProjection {
+            workers: projected_workers,
+            board_messages: swarm_snap.messages,
+        };
+        (Some(projection), next_cache, next_first_seen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build_session_update(
         &self,
         host: &str,
@@ -1660,16 +2126,33 @@ impl MobileSessionBridge {
         snapshot: &RawTrajectorySnapshot,
         window: Option<usize>,
         existing_from: Option<usize>,
-    ) -> (
-        Value,
-        Vec<Value>,
-        Vec<Value>,
-        usize,
-        Option<PendingInteractionEntry>,
-        Vec<FileDiffItem>,
-    ) {
-        let live = is_live_status(&snapshot.status);
-        let all_items = steps_to_mobile_items_with_live(&snapshot.steps, project_path, live);
+        prev_worker_cache: &HashMap<String, CachedSwarmWorker>,
+        prev_first_seen: &HashMap<String, u64>,
+    ) -> BuiltSessionUpdate {
+        let coordinator_live = is_live_status(&snapshot.status);
+        let (swarm_projection, worker_cache, worker_first_seen_ms) = self
+            .resolve_swarm_projection(
+                host,
+                &snapshot.cascade_id,
+                project_path,
+                snapshot,
+                prev_worker_cache,
+                prev_first_seen,
+            )
+            .await;
+
+        let tasks: Vec<Value> = swarm_projection
+            .as_ref()
+            .map(encode_swarm_tasks)
+            .unwrap_or_default();
+        let live = coordinator_live || !tasks.is_empty();
+
+        let all_items = steps_to_mobile_items_with_swarm(
+            &snapshot.steps,
+            project_path,
+            coordinator_live,
+            swarm_projection.as_ref(),
+        );
         let total = all_items.len();
 
         let (from_index, visible_items, earlier) = match window {
@@ -1735,6 +2218,9 @@ impl MobileSessionBridge {
             "choices": choices,
             "changes": changes,
         });
+        if !tasks.is_empty() {
+            update["tasks"] = json!(tasks);
+        }
         if let Some(inter) = interaction {
             update["interaction"] = inter;
         }
@@ -1747,7 +2233,16 @@ impl MobileSessionBridge {
         if let Some(q) = quota {
             update["quota"] = q;
         }
-        (update, visible_items, all_items, from_index, pending, active_diffs)
+        BuiltSessionUpdate {
+            update,
+            visible_items,
+            all_items,
+            from_index,
+            pending,
+            active_diffs,
+            worker_cache,
+            worker_first_seen_ms,
+        }
     }
 
     async fn maybe_auto_approve(
@@ -1792,12 +2287,18 @@ impl MobileSessionBridge {
     }
 
     async fn refresh_followed_session(&self, session_id: &str, host: &str, cascade_id: &str) {
-        let (window, existing_from, project_path) = {
+        let (window, existing_from, project_path, prev_cache, prev_first_seen) = {
             let follows = self.follows.lock().await;
             let Some(f) = follows.get(session_id) else {
                 return;
             };
-            (f.window, Some(f.from_index), f.project_path.clone())
+            (
+                f.window,
+                Some(f.from_index),
+                f.project_path.clone(),
+                f.worker_cache.clone(),
+                f.worker_first_seen_ms.clone(),
+            )
         };
         let Ok(snapshot) = self
             .backend
@@ -1811,11 +2312,20 @@ impl MobileSessionBridge {
         } else {
             project_path
         };
-        let (full_update, visible_items, all_items, from_index, pending, active_diffs) = self
-            .build_session_update(host, session_id, &eff_project, &snapshot, window, existing_from)
+        let built = self
+            .build_session_update(
+                host,
+                session_id,
+                &eff_project,
+                &snapshot,
+                window,
+                existing_from,
+                &prev_cache,
+                &prev_first_seen,
+            )
             .await;
 
-        if let Some(ref p) = pending
+        if let Some(ref p) = built.pending
             && self.maybe_auto_approve(host, cascade_id, session_id, p).await
         {
             return;
@@ -1826,30 +2336,32 @@ impl MobileSessionBridge {
             let Some(f) = follows.get_mut(session_id) else {
                 return;
             };
-            f.all_items = all_items;
-            f.from_index = from_index;
-            f.pending = pending;
-            f.active_diffs = active_diffs;
+            f.all_items = built.all_items;
+            f.from_index = built.from_index;
+            f.pending = built.pending;
+            f.active_diffs = built.active_diffs;
+            f.worker_cache = built.worker_cache;
+            f.worker_first_seen_ms = built.worker_first_seen_ms;
             if !eff_project.is_empty() {
                 f.project_path = eff_project;
             }
-            if f.last_sent_update.as_ref() == Some(&full_update) {
+            if f.last_sent_update.as_ref() == Some(&built.update) {
                 None
             } else {
                 // Compute incremental tail update compatible with BaoCode LinkSessionMirror
                 let common_prefix = f
                     .last_visible_items
                     .iter()
-                    .zip(visible_items.iter())
+                    .zip(built.visible_items.iter())
                     .take_while(|(a, b)| a == b)
                     .count();
-                let mut wire_update = full_update.clone();
+                let mut wire_update = built.update.clone();
                 if common_prefix > 0 && common_prefix <= f.last_visible_items.len() {
                     wire_update["start"] = json!(common_prefix);
-                    wire_update["items"] = json!(&visible_items[common_prefix..]);
+                    wire_update["items"] = json!(&built.visible_items[common_prefix..]);
                 }
-                f.last_visible_items = visible_items;
-                f.last_sent_update = Some(full_update);
+                f.last_visible_items = built.visible_items;
+                f.last_sent_update = Some(built.update);
                 Some(wire_update)
             }
         };
@@ -1915,7 +2427,11 @@ pub fn map_summary_status(status: &str) -> &'static str {
     let lower = status.to_ascii_lowercase();
     if lower.contains("waiting") {
         "needsInput"
-    } else if lower.contains("running") || lower.contains("active") || lower.contains("streaming") {
+    } else if lower.contains("running")
+        || lower.contains("active")
+        || lower.contains("streaming")
+        || lower.contains("background")
+    {
         "running"
     } else {
         "idle"
@@ -2146,8 +2662,912 @@ pub fn steps_to_mobile_items_with_live(
     project_path: &str,
     live: bool,
 ) -> Vec<Value> {
+    steps_to_mobile_items_with_swarm(steps, project_path, live, None)
+}
+
+pub fn steps_to_mobile_items_with_swarm(
+    steps: &[Value],
+    project_path: &str,
+    live: bool,
+    swarm: Option<&SwarmProjection>,
+) -> Vec<Value> {
+    steps_to_mobile_items_inner(steps, project_path, live, swarm, false)
+}
+
+fn worker_cache_key(member: &crate::swarm::MobileSwarmMember) -> String {
+    if !member.id.is_empty() {
+        member.id.clone()
+    } else {
+        format!("name:{}", member.name)
+    }
+}
+
+fn worker_related_board_sig(
+    messages: &[crate::swarm::MobileSwarmMessage],
+    worker_name: &str,
+) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut max_seq = 0u64;
+    for msg in messages {
+        if msg.is_brief || msg.text.trim().is_empty() {
+            continue;
+        }
+        let related = msg.agent.eq_ignore_ascii_case(worker_name)
+            || msg.is_all
+            || msg
+                .mentions
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(worker_name));
+        if related {
+            count += 1;
+            if msg.seq > max_seq {
+                max_seq = msg.seq;
+            }
+        }
+    }
+    (count, max_seq)
+}
+
+fn first_non_empty_line(text: &str, max_chars: usize) -> Option<String> {
+    for raw in text.lines() {
+        let cleaned = raw.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            return Some(truncate_chars(&cleaned, max_chars));
+        }
+    }
+    None
+}
+
+fn session_has_swarm_hint(steps: &[Value], known_from_summary: bool) -> bool {
+    if known_from_summary {
+        return true;
+    }
+    for step in steps {
+        if let Some(text) = crate::chat::user_input_text(step) {
+            let trimmed = text.trim();
+            if trimmed == "/swarm"
+                || trimmed.starts_with("/swarm ")
+                || trimmed.starts_with("/swarm\n")
+            {
+                return true;
+            }
+        }
+        for ptr in [
+            "/metadata/toolCall/name",
+            "/mcpToolCall/toolName",
+            "/generic/toolCall/name",
+            "/generic/toolName",
+            "/generic/name",
+        ] {
+            if let Some(name) = step.pointer(ptr).and_then(Value::as_str) {
+                let clean = clean_tool_name(name);
+                if matches!(clean, "swarm" | "read_board" | "post_message" | "swarm_wait") {
+                    return true;
+                }
+            }
+        }
+        if let Some(calls) = step
+            .pointer("/plannerResponse/toolCalls")
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                if let Some(name) = call.get("name").and_then(Value::as_str) {
+                    let clean = clean_tool_name(name);
+                    if matches!(clean, "swarm" | "read_board" | "post_message" | "swarm_wait") {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(raw) = extract_generic_result_str(step)
+            && raw.contains("sidecar://swarm/swarm_board/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_coordinator_fallback_into_snapshot(
+    primary: &mut crate::swarm::MobileSwarmSnapshot,
+    fallback: crate::swarm::MobileSwarmSnapshot,
+) {
+    if primary.title.is_none() {
+        primary.title = fallback.title;
+    }
+    for fb in fallback.members {
+        if fb.is_coordinator {
+            if let Some(coord) = primary.members.iter_mut().find(|m| m.is_coordinator)
+                && coord.model.is_none()
+            {
+                coord.model = fb.model;
+            }
+            continue;
+        }
+        if let Some(existing) = primary.members.iter_mut().find(|m| {
+            !m.is_coordinator
+                && ((!fb.id.is_empty() && m.id == fb.id) || m.name.eq_ignore_ascii_case(&fb.name))
+        }) {
+            if existing.brief.is_none() {
+                existing.brief = fb.brief;
+            }
+            if existing.model.is_none() {
+                existing.model = fb.model;
+            }
+            if existing.id.is_empty() {
+                existing.id = fb.id;
+            }
+        } else {
+            primary.members.push(fb);
+        }
+    }
+
+    let existing_seqs: HashSet<u64> = primary.messages.iter().map(|m| m.seq).collect();
+    let mut added_msg = false;
+    for msg in fallback.messages {
+        if !existing_seqs.contains(&msg.seq) {
+            primary.messages.push(msg);
+            added_msg = true;
+        }
+    }
+    if added_msg {
+        primary.messages.sort_by_key(|m| m.seq);
+    }
+}
+
+fn strip_leading_worker_mention<'a>(text: &'a str, worker_name: &str) -> Option<&'a str> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix('@')?;
+    if rest.len() < worker_name.len()
+        || !rest.is_char_boundary(worker_name.len())
+        || !rest[..worker_name.len()].eq_ignore_ascii_case(worker_name)
+    {
+        return None;
+    }
+    let after = &rest[worker_name.len()..];
+    match after.chars().next() {
+        None => Some(""),
+        Some(ch) if ch.is_whitespace() || matches!(ch, ':' | '：' | ',' | '，' | '-') => {
+            Some(after.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | '-')
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn encode_board_message_card(msg: &crate::swarm::MobileSwarmMessage) -> Value {
+    let mut item = json!({
+        "t": "user",
+        "text": msg.text.trim(),
+        "agent": format!("@{}", msg.agent),
+    });
+    if let Some(ms) = msg.time.as_deref().and_then(parse_timestamp_ms) {
+        item["at"] = json!(ms);
+    }
+    item
+}
+
+fn build_worker_children_and_stats(
+    member: &crate::swarm::MobileSwarmMember,
+    raw_steps: &[Value],
+    all_messages: &[crate::swarm::MobileSwarmMessage],
+    own_posts: &[&crate::swarm::MobileSwarmMessage],
+    project_path: &str,
+) -> (Vec<Value>, usize, Option<String>, Option<String>) {
+    let is_running = member.status.is_active();
+    // Recursive step encoding with swarm=None and is_worker_child=true prevents infinite recursion.
+    let step_items = steps_to_mobile_items_inner(raw_steps, project_path, is_running, None, true);
+    let tool_uses = step_items
+        .iter()
+        .filter(|it| it.get("t").and_then(Value::as_str) == Some("tool"))
+        .count();
+
+    let activity = if is_running {
+        derive_worker_activity(&step_items)
+    } else {
+        None
+    };
+
+    // Detect terminal failure on the worker's last meaningful step
+    let failure = extract_worker_terminal_failure(raw_steps);
+
+    let mut children = Vec::new();
+
+    // 1. Incoming board messages mentioning this worker or @all
+    for msg in all_messages {
+        if msg.is_brief
+            || msg.agent.eq_ignore_ascii_case(&member.name)
+            || msg.text.trim().is_empty()
+        {
+            continue;
+        }
+        let mentions_me = msg.is_all
+            || msg
+                .mentions
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&member.name));
+        if !mentions_me {
+            continue;
+        }
+        // Avoid duplicating the worker's own initial brief when falling back without `kind:"brief"`
+        if let Some(ref brief) = member.brief
+            && let Some(stripped) = strip_leading_worker_mention(&msg.text, &member.name)
+            && stripped.trim() == brief.trim()
+        {
+            continue;
+        }
+        children.push(encode_board_message_card(msg));
+    }
+
+    // 2. Worker's own steps (thinking / tool / text / notice)
+    children.extend(step_items);
+
+    // 3. Earlier board posts by this worker (latest post is surfaced in `AgentItem.result` once done)
+    let earlier_posts_slice: &[&crate::swarm::MobileSwarmMessage] = if is_running {
+        own_posts
+    } else if failure.is_some() && member.status != crate::swarm::MobileSwarmStatus::Killed {
+        own_posts
+    } else if own_posts.len() > 1 {
+        &own_posts[..own_posts.len() - 1]
+    } else {
+        &[]
+    };
+    for post in earlier_posts_slice {
+        let mut obj = json!({
+            "t": "text",
+            "text": truncate_chars(post.text.trim(), MAX_TOOL_OUTPUT_CHARS),
+        });
+        if let Some(ms) = post.time.as_deref().and_then(parse_timestamp_ms) {
+            obj["at"] = json!(ms);
+        }
+        children.push(obj);
+    }
+
+    if children.len() > MAX_SWARM_WORKER_CHILDREN {
+        let keep_from = children.len() - MAX_SWARM_WORKER_CHILDREN;
+        children = children.split_off(keep_from);
+    }
+
+    (children, tool_uses, activity, failure)
+}
+
+fn derive_worker_activity(step_items: &[Value]) -> Option<String> {
+    for item in step_items.iter().rev() {
+        match item.get("t").and_then(Value::as_str) {
+            Some("tool") => {
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target = item
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let text = match (label, target) {
+                    (Some(l), Some(t)) => format!("{l} {t}"),
+                    (Some(l), None) => l.to_owned(),
+                    (None, Some(t)) => t.to_owned(),
+                    (None, None) => continue,
+                };
+                return Some(truncate_chars(&text, 96));
+            }
+            Some("thinking") => return Some("Thinking…".to_owned()),
+            Some("text") => {
+                if let Some(t) = item.get("text").and_then(Value::as_str)
+                    && let Some(line) = first_non_empty_line(t, 96)
+                {
+                    return Some(line);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_worker_terminal_failure(raw_steps: &[Value]) -> Option<String> {
+    for step in raw_steps.iter().rev() {
+        let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            step_type,
+            "CORTEX_STEP_TYPE_CHECKPOINT"
+                | "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE"
+                | "CORTEX_STEP_TYPE_CONVERSATION_HISTORY"
+                | "CORTEX_STEP_TYPE_KNOWLEDGE_ARTIFACTS"
+                | "CORTEX_STEP_TYPE_TASK_BOUNDARY"
+                | "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
+        ) {
+            continue;
+        }
+        if let Some(err) = crate::chat::fatal_step_error(step) {
+            return Some(err.to_owned());
+        }
+        if step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE" || step.get("errorMessage").is_some() {
+            let err_text = step
+                .pointer("/errorMessage/error/userErrorMessage")
+                .or_else(|| step.pointer("/errorMessage/error/shortError"))
+                .or_else(|| step.pointer("/errorMessage/error/message"))
+                .or_else(|| step.pointer("/errorMessage/message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(text) = err_text {
+                return Some(text.to_owned());
+            }
+        }
+        break;
+    }
+    None
+}
+
+fn encode_agent_item(worker: &ProjectedSwarmWorker) -> Value {
+    let mut obj = json!({
+        "t": "agent",
+        "id": worker.id,
+        "description": format!("@{}", worker.name),
+        "agentType": "Swarm",
+        "status": worker.status,
+        "background": true,
+    });
+    if let Some(ref prompt) = worker.prompt {
+        obj["prompt"] = json!(prompt);
+    }
+    if let Some(ref model) = worker.model {
+        obj["model"] = json!(model);
+    }
+    if let Some(tool_uses) = worker.tool_uses {
+        obj["toolUses"] = json!(tool_uses);
+    }
+    if let Some(ref activity) = worker.activity {
+        obj["activity"] = json!(activity);
+    }
+    if let Some(started_at) = worker.started_at_ms {
+        obj["startedAt"] = json!(started_at);
+    }
+    if let Some(duration) = worker.duration_ms {
+        obj["duration"] = json!(duration);
+    }
+    if let Some(ref result) = worker.result {
+        obj["result"] = json!(result);
+    }
+    if !worker.children.is_empty() {
+        obj["children"] = json!(worker.children);
+    }
+    obj
+}
+
+fn encode_swarm_tasks(projection: &SwarmProjection) -> Vec<Value> {
+    projection
+        .workers
+        .iter()
+        .filter(|w| w.is_running)
+        .map(|w| {
+            let mut task = json!({
+                "id": w.id,
+                "kind": "agent",
+                "description": format!("@{}", w.name),
+                "status": "running",
+                "startedAt": w.started_at_ms.unwrap_or(0),
+                "toolUseId": w.id,
+                "stoppable": true,
+            });
+            if let Some(ref summary) = w.summary {
+                task["summary"] = json!(summary);
+            }
+            task
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct PlannerToolCallInfo {
+    id: Option<String>,
+    name: String,
+    args: Option<Value>,
+}
+
+fn parse_json_value_arg(value: &Value) -> Option<Value> {
+    if value.is_object() {
+        Some(value.clone())
+    } else {
+        value
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    }
+}
+
+fn clean_tool_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("default_api:").unwrap_or(trimmed)
+}
+
+fn extract_generic_result_str(step: &Value) -> Option<&str> {
+    let result = step.pointer("/generic/result")?;
+    result
+        .as_str()
+        .or_else(|| result.get("result").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_swarm_add_workers(args: Option<&Value>, result_json: Option<&Value>) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let args_brief = args
+        .and_then(|a| a.get("brief"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let args_model = args
+        .and_then(|a| a.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 1. Prefer concrete worker list returned by tool result
+    if let Some(res) = result_json
+        && res.get("status").and_then(Value::as_str) == Some("added")
+    {
+        let res_model = res
+            .get("model_display_name")
+            .or_else(|| res.get("modelDisplayName"))
+            .or_else(|| res.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(name) = res
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let prompt = res
+                .get("brief")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(args_brief)
+                .map(str::to_owned);
+            if seen.insert(name.to_ascii_lowercase()) {
+                out.push((name.to_owned(), prompt, res_model.clone().or_else(|| args_model.clone())));
+            }
+        }
+        for key in ["workers", "members"] {
+            if let Some(arr) = res.get(key).and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(name) = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let entry_model = entry
+                            .get("model_display_name")
+                            .or_else(|| entry.get("modelDisplayName"))
+                            .or_else(|| entry.get("model"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| res_model.clone())
+                            .or_else(|| args_model.clone());
+                        let prompt = entry
+                            .get("brief")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(args_brief)
+                            .map(str::to_owned);
+                        if seen.insert(name.to_ascii_lowercase()) {
+                            out.push((name.to_owned(), prompt, entry_model));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback / supplement from call arguments (`name`, `tasks`, `n`)
+    if out.is_empty()
+        && let Some(a) = args
+        && let Some(base_name) = a
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        if let Some(tasks) = a.get("tasks").and_then(Value::as_array)
+            && !tasks.is_empty()
+        {
+            for (i, task) in tasks.iter().enumerate() {
+                let shard = format!("{base_name}-{}", i + 1);
+                let prompt = match (
+                    task.as_str().map(str::trim).filter(|s| !s.is_empty()),
+                    args_brief,
+                ) {
+                    (Some(t), Some(b)) => Some(format!("{t}\n\n{b}")),
+                    (Some(t), None) => Some(t.to_owned()),
+                    (None, Some(b)) => Some(b.to_owned()),
+                    (None, None) => None,
+                };
+                if seen.insert(shard.to_ascii_lowercase()) {
+                    out.push((shard, prompt, args_model.clone()));
+                }
+            }
+        } else if let Some(n) = a.get("n").and_then(Value::as_u64)
+            && n > 1
+        {
+            for i in 1..=n.min(32) {
+                let shard = format!("{base_name}-{i}");
+                if seen.insert(shard.to_ascii_lowercase()) {
+                    out.push((shard, args_brief.map(str::to_owned), args_model.clone()));
+                }
+            }
+        } else if seen.insert(base_name.to_ascii_lowercase()) {
+            out.push((
+                base_name.to_owned(),
+                args_brief.map(str::to_owned),
+                args_model,
+            ));
+        }
+    }
+
+    out
+}
+
+fn infer_swarm_board_anchor_seq(args: Option<&Value>, result_json: Option<&Value>) -> Option<u64> {
+    let mut max_seq: Option<u64> = None;
+    let mut bump = |val: u64| {
+        max_seq = Some(max_seq.map_or(val, |prev| prev.max(val)));
+    };
+    if let Some(a) = args
+        && let Some(since) = a
+            .get("since")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+    {
+        bump(since);
+    }
+    if let Some(res) = result_json {
+        if let Some(head) = res
+            .get("head")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+        {
+            bump(head);
+        }
+        if let Some(msgs) = res.get("messages").and_then(Value::as_array) {
+            for m in msgs {
+                if let Some(seq) = m
+                    .get("seq")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+                {
+                    bump(seq);
+                }
+            }
+        }
+    }
+    max_seq
+}
+
+fn build_swarm_tool_item(
+    args: Option<&Value>,
+    result_json: Option<&Value>,
+    result_str: Option<&str>,
+    status: &str,
+) -> Value {
+    let running = status == "running";
+    let inferred_action = result_json
+        .and_then(|r| r.get("status").and_then(Value::as_str))
+        .and_then(|st| match st {
+            "added" => Some("add"),
+            "killed" => Some("kill"),
+            "titled" => Some("title"),
+            "switched" | "model_switched" | "updated" => Some("model"),
+            _ => None,
+        })
+        .or_else(|| {
+            result_json.and_then(|r| {
+                (r.get("members").is_some() || r.get("roster").is_some()).then_some("status")
+            })
+        });
+    let action = args
+        .and_then(|a| a.get("action").and_then(Value::as_str))
+        .or(inferred_action)
+        .unwrap_or("");
+    let name = args
+        .and_then(|a| a.get("name").and_then(Value::as_str))
+        .or_else(|| result_json.and_then(|r| r.get("name").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = args
+        .and_then(|a| a.get("title").and_then(Value::as_str))
+        .or_else(|| result_json.and_then(|r| r.get("title").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = args
+        .and_then(|a| a.get("model").and_then(Value::as_str))
+        .or_else(|| {
+            result_json.and_then(|r| {
+                r.get("model_display_name")
+                    .or_else(|| r.get("modelDisplayName"))
+                    .or_else(|| r.get("model"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let label = match action {
+        "title" => {
+            if running {
+                "Naming swarm"
+            } else {
+                "Named swarm"
+            }
+        }
+        "add" => {
+            if running {
+                "Adding swarm worker"
+            } else {
+                "Added swarm worker"
+            }
+        }
+        "kill" => {
+            if running {
+                "Removing swarm worker"
+            } else {
+                "Removed swarm worker"
+            }
+        }
+        "model" => {
+            if running {
+                "Switching worker model"
+            } else {
+                "Switched worker model"
+            }
+        }
+        "status" => {
+            if running {
+                "Checking swarm status"
+            } else {
+                "Checked swarm status"
+            }
+        }
+        "models" => {
+            if running {
+                "Listing swarm models"
+            } else {
+                "Listed swarm models"
+            }
+        }
+        "channel" => {
+            if running {
+                "Updating swarm channel"
+            } else {
+                "Updated swarm channel"
+            }
+        }
+        _ => {
+            if running {
+                "Running swarm"
+            } else {
+                "Swarm"
+            }
+        }
+    };
+
+    let target = match action {
+        "title" => title.unwrap_or("").to_owned(),
+        "add" => {
+            let mut parts = Vec::new();
+            if let Some(n) = name {
+                parts.push(format!("@{n}"));
+            }
+            if let Some(cnt) = args.and_then(|a| a.get("n").and_then(Value::as_u64))
+                && cnt > 1
+            {
+                parts.push(format!("×{cnt}"));
+            }
+            if let Some(tasks) = args.and_then(|a| a.get("tasks").and_then(Value::as_array))
+                && !tasks.is_empty()
+            {
+                parts.push(format!("({})", tasks.len()));
+            }
+            if let Some(m) = model {
+                parts.push(format!("· {m}"));
+            }
+            parts.join(" ")
+        }
+        "kill" => name.map(|n| format!("@{n}")).unwrap_or_default(),
+        "model" => {
+            let mut parts = Vec::new();
+            if let Some(n) = name {
+                parts.push(format!("@{n}"));
+            }
+            if let Some(m) = model {
+                parts.push(format!("→ {m}"));
+            }
+            parts.join(" ")
+        }
+        "channel" => {
+            let mut parts = Vec::new();
+            if let Some(op) = args
+                .and_then(|a| a.get("op").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(op.to_owned());
+            }
+            if let Some(ch) = args
+                .and_then(|a| a.get("channel").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("#{ch}"));
+            }
+            parts.join(" ")
+        }
+        _ => String::new(),
+    };
+
+    let mut obj = json!({
+        "t": "tool",
+        "kind": "agent",
+        "tool": "Swarm",
+        "label": label,
+        "target": truncate_chars(&target, 120),
+        "status": status,
+    });
+    if let Some(raw) = result_str.filter(|s| !s.trim().is_empty()) {
+        obj["output"] = json!(truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS));
+    }
+    obj
+}
+
+fn build_swarm_board_tool_item(
+    is_wait: bool,
+    args: Option<&Value>,
+    result_str: Option<&str>,
+    status: &str,
+) -> Value {
+    let running = status == "running";
+    let label = if is_wait {
+        if running {
+            "Waiting on swarm board"
+        } else {
+            "Waited on swarm board"
+        }
+    } else if running {
+        "Reading swarm board"
+    } else {
+        "Read swarm board"
+    };
+    let mut parts = Vec::new();
+    if let Some(ch) = args
+        .and_then(|a| a.get("channel").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "main")
+    {
+        parts.push(format!("#{ch}"));
+    }
+    if let Some(since) = args.and_then(|a| {
+        a.get("since")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+    }) {
+        parts.push(format!("#{since}+"));
+    }
+    let target = parts.join(" ");
+    let mut obj = json!({
+        "t": "tool",
+        "kind": "message",
+        "tool": "SwarmBoard",
+        "label": label,
+        "target": truncate_chars(&target, 120),
+        "status": status,
+    });
+    if let Some(raw) = result_str.filter(|s| !s.trim().is_empty()) {
+        obj["output"] = json!(truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS));
+    }
+    obj
+}
+
+fn build_send_message_tool_item(
+    args: Option<&Value>,
+    result_str: Option<&str>,
+    summary: Option<&str>,
+    status: &str,
+) -> Value {
+    let body = args
+        .and_then(|a| {
+            a.get("text")
+                .or_else(|| a.get("Message"))
+                .or_else(|| a.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (target, output) = match body {
+        Some(msg) => {
+            let collapsed = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let out = if status == "failed" {
+                result_str.or(Some(msg))
+            } else {
+                Some(msg)
+            };
+            (truncate_chars(&collapsed, 120), out)
+        }
+        None => (
+            truncate_chars(summary.unwrap_or("Post to swarm board"), 120),
+            result_str,
+        ),
+    };
+
+    let mut obj = json!({
+        "t": "tool",
+        "kind": "message",
+        "tool": "SendMessage",
+        "target": target,
+        "status": status,
+    });
+    if let Some(out) = output.filter(|s| !s.trim().is_empty()) {
+        obj["output"] = json!(truncate_chars(out, MAX_TOOL_OUTPUT_CHARS));
+    }
+    obj
+}
+
+fn steps_to_mobile_items_inner(
+    steps: &[Value],
+    project_path: &str,
+    live: bool,
+    swarm: Option<&SwarmProjection>,
+    is_worker_child: bool,
+) -> Vec<Value> {
     let mut items = Vec::new();
     let total = steps.len();
+
+    let mut planner_calls_by_id: HashMap<String, PlannerToolCallInfo> = HashMap::new();
+    let mut pending_planner_calls: VecDeque<PlannerToolCallInfo> = VecDeque::new();
+    let mut emitted_workers: HashSet<String> = HashSet::new();
+
+    // Non-brief, non-coordinator board posts pending chronological emission in main timeline
+    let mut pending_board_msgs: VecDeque<&crate::swarm::MobileSwarmMessage> = if !is_worker_child {
+        swarm
+            .map(|s| {
+                let mut list: Vec<&crate::swarm::MobileSwarmMessage> = s
+                    .board_messages
+                    .iter()
+                    .filter(|m| {
+                        !m.is_brief
+                            && !m.agent.eq_ignore_ascii_case("coordinator")
+                            && !m.text.trim().is_empty()
+                    })
+                    .collect();
+                list.sort_by_key(|m| m.seq);
+                VecDeque::from(list)
+            })
+            .unwrap_or_default()
+    } else {
+        VecDeque::new()
+    };
+
+    let flush_board_up_to = |up_to_seq: u64,
+                             queue: &mut VecDeque<&crate::swarm::MobileSwarmMessage>,
+                             out: &mut Vec<Value>| {
+        while let Some(&front) = queue.front() {
+            if front.seq <= up_to_seq {
+                queue.pop_front();
+                out.push(encode_board_message_card(front));
+            } else {
+                break;
+            }
+        }
+    };
+
     for (idx, step) in steps.iter().enumerate() {
         let is_last = idx + 1 == total;
         let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2163,10 +3583,12 @@ pub fn steps_to_mobile_items_with_live(
             continue;
         }
 
-        // 1. User message
-        if let Some(user_input) = step.get("userInput").and_then(Value::as_object) {
-            let text = extract_user_text(user_input);
-            if !text.is_empty() {
+        // 1. User message (restoring structured `/swarm` slash commands via chat::user_input_text)
+        if step.get("userInput").is_some() {
+            let text = extract_user_text_from_step(step);
+            if !text.is_empty()
+                && !(is_worker_child && text.trim_start().starts_with("<SYSTEM_MESSAGE>"))
+            {
                 items.push(json!({
                     "t": "user",
                     "text": text,
@@ -2175,8 +3597,43 @@ pub fn steps_to_mobile_items_with_live(
             continue;
         }
 
-        // 2. Planner response (thinking + assistant text)
+        // 2. Planner response (thinking + assistant text + remember toolCalls for subsequent generic steps)
         if let Some(planner) = step.get("plannerResponse").and_then(Value::as_object) {
+            if let Some(tool_calls) = planner.get("toolCalls").and_then(Value::as_array)
+                && !tool_calls.is_empty()
+            {
+                pending_planner_calls.clear();
+                for call in tool_calls {
+                    let Some(name) = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let args = call
+                        .get("argumentsJson")
+                        .and_then(parse_json_value_arg)
+                        .or_else(|| call.get("arguments").and_then(parse_json_value_arg));
+                    let info = PlannerToolCallInfo {
+                        id: id.clone(),
+                        name: name.to_owned(),
+                        args,
+                    };
+                    if let Some(call_id) = id {
+                        planner_calls_by_id.insert(call_id, info.clone());
+                    }
+                    pending_planner_calls.push_back(info);
+                }
+            }
+
             let response_text = planner
                 .get("modifiedResponse")
                 .and_then(Value::as_str)
@@ -2262,12 +3719,298 @@ pub fn steps_to_mobile_items_with_live(
             continue;
         }
 
-        // 5. Tool calls (legacy + modern CORTEX_STEP_TYPE_GENERIC)
-        if let Some(tool_item) = step_to_mobile_tool_item(step, project_path) {
-            items.push(tool_item);
+        // 5. Swarm-aware tool & agent projection + legacy/generic tool calls
+        if let Some(projected) = step_to_mobile_items_or_swarm(
+            step,
+            project_path,
+            swarm,
+            is_worker_child,
+            &planner_calls_by_id,
+            &mut pending_planner_calls,
+            &mut emitted_workers,
+            &mut pending_board_msgs,
+            &flush_board_up_to,
+        ) {
+            items.extend(projected);
         }
     }
+
+    // Main timeline tail projections:
+    // 1. Any workers not directly emitted at coordinator `swarm(action:"add")` steps (e.g. helper workers)
+    if !is_worker_child
+        && let Some(proj) = swarm
+    {
+        for worker in &proj.workers {
+            let key = worker.name.to_ascii_lowercase();
+            if emitted_workers.insert(key) {
+                items.push(encode_agent_item(worker));
+            }
+        }
+    }
+    // 2. Remaining non-brief worker board posts (including latest disk posts not yet `read_board`'d)
+    while let Some(msg) = pending_board_msgs.pop_front() {
+        items.push(encode_board_message_card(msg));
+    }
+
     items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_to_mobile_items_or_swarm<F>(
+    step: &Value,
+    project_path: &str,
+    swarm: Option<&SwarmProjection>,
+    is_worker_child: bool,
+    planner_calls_by_id: &HashMap<String, PlannerToolCallInfo>,
+    pending_planner_calls: &mut VecDeque<PlannerToolCallInfo>,
+    emitted_workers: &mut HashSet<String>,
+    pending_board_msgs: &mut VecDeque<&crate::swarm::MobileSwarmMessage>,
+    flush_board_up_to: &F,
+) -> Option<Vec<Value>>
+where
+    F: Fn(u64, &mut VecDeque<&crate::swarm::MobileSwarmMessage>, &mut Vec<Value>),
+{
+    let status = step_status_to_mobile(step);
+
+    // Check if this step is a Swarm / SwarmBoard / SendMessage / Subagent generic tool step
+    let explicit_name = step
+        .pointer("/metadata/toolCall/name")
+        .or_else(|| step.pointer("/mcpToolCall/toolName"))
+        .or_else(|| step.pointer("/generic/toolCall/name"))
+        .or_else(|| step.pointer("/generic/toolName"))
+        .or_else(|| step.pointer("/generic/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let explicit_call_id = step
+        .pointer("/metadata/toolCall/id")
+        .or_else(|| step.pointer("/generic/toolCall/id"))
+        .or_else(|| step.pointer("/generic/callId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let result_str = extract_generic_result_str(step);
+    let result_json = result_str.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+
+    let is_generic_step = step.get("generic").is_some()
+        || step.get("type").and_then(Value::as_str) == Some("CORTEX_STEP_TYPE_GENERIC");
+
+    // Resolve paired planner tool call (for name and/or args fallback)
+    let paired_planner: Option<PlannerToolCallInfo> = if let Some(cid) = explicit_call_id {
+        if let Some(pos) = pending_planner_calls
+            .iter()
+            .position(|c| c.id.as_deref() == Some(cid))
+        {
+            pending_planner_calls.remove(pos)
+        } else {
+            planner_calls_by_id.get(cid).cloned()
+        }
+    } else if let Some(name) = explicit_name {
+        let clean = clean_tool_name(name);
+        pending_planner_calls
+            .iter()
+            .position(|c| clean_tool_name(&c.name).eq_ignore_ascii_case(clean))
+            .and_then(|pos| pending_planner_calls.remove(pos))
+    } else if is_generic_step {
+        // Infer tool name from result JSON first so we match the right pending planner call
+        let inferred_from_res = infer_swarm_tool_from_result(result_json.as_ref());
+        if let Some(inferred) = inferred_from_res {
+            pending_planner_calls
+                .iter()
+                .position(|c| {
+                    let cn = clean_tool_name(&c.name);
+                    cn.eq_ignore_ascii_case(inferred)
+                        || (inferred == "read_board" && cn.eq_ignore_ascii_case("swarm_wait"))
+                })
+                .and_then(|pos| pending_planner_calls.remove(pos))
+        } else {
+            pending_planner_calls.pop_front()
+        }
+    } else {
+        None
+    };
+
+    let resolved_name_owned = explicit_name
+        .map(str::to_owned)
+        .or_else(|| paired_planner.as_ref().map(|p| p.name.clone()))
+        .or_else(|| infer_swarm_tool_from_result(result_json.as_ref()).map(str::to_owned));
+
+    if let Some(ref raw_name) = resolved_name_owned {
+        let clean = clean_tool_name(raw_name).to_ascii_lowercase();
+        let args = [
+            "/metadata/toolCall/argumentsJson",
+            "/generic/toolCall/argumentsJson",
+            "/generic/argumentsJson",
+            "/mcpToolCall/argumentsJson",
+            "/generic/arguments",
+            "/generic/args",
+            "/generic/input",
+            "/generic/toolCall/arguments",
+            "/generic/call/arguments",
+        ]
+        .into_iter()
+        .find_map(|ptr| step.pointer(ptr).and_then(parse_json_value_arg))
+        .or_else(|| paired_planner.as_ref().and_then(|p| p.args.clone()));
+
+        let summary = args
+            .as_ref()
+            .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+            .or_else(|| step.pointer("/metadata/toolCallSummary").and_then(Value::as_str))
+            .or_else(|| step.pointer("/generic/summary").and_then(Value::as_str));
+
+        match clean.as_str() {
+            "swarm" => {
+                let is_add = args
+                    .as_ref()
+                    .and_then(|a| a.get("action").and_then(Value::as_str))
+                    == Some("add")
+                    || (result_json
+                        .as_ref()
+                        .and_then(|r| r.get("status").and_then(Value::as_str))
+                        == Some("added")
+                        && result_json
+                            .as_ref()
+                            .and_then(|r| r.get("open_board").and_then(Value::as_str))
+                            .is_some_and(|s| s.contains("sidecar://swarm/")));
+
+                if is_add && !is_worker_child {
+                    let added = extract_swarm_add_workers(args.as_ref(), result_json.as_ref());
+                    if !added.is_empty() {
+                        let mut emitted = Vec::new();
+                        for (name, prompt, model) in added {
+                            let key = name.to_ascii_lowercase();
+                            if !emitted_workers.insert(key) {
+                                continue;
+                            }
+                            if let Some(worker) = swarm.and_then(|s| {
+                                s.workers
+                                    .iter()
+                                    .find(|w| w.name.eq_ignore_ascii_case(&name))
+                            }) {
+                                emitted.push(encode_agent_item(worker));
+                            } else {
+                                let fallback_worker = ProjectedSwarmWorker {
+                                    id: format!("{SWARM_WORKER_ID_PREFIX}{name}"),
+                                    name,
+                                    status: if status == "failed" {
+                                        "failed"
+                                    } else if status == "running" {
+                                        "running"
+                                    } else {
+                                        "succeeded"
+                                    },
+                                    is_running: status == "running",
+                                    model,
+                                    prompt,
+                                    tool_uses: None,
+                                    activity: None,
+                                    started_at_ms: None,
+                                    duration_ms: None,
+                                    result: None,
+                                    summary: None,
+                                    children: Vec::new(),
+                                };
+                                emitted.push(encode_agent_item(&fallback_worker));
+                            }
+                        }
+                        return Some(emitted);
+                    }
+                }
+                return Some(vec![build_swarm_tool_item(
+                    args.as_ref(),
+                    result_json.as_ref(),
+                    result_str,
+                    status,
+                )]);
+            }
+            "read_board" | "swarm_wait" => {
+                let mut out = Vec::new();
+                if !is_worker_child
+                    && let Some(anchor_seq) =
+                        infer_swarm_board_anchor_seq(args.as_ref(), result_json.as_ref())
+                {
+                    flush_board_up_to(anchor_seq, pending_board_msgs, &mut out);
+                }
+                out.push(build_swarm_board_tool_item(
+                    clean == "swarm_wait",
+                    args.as_ref(),
+                    result_str,
+                    status,
+                ));
+                return Some(out);
+            }
+            "post_message" | "send_message" => {
+                return Some(vec![build_send_message_tool_item(
+                    args.as_ref(),
+                    result_str,
+                    summary,
+                    status,
+                )]);
+            }
+            "invoke_subagent" | "start_subagent" => {
+                let target = args
+                    .as_ref()
+                    .and_then(|a| {
+                        a.get("Role")
+                            .or_else(|| a.get("role"))
+                            .and_then(Value::as_str)
+                    })
+                    .or(summary)
+                    .unwrap_or("Subagent");
+                let mut obj = json!({
+                    "t": "tool",
+                    "kind": "agent",
+                    "tool": "Agent",
+                    "target": truncate_chars(target, 120),
+                    "status": status,
+                });
+                if let Some(raw) = result_str.filter(|s| !s.trim().is_empty()) {
+                    obj["output"] = json!(truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS));
+                }
+                return Some(vec![obj]);
+            }
+            _ => {}
+        }
+    }
+
+    step_to_mobile_tool_item(step, project_path).map(|item| vec![item])
+}
+
+fn infer_swarm_tool_from_result(result_json: Option<&Value>) -> Option<&'static str> {
+    let res = result_json?.as_object()?;
+    if let Some(status) = res.get("status").and_then(Value::as_str) {
+        if status == "added"
+            && res
+                .get("open_board")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("sidecar://swarm/"))
+        {
+            return Some("swarm");
+        }
+        if matches!(status, "killed" | "titled" | "switched" | "model_switched")
+            && (res.contains_key("name")
+                || res.contains_key("title")
+                || res.contains_key("model")
+                || res.contains_key("conversation_id"))
+        {
+            return Some("swarm");
+        }
+        if status == "posted" && res.contains_key("seq") {
+            return Some("post_message");
+        }
+    }
+    if res.get("head").is_some() && res.get("messages").is_some_and(Value::is_array) {
+        return Some("read_board");
+    }
+    if (res.get("members").is_some_and(Value::is_array)
+        || res.get("roster").is_some_and(Value::is_array))
+        && res.get("head").is_none()
+    {
+        return Some("swarm");
+    }
+    None
 }
 
 fn is_next_button_only_line(line: &str) -> bool {
@@ -2338,7 +4081,16 @@ fn strip_next_button_tags(raw: &str, streaming: bool) -> String {
     raw.to_owned()
 }
 
-fn extract_user_text(user_input: &Map<String, Value>) -> String {
+fn extract_user_text_from_step(step: &Value) -> String {
+    if let Some(reconstructed) = crate::chat::user_input_text(step) {
+        let trimmed = reconstructed.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let Some(user_input) = step.get("userInput").and_then(Value::as_object) else {
+        return String::new();
+    };
     if let Some(items) = user_input.get("items").and_then(Value::as_array) {
         let mut parts = Vec::new();
         for item in items {
@@ -3265,5 +5017,319 @@ mod tests {
 
         let plain = "普通正文没有任何标签";
         assert_eq!(strip_next_button_tags(plain, false), plain);
+    }
+
+    #[test]
+    fn maps_background_summary_status_to_running_and_preserves_slash_swarm() {
+        assert_eq!(map_summary_status("background"), "running");
+        assert_eq!(map_summary_status("running"), "running");
+        assert_eq!(map_summary_status("waiting"), "needsInput");
+        assert_eq!(map_summary_status("standby"), "idle");
+        assert_eq!(map_summary_status("idle"), "idle");
+
+        // Structured slashCommand in userInput restores leading `/swarm` prefix
+        let steps = vec![json!({
+            "userInput": {
+                "items": [
+                    { "item": { "slashCommand": { "info": { "name": "swarm" } } } },
+                    { "text": "帮我并行实现手机版 Swarm 桥接" }
+                ]
+            }
+        })];
+        let items = steps_to_mobile_items(&steps);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["t"], "user");
+        assert_eq!(items[0]["text"], "/swarm 帮我并行实现手机版 Swarm 桥接");
+    }
+
+    #[test]
+    fn projects_swarm_agents_helpers_board_cards_and_friendly_tools() {
+        use crate::swarm::{MobileSwarmMember, MobileSwarmMessage, MobileSwarmStatus};
+
+        let worker_steps = vec![
+            json!({
+                "userInput": { "items": [{ "text": "<SYSTEM_MESSAGE>internal wakeup</SYSTEM_MESSAGE>" }] }
+            }),
+            json!({
+                "plannerResponse": {
+                    "thinking": "Check mobile protocol fields",
+                    "toolCalls": [
+                        {
+                            "id": "call-nested-swarm",
+                            "name": "default_api:swarm",
+                            "argumentsJson": json!({
+                                "action": "add",
+                                "name": "helper-a",
+                                "brief": "Double check codec"
+                            }).to_string()
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "generic": {
+                    "result": json!({
+                        "status": "added",
+                        "name": "helper-a",
+                        "conversation_id": "22222222-3333-4444-5555-666666666666",
+                        "open_board": "[Open](sidecar://swarm/swarm_board/?auto_open=false)"
+                    }).to_string()
+                }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "runCommand": {
+                    "commandLine": "cargo test",
+                    "combinedOutput": { "full": "ok" }
+                }
+            }),
+        ];
+
+        let worker_member = MobileSwarmMember {
+            id: "11111111-2222-3333-4444-555555555555".into(),
+            name: "impl-1".into(),
+            is_coordinator: false,
+            status: MobileSwarmStatus::Idle,
+            model: Some("Gemini 3.1 Pro".into()),
+            brief: Some("Implement bridge".into()),
+            step_count: Some(4),
+            started_at: Some("2026-12-25T01:00:00Z".into()),
+            updated_at: Some("2026-12-25T01:02:00Z".into()),
+            last_post_seq: Some(4),
+            last_post_preview: Some("@coordinator [done] Finished bridge".into()),
+        };
+
+        let all_msgs = vec![
+            MobileSwarmMessage {
+                seq: 1,
+                agent: "coordinator".into(),
+                text: "@impl-1 Implement bridge".into(),
+                time: Some("2026-12-25T01:00:00Z".into()),
+                is_brief: true,
+                mentions: vec!["impl-1".into()],
+                is_all: false,
+            },
+            MobileSwarmMessage {
+                seq: 2,
+                agent: "impl-1".into(),
+                text: "Progress update: remote.rs done.".into(),
+                time: Some("2026-12-25T01:00:40Z".into()),
+                is_brief: false,
+                mentions: vec![],
+                is_all: false,
+            },
+            MobileSwarmMessage {
+                seq: 3,
+                agent: "helper-a".into(),
+                text: "@impl-1 Verified chat_codec keys.".into(),
+                time: Some("2026-12-25T01:01:10Z".into()),
+                is_brief: false,
+                mentions: vec!["impl-1".into()],
+                is_all: false,
+            },
+            MobileSwarmMessage {
+                seq: 4,
+                agent: "impl-1".into(),
+                text: "@coordinator [done] Finished bridge".into(),
+                time: Some("2026-12-25T01:02:00Z".into()),
+                is_brief: false,
+                mentions: vec!["coordinator".into()],
+                is_all: false,
+            },
+        ];
+        let own_posts: Vec<&MobileSwarmMessage> =
+            all_msgs.iter().filter(|m| m.agent == "impl-1").collect();
+
+        let (children, tool_uses, _activity, failure) = build_worker_children_and_stats(
+            &worker_member,
+            &worker_steps,
+            &all_msgs,
+            &own_posts,
+            "/repo",
+        );
+        assert!(failure.is_none());
+        assert_eq!(tool_uses, 2);
+        // Children should have: incoming board message from @helper-a, thinking, nested Swarm tool (not recursive agent!), runCommand tool, and earlier post #2
+        assert_eq!(children[0]["t"], "user");
+        assert_eq!(children[0]["agent"], "@helper-a");
+        assert!(children[0].get("agentSession").is_none());
+        assert!(children.iter().all(|c| c["t"] != "agent"), "worker children must not recursively expand AgentItem");
+        assert!(children.iter().any(|c| c["t"] == "tool" && c["tool"] == "Swarm"));
+        assert!(children.iter().any(|c| c["t"] == "text" && c["text"] == "Progress update: remote.rs done."));
+        assert!(children.iter().all(|c| c["text"] != "<SYSTEM_MESSAGE>internal wakeup</SYSTEM_MESSAGE>"));
+
+        let projection = SwarmProjection {
+            workers: vec![
+                ProjectedSwarmWorker {
+                    id: "swarm-worker:impl-1".into(),
+                    name: "impl-1".into(),
+                    status: "succeeded",
+                    is_running: false,
+                    model: Some("Gemini 3.1 Pro".into()),
+                    prompt: Some("Implement bridge".into()),
+                    tool_uses: Some(tool_uses),
+                    activity: None,
+                    started_at_ms: parse_timestamp_ms("2026-12-25T01:00:00Z"),
+                    duration_ms: Some(120_000),
+                    result: Some("@coordinator [done] Finished bridge".into()),
+                    summary: None,
+                    children,
+                },
+                ProjectedSwarmWorker {
+                    id: "swarm-worker:helper-a".into(),
+                    name: "helper-a".into(),
+                    status: "running",
+                    is_running: true,
+                    model: Some("Claude Sonnet 4.6".into()),
+                    prompt: Some("Double check codec".into()),
+                    tool_uses: Some(1),
+                    activity: Some("Reading chat_codec.dart".into()),
+                    started_at_ms: parse_timestamp_ms("2026-12-25T01:00:30Z"),
+                    duration_ms: None,
+                    result: None,
+                    summary: Some("Reading chat_codec.dart".into()),
+                    children: vec![],
+                },
+            ],
+            board_messages: all_msgs,
+        };
+
+        // Coordinator steps include plannerResponse-only toolCalls + generic.result-only steps
+        let coord_steps = vec![
+            json!({
+                "plannerResponse": {
+                    "toolCalls": [
+                        {
+                            "name": "default_api:swarm",
+                            "argumentsJson": json!({"action": "title", "title": "Mobile Swarm"}).to_string()
+                        },
+                        {
+                            "name": "default_api:swarm",
+                            "argumentsJson": json!({"action": "add", "name": "impl-1", "brief": "Implement bridge"}).to_string()
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "generic": { "result": json!({"status": "titled", "title": "Mobile Swarm"}).to_string() }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "generic": {
+                    "result": json!({
+                        "status": "added",
+                        "name": "impl-1",
+                        "conversation_id": "11111111-2222-3333-4444-555555555555",
+                        "open_board": "[Open](sidecar://swarm/swarm_board/?auto_open=false)"
+                    }).to_string()
+                }
+            }),
+            json!({
+                "plannerResponse": {
+                    "toolCalls": [
+                        {
+                            "name": "read_board",
+                            "argumentsJson": json!({"since": 1}).to_string()
+                        },
+                        {
+                            "name": "post_message",
+                            "argumentsJson": json!({"text": "@impl-1 Thanks!"}).to_string()
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "generic": {
+                    "result": json!({
+                        "head": 2,
+                        "messages": [{"seq": 2, "agent": "impl-1", "text": "Progress update: remote.rs done."}]
+                    }).to_string()
+                }
+            }),
+            json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "generic": { "result": json!({"status": "posted", "seq": 5}).to_string() }
+            }),
+        ];
+
+        let items = steps_to_mobile_items_with_swarm(&coord_steps, "/repo", false, Some(&projection));
+
+        // 0: swarm(title) -> ToolCallItem kind=agent tool=Swarm
+        assert_eq!(items[0]["t"], "tool");
+        assert_eq!(items[0]["kind"], "agent");
+        assert_eq!(items[0]["tool"], "Swarm");
+        assert_eq!(items[0]["label"], "Named swarm");
+        assert_eq!(items[0]["target"], "Mobile Swarm");
+
+        // 1: swarm(add impl-1) -> in-place AgentItem (not a plain tool row!)
+        assert_eq!(items[1]["t"], "agent");
+        assert_eq!(items[1]["id"], "swarm-worker:impl-1");
+        assert_eq!(items[1]["description"], "@impl-1");
+        assert_eq!(items[1]["agentType"], "Swarm");
+        assert_eq!(items[1]["background"], true);
+        assert_eq!(items[1]["status"], "succeeded");
+        assert_eq!(items[1]["result"], "@coordinator [done] Finished bridge");
+        assert!(items[1]["children"].as_array().unwrap().len() >= 4);
+
+        // 2: board message #2 flushed BEFORE read_board(head: 2)
+        assert_eq!(items[2]["t"], "user");
+        assert_eq!(items[2]["agent"], "@impl-1");
+        assert_eq!(items[2]["text"], "Progress update: remote.rs done.");
+        assert!(items[2].get("agentSession").is_none());
+
+        // 3: read_board -> ToolCallItem kind=message tool=SwarmBoard
+        assert_eq!(items[3]["t"], "tool");
+        assert_eq!(items[3]["kind"], "message");
+        assert_eq!(items[3]["tool"], "SwarmBoard");
+        assert_eq!(items[3]["label"], "Read swarm board");
+        assert_eq!(items[3]["target"], "#1+");
+
+        // 4: post_message -> ToolCallItem kind=message tool=SendMessage with body in output
+        assert_eq!(items[4]["t"], "tool");
+        assert_eq!(items[4]["kind"], "message");
+        assert_eq!(items[4]["tool"], "SendMessage");
+        assert_eq!(items[4]["output"], "@impl-1 Thanks!");
+
+        // 5: helper worker not in coordinator steps is projected as AgentItem
+        assert_eq!(items[5]["t"], "agent");
+        assert_eq!(items[5]["id"], "swarm-worker:helper-a");
+        assert_eq!(items[5]["status"], "running");
+        assert_eq!(items[5]["activity"], "Reading chat_codec.dart");
+
+        // 6 & 7: latest unread disk board posts (#3 and #4) appended as AgentMessageCard
+        assert_eq!(items[6]["t"], "user");
+        assert_eq!(items[6]["agent"], "@helper-a");
+        assert_eq!(items[7]["t"], "user");
+        assert_eq!(items[7]["agent"], "@impl-1");
+        assert_eq!(items[7]["text"], "@coordinator [done] Finished bridge");
+
+        // Tasks[] contains only running workers
+        let tasks = encode_swarm_tasks(&projection);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], "swarm-worker:helper-a");
+        assert_eq!(tasks[0]["toolUseId"], "swarm-worker:helper-a");
+        assert_eq!(tasks[0]["kind"], "agent");
+        assert_eq!(tasks[0]["description"], "@helper-a");
+        assert_eq!(tasks[0]["status"], "running");
+        assert_eq!(tasks[0]["stoppable"], true);
+
+        // Verify common_prefix incremental sync compatibility when an AgentItem's children grow
+        let mut next_projection = projection.clone();
+        next_projection.workers[1].children.push(json!({"t": "thinking", "text": "Inspecting"}));
+        let next_items =
+            steps_to_mobile_items_with_swarm(&coord_steps, "/repo", false, Some(&next_projection));
+        let common_prefix = items
+            .iter()
+            .zip(next_items.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert_eq!(common_prefix, 5, "prefix should match up to unchanged items before helper-a");
+        let mut mirrored = items[..common_prefix].to_vec();
+        mirrored.extend_from_slice(&next_items[common_prefix..]);
+        assert_eq!(mirrored.len(), next_items.len());
+        assert_eq!(mirrored, next_items);
     }
 }
