@@ -38,6 +38,7 @@ import {
   Show,
 } from "solid-js";
 import type { Host, QuotaPoolItem, UserQuotaSummary } from "../types";
+import { sanitizeInlineAvatarUrl } from "../lib/hostQuotaCard";
 import {
   activeRateNumbers,
   annotateCacheAnomalies,
@@ -942,6 +943,15 @@ export function UsageOverview(props: UsageOverviewProps) {
     }, 1800);
   };
 
+  const [avatarImgFailed, setAvatarImgFailed] = createSignal(false);
+  const accountAvatarUrl = createMemo(() =>
+    avatarImgFailed() ? null : sanitizeInlineAvatarUrl(quota()?.avatarUrl),
+  );
+  createEffect(() => {
+    quota()?.avatarUrl;
+    setAvatarImgFailed(false);
+  });
+
   const accountInitial = createMemo(() => {
     const q = quota();
     const raw = (q?.accountName || q?.email || currentHostObj()?.label || "A").trim();
@@ -1086,8 +1096,22 @@ export function UsageOverview(props: UsageOverviewProps) {
         <section class="ov-card ov-quota-banner">
           <div class="ov-card-head ov-quota-head">
             <div class="ov-acct-head">
-              <span class="ov-acct-avatar" data-plan={planInfo().style}>
-                {accountInitial()}
+              <span
+                class="ov-acct-avatar"
+                classList={{ "has-image": Boolean(accountAvatarUrl()) }}
+                data-plan={planInfo().style}
+              >
+                <Show when={accountAvatarUrl()} fallback={accountInitial()}>
+                  {(src) => (
+                    <img
+                      class="ov-acct-avatar-img"
+                      src={src()}
+                      alt=""
+                      draggable={false}
+                      onError={() => setAvatarImgFailed(true)}
+                    />
+                  )}
+                </Show>
               </span>
               <div class="ov-acct-info">
                 <div class="ov-acct-name-row">

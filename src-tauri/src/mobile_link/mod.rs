@@ -1296,6 +1296,7 @@ mod tests {
                 Ok(crate::chat::UserQuotaSummary {
                     account_name: Some("Demo".into()),
                     email: Some("demo@example.com".into()),
+                    avatar_url: None,
                     plan_name: Some("Pro".into()),
                     tier_name: None,
                     tier_id: None,

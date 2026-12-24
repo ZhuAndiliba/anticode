@@ -237,6 +237,7 @@ export type QuotaPoolItem = {
 export type UserQuotaSummary = {
   accountName?: string | null;
   email?: string | null;
+  avatarUrl?: string | null;
   planName?: string | null;
   tierName?: string | null;
   tierId?: string | null;

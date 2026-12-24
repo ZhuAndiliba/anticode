@@ -368,9 +368,21 @@
   font-size: var(--text-base);
   font-weight: 700;
   flex: none;
+  overflow: hidden;
   border: 1px solid var(--border-default);
   background: var(--bg-subtle);
   color: var(--text-primary);
+}
+
+.ov-acct-avatar.has-image {
+  background: var(--bg-surface);
+}
+
+.ov-acct-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .ov-acct-avatar[data-plan="pro"] {
