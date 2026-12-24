@@ -2211,10 +2211,13 @@ pub fn steps_to_mobile_items_with_live(
                 items.push(t_obj);
             }
             if let Some(reply) = response_text {
-                items.push(json!({
-                    "t": "text",
-                    "text": reply,
-                }));
+                let cleaned = strip_next_button_tags(reply, live && is_last);
+                if !cleaned.trim().is_empty() {
+                    items.push(json!({
+                        "t": "text",
+                        "text": cleaned,
+                    }));
+                }
             }
             continue;
         }
@@ -2228,10 +2231,13 @@ pub fn steps_to_mobile_items_with_live(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(text) = msg {
-                items.push(json!({
-                    "t": "text",
-                    "text": text,
-                }));
+                let cleaned = strip_next_button_tags(text, false);
+                if !cleaned.trim().is_empty() {
+                    items.push(json!({
+                        "t": "text",
+                        "text": cleaned,
+                    }));
+                }
             }
             continue;
         }
@@ -2262,6 +2268,74 @@ pub fn steps_to_mobile_items_with_live(
         }
     }
     items
+}
+
+fn is_next_button_only_line(line: &str) -> bool {
+    let mut rest = line.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let Some(after_prefix) = rest.strip_prefix("[next-button:") else {
+            return false;
+        };
+        let Some(close_idx) = after_prefix.find(']') else {
+            return false;
+        };
+        if after_prefix[..close_idx].trim().is_empty() {
+            return false;
+        }
+        count += 1;
+        rest = after_prefix[close_idx + 1..].trim_start();
+    }
+    count > 0
+}
+
+fn strip_next_button_tags(raw: &str, streaming: bool) -> String {
+    if raw.is_empty() || !raw.contains("[next-button:") {
+        return raw.to_owned();
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut in_fence = false;
+    for line in &lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+    }
+    if in_fence {
+        return raw.to_owned();
+    }
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end == 0 {
+        return raw.to_owned();
+    }
+    let last_line = lines[end - 1];
+    if is_next_button_only_line(last_line) {
+        let mut body_end = end - 1;
+        while body_end > 0 && lines[body_end - 1].trim().is_empty() {
+            body_end -= 1;
+        }
+        return lines[..body_end].join("\n");
+    }
+    if streaming && let Some(pos) = last_line.find("[next-button:") {
+        let cleaned_last = last_line[..pos].trim_end();
+        let mut out_lines: Vec<&str> = lines[..end - 1].to_vec();
+        if !cleaned_last.is_empty() {
+            out_lines.push(cleaned_last);
+        } else {
+            while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                out_lines.pop();
+            }
+        }
+        return out_lines.join("\n");
+    }
+    raw.to_owned()
 }
 
 fn extract_user_text(user_input: &Map<String, Value>) -> String {
@@ -3028,6 +3102,7 @@ mod tests {
         let quota = UserQuotaSummary {
             account_name: Some("Tester".into()),
             email: Some("tester@example.com".into()),
+            avatar_url: None,
             plan_name: Some("Pro".into()),
             tier_name: None,
             tier_id: None,
@@ -3175,5 +3250,20 @@ mod tests {
         assert_eq!(responses[0]["selectedOptionIds"], json!(["opt_1"]));
         assert_eq!(responses[0]["writeInResponse"], "");
         assert_eq!(responses[0]["skipped"], false);
+    }
+
+    #[test]
+    fn strips_next_button_tags_for_mobile_messages() {
+        let complete = "查到了结果。\n\n[next-button:重跑构建] [next-button:晚点再说]\n";
+        assert_eq!(strip_next_button_tags(complete, false), "查到了结果。");
+
+        let partial = "正在收尾中。\n\n[next-button:重跑构建] [next-button:还没写完";
+        assert_eq!(strip_next_button_tags(partial, true), "正在收尾中。");
+
+        let fenced = "示例：\n```text\n[next-button:保留在代码块里]";
+        assert_eq!(strip_next_button_tags(fenced, true), fenced);
+
+        let plain = "普通正文没有任何标签";
+        assert_eq!(strip_next_button_tags(plain, false), plain);
     }
 }
