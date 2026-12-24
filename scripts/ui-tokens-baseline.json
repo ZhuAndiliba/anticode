@@ -98,9 +98,6 @@
     "src/components/UsageOverview.tsx": {
       "nonstandard-icon-size": 11
     },
-    "src/components/WorkspaceModal.tsx": {
-      "nonstandard-icon-size": 12
-    },
     "src/components/WorkspaceSearchPanel.tsx": {
       "nonstandard-icon-size": 5
     },

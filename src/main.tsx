@@ -9813,6 +9813,7 @@ function App() {
         {/* Create / Manage Workspace Dialog */}
         <WorkspaceModal
           mode={workspaceModal()}
+          existingWorkspaces={workspaceModal() ? hostWorkspaces(workspaceModal()!.host.alias) : []}
           onClose={closeWorkspaceModal}
           onCreated={async (host, created) => {
             await refresh();

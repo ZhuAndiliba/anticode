@@ -638,3 +638,150 @@ export function mergeMultiRootFileCandidates(
   );
   return scored.slice(0, limit).map((e) => e.item);
 }
+
+export type ExistingProjectOption = {
+  path: string;
+  name: string;
+  label: string;
+  duplicateName: boolean;
+};
+
+export type FolderListState = {
+  paths: string[];
+  primaryPath: string;
+};
+
+export function hasWorkspacePath(paths: readonly string[], targetPath: string): boolean {
+  const targetKey = normalizeWorkspacePathKey(targetPath);
+  if (!targetKey) return false;
+  return paths.some((item) => normalizeWorkspacePathKey(item) === targetKey);
+}
+
+/**
+ * Extracts standalone single-directory projects for the "Add from existing projects" menu,
+ * excluding multi-folder workspaces and the currently edited workspace.
+ */
+export function buildExistingProjectOptions(
+  workspaces: readonly WorkspaceRecord[],
+  excludeWorkspaceId?: string,
+): ExistingProjectOption[] {
+  const seenKeys = new Set<string>();
+  const rawItems: { path: string; name: string }[] = [];
+
+  for (const ws of workspaces) {
+    if (excludeWorkspaceId && ws.id === excludeWorkspaceId) continue;
+    if (ws.paths.length !== 1) continue;
+    const rawPath = ws.paths[0] ?? ws.primaryPath;
+    const key = normalizeWorkspacePathKey(rawPath);
+    if (!key || seenKeys.has(key)) continue;
+    const cleaned = cleanWorkspacePath(rawPath);
+    if (!cleaned) continue;
+    seenKeys.add(key);
+    const name = ws.name.trim() || workspacePathBasename(cleaned);
+    rawItems.push({ path: cleaned, name });
+  }
+
+  const nameCounts = new Map<string, number>();
+  for (const item of rawItems) {
+    const key = item.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+
+  return rawItems.map((item) => {
+    const duplicateName = (nameCounts.get(item.name.toLowerCase()) ?? 0) > 1;
+    return {
+      path: item.path,
+      name: item.name,
+      label: duplicateName ? `${item.name} — ${item.path}` : item.name,
+      duplicateName,
+    };
+  });
+}
+
+export function appendWorkspacePaths(
+  currentPaths: readonly string[],
+  incomingPaths: readonly string[],
+): string[] {
+  const next: string[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const raw of currentPaths) {
+    const key = normalizeWorkspacePathKey(raw);
+    const cleaned = cleanWorkspacePath(raw);
+    if (!key || !cleaned || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    next.push(cleaned);
+  }
+
+  for (const raw of incomingPaths) {
+    const key = normalizeWorkspacePathKey(raw);
+    const cleaned = cleanWorkspacePath(raw);
+    if (!key || !cleaned || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    next.push(cleaned);
+  }
+
+  return next;
+}
+
+export function resolvePrimaryPath(paths: readonly string[], preferredPrimary?: string): string {
+  if (paths.length === 0) return "";
+  const preferredKey = normalizeWorkspacePathKey(preferredPrimary ?? "");
+  if (preferredKey) {
+    const found = paths.find((item) => normalizeWorkspacePathKey(item) === preferredKey);
+    if (found) return found;
+  }
+  return paths[0];
+}
+
+export function removeWorkspacePathItem(
+  currentPaths: readonly string[],
+  primaryPath: string,
+  targetPath: string,
+): FolderListState {
+  const targetKey = normalizeWorkspacePathKey(targetPath);
+  if (!targetKey) {
+    return {
+      paths: [...currentPaths],
+      primaryPath: resolvePrimaryPath(currentPaths, primaryPath),
+    };
+  }
+  const nextPaths = currentPaths.filter((item) => normalizeWorkspacePathKey(item) !== targetKey);
+  return {
+    paths: nextPaths,
+    primaryPath: resolvePrimaryPath(nextPaths, primaryPath),
+  };
+}
+
+export function toggleWorkspacePath(
+  currentPaths: readonly string[],
+  primaryPath: string,
+  targetPath: string,
+): FolderListState & { added: boolean } {
+  if (hasWorkspacePath(currentPaths, targetPath)) {
+    const removed = removeWorkspacePathItem(currentPaths, primaryPath, targetPath);
+    return { ...removed, added: false };
+  }
+  const nextPaths = appendWorkspacePaths(currentPaths, [targetPath]);
+  return {
+    paths: nextPaths,
+    primaryPath: resolvePrimaryPath(nextPaths, primaryPath),
+    added: true,
+  };
+}
+
+export function suggestWorkspaceName(
+  paths: readonly string[],
+  primaryPath = "",
+  emptyFallback = "我的工作区",
+): string {
+  const cleaned = appendWorkspacePaths([], paths);
+  if (cleaned.length === 0) return emptyFallback;
+  const resolvedPrimary = resolvePrimaryPath(cleaned, primaryPath);
+  const ordered = [
+    resolvedPrimary,
+    ...cleaned.filter((item) => normalizeWorkspacePathKey(item) !== normalizeWorkspacePathKey(resolvedPrimary)),
+  ];
+  const names = ordered.slice(0, 3).map(workspacePathBasename).filter(Boolean);
+  return names.length > 0 ? names.join(", ") : emptyFallback;
+}

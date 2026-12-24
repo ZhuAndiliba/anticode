@@ -549,11 +549,42 @@ export const messages = {
   dialog: {
     close: "关闭",
     addProjectTitle: "添加项目目录",
+    createWorkspaceTitle: "创建工作区",
+    manageWorkspaceTitle: "管理工作区",
     addProjectDesc: (label: string, kind?: TargetKind) => {
       if (kind === "local") return `选择或输入本机上的项目绝对路径。`;
       if (kind === "wsl") return `输入 ${label} 中的项目绝对路径。`;
       return `输入客户端 ${label} 上的项目绝对路径。`;
     },
+    fileManagerName: () => {
+      const platform = detectHostPlatform();
+      if (platform === "macos") return "访达";
+      if (platform === "windows") return "文件资源管理器";
+      return "文件管理器";
+    },
+    workspaceNameLabel: "名称",
+    workspaceNameHint: "我的工作区",
+    workspaceFoldersLabel: "文件夹",
+    workspaceFoldersDesc: "在此工作区中对话时，智能体可以读写这些文件夹中的文件。",
+    workspaceFoldersManageDesc: (label: string) =>
+      `目标主机：${label}。智能体会读取下列全部目录，终端默认工作目录为主目录。`,
+    workspaceFoldersEmptyLocal: (fileManager: string) =>
+      `还没有文件夹。从已有项目或${fileManager}添加。`,
+    workspaceFoldersEmptyRemote: "还没有文件夹。从已有项目或下方输入绝对路径添加。",
+    workspaceFoldersRequired: "请至少添加一个文件夹。",
+    workspaceAddFromProjects: "从已有项目添加",
+    workspaceNoExistingProjects: "没有可添加的已有项目",
+    workspaceAddFromFileManager: (fileManager: string) => `从${fileManager}添加…`,
+    workspaceManualInputToggle: "手动输入路径",
+    workspaceManualInputAdd: "添加",
+    workspacePrimaryBadge: "主目录",
+    workspacePrimaryHint: "★ 主目录作为终端默认工作目录",
+    workspaceSetPrimary: "设为主目录",
+    workspaceRemoveFolder: (name: string) => `移除 ${name}`,
+    workspaceKeepOneFolder: "工作区至少需要保留一个目录",
+    workspaceSaveName: "保存名称",
+    workspaceDelete: "删除工作区",
+    workspaceDone: "完成",
     projectPathLabel: "项目绝对路径",
     browseProjectTitle: "选择本机项目目录",
     projectPathPlaceholder: (kind?: TargetKind) => {
@@ -564,6 +595,7 @@ export const messages = {
     },
     cancel: "取消",
     addFolder: "添加目录",
+    createWorkspace: "创建工作区",
   },
 } as const;
 

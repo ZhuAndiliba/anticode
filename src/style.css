@@ -58,8 +58,8 @@ button:disabled {
 }
 
 button:focus-visible,
-input:focus-visible,
-textarea:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible,
 [tabindex]:focus-visible {
   outline: var(--focus-outline);
   outline-offset: var(--focus-offset);
@@ -80,9 +80,10 @@ textarea:focus-visible,
     background-color var(--dur-fast) var(--ease-out);
 }
 
-:where(input:not([type="checkbox"]):not([type="radio"]), textarea):focus {
+:where(input:not([type="checkbox"]):not([type="radio"]), textarea):focus,
+:where(input:not([type="checkbox"]):not([type="radio"]), textarea):focus-visible {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-glow);
+  box-shadow: var(--focus-ring);
   outline: none;
 }
 

@@ -1,17 +1,18 @@
 import {
+  Check,
   Folder,
   FolderOpen,
-  FolderPlus,
-  Layers,
+  Pencil,
   Plus,
   Star,
   Trash2,
   X,
 } from "lucide-solid";
-import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { Portal } from "solid-js/web";
 import type { Host, Workspace } from "../types";
-import { commonText, messages as t } from "../locales/zh-CN";
-import { isNativeDialogAvailable, pickLocalDirectory } from "../lib/nativeDialog";
+import { messages as t } from "../locales/zh-CN";
+import { isNativeDialogAvailable, pickLocalDirectories } from "../lib/nativeDialog";
 import {
   addWorkspaceDir,
   createWorkspace,
@@ -19,8 +20,20 @@ import {
   renameWorkspace,
   setWorkspacePrimaryDir,
 } from "../lib/workspaceApi";
-import { isBackdropClick } from "../lib/dialog";
-import { workspacePathBasename } from "../lib/workspaces";
+import {
+  appendWorkspacePaths,
+  buildExistingProjectOptions,
+  cleanWorkspacePath,
+  hasWorkspacePath,
+  normalizeWorkspacePathKey,
+  removeWorkspacePathItem,
+  resolvePrimaryPath,
+  suggestWorkspaceName,
+  toggleWorkspacePath,
+  workspacePathBasename,
+  type ExistingProjectOption,
+} from "../lib/workspaces";
+import { Button, ICON_SIZE, IconButton, Input, ModalShell, Pill } from "./ui";
 import "./WorkspaceModal.css";
 
 export type WorkspaceModalMode =
@@ -29,30 +42,44 @@ export type WorkspaceModalMode =
 
 export type WorkspaceModalProps = {
   mode: WorkspaceModalMode | null;
+  existingWorkspaces?: Workspace[];
   onClose: () => void;
   onCreated?: (host: string, workspace: Workspace) => void | Promise<void>;
   onUpdated?: (host: string, workspace: Workspace) => void | Promise<void>;
   onRequestDelete?: (host: string, workspace: Workspace) => void | Promise<void>;
 };
 
+type PickerPosition = {
+  left: number;
+  width: number;
+  maxHeight: number;
+  top?: number;
+  bottom?: number;
+};
+
 export function WorkspaceModal(props: WorkspaceModalProps) {
   const [nameDraft, setNameDraft] = createSignal("");
-  const [createPaths, setCreatePaths] = createSignal<string[]>([""]);
-  const [primaryIdx, setPrimaryIdx] = createSignal(0);
-  const [newDirInput, setNewDirInput] = createSignal("");
+  const [createPaths, setCreatePaths] = createSignal<string[]>([]);
+  const [createPrimary, setCreatePrimary] = createSignal("");
+  const [manualInput, setManualInput] = createSignal("");
+  const [manualOpen, setManualOpen] = createSignal(false);
+  const [projectsMenuOpen, setProjectsMenuOpen] = createSignal(false);
+  const [pickerPos, setPickerPos] = createSignal<PickerPosition | null>(null);
+  const [triedSubmit, setTriedSubmit] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [browsingDir, setBrowsingDir] = createSignal(false);
   const [error, setError] = createSignal("");
+
   const nativeDialogAvailable = isNativeDialogAvailable();
   const isLocked = () => busy() || browsingDir();
   const isLocalHost = () => props.mode?.host.kind === "local" || props.mode?.host.alias === "local";
+  const canPickLocal = () => isLocalHost() && nativeDialogAvailable;
+  const fileManagerName = t.dialog.fileManagerName();
 
-  let dialogRef: HTMLDialogElement | undefined;
-  let addDirInputRef: HTMLInputElement | undefined;
-  let addDirBrowseBtnRef: HTMLButtonElement | undefined;
-  let firstPathInputRef: HTMLInputElement | undefined;
-  const createInputRefs = new Map<number, HTMLInputElement>();
-  const createBrowseBtnRefs = new Map<number, HTMLButtonElement>();
+  let nameInputRef: HTMLInputElement | undefined;
+  let manualInputRef: HTMLInputElement | undefined;
+  let projectsBtnRef: HTMLButtonElement | undefined;
+  let projectsMenuRef: HTMLDivElement | undefined;
   let modalGeneration = 0;
   let browseToken = 0;
   let lastManagedSyncKey = "";
@@ -72,29 +99,46 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       setError("");
       setBusy(false);
       setBrowsingDir(false);
+      setTriedSubmit(false);
+      setProjectsMenuOpen(false);
+      setManualInput("");
+      setManualOpen(false);
       return;
     }
+
+    const hostSupportsPicker =
+      (mode.host.kind === "local" || mode.host.alias === "local") && nativeDialogAvailable;
+
     if (mode.kind === "create") {
       modalGeneration++;
       browseToken++;
       lastManagedSyncKey = "";
       lastManagedWorkspaceId = "";
+      const initialCleaned = mode.initialPath ? cleanWorkspacePath(mode.initialPath) : "";
+      const initialList = initialCleaned ? [initialCleaned] : [];
+      setCreatePaths(initialList);
+      setCreatePrimary(initialList[0] ?? "");
+      setNameDraft("");
+      setManualInput("");
+      setManualOpen(!hostSupportsPicker);
+      setProjectsMenuOpen(false);
+      setTriedSubmit(false);
       setError("");
       setBusy(false);
       setBrowsingDir(false);
-      setNameDraft("");
-      setCreatePaths([mode.initialPath ?? ""]);
-      setPrimaryIdx(0);
-      setNewDirInput("");
-      queueMicrotask(() => firstPathInputRef?.focus());
     } else {
       const wsIdentity = `${mode.host.alias}::${mode.workspace.id}`;
       const syncKey = `${wsIdentity}::${mode.workspace.name}`;
       if (wsIdentity !== lastManagedWorkspaceId) {
         browseToken++;
-        setBrowsingDir(false);
         lastManagedWorkspaceId = wsIdentity;
-        setNewDirInput("");
+        setBrowsingDir(false);
+        setManualInput("");
+        setProjectsMenuOpen(false);
+        setTriedSubmit(false);
+        setManualOpen(!hostSupportsPicker || Boolean(mode.focusAddDir));
+      } else if (mode.focusAddDir) {
+        setManualOpen(true);
       }
       if (syncKey !== lastManagedSyncKey) {
         modalGeneration++;
@@ -104,7 +148,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
         setBusy(false);
       }
       if (mode.focusAddDir) {
-        queueMicrotask(() => addDirInputRef?.focus());
+        queueMicrotask(() => manualInputRef?.focus());
       }
     }
   });
@@ -113,142 +157,304 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     t.dialog.projectPathPlaceholder(props.mode?.host.kind),
   );
 
-  const validCreatePaths = createMemo(() =>
-    createPaths()
-      .map((p) => p.trim())
-      .filter(Boolean),
+  const activePaths = createMemo(() => {
+    const mode = props.mode;
+    if (!mode) return [];
+    return mode.kind === "create" ? createPaths() : mode.workspace.paths;
+  });
+
+  const activePrimaryPath = createMemo(() => {
+    const mode = props.mode;
+    if (!mode) return "";
+    if (mode.kind === "create") {
+      return resolvePrimaryPath(createPaths(), createPrimary());
+    }
+    return resolvePrimaryPath(mode.workspace.paths, mode.workspace.primaryPath);
+  });
+
+  const existingProjectOptions = createMemo<ExistingProjectOption[]>(() => {
+    const mode = props.mode;
+    if (!mode) return [];
+    const excludeId = mode.kind === "manage" ? mode.workspace.id : undefined;
+    return buildExistingProjectOptions(props.existingWorkspaces ?? [], excludeId);
+  });
+
+  const createSuggestedName = createMemo(() =>
+    suggestWorkspaceName(createPaths(), activePrimaryPath(), t.dialog.workspaceNameHint),
   );
 
-  function updateCreatePath(index: number, value: string) {
-    setCreatePaths((prev) => prev.map((item, i) => (i === index ? value : item)));
-  }
+  const showManualInput = () => !canPickLocal() || manualOpen();
 
-  function appendCreatePathRow() {
-    if (isLocked()) return;
-    setCreatePaths((prev) => [...prev, ""]);
-  }
-
-  function removeCreatePathRow(index: number) {
-    if (isLocked()) return;
-    setCreatePaths((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((_, i) => i !== index);
-      createInputRefs.delete(next.length);
-      createBrowseBtnRefs.delete(next.length);
-      setPrimaryIdx((cur) => {
-        if (cur === index) return 0;
-        if (cur > index) return cur - 1;
-        return Math.min(cur, next.length - 1);
+  function computePickerPosition() {
+    if (!projectsBtnRef) return;
+    const rect = projectsBtnRef.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(340, Math.max(240, vw - 24));
+    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceBelow >= 180 || spaceBelow >= spaceAbove) {
+      setPickerPos({
+        left,
+        width,
+        top: rect.bottom + 6,
+        maxHeight: Math.max(120, Math.min(260, spaceBelow - 6)),
       });
-      return next;
+    } else {
+      setPickerPos({
+        left,
+        width,
+        bottom: vh - rect.top + 6,
+        maxHeight: Math.max(120, Math.min(260, spaceAbove - 6)),
+      });
+    }
+  }
+
+  createEffect(() => {
+    if (!projectsMenuOpen()) return;
+    computePickerPosition();
+
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (projectsMenuRef?.contains(target) || projectsBtnRef?.contains(target)) return;
+      setProjectsMenuOpen(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setProjectsMenuOpen(false);
+        projectsBtnRef?.focus();
+      }
+    };
+
+    const handleViewportChange = () => {
+      computePickerPosition();
+    };
+
+    window.addEventListener("mousedown", handlePointerDown, true);
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("resize", handleViewportChange);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", handlePointerDown, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("resize", handleViewportChange);
     });
+  });
+
+  function isPathPrimary(dirPath: string): boolean {
+    const primaryKey = normalizeWorkspacePathKey(activePrimaryPath());
+    return Boolean(primaryKey) && normalizeWorkspacePathKey(dirPath) === primaryKey;
   }
 
-  async function browseCreatePath(index: number) {
-    const mode = props.mode;
-    if (!mode || mode.kind !== "create" || !isLocalHost() || !nativeDialogAvailable || isLocked()) return;
-    const gen = modalGeneration;
-    const token = ++browseToken;
-    setBrowsingDir(true);
-    let didPick = false;
-    try {
-      const picked = await pickLocalDirectory({
-        title: t.dialog.browseProjectTitle,
-        defaultPath: createPaths()[index]?.trim() || undefined,
-      });
-      if (token !== browseToken || gen !== modalGeneration || props.mode?.kind !== "create") return;
-      if (picked) {
-        didPick = true;
-        updateCreatePath(index, picked);
-        setError("");
-      }
-    } finally {
-      if (token === browseToken) {
-        setBrowsingDir(false);
-        queueMicrotask(() => {
-          if (token !== browseToken || gen !== modalGeneration || props.mode?.kind !== "create") return;
-          const inputEl = createInputRefs.get(index);
-          const btnEl = createBrowseBtnRefs.get(index);
-          const targetEl = didPick
-            ? inputEl
-            : btnEl?.isConnected && !btnEl.disabled
-              ? btnEl
-              : inputEl;
-          if (targetEl?.isConnected && !targetEl.disabled) targetEl.focus();
-        });
-      }
+  function addCreatePathsLocal(incoming: readonly string[]) {
+    const next = appendWorkspacePaths(createPaths(), incoming);
+    setCreatePaths(next);
+    setCreatePrimary((cur) => resolvePrimaryPath(next, cur));
+    if (next.length > 0) {
+      setTriedSubmit(false);
+      setError("");
     }
   }
 
-  async function browseManageAddDir() {
+  async function addManagePathsRemote(incoming: readonly string[]) {
     const mode = props.mode;
-    if (!mode || mode.kind !== "manage" || !isLocalHost() || !nativeDialogAvailable || isLocked()) return;
+    if (!mode || mode.kind !== "manage" || isLocked()) return;
+    const existing = mode.workspace.paths;
+    const toAdd = appendWorkspacePaths([], incoming).filter(
+      (dir) => !hasWorkspacePath(existing, dir),
+    );
+    if (toAdd.length === 0) return;
+
+    setBusy(true);
+    setError("");
     const gen = modalGeneration;
+    const targetHost = mode.host.alias;
     const targetWsId = mode.workspace.id;
-    const token = ++browseToken;
-    setBrowsingDir(true);
-    let didPick = false;
+    let latest: Workspace | null = null;
     try {
-      const picked = await pickLocalDirectory({
-        title: t.dialog.browseProjectTitle,
-        defaultPath: newDirInput().trim() || mode.workspace.primaryPath || undefined,
-      });
-      if (
-        token !== browseToken ||
-        gen !== modalGeneration ||
-        props.mode?.kind !== "manage" ||
-        props.mode.workspace.id !== targetWsId
-      ) {
-        return;
+      for (const dir of toAdd) {
+        const updated = await addWorkspaceDir(targetHost, targetWsId, dir);
+        latest = updated;
+        if (gen !== modalGeneration) break;
       }
-      if (picked) {
-        didPick = true;
-        setNewDirInput(picked);
-        setError("");
+      if (latest) {
+        await props.onUpdated?.(targetHost, latest);
       }
+    } catch (err) {
+      if (latest) {
+        await props.onUpdated?.(targetHost, latest);
+      }
+      if (gen === modalGeneration) setError(String(err));
     } finally {
-      if (token === browseToken) {
-        setBrowsingDir(false);
-        queueMicrotask(() => {
-          if (
-            token !== browseToken ||
-            gen !== modalGeneration ||
-            props.mode?.kind !== "manage" ||
-            props.mode.workspace.id !== targetWsId
-          ) {
-            return;
-          }
-          const targetEl = didPick
-            ? addDirInputRef
-            : addDirBrowseBtnRef?.isConnected && !addDirBrowseBtnRef.disabled
-              ? addDirBrowseBtnRef
-              : addDirInputRef;
-          if (targetEl?.isConnected && !targetEl.disabled) targetEl.focus();
-        });
-      }
+      if (gen === modalGeneration) setBusy(false);
     }
   }
 
-  async function handleCreateSubmit(event: SubmitEvent) {
-    event.preventDefault();
+  async function handlePickFromFileManager() {
+    const mode = props.mode;
+    if (!mode || !canPickLocal() || isLocked()) return;
+    setProjectsMenuOpen(false);
+    const gen = modalGeneration;
+    const token = ++browseToken;
+    const targetWsId = mode.kind === "manage" ? mode.workspace.id : "";
+    setBrowsingDir(true);
+    let picked: string[] = [];
+    try {
+      picked = await pickLocalDirectories({
+        title: t.dialog.browseProjectTitle,
+        defaultPath: manualInput().trim() || activePrimaryPath() || undefined,
+      });
+    } finally {
+      if (token === browseToken) {
+        setBrowsingDir(false);
+      }
+    }
+
+    if (token !== browseToken || gen !== modalGeneration || !props.mode) return;
+    if (mode.kind === "manage" && (props.mode.kind !== "manage" || props.mode.workspace.id !== targetWsId)) {
+      return;
+    }
+    if (picked.length === 0) return;
+
+    if (mode.kind === "create") {
+      addCreatePathsLocal(picked);
+    } else {
+      await addManagePathsRemote(picked);
+    }
+  }
+
+  async function handleToggleExistingProject(option: ExistingProjectOption) {
+    const mode = props.mode;
+    if (!mode || isLocked()) return;
+    if (mode.kind === "create") {
+      const next = toggleWorkspacePath(createPaths(), activePrimaryPath(), option.path);
+      setCreatePaths(next.paths);
+      setCreatePrimary(next.primaryPath);
+      if (next.paths.length > 0) {
+        setTriedSubmit(false);
+        setError("");
+      }
+      return;
+    }
+
+    const alreadyIn = hasWorkspacePath(mode.workspace.paths, option.path);
+    if (alreadyIn) {
+      if (mode.workspace.paths.length <= 1) return;
+      await handleRemoveDir(option.path);
+    } else {
+      await addManagePathsRemote([option.path]);
+    }
+  }
+
+  async function handleCommitManualPath() {
+    const mode = props.mode;
+    const cleaned = cleanWorkspacePath(manualInput());
+    if (!mode || !cleaned || isLocked()) return;
+
+    if (mode.kind === "create") {
+      addCreatePathsLocal([cleaned]);
+      setManualInput("");
+      queueMicrotask(() => manualInputRef?.focus());
+      return;
+    }
+
+    if (hasWorkspacePath(mode.workspace.paths, cleaned)) {
+      setManualInput("");
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    const gen = modalGeneration;
+    try {
+      const updated = await addWorkspaceDir(mode.host.alias, mode.workspace.id, cleaned);
+      if (gen === modalGeneration) setManualInput("");
+      await props.onUpdated?.(mode.host.alias, updated);
+      if (gen === modalGeneration) queueMicrotask(() => manualInputRef?.focus());
+    } catch (err) {
+      if (gen === modalGeneration) setError(String(err));
+    } finally {
+      if (gen === modalGeneration) setBusy(false);
+    }
+  }
+
+  async function handleSetPrimary(dirPath: string) {
+    const mode = props.mode;
+    if (!mode || isLocked()) return;
+    if (mode.kind === "create") {
+      setCreatePrimary(dirPath);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const gen = modalGeneration;
+    try {
+      const updated = await setWorkspacePrimaryDir(mode.host.alias, mode.workspace.id, dirPath);
+      await props.onUpdated?.(mode.host.alias, updated);
+    } catch (err) {
+      if (gen === modalGeneration) setError(String(err));
+    } finally {
+      if (gen === modalGeneration) setBusy(false);
+    }
+  }
+
+  async function handleRemoveDir(dirPath: string) {
+    const mode = props.mode;
+    if (!mode || isLocked()) return;
+    if (mode.kind === "create") {
+      const next = removeWorkspacePathItem(createPaths(), activePrimaryPath(), dirPath);
+      setCreatePaths(next.paths);
+      setCreatePrimary(next.primaryPath);
+      return;
+    }
+    if (mode.workspace.paths.length <= 1) return;
+    setBusy(true);
+    setError("");
+    const gen = modalGeneration;
+    try {
+      const updated = await removeWorkspaceDir(mode.host.alias, mode.workspace.id, dirPath);
+      await props.onUpdated?.(mode.host.alias, updated);
+    } catch (err) {
+      if (gen === modalGeneration) setError(String(err));
+    } finally {
+      if (gen === modalGeneration) setBusy(false);
+    }
+  }
+
+  async function handleCreateSubmit(event?: Event) {
+    event?.preventDefault();
     const mode = props.mode;
     if (!mode || mode.kind !== "create" || isLocked()) return;
 
-    const rawList = createPaths();
-    const trimmedList = rawList.map((p) => p.trim()).filter(Boolean);
-    if (trimmedList.length === 0) {
-      setError("请至少输入一个目录路径。");
+    const pendingManual = cleanWorkspacePath(manualInput());
+    const finalPaths = pendingManual
+      ? appendWorkspacePaths(createPaths(), [pendingManual])
+      : createPaths();
+
+    if (pendingManual) {
+      setCreatePaths(finalPaths);
+      setCreatePrimary((cur) => resolvePrimaryPath(finalPaths, cur));
+      setManualInput("");
+    }
+
+    if (finalPaths.length === 0) {
+      setTriedSubmit(true);
+      setError("");
       return;
     }
-    const chosenPrimary = rawList[primaryIdx()]?.trim() || trimmedList[0];
 
+    const chosenPrimary = resolvePrimaryPath(finalPaths, createPrimary());
     setBusy(true);
     setError("");
     const gen = modalGeneration;
     try {
       const created = await createWorkspace({
         host: mode.host.alias,
-        paths: trimmedList,
+        paths: finalPaths,
         name: nameDraft().trim() || null,
         primaryPath: chosenPrimary,
       });
@@ -278,404 +484,449 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     }
   }
 
-  async function handleAddDirSubmit(event: SubmitEvent) {
-    event.preventDefault();
+  const modalTitle = createMemo(() => {
     const mode = props.mode;
-    const path = newDirInput().trim();
-    if (!mode || mode.kind !== "manage" || !path || isLocked()) return;
-    setBusy(true);
-    setError("");
-    const gen = modalGeneration;
-    try {
-      const updated = await addWorkspaceDir(mode.host.alias, mode.workspace.id, path);
-      if (gen === modalGeneration) setNewDirInput("");
-      await props.onUpdated?.(mode.host.alias, updated);
-      if (gen === modalGeneration) queueMicrotask(() => addDirInputRef?.focus());
-    } catch (err) {
-      if (gen === modalGeneration) setError(String(err));
-    } finally {
-      if (gen === modalGeneration) setBusy(false);
-    }
-  }
+    if (!mode) return "";
+    if (mode.kind === "manage") return t.dialog.manageWorkspaceTitle;
+    return createPaths().length > 1
+      ? t.dialog.createWorkspaceTitle
+      : t.dialog.addProjectTitle;
+  });
 
-  async function handleSetPrimary(path: string) {
+  const modalHostSuffix = createMemo(() => {
     const mode = props.mode;
-    if (!mode || mode.kind !== "manage" || isLocked()) return;
-    setBusy(true);
-    setError("");
-    const gen = modalGeneration;
-    try {
-      const updated = await setWorkspacePrimaryDir(mode.host.alias, mode.workspace.id, path);
-      await props.onUpdated?.(mode.host.alias, updated);
-    } catch (err) {
-      if (gen === modalGeneration) setError(String(err));
-    } finally {
-      if (gen === modalGeneration) setBusy(false);
-    }
-  }
+    if (!mode) return "";
+    if (mode.kind === "manage" || !isLocalHost()) return mode.host.label;
+    return "";
+  });
 
-  async function handleRemoveDir(path: string) {
+  const folderSectionDesc = createMemo(() => {
     const mode = props.mode;
-    if (!mode || mode.kind !== "manage" || isLocked() || mode.workspace.paths.length <= 1) return;
-    setBusy(true);
-    setError("");
-    const gen = modalGeneration;
-    try {
-      const updated = await removeWorkspaceDir(mode.host.alias, mode.workspace.id, path);
-      await props.onUpdated?.(mode.host.alias, updated);
-    } catch (err) {
-      if (gen === modalGeneration) setError(String(err));
-    } finally {
-      if (gen === modalGeneration) setBusy(false);
-    }
-  }
+    if (!mode) return "";
+    if (mode.kind === "manage") return t.dialog.workspaceFoldersManageDesc(mode.host.label);
+    return t.dialog.workspaceFoldersDesc;
+  });
 
-  return (
-    <Show when={props.mode}>
-      {(mode) => (
-        <dialog
-          class="dialog ag-ws-dialog"
-          ref={(element) => {
-            dialogRef = element;
-            queueMicrotask(() => {
-              if (element.isConnected && !element.open) element.showModal();
-            });
-          }}
-          aria-labelledby="ws-modal-title"
-          onClose={() => props.onClose()}
-          onCancel={(event) => {
-            event.preventDefault();
-            if (!isLocked()) props.onClose();
-          }}
-          onClick={(event) => {
-            if (!isLocked() && dialogRef && isBackdropClick(event)) {
-              props.onClose();
-            }
-          }}
+  const isFolderBoxInvalid = () =>
+    props.mode?.kind === "create" && triedSubmit() && activePaths().length === 0;
+
+  const manageNameDirty = createMemo(() => {
+    const mode = props.mode;
+    if (!mode || mode.kind !== "manage") return false;
+    const ws = mode.workspace;
+    return (
+      nameDraft().trim() !== ws.name.trim() &&
+      (nameDraft().trim().length > 0 || ws.name !== workspacePathBasename(ws.primaryPath))
+    );
+  });
+
+  const renderFolderChecklist = () => {
+    const isManage = () => props.mode?.kind === "manage";
+    const dirs = activePaths;
+    const isMulti = () => dirs().length > 1;
+
+    return (
+      <div class="ag-ws-section">
+        <div class="ag-ws-section-head">
+          <span class="ag-ws-label">
+            {t.dialog.workspaceFoldersLabel}
+            <Show when={dirs().length > 0}>
+              <span class="ag-ws-count">({dirs().length})</span>
+            </Show>
+          </span>
+          <Show when={isMulti()}>
+            <span class="ag-ws-head-hint">{t.dialog.workspacePrimaryHint}</span>
+          </Show>
+        </div>
+
+        <p class="ag-ws-hint">{folderSectionDesc()}</p>
+
+        <div
+          class="ag-ws-folder-box"
+          classList={{ "is-invalid": isFolderBoxInvalid() }}
+          role="list"
+          aria-label={t.dialog.workspaceFoldersLabel}
         >
           <Show
-            when={mode().kind === "create"}
-            fallback={(() => {
-              const manage = () => mode() as Extract<WorkspaceModalMode, { kind: "manage" }>;
-              const ws = () => manage().workspace;
-              const nameDirty = () =>
-                nameDraft().trim() !== ws().name.trim() &&
-                (nameDraft().trim().length > 0 || ws().name !== workspacePathBasename(ws().primaryPath));
-              return (
-                <div class="ag-ws-body">
-                  <div class="dialog-top">
-                    <div class="emblem">
-                      <Layers size={22} />
-                    </div>
-                    <button
-                      class="icon"
-                      type="button"
-                      title={t.dialog.close}
-                      aria-label={t.dialog.close}
-                      disabled={isLocked()}
-                      onClick={() => { if (!isLocked()) props.onClose(); }}
-                    >
-                      <X size={18} />
-                    </button>
-                  </div>
-                  <h2 id="ws-modal-title">管理工作区</h2>
-                  <p class="ag-ws-desc">
-                    目标主机：{manage().host.label}。多目录工作区会将全部目录一同传给语言服务，终端默认工作目录为主目录。
-                  </p>
-
-                  <form class="ag-ws-rename-row" onSubmit={(e) => void handleRenameSubmit(e)}>
-                    <label for="ws-manage-name">工作区名称</label>
-                    <div class="ag-ws-inline-row">
-                      <input
-                        id="ws-manage-name"
-                        value={nameDraft()}
-                        placeholder={workspacePathBasename(ws().primaryPath)}
-                        disabled={isLocked()}
-                        onInput={(e) => setNameDraft(e.currentTarget.value)}
-                      />
-                      <button
-                        type="submit"
-                        class="secondary"
-                        disabled={isLocked() || !nameDirty()}
-                      >
-                        保存名称
-                      </button>
-                    </div>
-                  </form>
-
-                  <div class="ag-ws-dirs-section">
-                    <div class="ag-ws-dirs-head">
-                      <span>已关联目录 ({ws().paths.length})</span>
-                      <span class="ag-ws-dirs-hint">★ 标记为主目录（终端默认 CWD）</span>
-                    </div>
-                    <div class="ag-ws-dirs-list">
-                      <For each={ws().paths}>
-                        {(dirPath, idx) => {
-                          const isPrimary = () => idx() === 0 || dirPath === ws().primaryPath;
-                          return (
-                            <div class="ag-ws-dir-item" classList={{ "is-primary": isPrimary() }}>
-                              <Folder size={14} class="ag-ws-dir-icon" />
-                              <div class="ag-ws-dir-info">
-                                <div class="ag-ws-dir-title">
-                                  <span class="ag-ws-dir-base">{workspacePathBasename(dirPath)}</span>
-                                  <Show when={isPrimary()}>
-                                    <span class="ag-ws-primary-pill">
-                                      <Star size={10} /> 主目录
-                                    </span>
-                                  </Show>
-                                </div>
-                                <div class="ag-ws-dir-path" title={dirPath}>{dirPath}</div>
-                              </div>
-                              <div class="ag-ws-dir-actions">
-                                <Show when={!isPrimary()}>
-                                  <button
-                                    type="button"
-                                    class="ag-ws-mini-btn"
-                                    title="设为主目录"
-                                    disabled={isLocked()}
-                                    onClick={() => void handleSetPrimary(dirPath)}
-                                  >
-                                    <Star size={12} /> 设为主目录
-                                  </button>
-                                </Show>
-                                <button
-                                  type="button"
-                                  class="ag-ws-mini-btn is-danger"
-                                  title={
-                                    ws().paths.length <= 1
-                                      ? "工作区至少需要保留一个目录"
-                                      : "从工作区移除此目录"
-                                  }
-                                  disabled={isLocked() || ws().paths.length <= 1}
-                                  onClick={() => void handleRemoveDir(dirPath)}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </div>
-
-                  <form class="ag-ws-add-dir-form" onSubmit={(e) => void handleAddDirSubmit(e)}>
-                    <label for="ws-add-dir-input">添加目录到工作区</label>
-                    <div class="ag-ws-inline-row">
-                      <input
-                        id="ws-add-dir-input"
-                        ref={addDirInputRef}
-                        placeholder={placeholderForHost()}
-                        value={newDirInput()}
-                        disabled={isLocked()}
-                        onInput={(e) => setNewDirInput(e.currentTarget.value)}
-                      />
-                      <Show when={isLocalHost()}>
-                        <button
-                          ref={addDirBrowseBtnRef}
-                          type="button"
-                          class="secondary compact ag-ws-browse-btn"
-                          title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
-                          disabled={!nativeDialogAvailable || isLocked()}
-                          onClick={() => void browseManageAddDir()}
-                        >
-                          <FolderOpen size={13} />
-                          {commonText.browse}
-                        </button>
-                      </Show>
-                      <button
-                        type="submit"
-                        class="primary"
-                        disabled={isLocked() || !newDirInput().trim()}
-                      >
-                        <Plus size={13} /> 添加
-                      </button>
-                    </div>
-                  </form>
-
-                  <Show when={error()}>
-                    <div class="notice error">{error()}</div>
-                  </Show>
-
-                  <div class="dialog-buttons ag-ws-footer">
-                    <Show when={props.onRequestDelete}>
-                      <button
-                        type="button"
-                        class="secondary ag-ws-delete-btn"
-                        disabled={isLocked()}
-                        onClick={() => {
-                          if (isLocked()) return;
-                          const current = manage();
-                          props.onClose();
-                          void props.onRequestDelete?.(current.host.alias, current.workspace);
-                        }}
-                      >
-                        <Trash2 size={13} /> 删除工作区
-                      </button>
-                    </Show>
-                    <button
-                      type="button"
-                      class="primary"
-                      disabled={isLocked()}
-                      onClick={() => { if (!isLocked()) props.onClose(); }}
-                    >
-                      完成
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
+            when={dirs().length > 0}
+            fallback={
+              <div
+                class="ag-ws-folder-empty"
+                classList={{ "is-error": isFolderBoxInvalid() }}
+              >
+                {isFolderBoxInvalid()
+                  ? t.dialog.workspaceFoldersRequired
+                  : canPickLocal()
+                    ? t.dialog.workspaceFoldersEmptyLocal(fileManagerName)
+                    : t.dialog.workspaceFoldersEmptyRemote}
+              </div>
+            }
           >
-            {(() => {
-              const create = () => mode() as Extract<WorkspaceModalMode, { kind: "create" }>;
-              const multiCreate = () => createPaths().length > 1;
-              const defaultPrimaryName = () => {
-                const chosen = createPaths()[primaryIdx()]?.trim() || validCreatePaths()[0] || "";
-                return chosen ? workspacePathBasename(chosen) : "默认使用主目录名";
-              };
-              return (
-                <form class="ag-ws-body" onSubmit={(e) => void handleCreateSubmit(e)}>
-                  <div class="dialog-top">
-                    <div class="emblem">
-                      <Show when={multiCreate()} fallback={<FolderPlus size={22} />}>
-                        <Layers size={22} />
+            <For each={dirs()}>
+              {(dirPath) => {
+                const primary = () => isPathPrimary(dirPath);
+                const dirName = () => workspacePathBasename(dirPath) || dirPath;
+                const removeDisabled = () => isLocked() || (isManage() && dirs().length <= 1);
+                return (
+                  <div
+                    class="ag-ws-folder-row"
+                    classList={{ "is-primary": isMulti() && primary() }}
+                    role="listitem"
+                  >
+                    <Folder
+                      size={ICON_SIZE.sm}
+                      class="ag-ws-folder-icon"
+                      classList={{ "is-primary": primary() }}
+                    />
+                    <div class="ag-ws-folder-info">
+                      <div class="ag-ws-folder-title">
+                        <span class="ag-ws-folder-name">{dirName()}</span>
+                        <Show when={isMulti() && primary()}>
+                          <Pill tone="accent" class="ag-ws-primary-pill">
+                            <Star size={ICON_SIZE.xs} />
+                            {t.dialog.workspacePrimaryBadge}
+                          </Pill>
+                        </Show>
+                      </div>
+                      <div class="ag-ws-folder-path" title={dirPath}>
+                        {dirPath}
+                      </div>
+                    </div>
+                    <div class="ag-ws-folder-actions">
+                      <Show when={isMulti() && !primary()}>
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          label={t.dialog.workspaceSetPrimary}
+                          disabled={isLocked()}
+                          onClick={() => void handleSetPrimary(dirPath)}
+                        >
+                          <Star size={ICON_SIZE.sm} />
+                        </IconButton>
                       </Show>
-                    </div>
-                    <button
-                      class="icon"
-                      type="button"
-                      title={t.dialog.close}
-                      aria-label={t.dialog.close}
-                      disabled={isLocked()}
-                      onClick={() => { if (!isLocked()) props.onClose(); }}
-                    >
-                      <X size={18} />
-                    </button>
-                  </div>
-                  <h2 id="ws-modal-title">
-                    {multiCreate() ? "新建多目录工作区" : t.dialog.addProjectTitle}
-                  </h2>
-                  <p class="ag-ws-desc">
-                    {t.dialog.addProjectDesc(create().host.label, create().host.kind)}
-                    {" "}可添加多个目录组成多根目录工作区。
-                  </p>
-
-                  <div class="ag-ws-field">
-                    <div class="ag-ws-dirs-head">
-                      <label for="project-path">
-                        {multiCreate() ? `工作区目录 (${createPaths().length})` : t.dialog.projectPathLabel}
-                      </label>
-                      <button
-                        type="button"
-                        class="ag-ws-add-more-btn"
-                        disabled={isLocked()}
-                        onClick={appendCreatePathRow}
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        class="ag-ws-folder-remove"
+                        label={
+                          isManage() && dirs().length <= 1
+                            ? t.dialog.workspaceKeepOneFolder
+                            : t.dialog.workspaceRemoveFolder(dirName())
+                        }
+                        disabled={removeDisabled()}
+                        onClick={() => void handleRemoveDir(dirPath)}
                       >
-                        <Plus size={12} /> 添加更多目录
-                      </button>
-                    </div>
-                    <div class="ag-ws-create-paths">
-                      <Index each={createPaths()}>
-                        {(pathVal, idx) => (
-                          <div class="ag-ws-create-row">
-                            <Show when={multiCreate()}>
-                              <button
-                                type="button"
-                                class="ag-ws-star-btn"
-                                classList={{ "is-primary": primaryIdx() === idx }}
-                                title={primaryIdx() === idx ? "当前为主目录" : "设为主目录"}
-                                aria-label={primaryIdx() === idx ? "当前为主目录" : "设为主目录"}
-                                disabled={isLocked()}
-                                onClick={() => setPrimaryIdx(idx)}
-                              >
-                                <Star size={13} />
-                              </button>
-                            </Show>
-                            <input
-                              id={idx === 0 ? "project-path" : undefined}
-                              ref={(el) => {
-                                createInputRefs.set(idx, el);
-                                if (idx === 0) firstPathInputRef = el;
-                              }}
-                              autofocus={idx === 0}
-                              placeholder={placeholderForHost()}
-                              value={pathVal()}
-                              disabled={isLocked()}
-                              onInput={(e) => updateCreatePath(idx, e.currentTarget.value)}
-                            />
-                            <Show when={isLocalHost()}>
-                              <button
-                                ref={(el) => {
-                                  createBrowseBtnRefs.set(idx, el);
-                                }}
-                                type="button"
-                                class="secondary compact ag-ws-browse-btn"
-                                title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
-                                disabled={!nativeDialogAvailable || isLocked()}
-                                onClick={() => void browseCreatePath(idx)}
-                              >
-                                <FolderOpen size={13} />
-                                {commonText.browse}
-                              </button>
-                            </Show>
-                            <Show when={multiCreate()}>
-                              <button
-                                type="button"
-                                class="ag-ws-remove-row-btn"
-                                title="移除此行"
-                                aria-label="移除此行"
-                                disabled={isLocked()}
-                                onClick={() => removeCreatePathRow(idx)}
-                              >
-                                <X size={13} />
-                              </button>
-                            </Show>
-                          </div>
-                        )}
-                      </Index>
+                        <X size={ICON_SIZE.sm} />
+                      </IconButton>
                     </div>
                   </div>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
 
-                  <Show when={multiCreate() || nameDraft().length > 0}>
-                    <div class="ag-ws-field">
-                      <label for="ws-create-name">工作区名称（可选）</label>
-                      <input
-                        id="ws-create-name"
-                        placeholder={defaultPrimaryName()}
-                        value={nameDraft()}
-                        disabled={isLocked()}
-                        onInput={(e) => setNameDraft(e.currentTarget.value)}
-                      />
-                    </div>
-                  </Show>
+        <div class="ag-ws-folder-toolbar">
+          <Button
+            ref={(el) => {
+              projectsBtnRef = el;
+            }}
+            size="sm"
+            variant="secondary"
+            active={projectsMenuOpen()}
+            disabled={isLocked()}
+            aria-haspopup="menu"
+            aria-expanded={projectsMenuOpen()}
+            onClick={() => setProjectsMenuOpen((open) => !open)}
+          >
+            <Plus size={ICON_SIZE.sm} />
+            {t.dialog.workspaceAddFromProjects}
+          </Button>
 
-                  <Show when={error()}>
-                    <div class="notice error">{error()}</div>
-                  </Show>
+          <Show when={canPickLocal()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={browsingDir()}
+              disabled={isLocked()}
+              onClick={() => void handlePickFromFileManager()}
+            >
+              <FolderOpen size={ICON_SIZE.sm} />
+              {t.dialog.workspaceAddFromFileManager(fileManagerName)}
+            </Button>
 
-                  <div class="dialog-buttons">
-                    <button
-                      type="button"
-                      class="secondary"
+            <Button
+              size="sm"
+              variant="ghost"
+              active={manualOpen()}
+              disabled={isLocked()}
+              onClick={() => {
+                const next = !manualOpen();
+                setManualOpen(next);
+                if (next) queueMicrotask(() => manualInputRef?.focus());
+              }}
+            >
+              <Pencil size={ICON_SIZE.xs} />
+              {t.dialog.workspaceManualInputToggle}
+            </Button>
+          </Show>
+        </div>
+
+        <Show when={showManualInput()}>
+          <div class="ag-ws-manual-row">
+            <Input
+              ref={(el) => {
+                manualInputRef = el;
+              }}
+              size="md"
+              id="ws-manual-path-input"
+              placeholder={placeholderForHost()}
+              value={manualInput()}
+              disabled={isLocked()}
+              onInput={(e) => setManualInput(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.isComposing) {
+                  e.preventDefault();
+                  void handleCommitManualPath();
+                }
+              }}
+            />
+            <Button
+              size="md"
+              variant="secondary"
+              disabled={isLocked() || !manualInput().trim()}
+              onClick={() => void handleCommitManualPath()}
+            >
+              {t.dialog.workspaceManualInputAdd}
+            </Button>
+          </div>
+        </Show>
+
+        <Show when={projectsMenuOpen() && pickerPos()}>
+          {(pos) => (
+            <Portal>
+              <div
+                ref={(el) => {
+                  projectsMenuRef = el;
+                }}
+                class="ag-ws-picker-menu"
+                role="menu"
+                aria-label={t.dialog.workspaceAddFromProjects}
+                style={{
+                  left: `${pos().left}px`,
+                  width: `${pos().width}px`,
+                  "max-height": `${pos().maxHeight}px`,
+                  ...(pos().top !== undefined ? { top: `${pos().top}px` } : {}),
+                  ...(pos().bottom !== undefined ? { bottom: `${pos().bottom}px` } : {}),
+                }}
+              >
+                <Show
+                  when={existingProjectOptions().length > 0}
+                  fallback={
+                    <div class="ag-ws-picker-empty">{t.dialog.workspaceNoExistingProjects}</div>
+                  }
+                >
+                  <For each={existingProjectOptions()}>
+                    {(option) => {
+                      const checked = () => hasWorkspacePath(dirs(), option.path);
+                      const disabled = () =>
+                        isLocked() || (isManage() && checked() && dirs().length <= 1);
+                      return (
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={checked()}
+                          class="ag-ws-picker-item"
+                          classList={{ "is-checked": checked() }}
+                          disabled={disabled()}
+                          title={option.path}
+                          onClick={() => void handleToggleExistingProject(option)}
+                        >
+                          <Folder size={ICON_SIZE.sm} class="ag-ws-picker-icon" />
+                          <span class="ag-ws-picker-label">{option.label}</span>
+                          <Show when={checked()}>
+                            <Check size={ICON_SIZE.sm} class="ag-ws-picker-check" />
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </Show>
+              </div>
+            </Portal>
+          )}
+        </Show>
+      </div>
+    );
+  };
+
+  return (
+    <ModalShell
+      open={Boolean(props.mode)}
+      size="md"
+      modalClass="ag-ws-modal"
+      bodyClass="ag-ws-modal-body"
+      closeOnBackdrop={!isLocked()}
+      closeOnEscape={!isLocked() && !projectsMenuOpen()}
+      onClose={() => {
+        if (!isLocked()) props.onClose();
+      }}
+      initialFocusRef={() => {
+        const mode = props.mode;
+        if (mode?.kind === "manage" && mode.focusAddDir) return manualInputRef ?? nameInputRef;
+        return nameInputRef;
+      }}
+      header={
+        <div class="ag-ws-header">
+          <div class="ag-ws-header-main">
+            <h2 id="ws-modal-title" class="ag-ws-title">
+              {modalTitle()}
+            </h2>
+            <Show when={modalHostSuffix()}>
+              <span class="ag-ws-title-sep" aria-hidden="true">·</span>
+              <span class="ag-ws-title-suffix">{modalHostSuffix()}</span>
+            </Show>
+          </div>
+          <IconButton
+            size="sm"
+            variant="ghost"
+            label={t.dialog.close}
+            disabled={isLocked()}
+            onClick={() => {
+              if (!isLocked()) props.onClose();
+            }}
+          >
+            <X size={ICON_SIZE.sm} />
+          </IconButton>
+        </div>
+      }
+      ariaLabelledBy="ws-modal-title"
+      footer={
+        <Show
+          when={props.mode?.kind === "create"}
+          fallback={
+            <div class="ag-ws-footer ag-ws-footer--manage">
+              <Show when={props.onRequestDelete && props.mode?.kind === "manage"}>
+                <Button
+                  size="md"
+                  variant="danger"
+                  disabled={isLocked()}
+                  onClick={() => {
+                    const current = props.mode;
+                    if (!current || current.kind !== "manage" || isLocked()) return;
+                    props.onClose();
+                    void props.onRequestDelete?.(current.host.alias, current.workspace);
+                  }}
+                >
+                  <Trash2 size={ICON_SIZE.sm} />
+                  {t.dialog.workspaceDelete}
+                </Button>
+              </Show>
+              <div class="ag-ws-footer-end">
+                <Button
+                  size="md"
+                  variant="primary"
+                  disabled={isLocked()}
+                  onClick={() => {
+                    if (!isLocked()) props.onClose();
+                  }}
+                >
+                  {t.dialog.workspaceDone}
+                </Button>
+              </div>
+            </div>
+          }
+        >
+          <div class="ag-ws-footer">
+            <Button
+              size="md"
+              variant="secondary"
+              disabled={isLocked()}
+              onClick={() => {
+                if (!isLocked()) props.onClose();
+              }}
+            >
+              {t.dialog.cancel}
+            </Button>
+            <Button
+              size="md"
+              variant="primary"
+              loading={busy()}
+              disabled={isLocked()}
+              onClick={() => void handleCreateSubmit()}
+            >
+              {createPaths().length > 1 ? t.dialog.createWorkspace : t.dialog.addFolder}
+            </Button>
+          </div>
+        </Show>
+      }
+    >
+      <Show when={props.mode}>
+        {(mode) => (
+          <div class="ag-ws-body">
+            <Show
+              when={mode().kind === "create"}
+              fallback={
+                <form class="ag-ws-section" onSubmit={(e) => void handleRenameSubmit(e)}>
+                  <label class="ag-ws-label" for="ws-manage-name">
+                    {t.dialog.workspaceNameLabel}
+                  </label>
+                  <div class="ag-ws-name-row">
+                    <Input
+                      ref={(el) => {
+                        nameInputRef = el;
+                      }}
+                      size="md"
+                      id="ws-manage-name"
+                      value={nameDraft()}
+                      placeholder={
+                        mode().kind === "manage"
+                          ? workspacePathBasename((mode() as Extract<WorkspaceModalMode, { kind: "manage" }>).workspace.primaryPath)
+                          : t.dialog.workspaceNameHint
+                      }
                       disabled={isLocked()}
-                      onClick={() => { if (!isLocked()) props.onClose(); }}
-                    >
-                      {t.dialog.cancel}
-                    </button>
-                    <button
+                      onInput={(e) => setNameDraft(e.currentTarget.value)}
+                    />
+                    <Button
                       type="submit"
-                      class="primary"
-                      disabled={isLocked() || validCreatePaths().length === 0}
+                      size="md"
+                      variant="secondary"
+                      disabled={isLocked() || !manageNameDirty()}
                     >
-                      {multiCreate() ? "创建工作区" : t.dialog.addFolder}
-                    </button>
+                      {t.dialog.workspaceSaveName}
+                    </Button>
                   </div>
                 </form>
-              );
-            })()}
-          </Show>
-        </dialog>
-      )}
-    </Show>
+              }
+            >
+              <form class="ag-ws-section" onSubmit={(e) => void handleCreateSubmit(e)}>
+                <label class="ag-ws-label" for="ws-create-name">
+                  {t.dialog.workspaceNameLabel}
+                </label>
+                <Input
+                  ref={(el) => {
+                    nameInputRef = el;
+                  }}
+                  size="md"
+                  id="ws-create-name"
+                  placeholder={createSuggestedName()}
+                  value={nameDraft()}
+                  disabled={isLocked()}
+                  onInput={(e) => setNameDraft(e.currentTarget.value)}
+                />
+              </form>
+            </Show>
+
+            {renderFolderChecklist()}
+
+            <Show when={error()}>
+              <div class="ag-ws-error" role="alert">
+                {error()}
+              </div>
+            </Show>
+          </div>
+        )}
+      </Show>
+    </ModalShell>
   );
 }

@@ -121,6 +121,22 @@ function extractSinglePath(result: string | string[] | null | undefined): string
   return null;
 }
 
+function extractMultiplePaths(result: string | string[] | null | undefined): string[] {
+  if (typeof result === "string") {
+    return result.length > 0 ? [result] : [];
+  }
+  if (Array.isArray(result)) {
+    const out: string[] = [];
+    for (const item of result) {
+      if (typeof item === "string" && item.length > 0) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
 export function createNativeDialog(deps: NativeDialogDeps = {}) {
   const checkAvailable = deps.isAvailable ?? (() => isNativeDialogAvailable());
   const openDialog = deps.openDialog ?? open;
@@ -145,6 +161,28 @@ export function createNativeDialog(deps: NativeDialogDeps = {}) {
       return extractSinglePath(selected);
     } catch {
       return null;
+    }
+  }
+
+  async function pickLocalDirectories(
+    opts: PickLocalDirectoryOptions = {},
+  ): Promise<string[]> {
+    if (!checkAvailable()) return [];
+
+    const options: OpenDialogOptions = {
+      directory: true,
+      multiple: true,
+    };
+    const title = opts.title?.trim();
+    if (title) options.title = title;
+    const defaultPath = await resolveDefaultPath(opts.defaultPath, getHomeDir);
+    if (defaultPath) options.defaultPath = defaultPath;
+
+    try {
+      const selected = await openDialog(options);
+      return extractMultiplePaths(selected);
+    } catch {
+      return [];
     }
   }
 
@@ -174,6 +212,7 @@ export function createNativeDialog(deps: NativeDialogDeps = {}) {
 
   return {
     pickLocalDirectory,
+    pickLocalDirectories,
     pickLocalFile,
   };
 }
@@ -184,6 +223,12 @@ export function pickLocalDirectory(
   opts?: PickLocalDirectoryOptions,
 ): Promise<string | null> {
   return defaultNativeDialog.pickLocalDirectory(opts);
+}
+
+export function pickLocalDirectories(
+  opts?: PickLocalDirectoryOptions,
+): Promise<string[]> {
+  return defaultNativeDialog.pickLocalDirectories(opts);
 }
 
 export function pickLocalFile(
