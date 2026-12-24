@@ -369,15 +369,20 @@ test("PluginHostEngine activates unseen canary plugin, cleans up on disable, and
     assert.equal(engine.isPluginActive(canaryId), true);
     assert.equal(engine.getSlotEntries("composer.status").length, 1);
     assert.equal(engine.views().length, 1);
+    assert.deepEqual(engine.getService("canary.svc"), { ok: true });
+    assert.ok(engine.servicesVersion() >= 1);
     assert.equal(bus.listenerCount("workspace.changed"), 1);
     assert.equal(dom.props.get("--accent"), "#12aa88");
     assert.match(loadedUrls[0], /\?v=1$/);
 
     // Disable: deactivate + cleanups + theme token rollback + zero dangling registrations
+    const svcVerBeforeDisable = engine.servicesVersion();
     await engine.disablePlugin(canaryId);
     assert.equal(engine.isPluginActive(canaryId), false);
     assert.equal(engine.getSlotEntries("composer.status").length, 0);
     assert.equal(engine.views().length, 0);
+    assert.equal(engine.getService("canary.svc"), undefined);
+    assert.ok(engine.servicesVersion() > svcVerBeforeDisable);
     assert.equal(bus.listenerCount("workspace.changed"), 0);
     assert.equal(dom.props.has("--accent"), false);
     assert.equal(dom.props.has("--backdrop-blur"), false);
@@ -659,6 +664,8 @@ test("rename-scan guard: host runtime under src/ contains zero hardcoded optiona
     "ssh-toolkit",
     "mobile-connection",
     "doc-compactor",
+    "swarm-christmas",
+    "christmas",
   ];
   const pattern = new RegExp(`\\b(${forbiddenIds.map((s) => s.replace(/-/g, "\\-")).join("|")})\\b`, "i");
 

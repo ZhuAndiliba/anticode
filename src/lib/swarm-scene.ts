@@ -1,10 +1,32 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { appearanceSeed, pixelBee, pixelHive, pixelHoney, pixelPerch, VoxelBuilder, voxelSurface } from "./swarm-voxel";
+import {
+  appearanceSeed,
+  buildEmissiveVoxels,
+  pixelBee,
+  pixelHive,
+  pixelHoney,
+  pixelPerch,
+  VoxelBuilder,
+  voxelSurface,
+  type VoxelTwinkler,
+} from "./swarm-voxel";
 import { honeyArc } from "./swarm-ballistics";
 import { assignBerths, berthPosition } from "./swarm-berths";
 import { beeState, messageRoutes, type BeeState, type SwarmMember, type SwarmMessage } from "./swarm-model";
 import { swarmScene as t } from "../locales/zh-CN";
+import type { SwarmSkin } from "../plugins/types";
+
+type ParticleMotionState = {
+  geometry: THREE.BufferGeometry;
+  baseX: Float32Array;
+  baseZ: Float32Array;
+  phases: Float32Array;
+  speeds: Float32Array;
+  motion: "static" | "fall" | "float";
+  speed: number;
+  drift: number;
+};
 
 type Bee = { member: SwarmMember; group: THREE.Group; wings: THREE.Mesh[]; scarf?: THREE.Group; body: THREE.MeshStandardMaterial; perch?: ReturnType<typeof pixelPerch>; berth?: ReturnType<typeof berthPosition>; label: HTMLButtonElement; state: BeeState; index: number; born: number; receivedAt: number; initialized: boolean };
 type Flight = { from: string; to: string; text: string; start: number; arrivedAt?: number; origin?: THREE.Vector3; target?: THREE.Vector3; lift: number; shell: THREE.Group; splash: THREE.Group };
@@ -40,18 +62,24 @@ export class SwarmScene {
   private mailText = document.createElement("div");
   private mailState = document.createElement("span");
   private hive = new THREE.Group();
+  private lightGroup = new THREE.Group();
+  private spaceGroup = new THREE.Group();
   private hiveMaterials: THREE.MeshStandardMaterial[] = [];
+  private twinklers: VoxelTwinkler[] = [];
+  private particleState: ParticleMotionState | null = null;
+  private skin: SwarmSkin | null = null;
   private onSelect: (id: string) => void;
   private wardrobe = 0;
 
-  constructor(private host: HTMLElement, onSelect: (id: string) => void, onFailure: () => void) {
+  constructor(private host: HTMLElement, onSelect: (id: string) => void, onFailure: () => void, initialSkin: SwarmSkin | null = null) {
     this.onSelect = onSelect;
+    this.skin = initialSkin;
     this.renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: "low-power" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = this.skin?.lighting?.exposure ?? 1.05;
     this.renderer.domElement.setAttribute("aria-hidden", "true");
     this.renderer.domElement.addEventListener("webglcontextlost", this.contextLost);
     this.renderer.domElement.addEventListener("pointerdown", this.pointerDown);
@@ -85,13 +113,8 @@ export class SwarmScene {
     this.controls.minPolarAngle = 0.45;
     this.controls.maxPolarAngle = 1.65;
     this.controls.addEventListener("change", this.renderStatic);
-    this.scene.add(new THREE.HemisphereLight(0xf5fcff, 0xa6bc80, 2.3));
-    const key = new THREE.DirectionalLight(0xfff0cc, 2.4);
-    key.position.set(-4, 8, 6);
-    this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0xd9eaf3, 0.8);
-    rim.position.set(-4, 6, -5);
-    this.scene.add(rim);
+    this.scene.add(this.lightGroup, this.hive, this.spaceGroup);
+    this.buildLights();
     this.buildHive();
     this.buildSpace();
     this.resize = new ResizeObserver(() => this.measure());
@@ -122,65 +145,220 @@ export class SwarmScene {
     }
   };
   private contextLost = (event: Event) => { event.preventDefault(); this.setPaused(true); this.failure(); };
+  private clearGroup(group: THREE.Group) {
+    for (const child of [...group.children]) {
+      group.remove(child);
+      this.disposeObject(child);
+    }
+  }
+  private buildLights() {
+    this.clearGroup(this.lightGroup);
+    const lighting = this.skin?.lighting;
+    this.renderer.toneMappingExposure = lighting?.exposure ?? 1.05;
+    const hemi = lighting?.hemisphere;
+    this.lightGroup.add(
+      new THREE.HemisphereLight(hemi?.sky ?? 0xf5fcff, hemi?.ground ?? 0xa6bc80, hemi?.intensity ?? 2.3),
+    );
+    const keyCfg = lighting?.key;
+    const key = new THREE.DirectionalLight(keyCfg?.color ?? 0xfff0cc, keyCfg?.intensity ?? 2.4);
+    const [kx, ky, kz] = keyCfg?.position ?? [-4, 8, 6];
+    key.position.set(kx, ky, kz);
+    this.lightGroup.add(key);
+    const rimCfg = lighting?.rim;
+    const rim = new THREE.DirectionalLight(rimCfg?.color ?? 0xd9eaf3, rimCfg?.intensity ?? 0.8);
+    const [rx, ry, rz] = rimCfg?.position ?? [-4, 6, -5];
+    rim.position.set(rx, ry, rz);
+    this.lightGroup.add(rim);
+  }
   private buildHive() {
-    const built = pixelHive();
+    this.clearGroup(this.hive);
+    const built = pixelHive(this.skin?.hive);
     this.hive.add(built.group);
     this.hiveMaterials = [...built.materials.values()];
-    this.scene.add(this.hive);
+    this.twinklers.push(...built.twinklers);
   }
   private buildSpace() {
+    this.clearGroup(this.spaceGroup);
+    this.particleState = null;
+    const env = this.skin?.environment;
+    const g = env?.ground;
+    const groundBase = g?.base ?? 0xc7d99a;
+    const groundAlt = g?.alt ?? 0xb4ce84;
+    const groundPath = g?.path ?? 0xe6cf9c;
+    const groundSub = g?.subLayer ?? 0xb5c586;
+    const groundDeep = g?.baseLayer ?? 0xd7c59e;
+    const trunk = env?.trunk;
+    const trunkMain = trunk?.main ?? 0x927451;
+    const trunkKnot = trunk?.knot ?? 0xa58358;
+    const trunkBranch = trunk?.branch ?? 0x9d7c52;
+
     const meadow = new VoxelBuilder(0.28);
     for (let x = -18; x <= 18; x++) for (let z = -13; z <= 13; z++) {
       if (x * x / 324 + z * z / 169 > 1) continue;
       const path = (x + 1) ** 2 + (z - 3) ** 2 < 19;
-      meadow.box(path ? 0xe6cf9c : (x * 13 + z * 7) % 6 === 0 ? 0xb4ce84 : 0xc7d99a, x, -8, z, 1, 0.65, 1);
+      meadow.box(path ? groundPath : (x * 13 + z * 7) % 6 === 0 ? groundAlt : groundBase, x, -8, z, 1, 0.65, 1);
     }
-    meadow.box(0xb5c586, 0, -8.9, 0, 26, 1.2, 18);
-    meadow.box(0xd7c59e, 0, -9.7, 0, 22, 0.6, 14);
+    meadow.box(groundSub, 0, -8.9, 0, 26, 1.2, 18);
+    meadow.box(groundDeep, 0, -9.7, 0, 22, 0.6, 14);
     // A branch carries the little hive; foliage consists of chunky pixel clusters.
-    meadow.box(0x927451, 12, 0, -5, 2.6, 17, 2.6);
-    meadow.box(0xa58358, 11, 4, -5, 3, 2, 3);
-    meadow.box(0x9d7c52, 6, 4.8, -2.5, 12, 1.4, 2);
-    meadow.box(0x9d7c52, 1.3, 4.8, -0.8, 3, 1.4, 3);
-    this.scene.add(voxelSurface([
-      [0x91b583, 13, 10, -5, 8, 5, 8],
-      [0xacc996, 9, 9, -5, 7, 5, 7],
-      [0xa4c18d, 16, 8, -4, 6, 4, 6],
-      [0xbad39d, 12, 12, -5, 5, 3, 5],
-      [0xc9dca6, 9, 7, -4, 5, 3, 5],
-    ], 0.28));
-    for (let i = 0; i < 28; i++) {
-      const a = i * 2.399;
-      const radius = 9 + i % 6;
-      const x = Math.cos(a) * radius, z = Math.sin(a) * radius * 0.65;
-      const color = [0xf0a9a1, 0xc6d1ef, 0xe7c0da, 0xf8f8e4][i % 4];
-      meadow.box(0x83a96d, x, -6.9, z, 0.3, 1.8, 0.3);
-      meadow.box(color, x, -5.9, z, 1.5, 0.5, 0.6);
-      meadow.box(color, x, -5.9, z, 0.6, 0.5, 1.5);
-      meadow.box(0xdde3c1, x, -5.55, z, 0.5, 0.3, 0.5);
+    meadow.box(trunkMain, 12, 0, -5, 2.6, 17, 2.6);
+    meadow.box(trunkKnot, 11, 4, -5, 3, 2, 3);
+    meadow.box(trunkBranch, 6, 4.8, -2.5, 12, 1.4, 2);
+    meadow.box(trunkBranch, 1.3, 4.8, -0.8, 3, 1.4, 3);
+    const foliageBoxes = env?.foliage?.length
+      ? env.foliage
+      : ([
+          [0x91b583, 13, 10, -5, 8, 5, 8],
+          [0xacc996, 9, 9, -5, 7, 5, 7],
+          [0xa4c18d, 16, 8, -4, 6, 4, 6],
+          [0xbad39d, 12, 12, -5, 5, 3, 5],
+          [0xc9dca6, 9, 7, -4, 5, 3, 5],
+        ] as const);
+    this.spaceGroup.add(voxelSurface(foliageBoxes, 0.28));
+    if (env?.flowers !== null) {
+      const flowerPetals = env?.flowers?.petals?.length
+        ? env.flowers.petals
+        : [0xf0a9a1, 0xc6d1ef, 0xe7c0da, 0xf8f8e4];
+      const flowerStem = env?.flowers?.stem ?? 0x83a96d;
+      const flowerCenter = env?.flowers?.center ?? 0xdde3c1;
+      for (let i = 0; i < 28; i++) {
+        const a = i * 2.399;
+        const radius = 9 + i % 6;
+        const x = Math.cos(a) * radius, z = Math.sin(a) * radius * 0.65;
+        const color = flowerPetals[i % flowerPetals.length];
+        meadow.box(flowerStem, x, -6.9, z, 0.3, 1.8, 0.3);
+        meadow.box(color, x, -5.9, z, 1.5, 0.5, 0.6);
+        meadow.box(color, x, -5.9, z, 0.6, 0.5, 1.5);
+        meadow.box(flowerCenter, x, -5.55, z, 0.5, 0.3, 0.5);
+      }
     }
-    this.scene.add(meadow.build(true).group);
+    this.spaceGroup.add(meadow.build(true).group);
+
+    if (env?.props?.length) {
+      for (const prop of env.props) {
+        const propGroup = new THREE.Group();
+        const unit = prop.unit ?? 0.24;
+        if (prop.boxes?.length) {
+          const builder = new VoxelBuilder(unit);
+          for (const [color, x, y, z, w, h, d] of prop.boxes) {
+            builder.box(color, x, y, z, w, h, d);
+          }
+          propGroup.add(builder.build(true).group);
+        }
+        if (prop.emissiveBoxes?.length) {
+          const em = buildEmissiveVoxels(prop.emissiveBoxes, unit);
+          propGroup.add(em.group);
+          this.twinklers.push(...em.twinklers);
+        }
+        if (prop.position) {
+          propGroup.position.set(prop.position[0], prop.position[1], prop.position[2]);
+        }
+        this.spaceGroup.add(propGroup);
+      }
+    }
+
+    const cloudMain = env?.clouds?.main ?? 0xfffff5;
+    const cloudShade = env?.clouds?.shade ?? 0xf6f8ef;
     const clouds = new VoxelBuilder(0.32);
     for (const [x, y, z, size] of [[-15, 10, -12, 1], [14, 13, -19, 0.8], [-6, 14, -20, 0.6]]) {
-      clouds.box(0xfffff5, x, y, z, 6 * size, 1.7 * size, 2 * size);
-      clouds.box(0xfffff5, x - 0.7, y + 1.2 * size, z, 3 * size, 1.5 * size, 2 * size);
-      clouds.box(0xf6f8ef, x + 1.5 * size, y + 0.5 * size, z - 0.4, 3 * size, 1.2 * size, 2 * size);
+      clouds.box(cloudMain, x, y, z, 6 * size, 1.7 * size, 2 * size);
+      clouds.box(cloudMain, x - 0.7, y + 1.2 * size, z, 3 * size, 1.5 * size, 2 * size);
+      clouds.box(cloudShade, x + 1.5 * size, y + 0.5 * size, z - 0.4, 3 * size, 1.2 * size, 2 * size);
     }
-    clouds.box(0xffdc8f, -18, 16, -20, 3, 3, 1);
-    this.scene.add(clouds.build(true).group);
-    const positions = new Float32Array(100 * 3);
-    for (let i = 0; i < 100; i++) {
-      // Deterministic particles keep screenshots and remounts stable.
-      positions[i * 3] = Math.sin(i * 128.71) * 7;
-      positions[i * 3 + 1] = Math.cos(i * 17.17) * 4;
-      positions[i * 3 + 2] = Math.sin(i * 71.13) * 6 - 2;
+    if (env?.clouds?.celestialBox !== null) {
+      if (env?.clouds?.celestialBox) {
+        const [cc, cx, cy, cz, cw, ch, cd] = env.clouds.celestialBox;
+        clouds.box(cc, cx, cy, cz, cw, ch, cd);
+      } else {
+        clouds.box(env?.clouds?.celestial ?? 0xffdc8f, -18, 16, -20, 3, 3, 1);
+      }
     }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    this.scene.add(new THREE.Points(geometry, new THREE.PointsMaterial({ color: 0xe8eff1, size: 0.035, opacity: 0.45, transparent: true })));
+    this.spaceGroup.add(clouds.build(true).group);
+
+    const pCfg = this.skin?.particles;
+    const count = Math.round(pCfg?.count ?? 100);
+    if (count > 0) {
+      const positions = new Float32Array(count * 3);
+      const baseX = new Float32Array(count);
+      const baseZ = new Float32Array(count);
+      const phases = new Float32Array(count);
+      const speeds = new Float32Array(count);
+      for (let i = 0; i < count; i++) {
+        // Deterministic particles keep screenshots and remounts stable.
+        const bx = Math.sin(i * 128.71) * 7;
+        const by = Math.cos(i * 17.17) * 4 + 1.2;
+        const bz = Math.sin(i * 71.13) * 6 - 2;
+        positions[i * 3] = bx;
+        positions[i * 3 + 1] = pCfg?.motion && pCfg.motion !== "static" ? by : Math.cos(i * 17.17) * 4;
+        positions[i * 3 + 2] = bz;
+        baseX[i] = bx;
+        baseZ[i] = bz;
+        phases[i] = i * 1.37;
+        speeds[i] = 0.75 + (i % 5) * 0.14;
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      const material = new THREE.PointsMaterial({
+        color: pCfg?.color ?? 0xe8eff1,
+        size: pCfg?.size ?? 0.035,
+        opacity: pCfg?.opacity ?? 0.45,
+        transparent: true,
+      });
+      this.spaceGroup.add(new THREE.Points(geometry, material));
+      const motion = pCfg?.motion ?? "static";
+      if (motion !== "static") {
+        this.particleState = {
+          geometry,
+          baseX,
+          baseZ,
+          phases,
+          speeds,
+          motion,
+          speed: pCfg?.speed ?? 1.15,
+          drift: pCfg?.drift ?? 0.45,
+        };
+      }
+    }
+  }
+  setSkin(nextSkin: SwarmSkin | null) {
+    if (this.disposed) return;
+    this.skin = nextSkin;
+    this.twinklers = [];
+    this.buildLights();
+    this.buildHive();
+    this.buildSpace();
+    for (const bee of this.bees.values()) {
+      const next = pixelBee(appearanceSeed(`${bee.member.id}:${this.wardrobe}`), this.skin?.bee);
+      next.group.position.copy(bee.group.position);
+      next.group.rotation.copy(bee.group.rotation);
+      next.group.visible = bee.group.visible;
+      next.group.userData.memberId = bee.member.id;
+      this.scene.remove(bee.group);
+      this.disposeObject(bee.group);
+      bee.group = next.group;
+      bee.wings = next.wings;
+      bee.scarf = next.scarf;
+      bee.body = next.body;
+      bee.body.color.setHex(colors[bee.state]);
+      this.scene.add(next.group);
+
+      if (bee.berth) {
+        if (bee.perch) {
+          this.scene.remove(bee.perch.group);
+          this.disposeObject(bee.perch.group);
+        }
+        const perch = pixelPerch(appearanceSeed(bee.member.id), this.skin?.perch);
+        perch.group.position.set(bee.berth.x, bee.berth.y - 0.4, bee.berth.z);
+        perch.group.visible = bee.state !== "running";
+        perch.indicator.color.setHex(statusColors[bee.state]);
+        this.scene.add(perch.group);
+        bee.perch = perch;
+      }
+    }
+    this.schedule();
   }
   private makeBee(member: SwarmMember, index: number, animate: boolean): Bee {
-    const { group, wings, scarf, body } = pixelBee(appearanceSeed(`${member.id}:${this.wardrobe}`));
+    const { group, wings, scarf, body } = pixelBee(appearanceSeed(`${member.id}:${this.wardrobe}`), this.skin?.bee);
     group.userData.memberId = member.id;
     const label = document.createElement("button");
     label.type = "button";
@@ -190,7 +368,7 @@ export class SwarmScene {
     this.scene.add(group);
     const slot = this.berths.get(member.id);
     const berth = slot === undefined ? undefined : berthPosition(slot);
-    const perch = berth ? pixelPerch(appearanceSeed(member.id)) : undefined;
+    const perch = berth ? pixelPerch(appearanceSeed(member.id), this.skin?.perch) : undefined;
     if (perch && berth) {
       perch.group.position.set(berth.x, berth.y - 0.4, berth.z);
       this.scene.add(perch.group);
@@ -201,7 +379,7 @@ export class SwarmScene {
   shuffleLooks() {
     this.wardrobe++;
     for (const bee of this.bees.values()) {
-      const next = pixelBee(appearanceSeed(`${bee.member.id}:${this.wardrobe}`));
+      const next = pixelBee(appearanceSeed(`${bee.member.id}:${this.wardrobe}`), this.skin?.bee);
       next.group.position.copy(bee.group.position);
       next.group.rotation.copy(bee.group.rotation);
       next.group.visible = bee.group.visible;
@@ -254,12 +432,24 @@ export class SwarmScene {
       for (const message of fresh) for (const route of messageRoutes(message, members)) {
         // Preserve the current delivery; bound only the waiting queue.
         if (this.flights.length >= 16) this.removeFlight(this.flights[1]);
-        const shell = pixelHoney();
+        const shell = pixelHoney(this.skin?.delivery);
         const makeDrops = (count: number) => {
           const group = new THREE.Group();
           const geometry = new THREE.BoxGeometry(0.12, 0.12, 0.12);
-          const material = new THREE.MeshStandardMaterial({ color: 0xffba29, roughness: 0.4, emissive: 0x7c4100, emissiveIntensity: 0.25 });
-          for (let i = 0; i < count; i++) group.add(new THREE.Mesh(geometry, material));
+          const splashPalette = this.skin?.delivery?.splashColors?.length
+            ? this.skin.delivery.splashColors
+            : [0xffba29];
+          const splashEmissive = this.skin?.delivery?.splashEmissive ?? 0x7c4100;
+          const mats = splashPalette.map(
+            (color) =>
+              new THREE.MeshStandardMaterial({
+                color,
+                roughness: 0.4,
+                emissive: splashEmissive,
+                emissiveIntensity: 0.25,
+              }),
+          );
+          for (let i = 0; i < count; i++) group.add(new THREE.Mesh(geometry, mats[i % mats.length]));
           return group;
         };
         const splash = makeDrops(14);
@@ -290,6 +480,31 @@ export class SwarmScene {
     this.hive.scale.setScalar(1);
     this.hive.rotation.z = 0;
     for (const material of this.hiveMaterials) material.emissiveIntensity = 0;
+    for (const tw of this.twinklers) {
+      const wave = 0.5 + 0.5 * Math.sin(this.clock * tw.speed + tw.phase);
+      tw.material.emissiveIntensity = tw.min + (tw.max - tw.min) * wave;
+    }
+    if (this.particleState && delta > 0) {
+      const ps = this.particleState;
+      const attr = ps.geometry.getAttribute("position") as THREE.BufferAttribute;
+      const arr = attr.array as Float32Array;
+      const count = ps.phases.length;
+      for (let i = 0; i < count; i++) {
+        const yIdx = i * 3 + 1;
+        if (ps.motion === "fall") {
+          let y = arr[yIdx] - delta * ps.speed * ps.speeds[i];
+          if (y < -2.6) y += 8.2;
+          arr[yIdx] = y;
+        } else {
+          let y = arr[yIdx] + delta * ps.speed * 0.45 * ps.speeds[i];
+          if (y > 5.6) y -= 8.2;
+          arr[yIdx] = y;
+        }
+        arr[i * 3] = ps.baseX[i] + Math.sin(this.clock * 0.9 + ps.phases[i]) * ps.drift;
+        arr[i * 3 + 2] = ps.baseZ[i] + Math.cos(this.clock * 0.7 + ps.phases[i]) * ps.drift * 0.65;
+      }
+      attr.needsUpdate = true;
+    }
     const active = this.flights[0];
     for (const bee of this.bees.values()) {
       const i = bee.index;
@@ -451,7 +666,7 @@ export class SwarmScene {
     this.lastTime = now;
     this.renderer.render(this.scene, this.camera);
     if (this.paused) return;
-    if (this.hasRunningBee || wasDelivering || this.flights.length) {
+    if (this.hasRunningBee || wasDelivering || this.flights.length || this.particleState || this.twinklers.length) {
       this.frame = requestAnimationFrame(this.tick);
     } else {
       this.idleTimer = window.setTimeout(this.renderStatic, 32);

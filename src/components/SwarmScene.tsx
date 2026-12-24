@@ -2,18 +2,32 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { swarmScene as t } from "../locales/zh-CN";
 import type { SwarmMember, SwarmMessage } from "../lib/swarm-model";
 import type { SwarmScene as Scene } from "../lib/swarm-scene";
+import { applyScopedTokens } from "../lib/swarm-skin";
+import type { SwarmSkin } from "../plugins/types";
 import { motionLevel } from "../theme";
 import "./SwarmScene.css";
 
-export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessage[]; onSelect: (id: string) => void }) {
+export function SwarmScene(props: {
+  members: SwarmMember[];
+  messages: SwarmMessage[];
+  onSelect: (id: string) => void;
+  skin?: SwarmSkin | null;
+}) {
+  let sectionEl!: HTMLElement;
   let host!: HTMLDivElement;
   let scene: Scene | undefined;
   let closed = false;
+  const appliedSceneTokens = new Set<string>();
   const [reduced, setReduced] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const [paused, setPaused] = createSignal(false);
   const [ready, setReady] = createSignal(false);
   let generation = 0;
+
+  createEffect(() => {
+    const tokens = props.skin?.sceneTokens ?? {};
+    applyScopedTokens(sectionEl, tokens as Record<string, string>, appliedSceneTokens);
+  });
 
   onMount(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
@@ -32,7 +46,7 @@ export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessa
       try {
         const { SwarmScene: Scene } = await import("../lib/swarm-scene");
         if (closed || current !== generation) return;
-        scene = new Scene(host, props.onSelect, () => setFailed(true));
+        scene = new Scene(host, props.onSelect, () => setFailed(true), props.skin ?? null);
         scene.setData(props.members, props.messages);
         scene.setPaused(paused());
         setReady(true);
@@ -41,13 +55,28 @@ export function SwarmScene(props: { members: SwarmMember[]; messages: SwarmMessa
   });
   createEffect(() => { if (ready()) scene?.setData(props.members, props.messages); });
   createEffect(() => {
+    const nextSkin = props.skin ?? null;
+    if (ready()) scene?.setSkin(nextSkin);
+  });
+  createEffect(() => {
     if (failed()) { scene?.dispose(); scene = undefined; }
     else scene?.setPaused(paused());
   });
-  onCleanup(() => { closed = true; generation++; scene?.dispose(); });
+  onCleanup(() => {
+    closed = true;
+    generation++;
+    scene?.dispose();
+    applyScopedTokens(sectionEl, {}, appliedSceneTokens);
+  });
 
-  return <section class="swarm-3d" aria-label={t.title}>
-    <div class="swarm-3d-toolbar"><strong>{t.title}</strong>
+  return <section ref={sectionEl} class="swarm-3d" data-swarm-skin={props.skin?.id || undefined} aria-label={t.title}>
+    <div class="swarm-3d-toolbar">
+      <strong>
+        <span>{t.title}</span>
+        <Show when={props.skin?.badge}>
+          {(badge) => <span class="swarm-3d-skin-badge">{badge()}</span>}
+        </Show>
+      </strong>
       <Show when={!reduced() && !failed()}>
         <button type="button" onClick={() => setPaused(!paused())} aria-pressed={paused()}>{paused() ? t.resume : t.pause}</button>
         <button type="button" onClick={() => scene?.reset()}>{t.reset}</button>

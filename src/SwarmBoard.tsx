@@ -21,6 +21,8 @@ import { createStore, reconcile } from "solid-js/store";
 import { commonText, swarm as t } from "./locales/zh-CN";
 import "./swarm.css";
 import { SwarmScene } from "./components/SwarmScene";
+import { applyScopedTokens } from "./lib/swarm-skin";
+import { useSwarmSkin } from "./plugins/swarmSkin";
 
 type Status = "running" | "stopping" | "idle" | "killed" | "unknown";
 type SwarmGoal = { title: string; line: string };
@@ -205,6 +207,17 @@ export function SwarmBoard(props: {
   const [stopping, setStopping] = createSignal("");
   const [requesting, setRequesting] = createSignal(false);
   const [manualRefreshing, setManualRefreshing] = createSignal(false);
+  const swarmSkin = useSwarmSkin();
+  let panelEl!: HTMLElement;
+  const appliedPanelTokens = new Set<string>();
+
+  createEffect(() => {
+    const tokens = swarmSkin()?.panelTokens ?? {};
+    applyScopedTokens(panelEl, tokens as Record<string, string>, appliedPanelTokens);
+  });
+  onCleanup(() => {
+    applyScopedTokens(panelEl, {}, appliedPanelTokens);
+  });
 
   let disposed = false;
   let loading = false;
@@ -475,7 +488,13 @@ export function SwarmBoard(props: {
   }
 
   return (
-    <aside class="swarm-panel" classList={{ embedded: !!props.embedded }} aria-label={t.title}>
+    <aside
+      ref={panelEl}
+      class="swarm-panel"
+      classList={{ embedded: !!props.embedded }}
+      data-swarm-skin={swarmSkin()?.id || undefined}
+      aria-label={t.title}
+    >
       <Show
         when={member()}
         fallback={
@@ -723,7 +742,12 @@ export function SwarmBoard(props: {
                   {/* TAB 1: Collaboration Overview */}
                   <Show when={viewTab() === "overview"}>
                     <div class="swarm-overview-content">
-                      <SwarmScene members={board.members} messages={board.messages} onSelect={setActive} />
+                      <SwarmScene
+                        members={board.members}
+                        messages={board.messages}
+                        onSelect={setActive}
+                        skin={swarmSkin()}
+                      />
                       <Show
                         when={board.threads.length > 0}
                         fallback={

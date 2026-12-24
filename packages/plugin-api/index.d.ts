@@ -157,6 +157,163 @@ export interface PluginServicesApi {
   use<T = unknown>(name: string): T | undefined;
 }
 
+export type SwarmSkinVoxelBox = readonly [
+  color: number,
+  x: number,
+  y: number,
+  z: number,
+  width: number,
+  height: number,
+  depth: number,
+];
+
+export interface SwarmSkinTwinkle {
+  readonly speed?: number;
+  readonly phase?: number;
+  readonly min?: number;
+  readonly max?: number;
+}
+
+export interface SwarmSkinEmissiveVoxelBox {
+  readonly box: SwarmSkinVoxelBox;
+  readonly emissive?: number;
+  readonly emissiveIntensity?: number;
+  readonly twinkle?: SwarmSkinTwinkle;
+}
+
+export interface SwarmSkinLighting {
+  readonly hemisphere?: {
+    readonly sky: number;
+    readonly ground: number;
+    readonly intensity: number;
+  };
+  readonly key?: {
+    readonly color: number;
+    readonly intensity: number;
+    readonly position?: readonly [number, number, number];
+  };
+  readonly rim?: {
+    readonly color: number;
+    readonly intensity: number;
+    readonly position?: readonly [number, number, number];
+  };
+  readonly exposure?: number;
+}
+
+export interface SwarmSkinProp {
+  readonly unit?: number;
+  readonly position?: readonly [number, number, number];
+  readonly boxes?: readonly SwarmSkinVoxelBox[];
+  readonly emissiveBoxes?: readonly SwarmSkinEmissiveVoxelBox[];
+}
+
+export interface SwarmSkinParticles {
+  readonly count?: number;
+  readonly color?: number;
+  readonly size?: number;
+  readonly opacity?: number;
+  readonly motion?: "static" | "fall" | "float";
+  readonly speed?: number;
+  readonly drift?: number;
+}
+
+export interface SwarmSkinEnvironment {
+  readonly ground?: {
+    readonly base?: number;
+    readonly alt?: number;
+    readonly path?: number;
+    readonly subLayer?: number;
+    readonly baseLayer?: number;
+  };
+  readonly trunk?: {
+    readonly main?: number;
+    readonly knot?: number;
+    readonly branch?: number;
+  };
+  readonly foliage?: readonly SwarmSkinVoxelBox[];
+  readonly flowers?: {
+    readonly stem?: number;
+    readonly petals?: readonly number[];
+    readonly center?: number;
+  } | null;
+  readonly clouds?: {
+    readonly main?: number;
+    readonly shade?: number;
+    readonly celestial?: number;
+    readonly celestialBox?: SwarmSkinVoxelBox | null;
+  };
+  readonly props?: readonly SwarmSkinProp[];
+}
+
+export interface SwarmSkinHive {
+  readonly palette?: {
+    readonly primary?: number;
+    readonly secondary?: number;
+    readonly accent?: number;
+    readonly frame?: number;
+    readonly doorway?: number;
+    readonly sill?: number;
+    readonly hanger?: number;
+  };
+  readonly unit?: number;
+  readonly decorations?: readonly SwarmSkinVoxelBox[];
+  readonly emissiveDecorations?: readonly SwarmSkinEmissiveVoxelBox[];
+}
+
+export interface SwarmSkinBeeHat {
+  readonly boxes: readonly SwarmSkinVoxelBox[];
+  readonly emissiveBoxes?: readonly SwarmSkinEmissiveVoxelBox[];
+}
+
+export interface SwarmSkinBee {
+  readonly hats?: readonly SwarmSkinBeeHat[];
+  readonly scarfColors?: readonly (readonly [number, number])[];
+  readonly outfitPalette?: {
+    readonly overalls?: number;
+    readonly scarf?: number;
+    readonly backpack?: number;
+    readonly backpackTrim?: number;
+    readonly bowTie?: number;
+  };
+  readonly wingColor?: number;
+  readonly wingOpacity?: number;
+}
+
+export interface SwarmSkinPerch {
+  readonly stem?: number;
+  readonly leaf?: number;
+  readonly petals?: readonly number[];
+}
+
+export interface SwarmSkinDelivery {
+  readonly unit?: number;
+  readonly boxes?: readonly SwarmSkinVoxelBox[];
+  readonly emissive?: number;
+  readonly emissiveIntensity?: number;
+  readonly splashColors?: readonly number[];
+  readonly splashEmissive?: number;
+}
+
+export interface SwarmSkin {
+  readonly id: string;
+  readonly name?: string;
+  readonly badge?: string;
+  readonly panelTokens?: Readonly<Record<string, string>>;
+  readonly sceneTokens?: Readonly<Record<string, string>>;
+  readonly lighting?: SwarmSkinLighting;
+  readonly environment?: SwarmSkinEnvironment;
+  readonly particles?: SwarmSkinParticles;
+  readonly hive?: SwarmSkinHive;
+  readonly bee?: SwarmSkinBee;
+  readonly perch?: SwarmSkinPerch;
+  readonly delivery?: SwarmSkinDelivery;
+}
+
+export interface SwarmSkinProvider {
+  getSkin(): SwarmSkin | null;
+  subscribe?(cb: () => void): CleanupFn | Disposable;
+}
+
 export interface StoragePluginGetResult<T = unknown> {
   readonly key: string;
   readonly value: T | null;

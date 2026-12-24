@@ -73,10 +73,12 @@ export interface PluginHostEngine {
   readonly loading: Accessor<boolean>;
   readonly runtimeErrors: Accessor<Record<string, string>>;
   readonly slotsVersion: Accessor<number>;
+  readonly servicesVersion: Accessor<number>;
   readonly views: Accessor<RegisteredViewEntry[]>;
   readonly activeViewKey: Accessor<string | null>;
 
   getSlotEntries(slotId: PluginSlotId, pluginId?: string): RegisteredSlotEntry[];
+  getService<T = unknown>(name: string): T | undefined;
   getViewEntry(viewKeyOrId: string | null): RegisteredViewEntry | null;
   getViewsForPlugin(pluginId: string): RegisteredViewEntry[];
   isPluginActive(pluginId: string): boolean;
@@ -166,6 +168,7 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
   const [runtimeErrors, setRuntimeErrors] = createSignal<Record<string, string>>({});
   const [slots, setSlots] = createSignal<RegisteredSlotEntry[]>([]);
   const [slotsVersion, setSlotsVersion] = createSignal(0);
+  const [servicesVersion, setServicesVersion] = createSignal(0);
   const [views, setViews] = createSignal<RegisteredViewEntry[]>([]);
   const [activeViewKey, setActiveViewKey] = createSignal<string | null>(null);
 
@@ -221,10 +224,15 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
       setActiveViewKey(null);
     }
 
+    let removedService = false;
     for (const [serviceName, record] of Array.from(services.entries())) {
       if (record.pluginId === pluginId) {
         services.delete(serviceName);
+        removedService = true;
       }
+    }
+    if (removedService) {
+      setServicesVersion((v) => v + 1);
     }
 
     settingsListeners.delete(pluginId);
@@ -394,9 +402,11 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
         provideService(pluginId, name, impl) {
           const record: ProvidedServiceRecord = { pluginId, impl };
           services.set(name, record);
+          setServicesVersion((v) => v + 1);
           return () => {
             if (services.get(name) === record) {
               services.delete(name);
+              setServicesVersion((v) => v + 1);
             }
           };
         },
@@ -474,6 +484,7 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
     loading,
     runtimeErrors,
     slotsVersion,
+    servicesVersion,
     views,
     activeViewKey,
 
@@ -482,6 +493,11 @@ export function createPluginHostEngine(deps: PluginHostEngineDeps): PluginHostEn
         .filter((entry) => entry.slotId === slotId && (!pluginId || entry.pluginId === pluginId))
         .slice()
         .sort((a, b) => a.order - b.order || a.seq - b.seq);
+    },
+
+    getService<T = unknown>(name: string): T | undefined {
+      if (typeof name !== "string" || !name.trim()) return undefined;
+      return services.get(name.trim())?.impl as T | undefined;
     },
 
     getViewEntry(viewKeyOrId: string | null): RegisteredViewEntry | null {

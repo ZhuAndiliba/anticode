@@ -1,0 +1,84 @@
+{
+  "apiVersion": 4,
+  "id": "com.antigravity.swarm-christmas",
+  "name": "蜂巢圣诞皮肤",
+  "version": "0.1.0",
+  "minHostVersion": "0.3.0",
+  "description": "为蜂巢面板与 3D 蜂群场景换上圣诞装扮：雪夜彩灯 / 暖冬雪昼双主题、体素圣诞树、小雪人、花环彩灯蜂巢、蜜蜂圣诞帽与驯鹿角、礼物盒传话及漫天飘雪。",
+  "category": "appearance",
+  "entry": {
+    "frontend": "dist/index.mjs"
+  },
+  "permissions": [],
+  "contributes": {
+    "slots": [
+      "settings.panel"
+    ],
+    "settingsSchema": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "title": "圣诞氛围预设",
+          "description": "切换 3D 蜂巢场景与卡片的节日光照与配色方案。",
+          "enum": [
+            "snowy-night",
+            "winter-day"
+          ],
+          "enumLabels": [
+            "雪夜彩灯",
+            "暖冬雪昼"
+          ],
+          "default": "snowy-night"
+        },
+        "snowfall": {
+          "type": "string",
+          "title": "飘雪强度",
+          "description": "控制 3D 蜂巢场景中的像素雪花密度与飘落效果。",
+          "enum": [
+            "off",
+            "gentle",
+            "heavy"
+          ],
+          "enumLabels": [
+            "关闭",
+            "轻柔飘雪",
+            "漫天飞雪"
+          ],
+          "default": "gentle"
+        },
+        "deliveryStyle": {
+          "type": "string",
+          "title": "传话投递外观",
+          "description": "自定义蜜蜂之间传递消息时抛出的 3D 体素物体。",
+          "enum": [
+            "gift",
+            "snowball",
+            "honey"
+          ],
+          "enumLabels": [
+            "圣诞礼盒",
+            "闪光雪球",
+            "经典蜂蜜"
+          ],
+          "default": "gift"
+        },
+        "twinkleLights": {
+          "type": "boolean",
+          "title": "蜂巢与圣诞树彩灯闪烁",
+          "description": "让蜂巢与圣诞树上的小彩灯呈现柔和呼吸光效。",
+          "default": true
+        },
+        "themeOuterPanel": {
+          "type": "boolean",
+          "title": "同时装饰外层蜂巢面板",
+          "description": "开启后将圣诞红与松绿点缀同步应用到蜂巢侧栏卡片，关闭则仅皮肤化 3D 蜂巢场景。",
+          "default": true
+        }
+      }
+    }
+  },
+  "trust": {
+    "publisher": "anticode-official"
+  }
+}
