@@ -60,7 +60,7 @@ import {
   type ConversationApprovalOverride,
   type ConversationApprovalOverrides,
 } from "./lib/conversationApproval";
-import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, shouldUnanchorOnUserInput, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
+import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, shouldUnanchorOnUserInput, stableVirtualMessageKeys, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import {
   buildMinimapModelEntries,
   computeScrollToIndexTop,
@@ -5264,6 +5264,7 @@ function App() {
   const [readingFolds, setReadingFolds] = createStore<Record<string, Record<string, boolean> | undefined>>({});
   const [followToPrompt, setFollowToPrompt] = createSignal(readStorage("agd-follow-to-prompt") === "true");
   const [readingPaused, setReadingPaused] = createSignal(false);
+  const [readingDistToBottom, setReadingDistToBottom] = createSignal(0);
   const [newReadingActivity, setNewReadingActivity] = createSignal(false);
   const [messageContentEl, setMessageContentEl] = createSignal<HTMLDivElement>();
   const [virtualListEl, setVirtualListEl] = createSignal<HTMLDivElement>();
@@ -5271,19 +5272,7 @@ function App() {
   const [expandedGlobalHit, setExpandedGlobalHit] = createSignal<{ key: string; id: string }>();
   let highlightedGlobalRow: HTMLElement | undefined;
   const readingIds = createMemo(() => messageReadingIds(chat()?.messages ?? []));
-  const virtualKeys = createMemo(() => {
-    const ids = readingIds();
-    const seen = new Map<string, number>();
-    let hasDup = false;
-    const keys = ids.map((id) => {
-      const count = seen.get(id) ?? 0;
-      seen.set(id, count + 1);
-      if (count === 0) return id;
-      hasDup = true;
-      return `${id}#${count}`;
-    });
-    return hasDup ? keys : ids;
-  });
+  const virtualKeys = createMemo(() => stableVirtualMessageKeys(chat()?.messages ?? []));
   const readingKeyFor = (host: string, project: string, cascade: string) =>
     makeChatKey(host, persistedCascadeId(cascade) ? "" : project, cascade);
   const readingKey = () => readingKeyFor(selectedHost(), selectedPath(), selectedCascade());
@@ -5360,15 +5349,18 @@ function App() {
             el.scrollTop = targetBottom;
           }
           lastReadingViewport = readViewport(el);
+          syncReadingBottomDistance(el);
           if (el.scrollTop !== untrack(virtualScrollTop)) {
             setVirtualScrollTop(el.scrollTop);
           }
         } else if (res.scrollDelta !== 0) {
           el.scrollTop += res.scrollDelta;
           lastReadingViewport = readViewport(el);
+          syncReadingBottomDistance(el);
           setVirtualScrollTop(el.scrollTop);
         } else {
           lastReadingViewport = readViewport(el);
+          syncReadingBottomDistance(el);
           if (el.scrollTop !== untrack(virtualScrollTop)) {
             setVirtualScrollTop(el.scrollTop);
           }
@@ -5658,21 +5650,29 @@ function App() {
     try { return localStorage.getItem(key); } catch { return null; }
   }
 
-  function messageFolds(id: () => string): ReadingFolds {
+  function messageFolds(id: () => string, globalHitId?: () => string): ReadingFolds {
     return {
       read: (part) => {
         const key = readingKey();
+        const msgId = id();
+        const hitId = globalHitId?.();
         const target = expandedGlobalHit();
-        return (target?.key === key && target.id === id()) || readingFolds[key]?.[`${id()}/${part}`] === true;
+        return (
+          (target?.key === key && (target.id === msgId || (hitId != null && target.id === hitId))) ||
+          readingFolds[key]?.[`${msgId}/${part}`] === true
+        );
       },
       write: (part, open) => {
         const key = readingKey();
         const msgId = id();
+        const hitId = globalHitId?.();
         const turnIdx = virtualFeed.getIndexByKey(msgId);
         heightMotion.arm(turnIdx >= 0 ? turnIdx : undefined);
         const entry = `${msgId}/${part}`;
         const target = expandedGlobalHit();
-        if (target?.key === key && target.id === msgId) clearGlobalSearchHit();
+        if (target?.key === key && (target.id === msgId || (hitId != null && target.id === hitId))) {
+          clearGlobalSearchHit();
+        }
         if (!readingFolds[key]) setReadingFolds(key, {});
         setReadingFolds(key, entry, open);
       },
@@ -5725,8 +5725,16 @@ function App() {
       : undefined;
   }
 
+  function syncReadingBottomDistance(el: HTMLElement) {
+    const dist = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    if (Math.abs(dist - untrack(readingDistToBottom)) >= 1) {
+      setReadingDistToBottom(dist);
+    }
+  }
+
   function pauseReading(el: HTMLElement) {
     readingPositions.set(activeReadingKey, { kind: "anchor", anchor: captureReadingAnchor(el) });
+    syncReadingBottomDistance(el);
     setReadingPaused(true);
   }
 
@@ -5735,6 +5743,7 @@ function App() {
     setPinnedJumpTurnIndex(null);
     readingPositions.set(readingKey(), { kind: "bottom" });
     setReadingPaused(false);
+    setReadingDistToBottom(0);
     setNewReadingActivity(false);
     scroll();
   }
@@ -5742,6 +5751,7 @@ function App() {
   function handleReadingScroll(el: HTMLElement) {
     if (el !== messageListEl() || activeReadingKey !== readingKey()) return;
     setVirtualScrollTop(el.scrollTop);
+    syncReadingBottomDistance(el);
     const jumpIdx = untrack(pinnedJumpTurnIndex);
     if (jumpIdx !== null) {
       const range = untrack(virtualRange);
@@ -5804,7 +5814,13 @@ function App() {
       }
     }
     const listTop = getVirtualListOffsetTop(el);
-    const rawVirtualOffset = virtualReadingOffsetOf(virtualFeed.getOffsetByKey, el.scrollTop);
+    const getOffsetByAnyId = (id: string) => {
+      const direct = virtualFeed.getOffsetByKey(id);
+      if (direct) return direct;
+      const readingIdx = readingIds().indexOf(id);
+      return readingIdx >= 0 ? virtualFeed.getOffset(readingIdx) : undefined;
+    };
+    const rawVirtualOffset = virtualReadingOffsetOf(getOffsetByAnyId, el.scrollTop);
     const containerTop = el.getBoundingClientRect().top;
     const offsetOf = (id: string) => {
       const virtualOffset = rawVirtualOffset(id);
@@ -5815,11 +5831,17 @@ function App() {
     const bottom = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
     const plan = readingScrollPlan(position, explicitReadingId, offsetOf, bottom);
     if (!plan) {
+      syncReadingBottomDistance(el);
       if (el.scrollTop !== untrack(virtualScrollTop)) {
         setVirtualScrollTop(el.scrollTop);
       }
-      if (position.kind === "anchor" && (!position.anchor || virtualFeed.getIndexByKey(position.anchor.id) < 0) &&
-          position.anchor?.id !== "pending-prompt") pauseReading(el);
+      if (
+        position.kind === "anchor" &&
+        (!position.anchor || !getOffsetByAnyId(position.anchor.id)) &&
+        position.anchor?.id !== "pending-prompt"
+      ) {
+        pauseReading(el);
+      }
       return;
     }
     const delta = plan.jumped ? plan.delta - el.clientHeight / 3 : plan.delta;
@@ -5830,6 +5852,7 @@ function App() {
       setVirtualScrollTop(el.scrollTop);
     }
     lastReadingViewport = readViewport(el);
+    syncReadingBottomDistance(el);
     if (plan.jumped || plan.stopAtPrompt) {
       explicitReadingId = undefined;
       pauseReading(el);
@@ -5847,10 +5870,12 @@ function App() {
       activeReadingKey = key;
       explicitReadingId = undefined;
       setReadingPaused(readingPositions.get(key)?.kind === "anchor");
+      setReadingDistToBottom(0);
       setNewReadingActivity(false);
     }
     if (!content || !el) return;
     lastReadingViewport = readViewport(el);
+    syncReadingBottomDistance(el);
     const syncViewportMetrics = () => {
       if (el.clientHeight > 0 && el.clientHeight !== untrack(virtualViewportHeight)) {
         setVirtualViewportHeight(el.clientHeight);
@@ -5870,6 +5895,7 @@ function App() {
       if (el.scrollTop !== untrack(virtualScrollTop)) {
         setVirtualScrollTop(el.scrollTop);
       }
+      syncReadingBottomDistance(el);
     };
     syncViewportMetrics();
     if (!untrack(() => chat()?.loading)) {
@@ -8501,6 +8527,7 @@ function App() {
                                     kind: "wheel",
                                     deltaY: event.deltaY,
                                     maxScroll,
+                                    distToBottom: Math.max(0, maxScroll - el.scrollTop),
                                   })
                                 ) {
                                   pauseReading(el);
@@ -8611,7 +8638,7 @@ function App() {
                                             const idx = index();
                                             return idx >= 0 ? (readingIds()[idx] ?? rowKey) : rowKey;
                                           };
-                                          const folds = messageFolds(readingId);
+                                          const folds = messageFolds(() => rowKey, readingId);
                                           const isLastMessage = () => {
                                             const msg = currentMessage();
                                             return msg !== undefined && isLastChatMessage(msg);
@@ -9030,7 +9057,7 @@ function App() {
                               </Show>
                               </div>
                             </div>
-                            <Show when={readingPaused()}>
+                            <Show when={readingPaused() && readingDistToBottom() > 24}>
                               <button type="button" class="secondary compact conversation-bottom"
                                 onClick={resumeReadingBottom}>
                                 <ArrowDown size={13} />

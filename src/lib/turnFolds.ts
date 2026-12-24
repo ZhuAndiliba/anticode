@@ -672,6 +672,14 @@ export function pickActiveStep(input: {
     }
   }
 
+  // 2.5 If the turn is actively streaming final answer text (trailing non-empty text segment)
+  // and no concrete tool/task/event is running, hide the bottom live activity row so a stray
+  // "思考中 / 思考与准备下一步…" line does not sit underneath live-streaming prose.
+  const tailSeg = segments.length > 0 ? segments[segments.length - 1] : null;
+  if (Boolean(input.streaming) && tailSeg?.kind === "text" && tailSeg.text.trim().length > 0) {
+    return null;
+  }
+
   // 3. Active thinking / focus item while running
   if (latestActiveThinking) {
     return {

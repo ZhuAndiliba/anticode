@@ -320,6 +320,25 @@ test("running turn picks the highest-priority active step for LiveActivityRow", 
   assert.equal(waiting.source, "waiting");
   assert.equal(waiting.isThinking, true);
 
+  // 3b. Streaming trailing answer text with no running tool/task hides the waiting/thinking slot
+  const streamingTextOnly = pickActiveStep({
+    streaming: true,
+    liveActivities: [{ stepId: "t1", kind: "thinking", label: "思考中", status: "running" }],
+    segments: [
+      { kind: "tools", summary: "读取文件", items: ["读取文件：src/main.tsx"], running: false },
+      { kind: "text", text: "正在流式输出正文回答……" },
+    ],
+  });
+  assert.equal(streamingTextOnly, null);
+
+  // 3c. Concrete running tool still wins even when a trailing text segment already exists
+  const streamingTextWithRunningTool = pickActiveStep({
+    streaming: true,
+    liveActivities: [{ stepId: "cmd2", kind: "command", label: "运行测试", status: "running" }],
+    segments: [{ kind: "text", text: "我先跑一下测试。" }],
+  });
+  assert.equal(streamingTextWithRunningTool?.id, "cmd2");
+
   // 4. Non-running turn returns null
   assert.equal(pickActiveStep({ streaming: false, liveActivities: [], segments: [] }), null);
 

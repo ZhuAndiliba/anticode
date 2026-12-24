@@ -14,6 +14,7 @@ import {
   readingTailStamp,
   sentPromptPosition,
   shouldUnanchorOnUserInput,
+  stableVirtualMessageKeys,
   virtualReadingOffsetOf,
   visitConversation,
 } from "./readingPosition.ts";
@@ -70,6 +71,8 @@ test("a browser clamp after shrinking does not pause following or discard an exi
   assert.equal(readingScrollIntent({ top: 900, max: 1300 }, { top: 850, max: 850 }, true), undefined);
   assert.equal(readingScrollIntent({ top: 1300, max: 1300 }, { top: 850, max: 1300 }, false), "anchor");
   assert.equal(readingScrollIntent({ top: 850, max: 1300 }, { top: 1290, max: 1300 }, true), "bottom");
+  // Downward catch-up while bottom-following during streaming must never pause anchoring
+  assert.equal(readingScrollIntent({ top: 1300, max: 1300 }, { top: 1360, max: 1420 }, false), undefined);
 });
 
 test("a deliberate send replaces the old anchor with the chosen follow mode", () => {
@@ -138,6 +141,8 @@ test("temporary conversation IDs stay isolated from persisted cascade IDs and mi
 
 test("shouldUnanchorOnUserInput releases bottom following on upward wheel, nav keys, and scrollbar drag", () => {
   assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -10, maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -1.5, maxScroll: 400, distToBottom: 0 }), false);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -8, maxScroll: 400, distToBottom: 0 }), true);
   assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: 12, maxScroll: 400 }), false);
   assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -10, maxScroll: 0 }), false);
 
@@ -167,4 +172,33 @@ test("captureVirtualReadingAnchor and virtualReadingOffsetOf mirror DOM anchor g
   assert.equal(offsetOf("assistant:1:0"), -30);
   assert.equal(offsetOf("you:2"), 150);
   assert.equal(offsetOf("missing"), undefined);
+});
+
+test("stableVirtualMessageKeys keeps assistant turn key invariant as streaming stepIndex advances", () => {
+  const step1 = stableVirtualMessageKeys([
+    { role: "you", stepIndex: 10 },
+    { role: "assistant", stepIndex: 11 },
+  ]);
+  const step2 = stableVirtualMessageKeys([
+    { role: "you", stepIndex: 10 },
+    { role: "assistant", stepIndex: 14 },
+  ]);
+  const step3 = stableVirtualMessageKeys([
+    { role: "you", stepIndex: 10 },
+    { role: "assistant", stepIndex: 25 },
+  ]);
+  assert.deepEqual(step1, ["you:10", "assistant:10:0"]);
+  assert.deepEqual(step2, step1);
+  assert.deepEqual(step3, step1);
+
+  // Prepended history preserves existing keys and keeps every key unique
+  const withEarlier = stableVirtualMessageKeys([
+    { role: "you", stepIndex: 0 },
+    { role: "assistant", stepIndex: 4 },
+    { role: "you", stepIndex: 10 },
+    { role: "assistant", stepIndex: 25 },
+    { role: "error", stepIndex: 26 },
+  ]);
+  assert.deepEqual(withEarlier.slice(2, 4), step1);
+  assert.equal(new Set(withEarlier).size, withEarlier.length);
 });

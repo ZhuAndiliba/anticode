@@ -10,6 +10,8 @@ export function readingScrollIntent(previous: ReadingViewport, current: ReadingV
   const clampedTop = current.max < previous.max ? Math.min(previous.top, current.max) : previous.top;
   if (current.top >= current.max - 16 && (!paused || Math.abs(current.top - clampedTop) >= 1)) return "bottom";
   if (Math.abs(current.top - clampedTop) < 1) return;
+  // While bottom-following, moving downward to catch up with streaming growth must never pause anchoring.
+  if (!paused && current.top > clampedTop) return;
   return "anchor";
 }
 
@@ -27,6 +29,33 @@ export function messageReadingIds(messages: readonly { role: string; stepIndex?:
       return `${message.role}:${step}`;
     }
     return `${message.role}:${step}:${ordinal++}`;
+  });
+}
+
+/**
+ * Stable virtual list keys that remain invariant while an assistant turn streams new steps
+ * (whose `stepIndex` advances to the latest trajectory step on every tool/text chunk).
+ * Non-assistant turns keep their stable `stepIndex`, while assistant turns anchor to the
+ * preceding non-assistant step plus ordinal so DOM nodes and measured heights never reset mid-stream.
+ */
+export function stableVirtualMessageKeys(
+  messages: readonly { role: string; stepIndex?: number }[],
+): string[] {
+  let step = "start";
+  let ordinal = 0;
+  const seen = new Map<string, number>();
+  return messages.map((message) => {
+    let base: string;
+    if (message.role !== "assistant" && message.stepIndex != null) {
+      step = String(message.stepIndex);
+      ordinal = 0;
+      base = `${message.role}:${step}`;
+    } else {
+      base = `${message.role}:${step}:${ordinal++}`;
+    }
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count === 0 ? base : `${base}#${count}`;
   });
 }
 
@@ -167,7 +196,7 @@ export function childReadingFolds(parent: ReadingFolds | undefined, prefix: stri
 }
 
 export type ReadingUnanchorInput =
-  | { kind: "wheel"; deltaY: number; maxScroll: number }
+  | { kind: "wheel"; deltaY: number; maxScroll: number; distToBottom?: number }
   | { kind: "keydown"; key: string; maxScroll: number; inEditable?: boolean }
   | { kind: "scrollbar-drag"; maxScroll: number };
 
@@ -180,7 +209,17 @@ const UNANCHOR_KEYS = new Set(["PageUp", "ArrowUp", "Home"]);
 export function shouldUnanchorOnUserInput(input: ReadingUnanchorInput): boolean {
   if (!Number.isFinite(input.maxScroll) || input.maxScroll <= 0) return false;
   if (input.kind === "wheel") {
-    return Number.isFinite(input.deltaY) && input.deltaY < 0;
+    if (!Number.isFinite(input.deltaY) || input.deltaY >= 0) return false;
+    // Ignore tiny macOS trackpad elastic-rebound jitter while sitting flush at the bottom.
+    if (
+      input.distToBottom !== undefined &&
+      Number.isFinite(input.distToBottom) &&
+      input.distToBottom <= 2 &&
+      Math.abs(input.deltaY) < 4
+    ) {
+      return false;
+    }
+    return true;
   }
   if (input.kind === "keydown") {
     return !input.inEditable && UNANCHOR_KEYS.has(input.key);
