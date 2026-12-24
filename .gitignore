@@ -6,6 +6,7 @@ dist-demo/
 src-tauri/target/
 src-tauri/gen/
 screenshots-local/
+reference/
 *.agplugin
 *.agplugin.sig
 

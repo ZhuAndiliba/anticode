@@ -360,7 +360,7 @@
   flex-shrink: 0;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);

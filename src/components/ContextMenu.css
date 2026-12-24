@@ -3,10 +3,10 @@
   z-index: 1400;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 5px;
-  max-width: min(300px, calc(100vw - 16px));
-  max-height: calc(100vh - 16px);
+  gap: var(--space-0-5);
+  padding: var(--space-1);
+  max-width: min(300px, calc(100vw - var(--space-4)));
+  max-height: calc(100vh - var(--space-4));
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--border-default);
@@ -31,7 +31,7 @@
 
 .ag-ctx-divider {
   height: 1px;
-  margin: 4px 6px;
+  margin: var(--space-1) var(--space-1-5);
   background: var(--border-subtle);
   flex: none;
 }
@@ -42,7 +42,8 @@
   gap: var(--space-2);
   width: 100%;
   min-width: 0;
-  padding: 6px 9px;
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-2);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -113,7 +114,7 @@
 
 .ag-ctx-item-shortcut {
   flex: none;
-  margin-left: 10px;
+  margin-left: var(--space-3);
   font-size: var(--text-xs);
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
@@ -122,7 +123,7 @@
 
 .ag-ctx-item-arrow {
   flex: none;
-  margin-left: 6px;
+  margin-left: var(--space-1-5);
   color: var(--text-faint);
 }
 

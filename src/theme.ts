@@ -61,6 +61,14 @@ export const ALLOWED_THEME_TOKENS: ReadonlySet<string> = new Set([
   "--accent-border",
   "--accent-glow",
 
+  // Monochrome Primary Actions & Workbench Surfaces
+  "--btn-primary-bg",
+  "--btn-primary-hover",
+  "--btn-primary-fg",
+  "--tool-panel-bg",
+  "--shimmer-lo",
+  "--shimmer-hi",
+
   // Semantic Status
   "--success",
   "--success-soft",

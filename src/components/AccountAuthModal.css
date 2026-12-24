@@ -5,42 +5,44 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background: rgba(15, 23, 42, 0.42);
+  padding: var(--space-4);
+  background: var(--bg-overlay);
   backdrop-filter: blur(4px);
+  animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
 .acct-auth-card {
-  width: min(500px, 94vw);
-  border-radius: 14px;
+  width: min(500px, calc(100vw - var(--space-4) * 2));
+  border-radius: var(--radius-xl);
   border: 1px solid var(--border-default);
-  background: var(--bg-elevated, var(--bg-surface));
-  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.24);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-dialog);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  animation: ag-dialog-in var(--dur-base) var(--ease-spring);
 }
 
 .acct-auth-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  padding: 16px 18px 14px;
-  border-bottom: 1px solid var(--border-subtle, var(--border-default));
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .acct-auth-title-wrap {
   display: flex;
   align-items: flex-start;
-  gap: 11px;
+  gap: var(--space-3);
   min-width: 0;
 }
 
 .acct-auth-icon {
   width: 32px;
   height: 32px;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   background: var(--accent-soft);
   color: var(--accent);
   display: inline-flex;
@@ -51,14 +53,15 @@
 
 .acct-auth-head h3 {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  line-height: var(--line-control);
   color: var(--text-primary);
 }
 
 .acct-auth-sub {
-  margin: 3px 0 0;
-  font-size: 12px;
+  margin: var(--space-0-5) 0 0;
+  font-size: var(--text-sm);
   color: var(--text-muted);
   word-break: break-all;
 }
@@ -68,9 +71,9 @@
   border: none;
   background: transparent;
   color: var(--text-muted);
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: var(--control-h-md);
+  height: var(--control-h-md);
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -83,20 +86,25 @@
   color: var(--text-primary);
 }
 
+.acct-auth-close:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .acct-auth-body {
-  padding: 16px 18px 18px;
+  padding: var(--space-4) var(--space-5);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
 }
 
 .acct-auth-loading {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 28px 12px;
-  font-size: 13px;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-3);
+  font-size: var(--text-base);
   color: var(--text-secondary);
 }
 
@@ -111,24 +119,24 @@
 }
 
 .acct-auth-step-box {
-  padding: 13px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle, var(--border-default));
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .acct-auth-step-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
 }
 
 .acct-auth-step-desc {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.55;
   color: var(--text-secondary);
 }
@@ -136,40 +144,46 @@
 .acct-auth-url-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
+  gap: var(--space-2);
+  margin-top: var(--space-0-5);
 }
 
 .acct-auth-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 7px 13px;
-  border-radius: 8px;
+  gap: var(--space-1-5);
+  height: var(--control-h-lg);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   text-decoration: none;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
 
 .acct-auth-btn:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: var(--border-strong, var(--border-default));
+  border-color: var(--border-strong);
+}
+
+.acct-auth-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .acct-auth-btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
+  background: var(--btn-primary-bg);
+  border-color: transparent;
+  color: var(--btn-primary-fg);
 }
 
 .acct-auth-btn.primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--btn-primary-hover);
 }
 
 .acct-auth-btn:disabled {
@@ -178,20 +192,20 @@
 }
 
 .acct-auth-waiting-box {
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px dashed var(--accent-border, var(--border-default));
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--accent-border);
   background: color-mix(in srgb, var(--accent) 5%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .acct-auth-waiting-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
   color: var(--text-primary);
 }
 
@@ -201,10 +215,10 @@
   background: transparent;
   padding: 0;
   color: var(--accent);
-  font-size: 12px;
+  font-size: var(--text-sm);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1);
   cursor: pointer;
   align-self: flex-start;
 }
@@ -216,42 +230,44 @@
 .acct-auth-code-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .acct-auth-code-form input {
   width: 100%;
+  height: var(--control-h-lg);
   box-sizing: border-box;
-  padding: 9px 11px;
-  border-radius: 8px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
-  background: var(--bg-input, var(--bg-surface));
+  background: var(--bg-input);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--text-base);
 }
 
 .acct-auth-code-form input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
 }
 
 .acct-auth-form-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
 }
 
 .acct-auth-error {
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--danger-border, var(--danger));
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
   background: var(--danger-soft);
   color: var(--danger);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-2);
 }

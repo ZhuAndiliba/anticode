@@ -1,5 +1,5 @@
 .ag-confirm-dialog {
-  width: min(420px, calc(100vw - 32px));
+  width: min(420px, calc(100vw - var(--space-4) * 2));
   padding: 0;
   margin: auto;
   border: 1px solid var(--border-default);
@@ -26,7 +26,7 @@
 }
 
 .ag-confirm-surface {
-  padding: 20px 22px 18px;
+  padding: var(--space-5);
   display: flex;
   flex-direction: column;
 }
@@ -35,8 +35,8 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
 }
 
 .ag-confirm-emblem {
@@ -68,8 +68,8 @@
 }
 
 .ag-confirm-close {
-  width: 28px;
-  height: 28px;
+  width: var(--control-h-md);
+  height: var(--control-h-md);
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
@@ -97,12 +97,12 @@
   font-size: var(--text-lg);
   font-weight: var(--weight-semibold);
   letter-spacing: -0.015em;
-  line-height: 1.35;
+  line-height: var(--line-control);
   color: var(--text-primary);
 }
 
 .ag-confirm-message {
-  margin: 8px 0 0;
+  margin: var(--space-2) 0 0;
   font-size: var(--text-base);
   line-height: 1.65;
   color: var(--text-secondary);
@@ -114,8 +114,8 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 20px;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
 }
 
 .ag-confirm-actions.has-alternative {
@@ -126,8 +126,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 34px;
-  padding: 0 14px;
+  min-height: var(--control-h-lg);
+  padding: 0 var(--space-4);
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
@@ -157,13 +157,13 @@
 }
 
 .ag-confirm-submit.tone-default {
-  background: var(--accent);
-  color: var(--text-on-accent);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
   box-shadow: var(--shadow-xs);
 }
 
 .ag-confirm-submit.tone-default:hover {
-  background: var(--accent-hover);
+  background: var(--btn-primary-hover);
 }
 
 .ag-confirm-submit.tone-warn {
@@ -188,6 +188,6 @@
 
 .ag-confirm-btn:focus-visible,
 .ag-confirm-close:focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }

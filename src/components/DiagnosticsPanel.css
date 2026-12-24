@@ -14,15 +14,15 @@
   z-index: 40;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: var(--space-6);
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
 .diag-modal-frame {
-  width: min(760px, calc(100vw - 32px));
-  height: min(680px, calc(100vh - 48px));
+  width: min(760px, calc(100vw - var(--space-4) * 2));
+  height: min(680px, calc(100vh - var(--space-6) * 2));
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-xl);
@@ -37,8 +37,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: var(--space-2);
+  min-height: var(--topbar-h);
+  padding: 0 var(--space-4);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   flex: none;
@@ -47,7 +48,7 @@
 .diag-header-title {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: var(--space-2);
   min-width: 0;
   font-size: var(--text-sm);
   color: var(--text-primary);
@@ -59,8 +60,8 @@
 }
 
 .diag-host-chip {
-  font-size: 11px;
-  padding: 1px 7px;
+  font-size: var(--text-xs);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--bg-subtle);
   border: 1px solid var(--border-default);
@@ -74,15 +75,15 @@
 .diag-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-0-5);
   flex: none;
 }
 
 .diag-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 8px 12px;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   overflow-x: auto;
@@ -92,14 +93,15 @@
 .diag-tab-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 6px 10px;
+  height: var(--control-h-md);
+  gap: var(--space-1-5);
+  padding: 0 var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   white-space: nowrap;
   flex: none;
 }
@@ -180,9 +182,9 @@
   flex: 1 1 200px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 9px;
-  height: 32px;
+  gap: var(--space-2);
+  padding: 0 var(--space-2);
+  height: var(--control-h-md);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
   background: var(--bg-input);
@@ -191,7 +193,7 @@
 
 .diag-search-box:focus-within {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-glow);
+  box-shadow: var(--focus-ring);
 }
 
 .diag-search-box input {
@@ -212,21 +214,22 @@
 .diag-filter-pills {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1-5);
   flex-wrap: wrap;
 }
 
 .diag-filter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
+  height: var(--control-h-sm);
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
 }
 
 .diag-filter-pill:hover {
@@ -239,12 +242,12 @@
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .diag-pill-num {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   opacity: 0.85;
   font-variant-numeric: tabular-nums;
 }
@@ -332,8 +335,8 @@
 
 .diag-count-pill {
   font-family: var(--font-mono);
-  font-size: 11px;
-  padding: 1px 7px;
+  font-size: var(--text-xs);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
@@ -386,8 +389,8 @@
 .diag-kind-tag,
 .diag-note-tag,
 .diag-size-pill {
-  font-size: 11px;
-  padding: 1px 6px;
+  font-size: var(--text-xs);
+  padding: var(--space-0-5) var(--space-1-5);
   border-radius: var(--radius-xs);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
@@ -403,9 +406,9 @@
 .diag-status-pill {
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   border: 1px solid transparent;
   white-space: nowrap;
@@ -444,12 +447,12 @@
 
 .diag-cmd-preview {
   display: block;
-  padding: 5px 8px;
+  padding: var(--space-1-5) var(--space-2);
   border-radius: var(--radius-sm);
   background: var(--bg-code);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -460,13 +463,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .diag-item-path {
   display: block;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -479,8 +482,8 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 36px;
-  height: 20px;
+  width: 40px;
+  height: var(--control-h-sm);
   flex: none;
   cursor: pointer;
 }
@@ -503,8 +506,8 @@
 .diag-switch-slider::before {
   content: "";
   position: absolute;
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   left: 3px;
   top: 3px;
   border-radius: 50%;
@@ -519,6 +522,11 @@
 
 .diag-switch input:checked + .diag-switch-slider::before {
   transform: translateX(16px);
+}
+
+.diag-switch input:focus-visible + .diag-switch-slider {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 /* Action Card & Recovery */
@@ -579,7 +587,7 @@
 }
 
 .diag-snapshot-info code {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -607,8 +615,8 @@
 .diag-meta-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
 
@@ -661,7 +669,7 @@
 
 .diag-mem-big {
   font-family: var(--font-mono);
-  font-size: 24px;
+  font-size: var(--text-2xl);
   font-weight: 700;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -714,29 +722,29 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
 }
 
 .diag-mem-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .diag-mem-stat {
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
-  padding: 9px 11px;
+  padding: var(--space-2) var(--space-3);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--space-0-5);
   min-width: 0;
 }
 
 .diag-mem-stat span {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-muted);
 }
 
@@ -813,7 +821,7 @@
 
 .diag-log-count {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -828,12 +836,15 @@
 }
 
 .diag-line-btn {
-  padding: 3px 7px;
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-family: var(--font-mono);
 }
 
@@ -845,7 +856,7 @@
 .diag-line-btn.active {
   background: var(--accent-soft);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .diag-log-viewer {
@@ -856,9 +867,9 @@
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
   background: var(--bg-code);
-  padding: 6px 0;
+  padding: var(--space-1-5) 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.55;
 }
 

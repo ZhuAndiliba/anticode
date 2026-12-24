@@ -92,8 +92,8 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-subtle);
+  background: var(--swarm-panel-header-bg, var(--bg-subtle));
+  border-bottom: 1px solid var(--swarm-panel-header-border, var(--border-subtle));
 }
 
 .swarm-overview-top {
@@ -855,7 +855,7 @@
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.5;
   overflow: hidden;
   white-space: nowrap;
@@ -921,7 +921,7 @@
 .swarm-seq-chip {
   flex: none;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   padding: 1px 5px;
   border-radius: var(--radius-xs);

@@ -5,7 +5,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: min(12vh, 96px) 16px 24px;
+  padding: min(12vh, 96px) var(--space-4) var(--space-6);
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out) both;
@@ -16,7 +16,7 @@
   max-height: min(68vh, 520px);
   display: flex;
   flex-direction: column;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-xl);
   background: var(--bg-elevated);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-dialog);
@@ -27,8 +27,8 @@
 .qo-input-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   flex: none;
@@ -59,8 +59,8 @@
 }
 
 .qo-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: var(--control-h-md);
+  height: var(--control-h-md);
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
@@ -80,8 +80,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 14px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
   background: var(--danger-soft);
   border-bottom: 1px solid var(--danger-border);
   color: var(--danger);
@@ -89,9 +89,12 @@
 }
 
 .qo-retry-btn {
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
   border: 1px solid var(--danger-border);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--danger);
   font-size: var(--text-xs);
@@ -106,11 +109,11 @@
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  padding: var(--space-1-5);
 }
 
 .qo-state {
-  padding: 28px 16px;
+  padding: var(--space-6) var(--space-4);
   text-align: center;
   color: var(--text-muted);
   font-size: var(--text-sm);
@@ -118,10 +121,11 @@
 
 .qo-item {
   width: 100%;
+  min-height: var(--control-h-lg);
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -155,7 +159,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: var(--weight-medium);
   color: var(--text-primary);
 }
 
@@ -174,13 +178,13 @@
   background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--accent);
   font-weight: 700;
-  border-radius: 2px;
-  padding: 0 1px;
+  border-radius: var(--radius-xs);
+  padding: 0 var(--space-0-5);
 }
 
 .qo-recent-tag {
   flex: none;
-  padding: 1px 6px;
+  padding: var(--space-0-5) var(--space-1-5);
   border-radius: var(--radius-pill);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
@@ -192,8 +196,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 7px 12px;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   color: var(--text-muted);
@@ -204,13 +208,13 @@
 .qo-hints {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .qo-hint {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
 }
 
 .qo-hint kbd {
@@ -219,13 +223,13 @@
   justify-content: center;
   min-width: 18px;
   height: 18px;
-  padding: 0 4px;
+  padding: 0 var(--space-1);
   border-radius: var(--radius-xs);
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 
 .qo-count {

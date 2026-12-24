@@ -5,7 +5,7 @@
 .ag-slot-host {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
 }
 
@@ -26,12 +26,12 @@
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: var(--space-1-5);
+  margin-bottom: var(--space-1-5);
 }
 
 .ag-slot-host[data-slot-id="sidebar.section"] {
-  padding: 6px 10px;
+  padding: var(--space-1-5) var(--space-2);
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -43,8 +43,8 @@
 .ag-plugin-error-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
   border: 1px solid var(--danger-border);
   background: var(--danger-soft);
@@ -53,25 +53,25 @@
 }
 
 .ag-plugin-error-card.compact {
-  padding: 8px 10px;
-  gap: 5px;
+  padding: var(--space-2) var(--space-3);
+  gap: var(--space-1);
   font-size: var(--text-xs);
 }
 
 .ag-plugin-error-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   flex-wrap: wrap;
   color: var(--danger);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   font-size: var(--text-sm);
 }
 
 .ag-plugin-error-id {
   font-family: var(--font-mono);
-  font-size: 11px;
-  padding: 1px 6px;
+  font-size: var(--text-xs);
+  padding: var(--space-0-5) var(--space-1-5);
   border-radius: var(--radius-xs);
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
@@ -95,8 +95,7 @@
 
 /* Generic Workspace Plugin View Shell */
 .ag-plugin-view-shell {
-  grid-column: 3;
-  grid-row: 1;
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -107,27 +106,27 @@
 }
 
 .ag-plugin-view-topbar {
-  height: 50px;
-  padding: 0 18px;
+  height: var(--topbar-h);
+  padding: 0 var(--space-4);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
   background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-subtle);
   flex: none;
 }
 
 .ag-plugin-view-heading {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .ag-plugin-view-heading h1 {
   margin: 0;
-  font-size: 15px;
-  font-weight: 650;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -136,8 +135,8 @@
 
 .ag-plugin-view-badge {
   font-family: var(--font-mono);
-  font-size: 11px;
-  padding: 2px 7px;
+  font-size: var(--text-xs);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--bg-subtle);
   border: 1px solid var(--border-default);
@@ -148,7 +147,7 @@
   flex: 1 1 0;
   min-height: 0;
   overflow: auto;
-  padding: 20px 24px;
+  padding: var(--space-5) var(--space-6);
 }
 
 .ag-plugin-view-mount {
@@ -160,8 +159,8 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  padding: 48px 20px;
+  gap: var(--space-3);
+  padding: 48px var(--space-5);
   color: var(--text-muted);
   text-align: center;
 }
@@ -170,17 +169,18 @@
 .ag-rail-plugin-views {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 6px 10px;
+  gap: var(--space-0-5);
+  padding: var(--space-1-5) var(--space-2);
   border-top: 1px solid var(--border-subtle);
 }
 
 .ag-rail-plugin-view-btn {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: var(--space-1-5);
   width: 100%;
-  padding: 6px 9px;
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-2);
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
