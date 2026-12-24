@@ -47,6 +47,8 @@ import type {
   ResolvedRegistryPlugin,
 } from "../plugins/types";
 import { askConfirm } from "./ConfirmDialog";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { Button, ICON_SIZE } from "./ui";
 import "./SettingsPluginsTab.css";
 
 export type SettingsPluginsTabProps = {
@@ -713,6 +715,10 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
       return key in map ? map[key] : prop.default;
     };
     const isBusy = () => savingKey() === key;
+    const enumOptions: SelectOption[] = (prop.enum ?? []).map((opt, idx) => ({
+      value: String(opt),
+      label: prop.enumLabels?.[idx] ?? String(opt),
+    }));
 
     return (
       <div class="plugin-schema-row">
@@ -768,25 +774,20 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   </Show>
                 }
               >
-                <select
+                <CustomSelect
                   id={`plugin-setting-${pluginId}-${key}`}
                   class="plugin-schema-select"
+                  size="md"
+                  surface="input"
+                  ariaLabel={prop.title || key}
                   value={String(currentValue() ?? "")}
+                  options={enumOptions}
                   disabled={isBusy()}
-                  onChange={(ev) => {
-                    const raw = ev.currentTarget.value;
+                  onChange={(raw) => {
                     const matched = prop.enum?.find((item) => String(item) === raw);
                     void updateSchemaSetting(pluginId, key, matched !== undefined ? matched : raw);
                   }}
-                >
-                  <For each={prop.enum ?? []}>
-                    {(opt, idx) => (
-                      <option value={String(opt)}>
-                        {prop.enumLabels?.[idx()] ?? String(opt)}
-                      </option>
-                    )}
-                  </For>
-                </select>
+                />
               </Show>
             }
           >
@@ -1177,15 +1178,15 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                             </button>
                           </Show>
 
-                          <button
-                            type="button"
-                            class="secondary compact danger"
+                          <Button
+                            variant="danger"
+                            size="md"
                             disabled={isBusy()}
                             onClick={() => void handlePurge(plugin)}
                           >
-                            <Trash2 size={12} />
+                            <Trash2 size={ICON_SIZE.xs} />
                             <span>{zh.btnPurge}</span>
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     );
@@ -1796,9 +1797,9 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   >
                     {commonText.cancel}
                   </button>
-                  <button
-                    type="button"
-                    class={pending().trusted ? "primary" : "secondary danger"}
+                  <Button
+                    variant={pending().trusted ? "primary" : "danger"}
+                    size="lg"
                     disabled={installModalBusy()}
                     onClick={() => void confirmPendingInstall()}
                   >
@@ -1807,7 +1808,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                         ? zh.confirmInstallBusy
                         : zh.confirmLocalBusy
                       : zh.confirmInstallSubmit(isUpgrade(), pending().trusted)}
-                  </button>
+                  </Button>
                 </div>
               </div>
             );

@@ -74,6 +74,7 @@ import {
   type PricingCatalogResponse,
 } from "../lib/pricing";
 import { sharedQuotaTracker } from "../lib/quotaTracker";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 import "./UsageOverview.css";
 import { commonText, usageOverviewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -917,6 +918,23 @@ export function UsageOverview(props: UsageOverviewProps) {
     return [...set].sort();
   });
 
+  const hostSelectOptions = createMemo<SelectOption[]>(() =>
+    props.hosts.map((h) => ({
+      value: h.alias,
+      label: `${h.label} (${h.kind === "local" ? commonText.localHost : h.kind === "wsl" ? "WSL" : "SSH"})`,
+    })),
+  );
+
+  const eventModelOptions = createMemo<SelectOption[]>(() => [
+    { value: "all", label: zh.option2 },
+    ...availableEventModels().map((m) => ({ value: m, label: m })),
+  ]);
+
+  const eventScopeOptions: readonly SelectOption[] = [
+    { value: "all", label: zh.option3 },
+    { value: "current", label: zh.option4 },
+  ];
+
   const filteredEvents = createMemo(() => {
     const status = eventFilter();
     const base = status === "error" ? scopedErrorUniverse() : scopedBaseRequests();
@@ -977,24 +995,19 @@ export function UsageOverview(props: UsageOverviewProps) {
 
           <div class="ov-header-right">
             <Show when={!props.embedded && props.hosts.length > 1}>
-              <select
+              <CustomSelect
                 class="ov-select"
-                aria-label={zh.ariaLabel2}
+                size="md"
+                surface="surface"
+                ariaLabel={zh.ariaLabel2}
                 value={selectedHost()}
-                onChange={(e) => {
-                  setSelectedHost(e.currentTarget.value);
+                options={hostSelectOptions()}
+                onChange={(val) => {
+                  setSelectedHost(val);
                   setEventLimit(100);
                   setEventModel("all");
                 }}
-              >
-                <For each={props.hosts}>
-                  {(h) => (
-                    <option value={h.alias}>
-                      {h.label} ({h.kind === "local" ? commonText.localHost : h.kind === "wsl" ? "WSL" : "SSH"})
-                    </option>
-                  )}
-                </For>
-              </select>
+              />
             </Show>
 
             <div class="ov-seg" role="group" aria-label={zh.ariaLabel3}>
@@ -1705,28 +1718,26 @@ export function UsageOverview(props: UsageOverviewProps) {
                 />
               </div>
 
-              <select
+              <CustomSelect
                 class="ov-select"
-                aria-label={zh.ariaLabel8}
+                size="md"
+                surface="surface"
+                ariaLabel={zh.ariaLabel8}
                 value={eventModel()}
-                onChange={(e) => setEventModel(e.currentTarget.value)}
-              >
-                <option value="all">{zh.option2}</option>
-                <For each={availableEventModels()}>
-                  {(m) => <option value={m}>{m}</option>}
-                </For>
-              </select>
+                options={eventModelOptions()}
+                onChange={(val) => setEventModel(val)}
+              />
 
               <Show when={props.activeConversationId}>
-                <select
+                <CustomSelect
                   class="ov-select"
-                  aria-label={zh.ariaLabel9}
+                  size="md"
+                  surface="surface"
+                  ariaLabel={zh.ariaLabel9}
                   value={eventScope()}
-                  onChange={(e) => setEventScope(e.currentTarget.value as "all" | "current")}
-                >
-                  <option value="all">{zh.option3}</option>
-                  <option value="current">{zh.option4}</option>
-                </select>
+                  options={eventScopeOptions}
+                  onChange={(val) => setEventScope(val as "all" | "current")}
+                />
               </Show>
             </div>
 

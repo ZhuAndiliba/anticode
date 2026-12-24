@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
 import { Portal } from "solid-js/web";
+import { ICON_SIZE } from "./ui";
 import "./CustomSelect.css";
 import { customSelectText as zh } from "../locales/zh-CN";
 
@@ -20,6 +21,9 @@ export type SelectOption = {
   description?: string;
   badge?: string;
 };
+
+export type CustomSelectSize = "sm" | "md" | "lg";
+export type CustomSelectSurface = "input" | "surface" | "subtle";
 
 type MenuPosition = {
   left: number;
@@ -36,14 +40,18 @@ const MENU_GAP = 5;
 const MAX_MENU_HEIGHT = 280;
 
 export function CustomSelect(props: {
+  id?: string;
   value: string;
   options: readonly SelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;
   ariaLabel?: string;
+  title?: string;
   placement?: "up" | "down";
   compact?: boolean;
+  size?: CustomSelectSize;
+  surface?: CustomSelectSurface;
   class?: string;
   leadingIcon?: JSX.Element;
 }): JSX.Element {
@@ -56,6 +64,8 @@ export function CustomSelect(props: {
   let rootRef: HTMLDivElement | undefined;
   let triggerRef: HTMLButtonElement | undefined;
   let menuRef: HTMLDivElement | undefined;
+
+  const isCompact = () => Boolean(props.compact || props.size === "sm");
 
   const selectedIndex = createMemo(() =>
     props.options.findIndex((opt) => opt.value === props.value),
@@ -70,12 +80,70 @@ export function CustomSelect(props: {
     if (!triggerRef || typeof window === "undefined") return false;
     const rect = triggerRef.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return false;
-    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+
+    let clipTop = 0;
+    let clipBottom = window.innerHeight;
+    let clipLeft = 0;
+    let clipRight = window.innerWidth;
+
+    let ancestor: HTMLElement | null = triggerRef.parentElement;
+    while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+      const style = window.getComputedStyle(ancestor);
+      const oy = style.overflowY;
+      const ox = style.overflowX;
+      const clipsY = oy === "auto" || oy === "scroll" || oy === "clip";
+      const clipsX = ox === "auto" || ox === "scroll" || ox === "clip";
+      if (clipsY || clipsX) {
+        const aRect = ancestor.getBoundingClientRect();
+        if (aRect.width <= 0 || aRect.height <= 0) return false;
+        if (clipsY) {
+          clipTop = Math.max(clipTop, aRect.top);
+          clipBottom = Math.min(clipBottom, aRect.bottom);
+        }
+        if (clipsX) {
+          clipLeft = Math.max(clipLeft, aRect.left);
+          clipRight = Math.min(clipRight, aRect.right);
+        }
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    if (!triggerRef.closest(".topbar, .settings-topbar, .ag-plugin-view-topbar, .ov-header, dialog, .ag-modal")) {
+      const shell = triggerRef.closest<HTMLElement>(
+        ".settings-shell, .workspace-shell, .ag-plugin-view-shell",
+      );
+      const bar = shell?.querySelector<HTMLElement>(
+        ":scope > .topbar, :scope > .settings-topbar, :scope > .ag-plugin-view-topbar",
+      );
+      if (bar) {
+        const barRect = bar.getBoundingClientRect();
+        if (
+          barRect.width > 0 &&
+          barRect.height > 0 &&
+          barRect.right > rect.left &&
+          barRect.left < rect.right
+        ) {
+          clipTop = Math.max(clipTop, barRect.bottom);
+        }
+      }
+    }
+
+    if (clipBottom <= clipTop || clipRight <= clipLeft) {
+      return false;
+    }
+
+    const visibleTop = Math.max(rect.top, clipTop);
+    const visibleBottom = Math.min(rect.bottom, clipBottom);
+    const visibleLeft = Math.max(rect.left, clipLeft);
+    const visibleRight = Math.min(rect.right, clipRight);
+    const minVisibleH = Math.min(rect.height * 0.5, 12);
+    const minVisibleW = Math.min(rect.width * 0.5, 12);
+    if (visibleBottom - visibleTop < minVisibleH || visibleRight - visibleLeft < minVisibleW) {
       return false;
     }
 
     const spaceBelow = window.innerHeight - rect.bottom - VIEWPORT_PAD - MENU_GAP;
-    const spaceAbove = rect.top - VIEWPORT_PAD - MENU_GAP;
+    const spaceAbove = rect.top - Math.max(VIEWPORT_PAD, clipTop + VIEWPORT_PAD) - MENU_GAP;
     const preferred = props.placement ?? "down";
 
     let direction: "up" | "down" = preferred;
@@ -90,11 +158,15 @@ export function CustomSelect(props: {
     const maxWidth = Math.max(160, Math.min(360, window.innerWidth - VIEWPORT_PAD * 2));
     const minWidth = Math.min(
       maxWidth,
-      Math.max(Math.ceil(rect.width), props.compact ? 196 : 220),
+      Math.max(Math.ceil(rect.width), isCompact() ? 140 : 168),
     );
+    const measuredWidth =
+      menuRef && menuRef.offsetWidth > 0
+        ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.offsetWidth)))
+        : minWidth;
     const left = Math.max(
       VIEWPORT_PAD,
-      Math.min(Math.round(rect.left), Math.round(window.innerWidth - VIEWPORT_PAD - minWidth)),
+      Math.min(Math.round(rect.left), Math.round(window.innerWidth - VIEWPORT_PAD - measuredWidth)),
     );
 
     setMenuPos({
@@ -128,7 +200,11 @@ export function CustomSelect(props: {
     setOpen(true);
 
     requestAnimationFrame(() => {
-      updateMenuPosition();
+      if (!open()) return;
+      if (!updateMenuPosition()) {
+        closeMenu(false);
+        return;
+      }
       scrollActiveOptionIntoView(targetIndex);
     });
   }
@@ -313,15 +389,23 @@ export function CustomSelect(props: {
         "is-open": open(),
         "is-compact": Boolean(props.compact),
         "is-disabled": Boolean(props.disabled),
+        "ag-select--sm": props.size === "sm",
+        "ag-select--md": props.size === "md",
+        "ag-select--lg": props.size === "lg",
+        "ag-select--surface-input": props.surface === "input",
+        "ag-select--surface-surface": props.surface === "surface",
+        "ag-select--surface-subtle": props.surface === "subtle",
       }}
     >
       <button
         ref={triggerRef}
+        id={props.id}
         type="button"
         role="combobox"
         class="ag-select-trigger"
         disabled={props.disabled}
         aria-label={props.ariaLabel}
+        title={props.title ?? selectedOption()?.label}
         aria-haspopup="listbox"
         aria-expanded={open()}
         aria-controls={open() ? listboxId : undefined}
@@ -352,7 +436,11 @@ export function CustomSelect(props: {
           {(badge) => <span class="ag-select-trigger-badge">{badge()}</span>}
         </Show>
 
-        <ChevronDown class="ag-select-chevron" size={13} aria-hidden="true" />
+        <ChevronDown
+          class="ag-select-chevron"
+          size={isCompact() ? ICON_SIZE.xs : ICON_SIZE.sm}
+          aria-hidden="true"
+        />
       </button>
 
       <Show when={open() && menuPos()}>
@@ -367,7 +455,7 @@ export function CustomSelect(props: {
               classList={{
                 "is-up": pos().direction === "up",
                 "is-down": pos().direction === "down",
-                "is-compact": Boolean(props.compact),
+                "is-compact": isCompact(),
               }}
               style={{
                 left: `${pos().left}px`,
@@ -418,7 +506,7 @@ export function CustomSelect(props: {
                         </div>
                         <span class="ag-select-check" aria-hidden="true">
                           <Show when={isSelected()}>
-                            <Check size={13} />
+                            <Check size={isCompact() ? ICON_SIZE.xs : ICON_SIZE.sm} />
                           </Show>
                         </span>
                       </div>

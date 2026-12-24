@@ -79,6 +79,9 @@ export function ModalShell(rawProps: ModalShellProps): JSX.Element {
         return;
       }
       if (event.key === "Escape") {
+        if (document.querySelector(".ag-select-popover")) {
+          return;
+        }
         if (props.closeOnEscape && props.onClose) {
           event.preventDefault();
           props.onClose();

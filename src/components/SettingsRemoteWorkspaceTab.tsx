@@ -24,8 +24,14 @@ import type {
   TrustedRemoteClientDevice,
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 import "./SettingsMobileLinkTab.css";
 import "./SettingsRemoteWorkspaceTab.css";
+
+const BIND_HOST_OPTIONS: readonly SelectOption[] = [
+  { value: "0.0.0.0", label: "0.0.0.0（允许局域网与公网端口转发连入）" },
+  { value: "127.0.0.1", label: "127.0.0.1（仅限本机 / SSH 隧道 / 反向代理）" },
+];
 
 export type SettingsRemoteWorkspaceTabProps = {
   searchQuery?: string;
@@ -682,25 +688,17 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
           </div>
           <div class="mobile-link-field">
             <label for="rw-bind">监听网卡</label>
-            <select
+            <CustomSelect
               id="rw-bind"
+              class="remote-ws-select"
+              ariaLabel="监听网卡"
               value={bindHostDraft()}
-              onChange={(e) => {
-                setBindHostDraft(e.currentTarget.value);
+              options={BIND_HOST_OPTIONS}
+              onChange={(val) => {
+                setBindHostDraft(val);
                 setHostFormDirty(true);
               }}
-              style={{
-                padding: "8px 10px",
-                "border-radius": "var(--radius-sm)",
-                border: "1px solid var(--border-default)",
-                background: "var(--bg-input)",
-                color: "var(--text-primary)",
-                "font-size": "13px",
-              }}
-            >
-              <option value="0.0.0.0">0.0.0.0（允许局域网与公网端口转发连入）</option>
-              <option value="127.0.0.1">127.0.0.1（仅限本机 / SSH 隧道 / 反向代理）</option>
-            </select>
+            />
           </div>
         </div>
 

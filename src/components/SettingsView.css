@@ -245,6 +245,13 @@
   color: var(--danger);
 }
 
+.settings-banner-content {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .filter-bar {
   display: flex;
   align-items: center;
@@ -1475,6 +1482,13 @@
   flex: 1 1 260px;
 }
 
+.general-setting-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: none;
+}
+
 .general-setting-row > input[type="checkbox"] {
   width: 16px;
   height: 16px;
@@ -1814,6 +1828,11 @@
   accent-color: var(--accent);
   box-shadow: none;
   cursor: pointer;
+}
+
+.general-range-control input[type="range"]:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .general-range-badge {

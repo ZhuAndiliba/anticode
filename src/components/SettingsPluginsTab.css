@@ -860,8 +860,7 @@
   flex: none;
 }
 
-.plugin-schema-input,
-.plugin-schema-select {
+.plugin-schema-input {
   min-width: 170px;
   height: var(--control-h-md);
   padding: 0 var(--space-3);
@@ -872,11 +871,15 @@
   font-size: var(--text-sm);
 }
 
-.plugin-schema-input:focus,
-.plugin-schema-select:focus {
+.plugin-schema-input:focus {
   outline: none;
   border-color: var(--border-focus);
   box-shadow: var(--focus-ring);
+}
+
+.plugin-schema-select {
+  min-width: 170px;
+  max-width: 260px;
 }
 
 .plugin-schema-input.numeric {

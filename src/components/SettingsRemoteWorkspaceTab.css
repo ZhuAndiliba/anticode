@@ -110,3 +110,7 @@
   gap: var(--space-2);
   flex-shrink: 0;
 }
+
+.remote-ws-select {
+  width: 100%;
+}

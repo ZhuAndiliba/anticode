@@ -2601,12 +2601,27 @@ export function SettingsView(props: SettingsViewProps) {
                     <strong>{zh.draftStorage}</strong>
                     <p>{zh.draftStorageHint}</p>
                   </div>
-                  <input type="checkbox" aria-label={zh.draftStorage} checked={props.settings.persistComposerDrafts === true}
-                    disabled={savingSettings()}
-                    onChange={(event) => void updateSettings({ persistComposerDrafts: event.currentTarget.checked })} />
-                  <button type="button" class="secondary compact" onClick={() => void props.onClearComposerDrafts()}>
-                    {zh.clearComposerDrafts}
-                  </button>
+                  <div class="general-setting-controls">
+                    <label class="switch" aria-label={zh.draftStorage}>
+                      <input
+                        type="checkbox"
+                        aria-label={zh.draftStorage}
+                        checked={props.settings.persistComposerDrafts === true}
+                        disabled={savingSettings()}
+                        onChange={(event) =>
+                          void updateSettings({ persistComposerDrafts: event.currentTarget.checked })
+                        }
+                      />
+                      <span class="switch-slider" />
+                    </label>
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      onClick={() => void props.onClearComposerDrafts()}
+                    >
+                      {zh.clearComposerDrafts}
+                    </button>
+                  </div>
                 </div>
               </div>
 

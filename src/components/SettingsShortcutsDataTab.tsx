@@ -18,6 +18,7 @@ import {
   type StorageStats,
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
+import { Button, ICON_SIZE } from "./ui";
 import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
 import {
   CURRENT_KEYBINDINGS_VERSION,
@@ -278,11 +279,16 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       </div>
 
       <Show when={error()}>
-        <div class="notice error">{error()}</div>
+        <div class="settings-banner error" role="alert">
+          <span>{error()}</span>
+        </div>
       </Show>
       <Show when={notice()}>
-        <div class="notice ok">
-          <Check size={13} /> {notice()}
+        <div class="settings-banner success" role="status">
+          <span class="settings-banner-content">
+            <Check size={ICON_SIZE.sm} />
+            <span>{notice()}</span>
+          </span>
         </div>
       </Show>
 
@@ -456,15 +462,15 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
 
         <div class="storage-footer">
           <span class="storage-total">{zh.storageTotal}{formatBytes(stats()?.totalBytes ?? 0)}</span>
-          <button
-            type="button"
-            class="danger compact"
+          <Button
+            variant="danger"
+            size="md"
             disabled={clearing() || (!clearLogs() && !clearConvCache() && !clearSnapshots())}
             onClick={() => void handleClearCaches()}
           >
-            <Trash2 size={13} />
+            <Trash2 size={ICON_SIZE.sm} />
             {clearing() ? zh.danger : zh.danger2}
-          </button>
+          </Button>
         </div>
       </div>
     </section>

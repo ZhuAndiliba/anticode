@@ -317,10 +317,14 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       </div>
 
       <Show when={error()}>
-        <div class="notice error">{error()}</div>
+        <div class="settings-banner error" role="alert">
+          <span>{error()}</span>
+        </div>
       </Show>
       <Show when={notice()}>
-        <div class="notice ok">{notice()}</div>
+        <div class="settings-banner success" role="status">
+          <span>{notice()}</span>
+        </div>
       </Show>
 
       {/* Quick actions bar */}
