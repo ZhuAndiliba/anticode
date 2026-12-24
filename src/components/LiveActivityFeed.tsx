@@ -13,6 +13,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCle
 import "./LiveActivityFeed.css";
 import { commonText, liveActivityFeedText as zh } from "../locales/zh-CN";
 import { basename } from "../lib/paths";
+import { isQuietLiveActivityKind } from "../lib/turnFolds";
 
 export type ActivityStatus =
   | "running"
@@ -125,9 +126,9 @@ export function LiveActivityFeed(props: LiveActivityFeedProps): JSX.Element {
     return items.filter((it, idx) => {
       const k = it.kind.trim().toLowerCase();
       if (k === "commentary" || k === "focus") return false;
-      // Only show a thinking row when it is actively running as the latest step;
+      // Only show a thinking/reasoning row when it is actively running as the latest step;
       // omit completed intermediate thinking rows so multi-step turns stay quiet.
-      if (k === "thinking" || k === "reasoning") {
+      if (isQuietLiveActivityKind(k)) {
         return Boolean(props.streaming) && idx === lastIdx && isItemActive(it.status);
       }
       return true;

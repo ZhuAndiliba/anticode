@@ -77,7 +77,8 @@ export interface HeightMotionAnimationLike {
 }
 
 export interface HeightMotionElementLike {
-  getBoundingClientRect?: () => { top: number; height: number };
+  getBoundingClientRect?: () => { top: number; height: number; width?: number };
+  childElementCount?: number;
   offsetTop?: number;
   offsetHeight?: number;
   animate?: (
@@ -384,9 +385,9 @@ function readEntryHeight(entry: ResizeObserverEntryLike): number | null {
 
 function readElementRect(
   el: HeightMotionElementLike,
-  measureRect?: (el: HeightMotionElementLike) => { top: number; height: number },
+  measureRect?: (el: HeightMotionElementLike) => { top: number; height: number; width?: number },
   entry?: ResizeObserverEntryLike,
-): { top: number; height: number } {
+): { top: number; height: number; width?: number } {
   if (measureRect) {
     return measureRect(el);
   }
@@ -395,6 +396,7 @@ function readElementRect(
     return {
       top: Number.isFinite(rect.top) ? rect.top : 0,
       height: Number.isFinite(rect.height) ? rect.height : 0,
+      width: typeof rect.width === "number" && Number.isFinite(rect.width) ? rect.width : undefined,
     };
   }
   const entryHeight = entry ? readEntryHeight(entry) : null;
@@ -406,6 +408,25 @@ function readElementRect(
         ? el.offsetHeight
         : 0),
   };
+}
+
+/**
+ * Determine whether a measured rect represents a genuinely laid-out element.
+ * Allows 0px height strictly when the element has positive layout width and zero child elements
+ * (e.g. an empty virtualized message slot), while rejecting detached/display:none 0x0 elements.
+ */
+function isMeasurableElementRect(
+  el: HeightMotionElementLike,
+  rect: { height: number; width?: number },
+): boolean {
+  if (!Number.isFinite(rect.height) || rect.height < 0) return false;
+  if (rect.height > 0) return true;
+  return (
+    typeof rect.width === "number" &&
+    Number.isFinite(rect.width) &&
+    rect.width > 0 &&
+    el.childElementCount === 0
+  );
 }
 
 function safeCancel(animation: HeightMotionAnimationLike | null): void {
@@ -611,15 +632,16 @@ export function createHeightMotionController(
             ? deltaFromArmed
             : 0;
       const effectivePrevHeight = hasArmedDelta ? prevHeight : lastReportedHeight;
+      const measurable = isMeasurableElementRect(item.element, measured);
       const isInitialReport =
-        reportInitialMeasurements && !item.initialReported && measured.height > 0;
+        reportInitialMeasurements && !item.initialReported && measurable;
       if (!isRealDelta && !isInitialReport) {
         continue;
       }
       if (isRealDelta) {
         hasRealHeightChange = true;
       }
-      if (measured.height > 0) {
+      if (measurable) {
         item.initialReported = true;
       }
       batch.push({
@@ -797,7 +819,7 @@ export function createHeightMotionController(
     const batch: HeightMotionMeasureEntry[] = [];
     for (const item of itemsByKey.values()) {
       const measured = readElementRect(item.element, measureRect);
-      if (!Number.isFinite(measured.height) || measured.height <= 0) continue;
+      if (!isMeasurableElementRect(item.element, measured)) continue;
       const prevHeight = item.lastRect.height;
       const deltaHeight = measured.height - prevHeight;
       item.lastRect = {

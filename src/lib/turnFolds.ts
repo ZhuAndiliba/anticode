@@ -522,10 +522,34 @@ function classifyLiveKind(item: TurnLiveActivity, workspaceRoot?: string | null)
   if (normKind === "agent" || normKind === "subagent") {
     return { action: "agent", target: item.detail?.trim() || item.label.trim() || undefined };
   }
-  if (normKind === "thinking" || normKind === "reasoning" || normKind === "focus" || normKind === "commentary") {
+  if (isQuietLiveActivityKind(normKind)) {
     return { action: "thinking", target: item.detail?.trim() || item.label.trim() || undefined };
   }
   return classifyToolLabel(item.label, workspaceRoot);
+}
+
+/**
+ * Returns true for quiet/non-tool live activity kinds (thinking, reasoning, focus, commentary).
+ */
+export function isQuietLiveActivityKind(kind: string): boolean {
+  const norm = kind.trim().toLowerCase();
+  return (
+    norm === "thinking" ||
+    norm === "reasoning" ||
+    norm === "thought" ||
+    norm === "focus" ||
+    norm === "commentary"
+  );
+}
+
+/**
+ * Returns true if any live activity item represents a concrete tool/command/agent step.
+ */
+export function hasConcreteLiveActivity(
+  items: readonly Pick<TurnLiveActivity, "kind">[] | null | undefined,
+): boolean {
+  if (!items || items.length === 0) return false;
+  return items.some((item) => !isQuietLiveActivityKind(item.kind));
 }
 
 /**

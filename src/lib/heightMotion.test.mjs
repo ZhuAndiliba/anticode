@@ -846,3 +846,33 @@ test("20. re-arming same trigger after synchronous DOM mutation preserves pre-mu
     { transform: "translateY(0)" },
   ]);
 });
+
+test("21. reportInitialMeasurements reports 0px for laid-out empty slot while skipping 0x0 hidden element", () => {
+  const { FakeResizeObserver, instances } = createFakeResizeObserverEnv();
+  const batches = [];
+  const emptyLaidOut = {
+    rect: { top: 0, height: 0 },
+    childElementCount: 0,
+    getBoundingClientRect: () => ({ top: 0, height: 0, width: 760 }),
+  };
+  const hiddenDetached = {
+    rect: { top: 0, height: 0 },
+    childElementCount: 0,
+    getBoundingClientRect: () => ({ top: 0, height: 0, width: 0 }),
+  };
+
+  const controller = createHeightMotionController({
+    ResizeObserverCtor: FakeResizeObserver,
+    reportInitialMeasurements: true,
+    onMeasureBatch(entries) {
+      batches.push(entries.map((e) => ({ key: e.key, nextHeight: e.nextHeight })));
+    },
+  });
+
+  controller.observeItem(0, "empty-laid-out", emptyLaidOut);
+  controller.observeItem(1, "hidden-zero", hiddenDetached);
+  instances[0].emit([emptyLaidOut, hiddenDetached]);
+
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0], [{ key: "empty-laid-out", nextHeight: 0 }]);
+});

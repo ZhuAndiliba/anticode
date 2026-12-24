@@ -136,7 +136,7 @@ import {
 } from "./components/AssistantTimeline";
 import { SubagentLayer, SubagentUnderlay, type SubagentDescriptor } from "./components/SubagentLayer";
 import { Button, ICON_SIZE } from "./components/ui";
-import { formatTurnDuration } from "./lib/turnFolds";
+import { formatTurnDuration, hasConcreteLiveActivity } from "./lib/turnFolds";
 import { BtwSideChat, type BtwSideThread as UiBtwSideThread, type BtwTurn } from "./components/BtwSideChat";
 import {
   ChatComposer,
@@ -5356,87 +5356,15 @@ function App() {
           if (Math.abs(el.scrollTop - targetBottom) >= 1) {
             el.scrollTop = targetBottom;
           }
-          lastReadingViewport = readViewport(el);
-          syncReadingBottomDistance(el);
-          if (el.scrollTop !== untrack(virtualScrollTop)) {
-            setVirtualScrollTop(el.scrollTop);
-          }
         } else if (res.scrollDelta !== 0) {
           el.scrollTop += res.scrollDelta;
-          lastReadingViewport = readViewport(el);
-          syncReadingBottomDistance(el);
-          setVirtualScrollTop(el.scrollTop);
-        } else {
-          lastReadingViewport = readViewport(el);
-          syncReadingBottomDistance(el);
-          if (el.scrollTop !== untrack(virtualScrollTop)) {
-            setVirtualScrollTop(el.scrollTop);
-          }
         }
+        syncReadingViewportState(el);
       }
       if (!isPaused) {
         scroll();
       }
     }
-  }
-
-  const pendingInitialMeasures = new Map<
-    string,
-    { chatKey: string; index: () => number; el: HTMLElement }
-  >();
-  let initialMeasureFrame = 0;
-
-  function cancelInitialMeasureFallback(keepChatKey?: string) {
-    if (keepChatKey === undefined) {
-      if (initialMeasureFrame) {
-        cancelAnimationFrame(initialMeasureFrame);
-        initialMeasureFrame = 0;
-      }
-      pendingInitialMeasures.clear();
-      return;
-    }
-    for (const [key, item] of pendingInitialMeasures) {
-      if (item.chatKey !== keepChatKey) {
-        pendingInitialMeasures.delete(key);
-      }
-    }
-    if (pendingInitialMeasures.size === 0 && initialMeasureFrame) {
-      cancelAnimationFrame(initialMeasureFrame);
-      initialMeasureFrame = 0;
-    }
-  }
-
-  function scheduleInitialMeasureFallback(
-    rowChatKey: string,
-    rowKey: string,
-    index: () => number,
-    el: HTMLElement,
-  ) {
-    pendingInitialMeasures.set(rowKey, { chatKey: rowChatKey, index, el });
-    if (initialMeasureFrame) return;
-    initialMeasureFrame = requestAnimationFrame(() => {
-      initialMeasureFrame = 0;
-      if (pendingInitialMeasures.size === 0) return;
-      const activeChatKey = untrack(chatKey);
-      const batch: { key: string; index: number; size: number }[] = [];
-      for (const [key, item] of pendingInitialMeasures) {
-        if (item.chatKey !== activeChatKey || !item.el.isConnected) continue;
-        const off = virtualFeed.getOffsetByKey(key);
-        if (!off || off.measured) continue;
-        const rect = item.el.getBoundingClientRect();
-        const idx = untrack(item.index);
-        const isLaidOut =
-          rect.width > 0 &&
-          Number.isFinite(rect.height) &&
-          rect.height >= 0 &&
-          (rect.height > 0 || item.el.childElementCount === 0);
-        if (idx >= 0 && isLaidOut) {
-          batch.push({ key, index: idx, size: rect.height });
-        }
-      }
-      pendingInitialMeasures.clear();
-      if (batch.length > 0) applyVirtualMeasuredBatch(batch);
-    });
   }
 
   const heightMotion = createHeightMotionController({
@@ -5448,7 +5376,6 @@ function App() {
     },
   });
   onCleanup(() => {
-    cancelInitialMeasureFallback();
     heightMotion.dispose();
   });
 
@@ -5533,7 +5460,6 @@ function App() {
       () => [chatKey(), (chat()?.messages.length ?? 0) === 0] as const,
       ([key, isEmpty], prev) => {
         if (!prev || key !== prev[0] || (isEmpty && !prev[1])) {
-          cancelInitialMeasureFallback(isEmpty ? undefined : key);
           heightMotion.disarm();
           heightMotion.cancelAll();
           longSelectionCtrl?.cancelPendingSelectAll();
@@ -5744,6 +5670,14 @@ function App() {
     }
   }
 
+  function syncReadingViewportState(el: HTMLElement) {
+    lastReadingViewport = readViewport(el);
+    syncReadingBottomDistance(el);
+    if (el.scrollTop !== untrack(virtualScrollTop)) {
+      setVirtualScrollTop(el.scrollTop);
+    }
+  }
+
   function pauseReading(el: HTMLElement) {
     readingPositions.set(activeReadingKey, { kind: "anchor", anchor: captureReadingAnchor(el) });
     syncReadingBottomDistance(el);
@@ -5874,11 +5808,7 @@ function App() {
     if (Math.abs(delta) >= 1) {
       el.scrollTop += delta;
     }
-    if (el.scrollTop !== untrack(virtualScrollTop)) {
-      setVirtualScrollTop(el.scrollTop);
-    }
-    lastReadingViewport = readViewport(el);
-    syncReadingBottomDistance(el);
+    syncReadingViewportState(el);
     if (plan.jumped || plan.stopAtPrompt) {
       explicitReadingId = undefined;
       pauseReading(el);
@@ -6019,8 +5949,7 @@ function App() {
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     const nextScrollTop = Math.max(0, Math.min(maxScroll, relTarget + listTop));
     el.scrollTop = nextScrollTop;
-    setVirtualScrollTop(el.scrollTop);
-    lastReadingViewport = readViewport(el);
+    syncReadingViewportState(el);
     return true;
   }
 
@@ -6048,8 +5977,7 @@ function App() {
     if (!el?.contains(target) || activeReadingKey !== readingKey()) return;
     explicitReadingId = undefined;
     el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3;
-    setVirtualScrollTop(el.scrollTop);
-    lastReadingViewport = readViewport(el);
+    syncReadingViewportState(el);
     pauseReading(el);
   }
 
@@ -8561,22 +8489,25 @@ function App() {
                               onPointerDown={(event) => {
                                 const el = event.currentTarget;
                                 pointerActiveInConversation = true;
-                                markUserScrollInput();
-                                if (event.target !== el || activeReadingKey !== readingKey() || readingPaused()) return;
                                 const rect = el.getBoundingClientRect();
                                 const scrollbarWidth = el.offsetWidth - el.clientWidth;
                                 const onScrollbar =
-                                  scrollbarWidth > 0
+                                  event.target === el &&
+                                  (scrollbarWidth > 0
                                     ? event.clientX >= rect.left + el.clientWidth
-                                    : event.clientX >= rect.right - 14;
-                                if (
-                                  onScrollbar &&
-                                  shouldUnanchorOnUserInput({
-                                    kind: "scrollbar-drag",
-                                    maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
-                                  })
-                                ) {
-                                  pauseReading(el);
+                                    : event.clientX >= rect.right - 14);
+                                if (onScrollbar) {
+                                  markUserScrollInput();
+                                  if (
+                                    activeReadingKey === readingKey() &&
+                                    !readingPaused() &&
+                                    shouldUnanchorOnUserInput({
+                                      kind: "scrollbar-drag",
+                                      maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+                                    })
+                                  ) {
+                                    pauseReading(el);
+                                  }
                                 }
                               }}>
                               <div class="conversation-content" ref={setMessageContentEl}>
@@ -8636,7 +8567,6 @@ function App() {
                                   }
                                 >
                                   <Show when={(chat()?.messages.length ?? 0) > 0 ? chatKey() : undefined} keyed>
-                                    {(mountedChatKey) => (
                                     <div
                                       class="conversation-virtual-list"
                                       ref={(el) => {
@@ -8697,11 +8627,7 @@ function App() {
                                                       heightMotion.observeItem(idx, rowKey, motionEl);
                                                     }
                                                   });
-                                                  scheduleInitialMeasureFallback(mountedChatKey, rowKey, index, el);
                                                   onCleanup(() => {
-                                                    if (pendingInitialMeasures.get(rowKey)?.el === el) {
-                                                      pendingInitialMeasures.delete(rowKey);
-                                                    }
                                                     heightMotion.unobserveItem(rowKey);
                                                   });
                                                 }}
@@ -8786,20 +8712,10 @@ function App() {
                                                           <Show when={true}>
                                                             {(() => {
                                                               const hasSegments = () => (message().segments?.length ?? 0) > 0;
-                                                              const hasConcreteLiveActivity = () =>
-                                                                (chat()?.liveActivities ?? []).some((item) => {
-                                                                  const k = item.kind.trim().toLowerCase();
-                                                                  return (
-                                                                    k !== "thinking" &&
-                                                                    k !== "reasoning" &&
-                                                                    k !== "focus" &&
-                                                                    k !== "commentary"
-                                                                  );
-                                                                });
                                                               const showPlainLiveFeed = () =>
                                                                 showLiveFeed() &&
                                                                 !hasSegments() &&
-                                                                (!message().text?.trim() || hasConcreteLiveActivity());
+                                                                (!message().text?.trim() || hasConcreteLiveActivity(chat()?.liveActivities));
                                                               const copyBody = () => extractNextButtons(message().text).body;
                                                               const canShowTurnFooter = () => !isStreamingThis() && Boolean(message().text);
                                                               const canForkTurn = () =>
@@ -8962,7 +8878,6 @@ function App() {
                                         }}
                                       </For>
                                     </div>
-                                    )}
                                   </Show>
                                   <Show when={pendingUserEcho[chatKey()]}>
                                     {(echo) => (

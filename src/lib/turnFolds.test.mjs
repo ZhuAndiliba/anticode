@@ -8,7 +8,9 @@ import {
   defaultTurnFoldOpen,
   extractEditedFilesFromSegment,
   formatTurnDuration,
+  hasConcreteLiveActivity,
   isErrorSegment,
+  isQuietLiveActivityKind,
   isThinkingSegment,
   normalizeEditedFilePath,
   parseDurationTextMs,
@@ -338,6 +340,26 @@ test("running turn picks the highest-priority active step for LiveActivityRow", 
     segments: [{ kind: "text", text: "我先跑一下测试。" }],
   });
   assert.equal(streamingTextWithRunningTool?.id, "cmd2");
+
+  // 3d. Shared concrete activity predicate filters quiet thinking/focus/commentary kinds
+  assert.equal(isQuietLiveActivityKind("thinking"), true);
+  assert.equal(isQuietLiveActivityKind("Focus"), true);
+  assert.equal(isQuietLiveActivityKind("command"), false);
+  assert.equal(
+    hasConcreteLiveActivity([
+      { kind: "thinking" },
+      { kind: "focus" },
+      { kind: "commentary" },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasConcreteLiveActivity([
+      { kind: "thinking" },
+      { kind: "command" },
+    ]),
+    true,
+  );
 
   // 4. Non-running turn returns null
   assert.equal(pickActiveStep({ streaming: false, liveActivities: [], segments: [] }), null);
