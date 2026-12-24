@@ -120,6 +120,7 @@ import { For, Show, batch, createEffect, createMemo, createSelector, createSigna
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { AccountAuthModal } from "./components/AccountAuthModal";
+import { HostAvatarBadge } from "./components/HostAvatarBadge";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
 import {
@@ -1157,9 +1158,19 @@ function App() {
   const [nativeSuggestionCache, setNativeSuggestionCache] = createSignal<Record<string, string[]>>({});
   const [nativeSuggestionUnsupportedHosts, setNativeSuggestionUnsupportedHosts] = createSignal<Set<string>>(new Set());
   const nativeSuggestionInFlight = new Set<string>();
-  function clearNativeSuggestionHostState(host: string) {
+  const nativeSuggestionRetried = new Set<string>();
+  const [nativeSuggestionRetryTick, setNativeSuggestionRetryTick] = createSignal(0);
+  function clearNativeSuggestionHostState(host?: string) {
     setNativeSuggestionUnsupportedHosts((prev) => resetNativeSuggestionHostState(prev, host));
+    if (!host) {
+      nativeSuggestionRetried.clear();
+      setNativeSuggestionCache({});
+      return;
+    }
     const prefix = `${host}:`;
+    for (const k of Array.from(nativeSuggestionRetried)) {
+      if (k.startsWith(prefix)) nativeSuggestionRetried.delete(k);
+    }
     setNativeSuggestionCache((prev) => {
       let changed = false;
       const next: Record<string, string[]> = {};
@@ -1665,16 +1676,31 @@ function App() {
   });
 
   // Poll User Quota & LS Memory for active online host
+  const quotaLastSyncedAt = new Map<string, number>();
+
   async function refreshHostQuota(host: string) {
     if (!host || sessions[hostKey(host)]?.phase !== "online") return;
+    const key = hostKey(host);
+    quotaLastSyncedAt.set(key, Date.now());
     try {
       const data = await invoke<UserQuotaSummary>("get_user_quota", { host });
       if (data?.email) {
         sharedQuotaTracker.recordAccount(host, data.email);
       }
-      setQuotaByHost(hostKey(host), data);
+      setQuotaByHost(key, data);
+      quotaLastSyncedAt.set(key, Date.now());
     } catch {
       // Non-fatal quota poll error
+    }
+  }
+
+  function ensureHostQuotaFresh(host: string) {
+    if (!host || sessions[hostKey(host)]?.phase !== "online") return;
+    const key = hostKey(host);
+    const lastAt = quotaLastSyncedAt.get(key) ?? 0;
+    const staleMs = quotaByHost[key] ? 45_000 : 10_000;
+    if (Date.now() - lastAt >= staleMs) {
+      void refreshHostQuota(host);
     }
   }
 
@@ -2747,6 +2773,7 @@ function App() {
       } else {
         sharedQuotaTracker.recordLogout(host);
         setQuotaByHost(hostKey(host), null);
+        quotaLastSyncedAt.delete(hostKey(host));
         setSessions(hostKey(host), "models", []);
       }
     })
@@ -3491,6 +3518,7 @@ function App() {
       upgrading: false,
     });
     setQuotaByHost(hostKey(host), null);
+    quotaLastSyncedAt.delete(hostKey(host));
     setLsMemoryByHost(hostKey(host), null);
     setHistory(hostKey(host), { items: hostHistory(host).items, loading: false, error: undefined });
     if (selectedHost() === host) {
@@ -4516,6 +4544,7 @@ function App() {
       await invoke("logout_account", { host: alias });
       sharedQuotaTracker.recordLogout(alias);
       setQuotaByHost(hostKey(alias), null);
+      quotaLastSyncedAt.delete(hostKey(alias));
       setSessions(hostKey(alias), "models", []);
       showToast("已退出登录，可随时重新登录或切换账号", "success");
     } catch (err) {
@@ -7171,6 +7200,7 @@ function App() {
   });
 
   createEffect(() => {
+    void nativeSuggestionRetryTick();
     const ctx = activeReplySuggestionContext();
     if (ctx.phase !== "online") return;
     const cache = nativeSuggestionCache();
@@ -7224,10 +7254,17 @@ function App() {
           return;
         }
         const items = parseNativeSuggestedUserInput(res.suggestedUserInput);
+        if (items.length === 0 && res.stepIndex < 0 && !nativeSuggestionRetried.has(ctx.cacheKey)) {
+          nativeSuggestionRetried.add(ctx.cacheKey);
+          window.setTimeout(() => {
+            setNativeSuggestionRetryTick((n) => n + 1);
+          }, 1200);
+          return;
+        }
         setNativeSuggestionCache((prev) => ({ ...prev, [ctx.cacheKey]: items }));
       })
-      .catch(() => {
-        // Silent fallback: never show toast on optional native suggestion failure
+      .catch((err) => {
+        console.warn("[replySuggestions] get_suggested_user_input failed:", err);
       })
       .finally(() => {
         nativeSuggestionInFlight.delete(ctx.cacheKey);
@@ -7677,6 +7714,12 @@ function App() {
                               <span class={`kind-pill compact kind-${host.kind}`}>{hostKindLabel(host.kind)}</span>
                             </Show>
                           </button>
+                          <HostAvatarBadge
+                            hostLabel={host.label}
+                            online={hostOnline()}
+                            quota={quotaByHost[hostKey(host.alias)]}
+                            onHoverSync={() => ensureHostQuotaFresh(host.alias)}
+                          />
                           <button
                             class="icon host-add-btn"
                             title={t.sidebar.addProjectFolder}
@@ -7899,8 +7942,15 @@ function App() {
                     await refresh();
                   }}
                   onSettingsSaved={(saved) => {
+                    const prev = settings();
                     const normalized = normalizeAppSettings(saved);
                     setSettings(normalized);
+                    if (
+                      prev.replySuggestionSource !== normalized.replySuggestionSource ||
+                      prev.showReplySuggestions !== normalized.showReplySuggestions
+                    ) {
+                      clearNativeSuggestionHostState();
+                    }
                     const eff = normalized.defaultEffort;
                     if (eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh") {
                       setSelectedEffort(eff);
@@ -7914,6 +7964,7 @@ function App() {
                   accountBusyHost={accountBusyHost()}
                   runWithHostKeyRetry={runWithHostKeyRetry}
                   onRemoteConnectionChanged={(connected) => void handleRemoteConnectionChanged(connected)}
+                  onLsVersionActivated={(alias) => clearNativeSuggestionHostState(alias)}
                 />
               }
             >

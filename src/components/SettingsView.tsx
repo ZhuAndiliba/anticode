@@ -341,6 +341,7 @@ export type SettingsViewProps = {
   onAccountLogout?: (alias: string) => Promise<void> | void;
   accountBusyHost?: string | null;
   onRemoteConnectionChanged?: (connected: boolean) => void;
+  onLsVersionActivated?: (alias: string) => void;
 };
 
 export function SettingsView(props: SettingsViewProps) {
@@ -775,6 +776,7 @@ export function SettingsView(props: SettingsViewProps) {
         invoke<LsStatus>("ls_activate", { host: alias, version }),
       );
       setLsStatuses(key, updated);
+      props.onLsVersionActivated?.(alias);
       const isOnline = props.sessions[key]?.phase === "online";
       const displayVer = formatLsVersion(version);
       showNotice(

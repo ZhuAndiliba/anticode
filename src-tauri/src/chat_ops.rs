@@ -454,11 +454,12 @@ pub async fn get_suggested_user_input(
     cascade_id: &str,
 ) -> Result<SuggestedUserInputResult> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
+    let short_id = &cascade_id[..cascade_id.len().min(8)];
     let resp = match remote
         .unary_with_timeout(
             "GetSuggestedUserInput",
             json!({ "cascadeId": cascade_id }),
-            Duration::from_secs(8),
+            Duration::from_secs(15),
         )
         .await
     {
@@ -466,12 +467,28 @@ pub async fn get_suggested_user_input(
         Err(err) => {
             let msg = format!("{err:#}");
             if is_suggested_user_input_unsupported_message(&msg) {
+                crate::logging::info(&format!(
+                    "get_suggested_user_input cascade={short_id} supported=false reason={msg}"
+                ));
                 return Ok(unsupported_suggested_user_input());
             }
+            crate::logging::info(&format!(
+                "get_suggested_user_input cascade={short_id} err={msg}"
+            ));
             return Err(err);
         }
     };
-    Ok(parse_suggested_user_input_response(&resp))
+    let parsed = parse_suggested_user_input_response(&resp);
+    let raw_keys: Vec<&str> = resp
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    crate::logging::info(&format!(
+        "get_suggested_user_input cascade={short_id} supported=true step_index={} len={} keys={raw_keys:?}",
+        parsed.step_index,
+        parsed.suggested_user_input.chars().count()
+    ));
+    Ok(parsed)
 }
 
 // Move conversation project
