@@ -2144,6 +2144,13 @@ export const approvalCardText = {
     PERMISSION_SCOPE_CONVERSATION: "当前对话里的同类请求不再询问",
     PERMISSION_SCOPE_WORKSPACE: "当前工作区里的同类请求不再询问",
   } as Record<string, string>,
+  multiSelectBadge: "可多选",
+  skipQuestion: "跳过此题",
+  skippedQuestion: "已跳过",
+  writeInPlaceholder: "其他回答（可选，直接输入补充）",
+  cancelQuestion: "取消",
+  submitAnswers: "提交回答",
+  submitAnswersTitle: "提交所选答案给智能体继续执行",
 };
 
 export const pluginSlotText = {

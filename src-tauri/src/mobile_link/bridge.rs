@@ -222,7 +222,6 @@ struct SessionPreferences {
 struct PendingInteractionEntry {
     request_id: String,
     approval: PendingApproval,
-    raw_spec: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -2614,11 +2613,6 @@ fn step_to_mobile_tool_item(step: &Value, project_path: &str) -> Option<Value> {
 fn extract_pending_interaction(snapshot: &RawTrajectorySnapshot) -> Option<PendingInteractionEntry> {
     for (idx, step) in &snapshot.waiting_steps {
         if let Some(approval) = chat::pending_approval(&snapshot.trajectory_id, *idx, step) {
-            let raw_spec = step
-                .get("requestedInteraction")
-                .and_then(|v| v.get(&approval.variant))
-                .cloned()
-                .unwrap_or(Value::Null);
             let request_id = format!(
                 "{}:{}:{}",
                 approval.trajectory_id, approval.step_index, approval.variant
@@ -2626,7 +2620,6 @@ fn extract_pending_interaction(snapshot: &RawTrajectorySnapshot) -> Option<Pendi
             return Some(PendingInteractionEntry {
                 request_id,
                 approval,
-                raw_spec,
             });
         }
     }
@@ -2635,11 +2628,6 @@ fn extract_pending_interaction(snapshot: &RawTrajectorySnapshot) -> Option<Pendi
             continue;
         }
         if let Some(approval) = chat::pending_approval(&snapshot.trajectory_id, idx as u32, step) {
-            let raw_spec = step
-                .get("requestedInteraction")
-                .and_then(|v| v.get(&approval.variant))
-                .cloned()
-                .unwrap_or(Value::Null);
             let request_id = format!(
                 "{}:{}:{}",
                 approval.trajectory_id, approval.step_index, approval.variant
@@ -2647,7 +2635,6 @@ fn extract_pending_interaction(snapshot: &RawTrajectorySnapshot) -> Option<Pendi
             return Some(PendingInteractionEntry {
                 request_id,
                 approval,
-                raw_spec,
             });
         }
     }
@@ -2657,49 +2644,21 @@ fn extract_pending_interaction(snapshot: &RawTrajectorySnapshot) -> Option<Pendi
 fn encode_pending_interaction(entry: &PendingInteractionEntry) -> Value {
     let a = &entry.approval;
     if a.variant == "askQuestion"
-        && let Some(questions) = entry
-            .raw_spec
-            .get("questions")
-            .and_then(Value::as_array)
-            .filter(|q| !q.is_empty())
+        && let Some(questions) = a.questions.as_deref().filter(|q| !q.is_empty())
     {
         let encoded_qs: Vec<Value> = questions
             .iter()
             .map(|q| {
-                let prompt = q
-                    .get("question")
-                    .or_else(|| q.get("prompt"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("请选择");
-                let header = q.get("header").and_then(Value::as_str).unwrap_or("");
                 let opts: Vec<Value> = q
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|o| {
-                                let label = o.get("label").and_then(Value::as_str)?;
-                                let mut obj = json!({ "label": label });
-                                if let Some(desc) =
-                                    o.get("description").and_then(Value::as_str).filter(|s| !s.is_empty())
-                                {
-                                    obj["description"] = json!(desc);
-                                }
-                                Some(obj)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .options
+                    .iter()
+                    .map(|o| json!({ "label": o.text }))
+                    .collect();
                 let mut q_obj = json!({
-                    "prompt": prompt,
+                    "prompt": q.question,
                     "options": opts,
                 });
-                if !header.is_empty() {
-                    q_obj["header"] = json!(header);
-                }
-                if q.get("multiSelect").and_then(Value::as_bool) == Some(true)
-                    || q.get("allowMultiple").and_then(Value::as_bool) == Some(true)
-                {
+                if q.is_multi_select {
                     q_obj["multiple"] = json!(true);
                 }
                 q_obj["other"] = json!("其他");
@@ -2802,21 +2761,65 @@ fn decode_mobile_answer_to_approval(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let list = picks
-                .into_iter()
-                .map(|p| {
-                    let selected: Vec<String> = p
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
+            let questions = entry.approval.questions.as_deref().unwrap_or(&[]);
+            let list = if !questions.is_empty() {
+                questions
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, q)| {
+                        let chosen: Vec<&str> = picks
+                            .get(idx)
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let mut selected_ids = Vec::new();
+                        let mut write_in_parts = Vec::new();
+                        for item in chosen {
+                            let trimmed = item.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Some(opt) = q
+                                .options
+                                .iter()
+                                .find(|o| o.id == trimmed || o.text == trimmed)
+                            {
+                                if !selected_ids.contains(&opt.id) {
+                                    selected_ids.push(opt.id.clone());
+                                }
+                            } else {
+                                write_in_parts.push(trimmed);
+                            }
+                        }
+                        let write_in = write_in_parts.join("；");
+                        let q_skipped = selected_ids.is_empty() && write_in.is_empty();
+                        json!({
+                            "question": q.question,
+                            "options": q.options,
+                            "isMultiSelect": q.is_multi_select,
+                            "selectedOptionIds": selected_ids,
+                            "writeInResponse": write_in,
+                            "skipped": q_skipped,
                         })
-                        .unwrap_or_default();
-                    json!({ "selectedOptions": selected })
-                })
-                .collect();
+                    })
+                    .collect()
+            } else {
+                picks
+                    .into_iter()
+                    .map(|p| {
+                        let selected: Vec<String> = p
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        json!({ "selectedOptionIds": selected })
+                    })
+                    .collect()
+            };
             Some(list)
         };
         return Ok(ApprovalResponse {
@@ -3103,11 +3106,11 @@ mod tests {
             command_line: Some("rm -rf build".into()),
             path_uri: None,
             supports_scope: false,
+            questions: None,
         };
         let entry = PendingInteractionEntry {
             request_id: "traj-1:4:runCommand".into(),
             approval,
-            raw_spec: json!({}),
         };
         let encoded = encode_pending_interaction(&entry);
         assert_eq!(encoded["t"], "approval");
@@ -3129,5 +3132,48 @@ mod tests {
         )
         .unwrap();
         assert!(!deny.confirm);
+
+        let q_approval = PendingApproval {
+            trajectory_id: "traj-2".into(),
+            step_index: 5,
+            variant: "askQuestion".into(),
+            title: "approval.askQuestion".into(),
+            detail: Some("请确认版本".into()),
+            command_line: None,
+            path_uri: None,
+            supports_scope: false,
+            questions: Some(vec![crate::chat::AskQuestionEntry {
+                question: "新版本号定为多少？".into(),
+                options: vec![
+                    crate::chat::AskQuestionOption {
+                        id: "opt_0".into(),
+                        text: "0.3.13".into(),
+                    },
+                    crate::chat::AskQuestionOption {
+                        id: "opt_1".into(),
+                        text: "0.4.0".into(),
+                    },
+                ],
+                is_multi_select: false,
+            }]),
+        };
+        let q_entry = PendingInteractionEntry {
+            request_id: "traj-2:5:askQuestion".into(),
+            approval: q_approval,
+        };
+        let q_encoded = encode_pending_interaction(&q_entry);
+        assert_eq!(q_encoded["t"], "question");
+        assert_eq!(q_encoded["questions"][0]["options"][1]["label"], "0.4.0");
+
+        let q_decoded = decode_mobile_answer_to_approval(
+            &q_entry,
+            &json!({"t": "question", "picks": [["0.4.0"]]}),
+        )
+        .unwrap();
+        assert!(q_decoded.confirm);
+        let responses = q_decoded.responses.unwrap();
+        assert_eq!(responses[0]["selectedOptionIds"], json!(["opt_1"]));
+        assert_eq!(responses[0]["writeInResponse"], "");
+        assert_eq!(responses[0]["skipped"], false);
     }
 }

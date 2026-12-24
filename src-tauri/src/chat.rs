@@ -4329,6 +4329,22 @@ pub async fn discard_diff_in_roots(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskQuestionOption {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskQuestionEntry {
+    pub question: String,
+    pub options: Vec<AskQuestionOption>,
+    #[serde(default)]
+    pub is_multi_select: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
@@ -4340,6 +4356,74 @@ pub struct PendingApproval {
     pub command_line: Option<String>,
     pub path_uri: Option<String>,
     pub supports_scope: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<AskQuestionEntry>>,
+}
+
+fn parse_ask_questions(spec: &Value, step: &Value) -> Option<Vec<AskQuestionEntry>> {
+    let raw_questions = spec
+        .get("questions")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| {
+            step.get("askQuestion")
+                .and_then(|v| v.get("questions"))
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })?;
+    let mut entries = Vec::with_capacity(raw_questions.len());
+    for q in raw_questions {
+        let Some(question) = q
+            .get("question")
+            .or_else(|| q.get("prompt"))
+            .and_then(string)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let is_multi_select = q
+            .get("isMultiSelect")
+            .or_else(|| q.get("multiSelect"))
+            .or_else(|| q.get("allowMultiple"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let options = q
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        if let Some(text) = string(item) {
+                            return Some(AskQuestionOption {
+                                id: text.to_owned(),
+                                text: text.to_owned(),
+                            });
+                        }
+                        let text = item
+                            .get("text")
+                            .or_else(|| item.get("label"))
+                            .and_then(string)?;
+                        let id = item
+                            .get("id")
+                            .and_then(string)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("option_{idx}"));
+                        Some(AskQuestionOption {
+                            id,
+                            text: text.to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.push(AskQuestionEntry {
+            question,
+            options,
+            is_multi_select,
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
 }
 
 pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option<PendingApproval> {
@@ -4354,6 +4438,7 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
     let mut command_line = None;
     let mut path_uri = None;
     let mut supports_scope = false;
+    let mut questions = None;
     let detail = match variant.as_str() {
         "runCommand" => {
             let command = &step["runCommand"];
@@ -4375,7 +4460,11 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
         "mcp" => string(&step["mcpTool"]["toolCall"]["name"])
             .or_else(|| string(&step["mcpTool"]["serverName"])),
         "elicitation" => string(&spec["message"]),
-        "deploy" | "askQuestion" => string(&step["metadata"]["toolSummary"]),
+        "askQuestion" => {
+            questions = parse_ask_questions(spec, step);
+            string(&step["metadata"]["toolSummary"])
+        }
+        "deploy" => string(&step["metadata"]["toolSummary"]),
         variant if CONFIRM_VARIANTS.contains(&variant) => string(&step["metadata"]["toolSummary"]),
         _ => return None,
     };
@@ -4388,6 +4477,7 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
         command_line: command_line.map(str::to_owned),
         path_uri: path_uri.map(str::to_owned),
         supports_scope,
+        questions,
     })
 }
 
@@ -6325,6 +6415,7 @@ mod tests {
                     command_line: command_line.map(str::to_owned),
                     path_uri: path_uri.map(str::to_owned),
                     supports_scope,
+                    questions: None,
                 })
             );
             let from_snapshot = approvals.clone();
@@ -6391,6 +6482,36 @@ mod tests {
                 json!({"confirm": true}),
                 json!({"confirm": true}),
             ),
+            (
+                "askQuestion",
+                json!({
+                    "confirm": true,
+                    "responses": [{
+                        "question": "新版本号定为多少？",
+                        "options": [{"id": "opt_0", "text": "0.4.0"}],
+                        "isMultiSelect": false,
+                        "selectedOptionIds": ["opt_0"],
+                        "writeInResponse": "",
+                        "skipped": false
+                    }]
+                }),
+                json!({
+                    "cancelled": false,
+                    "responses": [{
+                        "question": "新版本号定为多少？",
+                        "options": [{"id": "opt_0", "text": "0.4.0"}],
+                        "isMultiSelect": false,
+                        "selectedOptionIds": ["opt_0"],
+                        "writeInResponse": "",
+                        "skipped": false
+                    }]
+                }),
+            ),
+            (
+                "askQuestion",
+                json!({"confirm": false}),
+                json!({"cancelled": true}),
+            ),
         ];
         for (variant, mut response, expected) in cases {
             response["variant"] = json!(variant);
@@ -6406,6 +6527,59 @@ mod tests {
                 body
             );
         }
+    }
+
+    #[test]
+    fn parses_ask_question_entries_from_spec_and_step_fallback() {
+        let step = json!({
+            "requestedInteraction": {
+                "askQuestion": {
+                    "questions": [
+                        {
+                            "question": "新版本号定为多少？",
+                            "isMultiSelect": false,
+                            "options": [
+                                {"id": "opt_0", "text": "0.3.13"},
+                                {"id": "opt_1", "text": "0.4.0"}
+                            ]
+                        },
+                        {
+                            "question": "需要执行哪些发布动作？",
+                            "isMultiSelect": true,
+                            "options": [
+                                {"id": "tag", "text": "推送标签"},
+                                {"id": "draft", "text": "草稿构建"}
+                            ]
+                        }
+                    ]
+                }
+            },
+            "metadata": {"toolSummary": "请确认发布配置"}
+        });
+        let approval = pending_approval("traj-ask", 7, &step).expect("askQuestion approval");
+        assert_eq!(approval.variant, "askQuestion");
+        assert_eq!(approval.detail.as_deref(), Some("请确认发布配置"));
+        let questions = approval.questions.expect("parsed questions");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].question, "新版本号定为多少？");
+        assert!(!questions[0].is_multi_select);
+        assert_eq!(questions[0].options[1].id, "opt_1");
+        assert_eq!(questions[0].options[1].text, "0.4.0");
+        assert!(questions[1].is_multi_select);
+
+        let fallback_step = json!({
+            "requestedInteraction": {"askQuestion": {}},
+            "askQuestion": {
+                "questions": [
+                    {
+                        "question": "继续吗？",
+                        "options": [{"id": "yes", "text": "继续"}]
+                    }
+                ]
+            }
+        });
+        let fallback = pending_approval("traj-ask", 8, &fallback_step).expect("fallback approval");
+        assert_eq!(fallback.questions.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]
