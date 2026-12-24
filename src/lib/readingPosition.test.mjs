@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  captureVirtualReadingAnchor,
   childReadingFolds,
   createTemporaryCascadeId,
   isTemporaryCascadeId,
@@ -12,6 +13,8 @@ import {
   readingScrollPlan,
   readingTailStamp,
   sentPromptPosition,
+  shouldUnanchorOnUserInput,
+  virtualReadingOffsetOf,
   visitConversation,
 } from "./readingPosition.ts";
 
@@ -131,4 +134,37 @@ test("temporary conversation IDs stay isolated from persisted cascade IDs and mi
     locations: [loc("real-1"), loc(temp2)],
     index: 1,
   });
+});
+
+test("shouldUnanchorOnUserInput releases bottom following on upward wheel, nav keys, and scrollbar drag", () => {
+  assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -10, maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: 12, maxScroll: 400 }), false);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "wheel", deltaY: -10, maxScroll: 0 }), false);
+
+  assert.equal(shouldUnanchorOnUserInput({ kind: "keydown", key: "PageUp", maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "keydown", key: "ArrowUp", maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "keydown", key: "Home", maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "keydown", key: "ArrowDown", maxScroll: 400 }), false);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "keydown", key: "ArrowUp", maxScroll: 400, inEditable: true }), false);
+
+  assert.equal(shouldUnanchorOnUserInput({ kind: "scrollbar-drag", maxScroll: 400 }), true);
+  assert.equal(shouldUnanchorOnUserInput({ kind: "scrollbar-drag", maxScroll: 0 }), false);
+});
+
+test("captureVirtualReadingAnchor and virtualReadingOffsetOf mirror DOM anchor geometry without DOM nodes", () => {
+  const offsets = [
+    { key: "you:1", start: 0, end: 80 },
+    { key: "assistant:1:0", start: 80, end: 260 },
+    { key: "you:2", start: 260, end: 360 },
+  ];
+  assert.equal(captureVirtualReadingAnchor([], 0), undefined);
+  assert.deepEqual(captureVirtualReadingAnchor(offsets, 0), { id: "you:1", offset: 0 });
+  assert.deepEqual(captureVirtualReadingAnchor(offsets, 110), { id: "assistant:1:0", offset: -30 });
+  assert.deepEqual(captureVirtualReadingAnchor(offsets, 500), { id: "you:2", offset: -240 });
+
+  const byKey = new Map(offsets.map((o) => [o.key, o]));
+  const offsetOf = virtualReadingOffsetOf((id) => byKey.get(id), 110);
+  assert.equal(offsetOf("assistant:1:0"), -30);
+  assert.equal(offsetOf("you:2"), 150);
+  assert.equal(offsetOf("missing"), undefined);
 });

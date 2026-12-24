@@ -12,7 +12,17 @@ import { initPlatform, macDragRegion } from "./lib/platform";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
 import { canChatInScope, canDispatchToTarget, canStartNewChatOnHost, resolveNewChatProjectPath } from "./lib/chatScope";
-import { appendReplySuggestion } from "./lib/replySuggestions";
+import {
+  appendReplySuggestion,
+  buildNativeSuggestionCacheKey,
+  isStaleNativeSuggestionResponse,
+  normalizeReplySuggestionSource,
+  parseNativeSuggestedUserInput,
+  recordNativeSuggestionSupport,
+  resetNativeSuggestionHostState,
+  resolveReplySuggestions,
+  shouldFetchNativeSuggestion,
+} from "./lib/replySuggestions";
 import {
   appendDraftParts,
   composerDraftFromMessageEdit,
@@ -50,7 +60,20 @@ import {
   type ConversationApprovalOverride,
   type ConversationApprovalOverrides,
 } from "./lib/conversationApproval";
-import { createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
+import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, shouldUnanchorOnUserInput, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
+import {
+  buildMinimapModelEntries,
+  computeScrollToIndexTop,
+  computeVirtualRange,
+  createVirtualFeedState,
+  estimateMessageHeight,
+  findActiveMinimapIndex,
+  type MinimapModelEntry,
+  type ScrollToIndexAlign,
+  type VirtualItemOffset,
+} from "./lib/virtualFeed";
+import { createHeightMotionController, type HeightMotionElementLike } from "./lib/heightMotion";
+import { attachLongSelection, extractMessagePlainText, type ElementLike, type LongSelectionController } from "./lib/longSelection";
 import { createFileCandidateService, type FileCandidate } from "./lib/fileCandidates";
 import {
   AlertTriangle,
@@ -59,17 +82,20 @@ import {
   ArrowDown,
   ArrowUpRight,
   Bug,
+  Check,
   ChevronRight,
   CircleHelp,
   Code2,
   Compass,
   Copy,
+  CornerDownRight,
   ExternalLink,
   Folder,
   FolderOpen,
   FolderPlus,
   GitBranch,
   GitCompareArrows,
+  GitFork,
   Layers,
   LayoutGrid,
   ListChecks,
@@ -78,6 +104,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  Quote,
   RefreshCw,
   Search,
   Settings,
@@ -101,7 +128,15 @@ import {
   isHtmlFilePath,
   isImageFilePath,
 } from "./components/ArtifactViewerModal";
-import { AssistantTimeline, type HistorySegment } from "./components/AssistantTimeline";
+import {
+  AssistantTimeline,
+  type AssistantTimelineTurnLabels,
+  type HistorySegment,
+  type SubagentOpenInfo,
+} from "./components/AssistantTimeline";
+import { SubagentLayer, SubagentUnderlay, type SubagentDescriptor } from "./components/SubagentLayer";
+import { Button, ICON_SIZE } from "./components/ui";
+import { formatTurnDuration } from "./lib/turnFolds";
 import { BtwSideChat, type BtwSideThread as UiBtwSideThread, type BtwTurn } from "./components/BtwSideChat";
 import {
   ChatComposer,
@@ -135,6 +170,7 @@ import {
 } from "./components/GlobalSearchModal";
 import { GoalAndStepsBar, type GoalState } from "./components/GoalAndStepsBar";
 import { HostKeyModal, parseHostKeyError } from "./components/HostKeyModal";
+import { LightboxModal, type LightboxItem } from "./components/LightboxModal";
 import { LiveActivityFeed } from "./components/LiveActivityFeed";
 import {
   extractNextButtons,
@@ -181,7 +217,19 @@ import {
 } from "./lib/usageOverview";
 import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
-import { commonText, closeGuard, diffReviewText, editorText, messages as t, projectSidebarTreeText, serverUpdate } from "./locales/zh-CN";
+import {
+  assistantTimelineText,
+  commonText,
+  closeGuard,
+  diffReviewText,
+  editorText,
+  lightboxText,
+  mermaidBlockText,
+  messages as t,
+  projectSidebarTreeText,
+  serverUpdate,
+  subagentLayerText,
+} from "./locales/zh-CN";
 import { extractCitationDisplayPath, parseFileLocation, splitFilePath, toProjectRelativePath } from "./lib/paths";
 import {
   deleteWorkspace as deleteWorkspaceApi,
@@ -243,6 +291,7 @@ import {
   type Sidebar,
   type SlashCommandItem,
   type StreamTelemetry,
+  type SuggestedUserInputResult,
   type TargetKind,
   type UserQuotaSummary,
   type Workspace,
@@ -259,6 +308,8 @@ const WorkspaceSearchPanel = lazy(() =>
 );
 const ProjectFiles = lazy(() => import("./project-files"));
 const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
+import "./styles/tokens.css";
+import "./styles/primitives.css";
 import "./style.css";
 import { mainViewText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";
@@ -293,7 +344,92 @@ type Chat = {
   speedHistory?: number[];
   lastErrorDiagnosis?: UiErrorDiagnosis | null;
   lastActivityAt?: number;
+  turnStartedAtMs?: number;
+  lastTurnDurationMs?: number;
 };
+
+type LoadedConversationResponse = {
+  cascadeId: string;
+  status: string;
+  stepCount: number;
+  messages: Message[];
+  workspacePaths?: string[];
+};
+
+type SwarmTranscriptEntry = {
+  role: "user" | "agent" | "error";
+  text: string;
+};
+
+type ActiveSubagentView = SubagentDescriptor & {
+  host: string;
+  project: string;
+  parentCascadeId: string;
+  cascadeId?: string | null;
+  swarmMember?: string | null;
+  fallbackDetail?: string | null;
+  loading: boolean;
+  error: string | null;
+  messages: Message[];
+  transcriptEntries: SwarmTranscriptEntry[];
+};
+
+const ASSISTANT_TURN_LABELS: AssistantTimelineTurnLabels = {
+  runningElapsed: assistantTimelineText.runningElapsed,
+  completedSummary: assistantTimelineText.completedSummary,
+  completedStepsOnly: assistantTimelineText.completedStepsOnly,
+  editedFilesCount: assistantTimelineText.editedFilesCount,
+  liveWaiting: assistantTimelineText.liveWaiting,
+  expandDetails: assistantTimelineText.expandDetails,
+  collapseDetails: assistantTimelineText.collapseDetails,
+};
+
+const CASCADE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CONVERSATION_URI_RE = /conversation:\/\/([a-zA-Z0-9_-]{8,})/i;
+
+function isLikelyCascadeId(raw?: string | null): boolean {
+  const s = (raw ?? "").trim();
+  if (!s || /\s/.test(s)) return false;
+  if (CASCADE_UUID_RE.test(s)) return true;
+  return s.length >= 20 && /^[a-zA-Z0-9_-]+$/.test(s) && /\d/.test(s);
+}
+
+function extractConversationIdFromDetail(detail?: string | null): string | null {
+  if (!detail) return null;
+  const m = CONVERSATION_URI_RE.exec(detail);
+  return m?.[1]?.trim() || null;
+}
+
+function formatCompactTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
+
+function resolveTurnTiming(
+  prevChat: Chat | undefined,
+  effectiveRunning: boolean,
+  now: number,
+): { turnStartedAtMs?: number; lastTurnDurationMs?: number } {
+  const wasPending = Boolean(prevChat?.pending);
+  if (effectiveRunning) {
+    return {
+      turnStartedAtMs: prevChat?.turnStartedAtMs ?? now,
+      lastTurnDurationMs: prevChat?.lastTurnDurationMs,
+    };
+  }
+  if (wasPending && prevChat?.turnStartedAtMs) {
+    return {
+      turnStartedAtMs: undefined,
+      lastTurnDurationMs: Math.max(0, now - prevChat.turnStartedAtMs),
+    };
+  }
+  return {
+    turnStartedAtMs: undefined,
+    lastTurnDurationMs: prevChat?.lastTurnDurationMs,
+  };
+}
 type ChatEvent =
   | { type: "started"; cascadeId: string }
   | { type: "reply"; text: string }
@@ -972,11 +1108,23 @@ function App() {
   const [workspaceMode, setWorkspaceMode] = createSignal<"agent" | "ide">(readStoredMode());
   const [compactRailOpen, setCompactRailOpen] = createSignal(false);
   let compactRailToggle: HTMLButtonElement | undefined;
+  let shellRef: HTMLDivElement | undefined;
+  let workspaceRef: HTMLDivElement | undefined;
   let workspaceRail: HTMLElement | undefined;
+  const [railOpen, setRailOpen] = createSignal(true);
   const compactRailQuery = window.matchMedia("(max-width: 960px)");
+  const [isCompactRail, setIsCompactRail] = createSignal(compactRailQuery.matches);
   function handleCompactRailResize(event: MediaQueryListEvent) {
+    setIsCompactRail(event.matches);
     if (!event.matches) setCompactRailOpen(false);
   }
+  const railCollapsed = () =>
+    isCompactRail() && view() === "workspace" ? !compactRailOpen() : !railOpen();
+  let railDragStart = 0;
+  let railDragDraft = 0;
+  let splitDragStart = 0;
+  let splitDragDraft = 0;
+  let splitDragMode: "agent" | "ide" = "agent";
   onMount(() => compactRailQuery.addEventListener("change", handleCompactRailResize));
   onCleanup(() => compactRailQuery.removeEventListener("change", handleCompactRailResize));
   createEffect(() => {
@@ -1003,6 +1151,26 @@ function App() {
   const [chatFindOpen, setChatFindOpen] = createSignal(false);
   const [quickOpenVisible, setQuickOpenVisible] = createSignal(false);
   const [artifactPreviewPath, setArtifactPreviewPath] = createSignal<string | null>(null);
+  const [lightboxItem, setLightboxItem] = createSignal<LightboxItem | null>(null);
+  const [nativeSuggestionCache, setNativeSuggestionCache] = createSignal<Record<string, string[]>>({});
+  const [nativeSuggestionUnsupportedHosts, setNativeSuggestionUnsupportedHosts] = createSignal<Set<string>>(new Set());
+  const nativeSuggestionInFlight = new Set<string>();
+  function clearNativeSuggestionHostState(host: string) {
+    setNativeSuggestionUnsupportedHosts((prev) => resetNativeSuggestionHostState(prev, host));
+    const prefix = `${host}:`;
+    setNativeSuggestionCache((prev) => {
+      let changed = false;
+      const next: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }
   const [accountAuthModalHost, setAccountAuthModalHost] = createSignal<string | null>(null);
   const [accountBusyHost, setAccountBusyHost] = createSignal<string | null>(null);
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
@@ -1369,7 +1537,15 @@ function App() {
       closeCompactRail();
     } else {
       setCompactRailOpen(true);
-      restoreOverlayFocus(workspaceRail);
+      queueMicrotask(() => restoreOverlayFocus(workspaceRail));
+    }
+  }
+
+  function toggleRail() {
+    if (isCompactRail()) {
+      toggleCompactRail();
+    } else {
+      setRailOpen((prev) => !prev);
     }
   }
   const chat = () => chats[chatKey()];
@@ -1712,6 +1888,7 @@ function App() {
 
   function resetRail() {
     setRailWidth(DEFAULT_RAIL_WIDTH);
+    shellRef?.style.setProperty("--rail-width", `${DEFAULT_RAIL_WIDTH}px`);
     writeStorage(STORAGE_RAIL_WIDTH, String(DEFAULT_RAIL_WIDTH));
   }
 
@@ -1734,9 +1911,11 @@ function App() {
   function resetWorkspaceSplit() {
     if (workspaceMode() === "ide") {
       setIdeChatWidth(DEFAULT_IDE_CHAT_WIDTH);
+      workspaceRef?.style.setProperty("--ide-chat-width", `${DEFAULT_IDE_CHAT_WIDTH}px`);
       writeStorage(STORAGE_IDE_CHAT_WIDTH, String(DEFAULT_IDE_CHAT_WIDTH));
     } else {
       setInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+      workspaceRef?.style.setProperty("--inspector-width", `${DEFAULT_INSPECTOR_WIDTH}px`);
       writeStorage(STORAGE_INSPECTOR_WIDTH, String(DEFAULT_INSPECTOR_WIDTH));
     }
   }
@@ -2916,6 +3095,8 @@ function App() {
             event.diffs.length > 0 || !resolvedProject || hydrated
               ? event.diffs
               : (prevChat?.diffs ?? []);
+          const now = Date.now();
+          const timing = resolveTurnTiming(prevChat, effectiveRunning, now);
           if (prevChat && prevMsgs.length === mergedMsgs.length) {
             for (let i = 0; i < mergedMsgs.length; i++) {
               if (mergedMsgs[i] !== prevMsgs[i]) {
@@ -2933,7 +3114,9 @@ function App() {
               planSteps: event.planSteps,
               lastErrorDiagnosis: event.running ? null : (prevChat.lastErrorDiagnosis ?? null),
               error: event.error ?? undefined,
-              lastActivityAt: Date.now(),
+              lastActivityAt: now,
+              turnStartedAtMs: timing.turnStartedAtMs,
+              lastTurnDurationMs: timing.lastTurnDurationMs,
             });
           } else {
             setChats(finalKey, {
@@ -2950,11 +3133,15 @@ function App() {
               speedHistory: prevChat?.speedHistory ?? [],
               lastErrorDiagnosis: event.running ? null : (prevChat?.lastErrorDiagnosis ?? null),
               error: event.error ?? undefined,
-              lastActivityAt: Date.now(),
+              lastActivityAt: now,
+              turnStartedAtMs: timing.turnStartedAtMs,
+              lastTurnDurationMs: timing.lastTurnDurationMs,
             });
           }
         } else {
           // Fine-grained TurnDelta merge: preserves historical messages & base64 images in place!
+          const now = Date.now();
+          const timing = resolveTurnTiming(prevChat, effectiveRunning, now);
           const prevMsgs = prevChat?.messages ?? [];
           const baseIdx = Math.min(event.baseIndex, prevMsgs.length);
           const mergedTail = event.tailMessages.map((msg, i) => {
@@ -2983,7 +3170,9 @@ function App() {
               speedHistory: [],
               lastErrorDiagnosis: null,
               error: event.error ?? undefined,
-              lastActivityAt: Date.now(),
+              lastActivityAt: now,
+              turnStartedAtMs: timing.turnStartedAtMs,
+              lastTurnDurationMs: timing.lastTurnDurationMs,
             });
           } else {
             const nextLen = baseIdx + mergedTail.length;
@@ -3010,7 +3199,9 @@ function App() {
               planSteps: event.planSteps,
               lastErrorDiagnosis: event.running ? null : (prevChat.lastErrorDiagnosis ?? null),
               error: event.error ?? undefined,
-              lastActivityAt: Date.now(),
+              lastActivityAt: now,
+              turnStartedAtMs: timing.turnStartedAtMs,
+              lastTurnDurationMs: timing.lastTurnDurationMs,
             });
           }
           const echoAfterDelta = pendingUserEcho[finalKey];
@@ -3279,6 +3470,7 @@ function App() {
   }
 
   function finishDisconnect(host: string) {
+    clearNativeSuggestionHostState(host);
     resetHostReadingTail(host);
     clearPoll(host);
     pendingResume.delete(host);
@@ -4076,6 +4268,7 @@ function App() {
 
   async function handleLsRestarted(host: string) {
     if (!host) return;
+    clearNativeSuggestionHostState(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
     await poll(host, epoch);
@@ -4091,7 +4284,11 @@ function App() {
       const status = await invoke<HostReadiness>("host_status", { host });
       const { phase } = status;
       if (epochs.get(host) !== epoch) return;
+      const prevLsVersion = sessions[hostKey(host)]?.languageServerVersion;
       setSessions(hostKey(host), status);
+      if (status.languageServerVersion && prevLsVersion && status.languageServerVersion !== prevLsVersion) {
+        clearNativeSuggestionHostState(host);
+      }
       if (phase === "online") {
         const models = await invoke<Model[]>("model_catalog", { host }).catch(() => {
           throw t.empty.hostReadinessIssue.modelCatalog;
@@ -4133,6 +4330,7 @@ function App() {
   }
 
   async function connect(host: string, options?: { isolated?: boolean }) {
+    clearNativeSuggestionHostState(host);
     clearPoll(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
@@ -4226,6 +4424,7 @@ function App() {
     try {
       await runWithHostKeyRetry(() => invoke("upgrade_language_server", { host }));
       if (epochs.get(host) !== epoch) return;
+      clearNativeSuggestionHostState(host);
       resetHostChats(host);
       if (selectedHost() === host) {
         selectCascade(selectedPath() ? ensureTempCascade(host, selectedPath(), false) : "");
@@ -5065,10 +5264,24 @@ function App() {
   const [readingPaused, setReadingPaused] = createSignal(false);
   const [newReadingActivity, setNewReadingActivity] = createSignal(false);
   const [messageContentEl, setMessageContentEl] = createSignal<HTMLDivElement>();
+  const [virtualListEl, setVirtualListEl] = createSignal<HTMLDivElement>();
   const [pendingGlobalHit, setPendingGlobalHit] = createSignal<{ key: string; hit: ConversationBodyHit }>();
   const [expandedGlobalHit, setExpandedGlobalHit] = createSignal<{ key: string; id: string }>();
   let highlightedGlobalRow: HTMLElement | undefined;
   const readingIds = createMemo(() => messageReadingIds(chat()?.messages ?? []));
+  const virtualKeys = createMemo(() => {
+    const ids = readingIds();
+    const seen = new Map<string, number>();
+    let hasDup = false;
+    const keys = ids.map((id) => {
+      const count = seen.get(id) ?? 0;
+      seen.set(id, count + 1);
+      if (count === 0) return id;
+      hasDup = true;
+      return `${id}#${count}`;
+    });
+    return hasDup ? keys : ids;
+  });
   const readingKeyFor = (host: string, project: string, cascade: string) =>
     makeChatKey(host, persistedCascadeId(cascade) ? "" : project, cascade);
   const readingKey = () => readingKeyFor(selectedHost(), selectedPath(), selectedCascade());
@@ -5076,6 +5289,291 @@ function App() {
   let scrollFrame = 0;
   let lastReadingViewport: ReadingViewport = { top: 0, max: 0 };
   let explicitReadingId: string | undefined;
+
+  // Phase 5: Virtualized conversation feed + single-observer FLIP height motion + cross-row long selection
+  const EMPTY_PINNED_TURNS: ReadonlySet<number> = new Set();
+  const virtualFeed = createVirtualFeedState({ paddingStart: 0, paddingEnd: 0, gap: 0 });
+  const [virtualScrollTop, setVirtualScrollTop] = createSignal(0);
+  const [virtualViewportHeight, setVirtualViewportHeight] = createSignal(640);
+  const [virtualContainerWidth, setVirtualContainerWidth] = createSignal(760);
+  const [virtualLayoutVersion, setVirtualLayoutVersion] = createSignal(0);
+  const [pinnedSelectionTurns, setPinnedSelectionTurns] = createSignal<ReadonlySet<number>>(EMPTY_PINNED_TURNS);
+  const [activeFindTurnIndex, setActiveFindTurnIndex] = createSignal<number | null>(null);
+  const [pinnedGlobalHitIndex, setPinnedGlobalHitIndex] = createSignal<number | null>(null);
+  const [editingTurnIndex, setEditingTurnIndex] = createSignal<number | null>(null);
+  const [pinnedJumpTurnIndex, setPinnedJumpTurnIndex] = createSignal<number | null>(null);
+
+  function getVirtualListOffsetTop(el: HTMLElement): number {
+    const list = untrack(virtualListEl);
+    if (!list || !el.contains(list)) return 0;
+    const offset = list.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+    return Number.isFinite(offset) && offset > 0 ? offset : 0;
+  }
+
+  let lastSyncedVirtualKey = "";
+  const syncedVirtualLayout = createMemo(() => {
+    const key = chatKey();
+    const msgs = chat()?.messages ?? [];
+    const count = msgs.length;
+    const keys = virtualKeys();
+    const width = virtualContainerWidth();
+    if (key !== lastSyncedVirtualKey || count === 0) {
+      lastSyncedVirtualKey = key;
+      virtualFeed.reset();
+    }
+    return virtualFeed.syncItems(
+      msgs,
+      (_m, i) => keys[i] ?? `msg:${i}`,
+      (m) => estimateMessageHeight(m, width),
+    );
+  });
+
+  const virtualLayout = createMemo(() => {
+    syncedVirtualLayout();
+    virtualLayoutVersion();
+    return virtualFeed.getLayout();
+  });
+
+  function applyVirtualMeasuredBatch(
+    entries: readonly { key: string; index: number; size: number }[],
+  ) {
+    if (entries.length === 0) return;
+    const el = untrack(messageListEl);
+    const listTop = el ? getVirtualListOffsetTop(el) : 0;
+    const prevScrollTop = el ? Math.max(0, el.scrollTop - listTop) : 0;
+    const res = virtualFeed.updateMeasuredSizesBatch(entries, {
+      prevScrollTop,
+      isAnchored: !untrack(readingPaused),
+    });
+    if (res.changedCount > 0) {
+      setVirtualLayoutVersion((v) => v + 1);
+      if (el && res.scrollDelta !== 0) {
+        el.scrollTop += res.scrollDelta;
+        lastReadingViewport = readViewport(el);
+        setVirtualScrollTop(el.scrollTop);
+      }
+      if (!untrack(readingPaused)) {
+        scroll();
+      }
+    }
+  }
+
+  const pendingInitialMeasures = new Map<string, { index: () => number; el: HTMLElement }>();
+  let initialMeasureScheduled = false;
+
+  function scheduleInitialMeasureFallback(rowKey: string, index: () => number, el: HTMLElement) {
+    pendingInitialMeasures.set(rowKey, { index, el });
+    if (initialMeasureScheduled) return;
+    initialMeasureScheduled = true;
+    queueMicrotask(() => {
+      initialMeasureScheduled = false;
+      if (pendingInitialMeasures.size === 0) return;
+      const batch: { key: string; index: number; size: number }[] = [];
+      for (const [key, item] of pendingInitialMeasures) {
+        if (!item.el.isConnected) continue;
+        const off = virtualFeed.getOffsetByKey(key);
+        if (!off || off.measured) continue;
+        const measuredHeight = item.el.getBoundingClientRect().height;
+        const idx = untrack(item.index);
+        if (idx >= 0 && Number.isFinite(measuredHeight) && measuredHeight >= 0) {
+          batch.push({ key, index: idx, size: measuredHeight });
+        }
+      }
+      pendingInitialMeasures.clear();
+      if (batch.length > 0) applyVirtualMeasuredBatch(batch);
+    });
+  }
+
+  const heightMotion = createHeightMotionController({
+    onMeasureBatch(entries) {
+      applyVirtualMeasuredBatch(
+        entries.map((e) => ({ key: e.key, index: e.index, size: e.nextHeight })),
+      );
+    },
+  });
+  onCleanup(() => heightMotion.dispose());
+
+  let longSelectionCtrl: LongSelectionController | undefined;
+
+  function hasAnyOpenModal(): boolean {
+    if (
+      activeSubagent() ||
+      workspaceModal() ||
+      sshModalOpen() ||
+      hostKeyModal() ||
+      globalSearchOpen() ||
+      accountAuthModalHost() ||
+      artifactPreviewPath() ||
+      lightboxItem() ||
+      quickOpenVisible() ||
+      fileMenuState()
+    ) {
+      return true;
+    }
+    if (typeof document !== "undefined") {
+      if (
+        document.querySelector("dialog[open]") ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const pinnedTurnIndexes = createMemo(() => {
+    const pinned = new Set<number>();
+    for (const idx of pinnedSelectionTurns()) pinned.add(idx);
+    const findIdx = activeFindTurnIndex();
+    if (findIdx !== null) pinned.add(findIdx);
+    const globalIdx = pinnedGlobalHitIndex();
+    if (globalIdx !== null) pinned.add(globalIdx);
+    const editIdx = editingTurnIndex();
+    if (editIdx !== null) pinned.add(editIdx);
+    const jumpIdx = pinnedJumpTurnIndex();
+    if (jumpIdx !== null) pinned.add(jumpIdx);
+    const c = chat();
+    const len = c?.messages.length ?? 0;
+    if (c?.pending && len > 0) pinned.add(len - 1);
+    return pinned;
+  });
+
+  const virtualRange = createMemo(() => {
+    const layout = virtualLayout();
+    const el = messageListEl();
+    const listTop = el ? getVirtualListOffsetTop(el) : 0;
+    const rawScroll = virtualScrollTop();
+    return computeVirtualRange({
+      offsets: layout.offsets,
+      totalHeight: layout.totalHeight,
+      scrollTop: Math.max(0, rawScroll - listTop),
+      viewportHeight: virtualViewportHeight(),
+      overscanPx: 360,
+      overscanCount: 3,
+      pinnedIndexes: pinnedTurnIndexes(),
+    });
+  });
+
+  const visibleVirtualKeys = createMemo<string[]>((prev) => {
+    const rows = virtualRange().rows;
+    if (rows.length === prev.length) {
+      let same = true;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].key !== prev[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    return rows.map((row) => row.key);
+  }, []);
+
+  createEffect(
+    on(
+      () => [chatKey(), (chat()?.messages.length ?? 0) === 0] as const,
+      ([key, isEmpty], prev) => {
+        if (!prev || key !== prev[0] || (isEmpty && !prev[1])) {
+          pendingInitialMeasures.clear();
+          heightMotion.disarm();
+          heightMotion.cancelAll();
+          longSelectionCtrl?.cancelPendingSelectAll();
+          setPinnedSelectionTurns(EMPTY_PINNED_TURNS);
+          setActiveFindTurnIndex(null);
+          setPinnedGlobalHitIndex(null);
+          setEditingTurnIndex(null);
+          setPinnedJumpTurnIndex(null);
+          setVirtualScrollTop(0);
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  onMount(() => {
+    longSelectionCtrl = attachLongSelection({
+      getContainer: () => (messageContentEl() ?? null) as unknown as ElementLike | null,
+      getHistoryRegion: () => (messageListEl() ?? null) as unknown as ElementLike | null,
+      getTotalCount: () => (view() === "workspace" && !activeSubagent() ? (chat()?.messages.length ?? 0) : 0),
+      getPlainText: (idx) => extractMessagePlainText(chat()?.messages[idx]),
+      onPinnedChange: (pinned) => setPinnedSelectionTurns(pinned),
+      onPinEndpoints: (endpoints) => setPinnedSelectionTurns(new Set(endpoints)),
+      hasOpenModal: () => view() !== "workspace" || hasAnyOpenModal(),
+    });
+    const handleUnanchorKeyDown = (event: KeyboardEvent) => {
+      const el = messageListEl();
+      if (
+        !el ||
+        view() !== "workspace" ||
+        activeSubagent() ||
+        activeReadingKey !== readingKey() ||
+        readingPaused()
+      ) {
+        return;
+      }
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      const inEditable = isTextNavigationTarget(event.target);
+      if (shouldUnanchorOnUserInput({ kind: "keydown", key: event.key, maxScroll, inEditable })) {
+        pauseReading(el);
+      }
+    };
+    window.addEventListener("keydown", handleUnanchorKeyDown);
+    onCleanup(() => {
+      longSelectionCtrl?.dispose();
+      longSelectionCtrl = undefined;
+      window.removeEventListener("keydown", handleUnanchorKeyDown);
+    });
+  });
+
+  const ARM_CLICK_SELECTOR =
+    'button.md-action-icon-btn, .md-inline-editor button, [aria-expanded], summary, .activity-toggle, .md-code-collapse-toggle';
+
+  function syncEditingTurnState(container: HTMLElement) {
+    const editingEl = container.querySelector<HTMLElement>(".md-message.is-editing");
+    if (!editingEl) {
+      if (untrack(editingTurnIndex) !== null) setEditingTurnIndex(null);
+      return;
+    }
+    const turnEl = editingEl.closest<HTMLElement>("[data-turn-index], [data-msg-index]");
+    const raw = turnEl?.getAttribute("data-turn-index") ?? turnEl?.getAttribute("data-msg-index");
+    const parsed = raw != null ? Number(raw) : NaN;
+    setEditingTurnIndex(Number.isInteger(parsed) && parsed >= 0 ? parsed : null);
+  }
+
+  function armHeightMotionFromElement(target: EventTarget | null) {
+    if (!(target instanceof Element)) return;
+    const turnEl = target.closest<HTMLElement>("[data-turn-index], [data-msg-index]");
+    const raw = turnEl?.getAttribute("data-turn-index") ?? turnEl?.getAttribute("data-msg-index");
+    const parsed = raw != null ? Number(raw) : NaN;
+    heightMotion.arm(Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined);
+  }
+
+  createEffect(() => {
+    const el = messageListEl();
+    if (!el) return;
+    const handleClickCapture = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const hitControl = event.target.closest(ARM_CLICK_SELECTOR);
+      if (hitControl) {
+        armHeightMotionFromElement(hitControl);
+        if (hitControl.matches("button.md-action-icon-btn") || hitControl.closest(".md-inline-editor")) {
+          queueMicrotask(() => syncEditingTurnState(el));
+        }
+      }
+    };
+    const handleEditKeyCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" && event.key !== "Enter") return;
+      if (!(event.target instanceof Element) || !event.target.closest(".md-inline-editor")) return;
+      armHeightMotionFromElement(event.target);
+      queueMicrotask(() => syncEditingTurnState(el));
+    };
+    el.addEventListener("click", handleClickCapture, true);
+    el.addEventListener("keydown", handleEditKeyCapture, true);
+    onCleanup(() => {
+      el.removeEventListener("click", handleClickCapture, true);
+      el.removeEventListener("keydown", handleEditKeyCapture, true);
+    });
+  });
 
   function resetHostReadingTail(host: string) {
     for (const key of readingTail.keys()) {
@@ -5108,9 +5606,12 @@ function App() {
       },
       write: (part, open) => {
         const key = readingKey();
-        const entry = `${id()}/${part}`;
+        const msgId = id();
+        const turnIdx = virtualFeed.getIndexByKey(msgId);
+        heightMotion.arm(turnIdx >= 0 ? turnIdx : undefined);
+        const entry = `${msgId}/${part}`;
         const target = expandedGlobalHit();
-        if (target?.key === key && target.id === id()) clearGlobalSearchHit();
+        if (target?.key === key && target.id === msgId) clearGlobalSearchHit();
         if (!readingFolds[key]) setReadingFolds(key, {});
         setReadingFolds(key, entry, open);
       },
@@ -5120,6 +5621,7 @@ function App() {
   function clearGlobalSearchHit() {
     setPendingGlobalHit(undefined);
     setExpandedGlobalHit(undefined);
+    setPinnedGlobalHitIndex(null);
     clearChatFindHighlights(highlightedGlobalRow);
     highlightedGlobalRow = undefined;
   }
@@ -5143,18 +5645,23 @@ function App() {
   });
 
   function captureReadingAnchor(el: HTMLElement) {
-    const top = el.getBoundingClientRect().top;
-    const messages = el.querySelectorAll<HTMLElement>("[data-reading-id]");
-    let low = 0;
-    let high = messages.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      if (messages[mid].getBoundingClientRect().bottom <= top) low = mid + 1;
-      else high = mid;
+    const layout = untrack(virtualLayout);
+    if (layout.offsets.length > 0) {
+      const listTop = getVirtualListOffsetTop(el);
+      const relScrollTop = Math.max(0, el.scrollTop - listTop);
+      const anchor = captureVirtualReadingAnchor(layout.offsets, relScrollTop);
+      if (anchor) {
+        const topAdjustment = listTop - Math.min(el.scrollTop, listTop);
+        return topAdjustment !== 0
+          ? { id: anchor.id, offset: anchor.offset + topAdjustment }
+          : anchor;
+      }
     }
-    const row = messages[low] ?? messages[messages.length - 1];
-    const id = row?.dataset.readingId;
-    return id ? { id, offset: row.getBoundingClientRect().top - top } : undefined;
+    const top = el.getBoundingClientRect().top;
+    const pendingRow = el.querySelector<HTMLElement>('[data-reading-id="pending-prompt"]');
+    return pendingRow
+      ? { id: "pending-prompt", offset: pendingRow.getBoundingClientRect().top - top }
+      : undefined;
   }
 
   function pauseReading(el: HTMLElement) {
@@ -5164,6 +5671,7 @@ function App() {
 
   function resumeReadingBottom() {
     explicitReadingId = undefined;
+    setPinnedJumpTurnIndex(null);
     readingPositions.set(readingKey(), { kind: "bottom" });
     setReadingPaused(false);
     setNewReadingActivity(false);
@@ -5172,6 +5680,14 @@ function App() {
 
   function handleReadingScroll(el: HTMLElement) {
     if (el !== messageListEl() || activeReadingKey !== readingKey()) return;
+    setVirtualScrollTop(el.scrollTop);
+    const jumpIdx = untrack(pinnedJumpTurnIndex);
+    if (jumpIdx !== null) {
+      const range = untrack(virtualRange);
+      if (jumpIdx >= range.startIndex && jumpIdx <= range.endIndex) {
+        setPinnedJumpTurnIndex(null);
+      }
+    }
     const current = readViewport(el);
     const intent = readingScrollIntent(lastReadingViewport, current, readingPaused());
     lastReadingViewport = current;
@@ -5220,26 +5736,38 @@ function App() {
       let promptIndex = turns.length - 1;
       while (promptIndex >= 0 && turns[promptIndex].role !== "you") promptIndex--;
       if (promptIndex >= 0) {
-        const id = readingIds()[promptIndex];
+        const id = virtualKeys()[promptIndex] ?? readingIds()[promptIndex];
         position = position.kind === "prompt" ? { kind: "prompt", id }
           : { kind: "anchor", anchor: { id, offset: position.anchor!.offset } };
         readingPositions.set(key, position);
       }
     }
+    const listTop = getVirtualListOffsetTop(el);
+    const rawVirtualOffset = virtualReadingOffsetOf(virtualFeed.getOffsetByKey, el.scrollTop);
     const containerTop = el.getBoundingClientRect().top;
     const offsetOf = (id: string) => {
+      const virtualOffset = rawVirtualOffset(id);
+      if (virtualOffset !== undefined) return virtualOffset + listTop;
       const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(id)}"]`);
       return row ? row.getBoundingClientRect().top - containerTop : undefined;
     };
     const bottom = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
     const plan = readingScrollPlan(position, explicitReadingId, offsetOf, bottom);
     if (!plan) {
-      if (position.kind === "anchor" && (!position.anchor || !readingIds().includes(position.anchor.id)) &&
+      if (el.scrollTop !== untrack(virtualScrollTop)) {
+        setVirtualScrollTop(el.scrollTop);
+      }
+      if (position.kind === "anchor" && (!position.anchor || virtualFeed.getIndexByKey(position.anchor.id) < 0) &&
           position.anchor?.id !== "pending-prompt") pauseReading(el);
       return;
     }
     const delta = plan.jumped ? plan.delta - el.clientHeight / 3 : plan.delta;
-    if (Math.abs(delta) >= 1) el.scrollTop += delta;
+    if (Math.abs(delta) >= 1) {
+      el.scrollTop += delta;
+    }
+    if (el.scrollTop !== untrack(virtualScrollTop)) {
+      setVirtualScrollTop(el.scrollTop);
+    }
     lastReadingViewport = readViewport(el);
     if (plan.jumped || plan.stopAtPrompt) {
       explicitReadingId = undefined;
@@ -5262,7 +5790,27 @@ function App() {
     }
     if (!content || !el) return;
     lastReadingViewport = readViewport(el);
-    const observer = new ResizeObserver(restoreReadingPosition);
+    const syncViewportMetrics = () => {
+      if (el.clientHeight > 0 && el.clientHeight !== untrack(virtualViewportHeight)) {
+        setVirtualViewportHeight(el.clientHeight);
+      }
+      const nextWidth = Math.round(content.clientWidth);
+      const prevWidth = untrack(virtualContainerWidth);
+      if (nextWidth > 0 && Math.abs(nextWidth - prevWidth) >= 16) {
+        if (Math.abs(nextWidth - prevWidth) >= 24) {
+          virtualFeed.invalidateMeasured();
+        }
+        setVirtualContainerWidth(nextWidth);
+      }
+      if (el.scrollTop !== untrack(virtualScrollTop)) {
+        setVirtualScrollTop(el.scrollTop);
+      }
+    };
+    syncViewportMetrics();
+    const observer = new ResizeObserver(() => {
+      syncViewportMetrics();
+      restoreReadingPosition();
+    });
     observer.observe(content);
     observer.observe(el);
     scroll();
@@ -5302,62 +5850,77 @@ function App() {
     return !changed && items.length === prev.length ? prev : items;
   }, []);
 
-  // Opening a long conversation mounts only its newest messages first; older
-  // ones are filled in afterwards in small batches so the switch stays instant.
-  const INITIAL_RENDERED_MESSAGES = 16;
-  const LARGE_HISTORY_INCREASE = 30;
-  const BACKFILL_BATCH = 20;
-  let anchoredLen = 0;
-  const renderAnchor = createMemo<{ key: string; floor: number }>(
-    (prev) => {
-      const key = chatKey();
-      const len = chat()?.messages.length ?? 0;
-      const jumped = key !== prev.key || len - anchoredLen > LARGE_HISTORY_INCREASE;
-      anchoredLen = len;
-      if (jumped) {
-        const position = readingPositions.get(readingKey());
-        const id = position?.kind === "anchor" ? position.anchor?.id : position?.kind === "prompt" ? position.id : undefined;
-        const saved = id ? readingIds().indexOf(id) : -1;
-        return { key, floor: saved >= 0 ? Math.max(0, saved - INITIAL_RENDERED_MESSAGES) : Math.max(0, len - INITIAL_RENDERED_MESSAGES) };
-      }
-      return prev.floor <= len ? prev : { key, floor: len };
-    },
-    { key: "", floor: 0 },
-  );
-  const [backfilledFloor, setBackfilledFloor] = createSignal<{ anchor: object; floor: number } | null>(null);
-  const renderFloor = createMemo(() => {
-    const anchor = renderAnchor();
-    const filled = backfilledFloor();
-    return filled && filled.anchor === anchor ? Math.min(filled.floor, anchor.floor) : anchor.floor;
+  const minimapModelEntries = createMemo<MinimapModelEntry[]>(() => {
+    const msgs = chat()?.messages ?? [];
+    const layout = virtualLayout();
+    return buildMinimapModelEntries(msgs, layout.offsets, layout.totalHeight, {
+      filterEmpty: true,
+    });
   });
-  const renderedMessages = createMemo(() => chat()?.messages.slice(renderFloor()));
+
+  const minimapActiveOffsets = createMemo<VirtualItemOffset[]>(() => {
+    const layout = virtualLayout();
+    const entries = minimapModelEntries();
+    const offsets: VirtualItemOffset[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const off = layout.offsets[entries[i].index];
+      if (off) offsets.push(off);
+    }
+    return offsets;
+  });
+
+  const chatFindVirtualMessages = createMemo(() => {
+    if (activeSubagent()) return undefined;
+    if (!chatFindOpen()) return [];
+    const msgs = chat()?.messages ?? [];
+    return msgs.map((m, i) => ({ index: i, text: extractMessagePlainText(m) }));
+  });
+
   const isLastChatMessage = createSelector(() => chat()?.messages.at(-1));
 
-  function setRenderFloor(floor: number) {
-    const anchor = untrack(renderAnchor);
-    setBackfilledFloor({ anchor, floor });
-    scroll();
+  function scrollToVirtualIndex(
+    index: number,
+    align: ScrollToIndexAlign = "center",
+    marginPx = 0,
+  ): boolean {
+    const el = untrack(messageListEl);
+    const layout = untrack(virtualLayout);
+    if (!el || index < 0 || index >= layout.offsets.length) return false;
+    const listTop = getVirtualListOffsetTop(el);
+    const relTarget = computeScrollToIndexTop({
+      offsets: layout.offsets,
+      totalHeight: layout.totalHeight,
+      viewportHeight: el.clientHeight,
+      index,
+      align,
+      currentScrollTop: Math.max(0, el.scrollTop - listTop),
+      marginPx,
+    });
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const nextScrollTop = Math.max(0, Math.min(maxScroll, relTarget + listTop));
+    el.scrollTop = nextScrollTop;
+    setVirtualScrollTop(el.scrollTop);
+    lastReadingViewport = readViewport(el);
+    return true;
   }
 
-  createEffect(() => {
-    const anchor = renderAnchor();
-    if (anchor.floor <= 0) return;
-    let timer: number | undefined;
-    const step = () => {
-      const next = Math.max(0, untrack(renderFloor) - BACKFILL_BATCH);
-      setRenderFloor(next);
-      if (next > 0) timer = window.setTimeout(step, 16);
-    };
-    timer = window.setTimeout(step, 160);
-    onCleanup(() => window.clearTimeout(timer));
-  });
+  function ensureVirtualTurnMounted(index: number, align: ScrollToIndexAlign = "center") {
+    const el = untrack(messageListEl);
+    if (!el) return;
+    explicitReadingId = undefined;
+    setPinnedJumpTurnIndex(index);
+    scrollToVirtualIndex(index, align);
+    pauseReading(el);
+  }
 
   function jumpToMessage(index: number) {
-    const id = readingIds()[index];
-    if (!id) return;
-    explicitReadingId = id;
-    if (untrack(renderFloor) > index) setRenderFloor(Math.max(0, index - INITIAL_RENDERED_MESSAGES));
-    scroll();
+    const el = untrack(messageListEl);
+    const layout = untrack(virtualLayout);
+    if (!el || index < 0 || index >= layout.offsets.length) return;
+    explicitReadingId = undefined;
+    setPinnedJumpTurnIndex(index);
+    scrollToVirtualIndex(index, "start", 24);
+    pauseReading(el);
   }
 
   function jumpToChatFindMatch(target: HTMLElement) {
@@ -5365,6 +5928,7 @@ function App() {
     if (!el?.contains(target) || activeReadingKey !== readingKey()) return;
     explicitReadingId = undefined;
     el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3;
+    setVirtualScrollTop(el.scrollTop);
     lastReadingViewport = readViewport(el);
     pauseReading(el);
   }
@@ -5382,13 +5946,24 @@ function App() {
       return;
     }
     setExpandedGlobalHit({ key: pending.key, id: hit.messageId });
+    setPinnedGlobalHitIndex(hit.index);
     untrack(() => {
-      if (renderFloor() > hit.index) setRenderFloor(Math.max(0, hit.index - INITIAL_RENDERED_MESSAGES));
+      scrollToVirtualIndex(hit.index, "center");
     });
-    const frame = requestAnimationFrame(() => {
+    let frame = 0;
+    let attempts = 0;
+    const locateAndHighlight = () => {
+      frame = 0;
       if (untrack(pendingGlobalHit) !== pending || readingKey() !== pending.key) return;
-      const row = el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(hit.messageId)}"]`);
+      const row =
+        el.querySelector<HTMLElement>(`[data-reading-id="${CSS.escape(hit.messageId)}"]`) ??
+        el.querySelector<HTMLElement>(`[data-turn-index="${hit.index}"]`);
       if (!row) {
+        if (attempts < 3) {
+          attempts += 1;
+          frame = requestAnimationFrame(locateAndHighlight);
+          return;
+        }
         clearGlobalSearchHit();
         showToast(zh.globalBodyHitUnavailable, "error");
         return;
@@ -5401,8 +5976,11 @@ function App() {
         jumpToChatFindMatch(row);
       }
       setPendingGlobalHit(undefined);
+    };
+    frame = requestAnimationFrame(locateAndHighlight);
+    onCleanup(() => {
+      if (frame) cancelAnimationFrame(frame);
     });
-    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   // Error Diagnosis & Notifications
@@ -5972,6 +6550,7 @@ function App() {
       telemetry: chats[activeKey]?.telemetry ?? null,
       speedHistory: chats[activeKey]?.speedHistory ?? [],
       lastActivityAt: Date.now(),
+      turnStartedAtMs: wasPending ? (chats[activeKey]?.turnStartedAtMs ?? Date.now()) : Date.now(),
     });
     const failedDraft = params.draftToClear && snapshotComposerDraft(makeUid("failed-draft"), params.draftToClear);
     if (failedDraft) {
@@ -6067,6 +6646,7 @@ function App() {
     stepIndex: number | undefined,
     payload: ComposerSendPayload,
   ) {
+    setEditingTurnIndex(null);
     const host = selectedHost();
     const project = selectedPath();
     const cascadeId = activePersistedCascade();
@@ -6359,6 +6939,14 @@ function App() {
     return s.staged.length + s.unstaged.length + s.untracked.length;
   });
 
+  const activeDiagnosticsErrorCount = createMemo(() => {
+    let count = 0;
+    const c = chat();
+    if (c?.lastErrorDiagnosis || c?.error) count += 1;
+    if (session().error) count += 1;
+    return count;
+  });
+
   const composerGitStatus = createMemo<ComposerGitStatus | null>(() => {
     const s = activeGitSummary();
     if (!s || !s.isRepo || !s.branch) return null;
@@ -6508,11 +7096,334 @@ function App() {
 
   const activeBtwThreads = createMemo<readonly ManagedBtwThread[]>(() => btwThreads[chatKey()] ?? []);
 
+  // --- LS 2.43.0 Native Reply Suggestion Fallback (strictly behind inline [next-button:...]) ---
+  const activeReplySuggestionContext = createMemo(() => {
+    const c = chat();
+    const key = chatKey();
+    const host = selectedHost();
+    const cascadeId = activePersistedCascade();
+    const phase = host ? sessions[hostKey(host)]?.phase : undefined;
+    const msgs = c?.messages ?? [];
+    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
+    const source = normalizeReplySuggestionSource(settings().replySuggestionSource);
+    const inline =
+      settings().showReplySuggestions !== false &&
+      c &&
+      !c.pending &&
+      !isResending(key) &&
+      lastMsg?.role === "assistant" &&
+      lastMsg.text
+        ? extractNextButtons(lastMsg.text, false).suggestions
+        : [];
+    const cacheKey =
+      host && cascadeId ? buildNativeSuggestionCacheKey(host, cascadeId, msgs.length, lastMsg?.stepIndex) : "";
+    return { c, key, host, cascadeId, phase, msgs, lastMsg, inline, cacheKey, source };
+  });
+
+  createEffect(() => {
+    const ctx = activeReplySuggestionContext();
+    if (ctx.phase !== "online") return;
+    const cache = nativeSuggestionCache();
+    if (
+      !shouldFetchNativeSuggestion({
+        showReplySuggestions: settings().showReplySuggestions !== false,
+        source: ctx.source,
+        inlineSuggestions: ctx.inline,
+        pending: Boolean(ctx.c?.pending),
+        resending: isResending(ctx.key),
+        host: ctx.host,
+        cascadeId: ctx.cascadeId,
+        lastMessageRole: ctx.lastMsg?.role,
+        lastMessageText: ctx.lastMsg?.text,
+        unsupportedHosts: nativeSuggestionUnsupportedHosts(),
+        cacheKey: ctx.cacheKey,
+        hasCachedValue: Object.prototype.hasOwnProperty.call(cache, ctx.cacheKey),
+        inFlightKeys: nativeSuggestionInFlight,
+      })
+    ) {
+      return;
+    }
+
+    const reqSnapshot = {
+      chatKey: ctx.key,
+      messageCount: ctx.msgs.length,
+      pending: false,
+      resending: false,
+      cascadeId: ctx.cascadeId,
+      lastStepIndex: ctx.lastMsg?.stepIndex,
+    };
+    nativeSuggestionInFlight.add(ctx.cacheKey);
+    void invoke<SuggestedUserInputResult>("get_suggested_user_input", {
+      host: ctx.host,
+      cascadeId: ctx.cascadeId,
+    })
+      .then((res) => {
+        setNativeSuggestionUnsupportedHosts((prev) => recordNativeSuggestionSupport(prev, ctx.host, res.supported));
+        if (!res.supported) return;
+        const cur = activeReplySuggestionContext();
+        if (
+          isStaleNativeSuggestionResponse(reqSnapshot, {
+            chatKey: cur.key,
+            messageCount: cur.msgs.length,
+            pending: Boolean(cur.c?.pending),
+            resending: isResending(cur.key),
+            cascadeId: cur.cascadeId,
+            lastStepIndex: cur.lastMsg?.stepIndex,
+          })
+        ) {
+          return;
+        }
+        const items = parseNativeSuggestedUserInput(res.suggestedUserInput);
+        setNativeSuggestionCache((prev) => ({ ...prev, [ctx.cacheKey]: items }));
+      })
+      .catch(() => {
+        // Silent fallback: never show toast on optional native suggestion failure
+      })
+      .finally(() => {
+        nativeSuggestionInFlight.delete(ctx.cacheKey);
+      });
+  });
+
+  const activeReplySuggestions = createMemo(() => {
+    const ctx = activeReplySuggestionContext();
+    const enabled =
+      settings().showReplySuggestions !== false &&
+      Boolean(ctx.c) &&
+      !ctx.c?.pending &&
+      !isResending(ctx.key) &&
+      ctx.lastMsg?.role === "assistant" &&
+      Boolean(ctx.lastMsg?.text);
+    return resolveReplySuggestions({
+      enabled,
+      source: ctx.source,
+      inlineSuggestions: ctx.inline,
+      nativeSuggestions: ctx.cacheKey ? (nativeSuggestionCache()[ctx.cacheKey] ?? []) : [],
+    });
+  });
+
+  // --- Phase 2.3: Single-layer Subagent Slide View (non-stacking, race-safe) ---
+  const [activeSubagent, setActiveSubagent] = createSignal<ActiveSubagentView | null>(null);
+  const [subagentScrollEl, setSubagentScrollEl] = createSignal<HTMLDivElement | undefined>(undefined);
+  let subagentLoadSeq = 0;
+
+  function closeSubagentLayer() {
+    subagentLoadSeq += 1;
+    setActiveSubagent(null);
+  }
+
+  // Auto-reset SubagentLayer whenever active host / project / main conversation changes
+  createEffect(
+    on(
+      () => [selectedHost(), selectedPath(), selectedCascade()] as const,
+      () => {
+        subagentLoadSeq += 1;
+        setActiveSubagent(null);
+      },
+      { defer: true },
+    ),
+  );
+
+  async function loadSubagentData(initial: ActiveSubagentView) {
+    const seq = ++subagentLoadSeq;
+    setActiveSubagent(initial);
+
+    const applyUpdate = (patch: Partial<ActiveSubagentView>) => {
+      if (seq !== subagentLoadSeq) return;
+      setActiveSubagent((prev) => (prev && prev.id === initial.id ? { ...prev, ...patch } : prev));
+    };
+
+    const fallbackDetail = initial.fallbackDetail?.trim() || null;
+
+    // Path A: Side-effect-free load_conversation (strictly omits `project` so main session is untouched)
+    if (initial.cascadeId && initial.host) {
+      try {
+        const loaded = await invoke<LoadedConversationResponse>("load_conversation", {
+          host: initial.host,
+          cascadeId: initial.cascadeId,
+        });
+        if (seq !== subagentLoadSeq) return;
+        const knownConv = hostHistory(initial.host).items.find((it) => it.cascadeId === initial.cascadeId);
+        const resolvedTitle =
+          initial.title && initial.title !== initial.cascadeId
+            ? initial.title
+            : knownConv?.title?.trim() || initial.title || subagentLayerText.defaultTitle;
+        applyUpdate({
+          title: resolvedTitle,
+          status: loaded.status || initial.status || "done",
+          messages: loaded.messages ?? [],
+          transcriptEntries: [],
+          loading: false,
+          error: null,
+        });
+        return;
+      } catch (err) {
+        if (seq !== subagentLoadSeq) return;
+        if (!initial.swarmMember) {
+          if (fallbackDetail) {
+            applyUpdate({ loading: false, error: null });
+          } else {
+            applyUpdate({
+              loading: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
+      }
+    }
+
+    // Path B: Swarm member transcript lookup (by member id or name)
+    if (initial.swarmMember && initial.host && initial.project) {
+      try {
+        type SwarmBoardMember = {
+          id: string;
+          name?: string | null;
+          status?: string | null;
+          model?: string | null;
+          brief?: string | null;
+        };
+        const scope = {
+          host: initial.host,
+          project: initial.project,
+          cascadeId: initial.parentCascadeId || null,
+        };
+        let memberId = initial.swarmMember;
+        let matchedMember: SwarmBoardMember | undefined;
+        try {
+          const snapshot = await invoke<{ members?: SwarmBoardMember[] }>("swarm_snapshot", scope);
+          if (seq !== subagentLoadSeq) return;
+          const needle = initial.swarmMember.trim().toLowerCase();
+          matchedMember = (snapshot.members ?? []).find(
+            (m) =>
+              m.id.trim().toLowerCase() === needle ||
+              (m.name ?? "").trim().toLowerCase() === needle,
+          );
+          if (matchedMember) {
+            memberId = matchedMember.id;
+          }
+        } catch {
+          // Ignore snapshot lookup failure and fall through to direct transcript / detail fallback
+        }
+
+        const entries = await invoke<SwarmTranscriptEntry[]>("swarm_transcript", {
+          ...scope,
+          member: memberId,
+        });
+        if (seq !== subagentLoadSeq) return;
+        const memberBrief = matchedMember?.brief?.trim() || null;
+        applyUpdate({
+          title: matchedMember?.name?.trim() || initial.title,
+          status: matchedMember?.status || initial.status,
+          model: matchedMember?.model || initial.model,
+          fallbackDetail: fallbackDetail || memberBrief,
+          transcriptEntries: entries ?? [],
+          loading: false,
+          error: null,
+        });
+        return;
+      } catch (err) {
+        if (seq !== subagentLoadSeq) return;
+        if (fallbackDetail) {
+          applyUpdate({ loading: false, error: null });
+        } else {
+          applyUpdate({
+            loading: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+    }
+
+    // Path C: Detail-only read-only fallback (never blank / never crashes)
+    applyUpdate({ loading: false, error: null });
+  }
+
+  function openSubagentFromInfo(info: SubagentOpenInfo) {
+    const host = selectedHost();
+    const project = selectedPath();
+    const parentCascadeId = activePersistedCascade();
+    const rawId = info.id?.trim() || "";
+    const detailCascadeId = extractConversationIdFromDetail(info.detail);
+    const cascadeId = isLikelyCascadeId(rawId) ? rawId : detailCascadeId;
+    const swarmMember = !cascadeId ? rawId || info.title.trim() || null : null;
+    const title = info.title.trim() || rawId || subagentLayerText.defaultTitle;
+    const uniqueId = cascadeId
+      ? `conv:${cascadeId}`
+      : swarmMember
+        ? `member:${swarmMember}`
+        : `detail:${info.source}:${title}`;
+    const needsFetch = Boolean((cascadeId && host) || (swarmMember && host && project));
+
+    void loadSubagentData({
+      id: uniqueId,
+      title,
+      host,
+      project,
+      parentCascadeId,
+      cascadeId,
+      swarmMember,
+      fallbackDetail: info.detail ?? null,
+      loading: needsFetch,
+      error: null,
+      messages: [],
+      transcriptEntries: [],
+    });
+  }
+
+  function openSubagentConversation(cascadeId: string, titleHint?: string) {
+    const cid = cascadeId.trim();
+    if (!cid) return;
+    const host = selectedHost();
+    const project = selectedPath();
+    const parentCascadeId = activePersistedCascade();
+    const known = host ? hostHistory(host).items.find((it) => it.cascadeId === cid) : undefined;
+    const title = titleHint?.trim() || known?.title?.trim() || zh.convTitle2(cid.slice(0, 8));
+
+    void loadSubagentData({
+      id: `conv:${cid}`,
+      title,
+      status: known?.status,
+      host,
+      project,
+      parentCascadeId,
+      cascadeId: cid,
+      swarmMember: null,
+      fallbackDetail: null,
+      loading: Boolean(host),
+      error: null,
+      messages: [],
+      transcriptEntries: [],
+    });
+  }
+
+  function retryActiveSubagent() {
+    const cur = activeSubagent();
+    if (!cur) return;
+    void loadSubagentData({
+      ...cur,
+      loading: true,
+      error: null,
+    });
+  }
+
+  const activeModelDisplayLabel = createMemo(() => {
+    const s = session();
+    const modelId = s.model?.trim() ?? "";
+    if (!modelId) return null;
+    return (s.models ?? []).find((m) => m.id === modelId)?.label ?? modelId;
+  });
+
   const chatFindContentVersion = createMemo(() => {
     const c = chat();
     const msgs = c?.messages ?? [];
     const lastLen = msgs.length > 0 ? msgs[msgs.length - 1].text.length : 0;
-    return `${chatKey()}:${msgs.length}:${lastLen}:${renderFloor()}`;
+    const sub = activeSubagent();
+    const subSig = sub
+      ? `:sub:${sub.id}:${sub.messages.length}:${sub.transcriptEntries.length}:${sub.loading ? 1 : 0}`
+      : "";
+    const range = virtualRange();
+    return `${chatKey()}:${msgs.length}:${lastLen}:${range.startIndex}:${range.endIndex}${subSig}`;
   });
 
   const matchingGitDiffPreview = createMemo(() => {
@@ -6574,19 +7485,35 @@ function App() {
       <div class="ag-wallpaper-slot" aria-hidden="true">
         <SlotHost slotId="wallpaper" />
       </div>
-      <div class="shell" classList={{
-        "workspace-layout": view() === "workspace",
-        "compact-rail-open": compactRailOpen(),
-      }} style={{ "--rail-width": `${railWidth()}px` }}>
-        <aside ref={workspaceRail} class="rail" id="workspace-rail" tabIndex={-1} onKeyDown={(event) => {
-          if (!compactRailOpen() || !event.currentTarget.contains(event.target) || isCompositionKey(event)) return;
-          if (event.key === "Escape") {
-            event.stopPropagation();
-            closeCompactRail();
-          } else {
-            trapOverlayTab(event, event.currentTarget);
-          }
-        }}>
+      <div
+        ref={shellRef}
+        class="shell"
+        classList={{
+          "workspace-layout": view() === "workspace",
+          "compact-rail-open": compactRailOpen(),
+          "rail-collapsed": railCollapsed(),
+        }}
+        style={{ "--rail-width": `${railWidth()}px` }}
+      >
+        <aside
+          ref={workspaceRail}
+          class="rail"
+          classList={{ "is-collapsed": railCollapsed() }}
+          id="workspace-rail"
+          tabIndex={-1}
+          aria-hidden={railCollapsed() || undefined}
+          inert={railCollapsed()}
+          onKeyDown={(event) => {
+            if (!compactRailOpen() || !event.currentTarget.contains(event.target) || isCompositionKey(event)) return;
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              closeCompactRail();
+            } else {
+              trapOverlayTab(event, event.currentTarget);
+            }
+          }}
+        >
+          <div class="rail-inner">
           <div class="brand" data-tauri-drag-region={macDragRegion()}>
             <OrbitMark />
             <strong>{t.brand.name}</strong>
@@ -6862,6 +7789,7 @@ function App() {
             <AppUpdater variant="icon" autoCheck={true} />
             <span class="version">{t.brand.version}</span>
           </div>
+          </div>
         </aside>
         <Show when={view() === "workspace" && compactRailOpen()}>
           <div class="compact-rail-scrim" onClick={closeCompactRail} />
@@ -6869,8 +7797,23 @@ function App() {
         <div class="rail-handle">
           <ResizeHandle
             direction="horizontal"
+            hidden={!railOpen() || (isCompactRail() && view() === "workspace")}
             onResize={resizeRail}
             onReset={resetRail}
+            onDragStart={() => {
+              railDragStart = railWidth();
+              railDragDraft = railDragStart;
+            }}
+            onDragMove={({ totalDelta }) => {
+              railDragDraft = clampNumber(railDragStart + totalDelta, 196, 360);
+              shellRef?.style.setProperty("--rail-width", `${railDragDraft}px`);
+            }}
+            onDragEnd={() => {
+              if (railDragDraft > 0 && railDragDraft !== railWidth()) {
+                setRailWidth(railDragDraft);
+                writeStorage(STORAGE_RAIL_WIDTH, String(railDragDraft));
+              }
+            }}
             ariaLabel={t.sidebar.resizeRail}
           />
         </div>
@@ -6997,11 +7940,12 @@ function App() {
                   ref={compactRailToggle}
                   type="button"
                   class="icon compact-rail-toggle"
+                  classList={{ active: isCompactRail() ? compactRailOpen() : railOpen() }}
                   title={t.sidebar.toggleRail}
                   aria-label={t.sidebar.toggleRail}
                   aria-controls="workspace-rail"
-                  aria-expanded={compactRailOpen()}
-                  onClick={toggleCompactRail}
+                  aria-expanded={isCompactRail() ? compactRailOpen() : railOpen()}
+                  onClick={toggleRail}
                 >
                   <PanelLeft size={16} />
                 </button>
@@ -7181,6 +8125,7 @@ function App() {
               )}
             </Show>
             <div
+              ref={workspaceRef}
               class="workspace"
               classList={{
                 "mode-agent": workspaceMode() === "agent",
@@ -7331,12 +8276,6 @@ function App() {
                           <div class="chat-header">
                             <MessageSquare size={14} />
                             <h1 title={activeTitle()}>{activeTitle()}</h1>
-                            <Show when={chatHydrating() && (chat()?.messages?.length ?? 0) > 0}>
-                              <span class="chat-sync-pill" role="status" title="正在同步该会话的最新消息">
-                                <RefreshCw size={10} class="spin" />
-                                <span>同步中</span>
-                              </span>
-                            </Show>
                             <Show when={activeSwarmBadge()}>
                               {(sw) => (
                                 <button
@@ -7446,19 +8385,78 @@ function App() {
                             onClearGoal={() => updateCurrentGoal(null)}
                           />
                           <div class="conversation-stage">
+                            <div class="chat-floating-pills" aria-live="polite">
+                              <Show when={chatHydrating() && (chat()?.messages?.length ?? 0) > 0}>
+                                <span class="chat-floating-pill" role="status" title="正在同步该会话的最新消息">
+                                  <RefreshCw size={12} class="spin" />
+                                  <span>同步中</span>
+                                </span>
+                              </Show>
+                              <Show when={session().upgrading}>
+                                <span class="chat-floating-pill" role="status">
+                                  <span class="status-dot connecting" />
+                                  <span>{serverUpdate.updating}</span>
+                                </span>
+                              </Show>
+                              <Show
+                                when={
+                                  !session().upgrading &&
+                                  (session().phase === "connecting" || session().phase === "starting")
+                                }
+                              >
+                                <span class="chat-floating-pill" role="status">
+                                  <span class={`status-dot ${session().phase}`} />
+                                  <span>{t.phase[session().phase]}</span>
+                                </span>
+                              </Show>
+                            </div>
                             <ChatFindBar
                               open={chatFindOpen()}
                               onClose={() => setChatFindOpen(false)}
-                              targetContainer={messageListEl}
+                              targetContainer={() => (activeSubagent() ? subagentScrollEl() ?? messageListEl() : messageListEl())}
                               contentVersion={chatFindContentVersion()}
+                              virtualMessages={chatFindVirtualMessages()}
+                              onEnsureTurnMounted={(idx) => ensureVirtualTurnMounted(idx, "center")}
+                              onActiveTurnChange={setActiveFindTurnIndex}
                               onJump={jumpToChatFindMatch}
                               enableShortcut={false}
                             />
+                            <SubagentUnderlay covered={Boolean(activeSubagent())}>
                             <div class="conversation" ref={setMessageListEl}
                               onScroll={(event) => handleReadingScroll(event.currentTarget)}
                               onWheel={(event) => {
-                                if (event.deltaY < 0 && event.currentTarget.scrollTop > 0 &&
-                                    activeReadingKey === readingKey() && !readingPaused()) pauseReading(event.currentTarget);
+                                const el = event.currentTarget;
+                                const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+                                if (
+                                  activeReadingKey === readingKey() &&
+                                  !readingPaused() &&
+                                  shouldUnanchorOnUserInput({
+                                    kind: "wheel",
+                                    deltaY: event.deltaY,
+                                    maxScroll,
+                                  })
+                                ) {
+                                  pauseReading(el);
+                                }
+                              }}
+                              onPointerDown={(event) => {
+                                const el = event.currentTarget;
+                                if (event.target !== el || activeReadingKey !== readingKey() || readingPaused()) return;
+                                const rect = el.getBoundingClientRect();
+                                const scrollbarWidth = el.offsetWidth - el.clientWidth;
+                                const onScrollbar =
+                                  scrollbarWidth > 0
+                                    ? event.clientX >= rect.left + el.clientWidth
+                                    : event.clientX >= rect.right - 14;
+                                if (
+                                  onScrollbar &&
+                                  shouldUnanchorOnUserInput({
+                                    kind: "scrollbar-drag",
+                                    maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+                                  })
+                                ) {
+                                  pauseReading(el);
+                                }
                               }}>
                               <div class="conversation-content" ref={setMessageContentEl}>
                               <Show
@@ -7516,207 +8514,312 @@ function App() {
                                     </div>
                                   }
                                 >
-                                  <For each={renderedMessages()}>
-                                    {(message, renderedIndex) => {
-                                      const index = () => renderFloor() + renderedIndex();
-                                      const readingId = () => readingIds()[index()];
-                                      const folds = messageFolds(readingId);
-                                      const isLastMessage = () => isLastChatMessage(message);
-                                      const isStreamingThis = () => Boolean(isLastMessage() && chat()?.pending);
-                                      const showLiveFeed = () =>
-                                        isLastMessage() && (chat()?.liveActivities?.length ?? 0) > 0;
-                                      return (
-                                        <Show
-                                          when={
-                                            message.text ||
-                                            message.cancelled ||
-                                            (message.segments?.length ?? 0) > 0 ||
-                                            (message.activities?.length ?? 0) > 0 ||
-                                            isStreamingThis() ||
-                                            showLiveFeed()
-                                          }
-                                        >
-                                          <Show
-                                            when={message.role !== "error"}
-                                            fallback={
-                                              <div class="notice error" data-msg-index={index()} data-reading-id={readingId()}>
-                                                {message.text}
-                                              </div>
-                                            }
-                                          >
-                                            <Show
-                                              when={message.role === "assistant"}
-                                              fallback={
-                                                <article class="message you" data-msg-index={index()} data-reading-id={readingId()}>
-                                                  <div class="message-user-wrap">
-                                                    <div class="message-body">
-                                                      <MarkdownMessage
-                                                        host={selectedHost()}
-                                                        project={selectedPath() || undefined}
-                                                        role="user"
-                                                        text={message.text}
-                                                        images={message.images}
-                                                        readingFolds={folds}
-                                                        slashCommands={activeSlashCommands()}
-                                                        showActions={Boolean(message.text || message.images?.length)}
-                                                        onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
-                                                        onOpenFileAtLine={(info) => openFileAtLine(info)}
-                                                        onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
-                                                        onForkHere={
-                                                          activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
-                                                            ? () =>
+                                  <Show when={(chat()?.messages.length ?? 0) > 0}>
+                                    <div
+                                      class="conversation-virtual-list"
+                                      ref={setVirtualListEl}
+                                      style={{ height: `${virtualLayout().totalHeight}px` }}
+                                    >
+                                      <For each={visibleVirtualKeys()}>
+                                        {(rowKey) => {
+                                          const index = createMemo(() => {
+                                            virtualLayout();
+                                            return virtualFeed.getIndexByKey(rowKey);
+                                          });
+                                          const rowOffset = createMemo(() => {
+                                            virtualLayout();
+                                            return virtualFeed.getOffsetByKey(rowKey);
+                                          });
+                                          const currentMessage = createMemo(() => {
+                                            const idx = index();
+                                            return idx >= 0 ? chat()?.messages[idx] : undefined;
+                                          });
+                                          const readingId = () => {
+                                            const idx = index();
+                                            return idx >= 0 ? (readingIds()[idx] ?? rowKey) : rowKey;
+                                          };
+                                          const folds = messageFolds(readingId);
+                                          const isLastMessage = () => {
+                                            const msg = currentMessage();
+                                            return msg !== undefined && isLastChatMessage(msg);
+                                          };
+                                          const isStreamingThis = () => Boolean(isLastMessage() && chat()?.pending);
+                                          const showLiveFeed = () =>
+                                            isLastMessage() && (chat()?.liveActivities?.length ?? 0) > 0;
+                                          return (
+                                            <div
+                                              class="conversation-virtual-row"
+                                              style={{
+                                                transform: `translate3d(0, ${rowOffset()?.start ?? 0}px, 0)`,
+                                              }}
+                                            >
+                                              <div
+                                                class="conversation-virtual-item"
+                                                data-turn-index={index()}
+                                                data-msg-index={index()}
+                                                data-reading-id={readingId()}
+                                                ref={(el) => {
+                                                  const motionEl = el as unknown as HeightMotionElementLike;
+                                                  const initialIndex = untrack(index);
+                                                  if (initialIndex >= 0) {
+                                                    heightMotion.observeItem(initialIndex, rowKey, motionEl);
+                                                  }
+                                                  createEffect(() => {
+                                                    const idx = index();
+                                                    if (idx >= 0) {
+                                                      heightMotion.observeItem(idx, rowKey, motionEl);
+                                                    }
+                                                  });
+                                                  scheduleInitialMeasureFallback(rowKey, index, el);
+                                                  onCleanup(() => {
+                                                    pendingInitialMeasures.delete(rowKey);
+                                                    heightMotion.unobserveItem(rowKey);
+                                                  });
+                                                }}
+                                              >
+                                                <Show when={currentMessage()}>
+                                                  {(message) => (
+                                                    <Show
+                                                      when={
+                                                        message().text ||
+                                                        message().cancelled ||
+                                                        (message().segments?.length ?? 0) > 0 ||
+                                                        (message().activities?.length ?? 0) > 0 ||
+                                                        isStreamingThis() ||
+                                                        showLiveFeed()
+                                                      }
+                                                    >
+                                                      <Show
+                                                        when={message().role !== "error"}
+                                                        fallback={
+                                                          <div class="notice error">
+                                                            {message().text}
+                                                          </div>
+                                                        }
+                                                      >
+                                                        <Show
+                                                          when={message().role === "assistant"}
+                                                          fallback={
+                                                            <article class="message you">
+                                                              <div class="message-user-wrap">
+                                                                <div class="message-body">
+                                                                  <MarkdownMessage
+                                                                    host={selectedHost()}
+                                                                    project={selectedPath() || undefined}
+                                                                    role="user"
+                                                                    text={message().text}
+                                                                    images={message().images}
+                                                                    readingFolds={folds}
+                                                                    slashCommands={activeSlashCommands()}
+                                                                    showActions={Boolean(message().text || message().images?.length)}
+                                                                    onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                                    onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                                    onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                                    onOpenLightbox={setLightboxItem}
+                                                                    mermaidLabels={mermaidBlockText}
+                                                                    onForkHere={
+                                                                      activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
+                                                                        ? () =>
+                                                                            void forkConversation(
+                                                                              selectedHost(),
+                                                                              activePersistedCascade(),
+                                                                              message().stepIndex,
+                                                                            )
+                                                                        : undefined
+                                                                    }
+                                                                    onEditResend={
+                                                                      activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending && ready() && message().stepIndex != null
+                                                                        ? (payload) =>
+                                                                            void editAndResendMessage(
+                                                                              index(),
+                                                                              message().stepIndex,
+                                                                              payload,
+                                                                            )
+                                                                        : undefined
+                                                                    }
+                                                                    editComposerContext={{
+                                                                      slashCommands: activeSlashCommands(),
+                                                                      fileCandidates,
+                                                                      mentionScope: canBrowse() ? activeFileCandidateScope() : undefined,
+                                                                      mentionConversationKey: chatKey(),
+                                                                      mentionConversations: activeMentionConversations(),
+                                                                      longPasteThreshold: settings().pasteCollapseThreshold ?? 600,
+                                                                      onOpenFileCitation: (citation, isCurrent) => void openComposerFileCitation(citation, isCurrent),
+                                                                    }}
+                                                                    onQuote={(txt) => quoteTextToComposer(txt)}
+                                                                    onAskBtw={(txt) => openBtwCard(txt)}
+                                                                  />
+                                                                </div>
+                                                              </div>
+                                                            </article>
+                                                          }
+                                                        >
+                                                          <Show when={true}>
+                                                            {(() => {
+                                                              const hasSegments = () => (message().segments?.length ?? 0) > 0;
+                                                              const copyBody = () => extractNextButtons(message().text).body;
+                                                              const canShowTurnFooter = () => !isStreamingThis() && Boolean(message().text);
+                                                              const canForkTurn = () =>
+                                                                Boolean(activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending);
+                                                              const forkTurn = () =>
                                                                 void forkConversation(
                                                                   selectedHost(),
                                                                   activePersistedCascade(),
-                                                                  message.stepIndex,
-                                                                )
-                                                            : undefined
-                                                        }
-                                                        onEditResend={
-                                                          activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending && ready() && message.stepIndex != null
-                                                            ? (payload) =>
-                                                                void editAndResendMessage(
-                                                                  index(),
-                                                                  message.stepIndex,
-                                                                  payload,
-                                                                )
-                                                            : undefined
-                                                        }
-                                                        editComposerContext={{
-                                                          slashCommands: activeSlashCommands(),
-                                                          fileCandidates,
-                                                          mentionScope: canBrowse() ? activeFileCandidateScope() : undefined,
-                                                          mentionConversationKey: chatKey(),
-                                                          mentionConversations: activeMentionConversations(),
-                                                          longPasteThreshold: settings().pasteCollapseThreshold ?? 600,
-                                                          onOpenFileCitation: (citation, isCurrent) => void openComposerFileCitation(citation, isCurrent),
-                                                        }}
-                                                        onQuote={(txt) => quoteTextToComposer(txt)}
-                                                        onAskBtw={(txt) => openBtwCard(txt)}
-                                                      />
-                                                    </div>
-                                                  </div>
-                                                </article>
-                                              }
-                                            >
-                                              <article class="message assistant" data-msg-index={index()} data-reading-id={readingId()}>
-                                                <div class="avatar assistant">
-                                                  <OrbitMark />
-                                                </div>
-                                                <div class="message-body">
-                                                  <div class="message-head">
-                                                    <strong>{t.chat.roleAssistant}</strong>
-                                                    <Show when={message.cancelled}>
-                                                      <span class="cancelled-badge">{reviewText.chat.cancelled}</span>
-                                                    </Show>
-                                                    <Show when={message.text}>
-                                                      <div class="message-head-actions">
-                                                        <MessageCopyButton text={extractNextButtons(message.text).body} />
-                                                      </div>
-                                                    </Show>
-                                                  </div>
-                                                  <Show
-                                                    when={(message.segments?.length ?? 0) > 0}
-                                                    fallback={
-                                                      <>
-                                                        <Show
-                                                          when={
-                                                            !showLiveFeed() &&
-                                                            message.activities &&
-                                                            message.activities.length > 0
-                                                          }
-                                                        >
-                                                          <AssistantActivityTrace
-                                                            folds={folds}
-                                                            activities={message.activities!}
-                                                            toolCount={message.toolCount ?? 0}
-                                                          />
+                                                                  message().stepIndex,
+                                                                );
+                                                              const turnTokensText = () => {
+                                                                if (!isLastMessage()) return null;
+                                                                const ctx = chat()?.telemetry?.contextTokens;
+                                                                if (typeof ctx !== "number" || ctx <= 0) return null;
+                                                                const compact = formatCompactTokenCount(ctx);
+                                                                return compact ? assistantTimelineText.turnFooterTokens(compact) : null;
+                                                              };
+                                                              const turnDurationMs = () =>
+                                                                isLastMessage() && !isStreamingThis() ? chat()?.lastTurnDurationMs ?? null : null;
+                                                              const turnDurationText = () => {
+                                                                const ms = turnDurationMs();
+                                                                return ms != null && ms > 0 ? formatTurnDuration(ms) : null;
+                                                              };
+                                                              const turnFooterEl = createMemo(() =>
+                                                                canShowTurnFooter() ? (
+                                                                  <AssistantTurnFooter
+                                                                    copyText={copyBody()}
+                                                                    isLast={isLastMessage()}
+                                                                    onQuote={copyBody() ? () => quoteTextToComposer(copyBody()) : undefined}
+                                                                    onAskBtw={copyBody() ? () => openBtwCard(copyBody()) : undefined}
+                                                                    onForkHere={canForkTurn() ? forkTurn : undefined}
+                                                                    tokensText={turnTokensText()}
+                                                                    durationText={turnDurationText()}
+                                                                    modelLabel={isLastMessage() ? activeModelDisplayLabel() : null}
+                                                                  />
+                                                                ) : undefined,
+                                                              );
+
+                                                              return (
+                                                                <article
+                                                                  class="message assistant"
+                                                                  classList={{ "has-turn-footer": canShowTurnFooter() }}
+                                                                >
+                                                                  <div class="avatar assistant">
+                                                                    <OrbitMark />
+                                                                  </div>
+                                                                  <div class="message-body">
+                                                                    <div class="message-head">
+                                                                      <strong>{t.chat.roleAssistant}</strong>
+                                                                      <Show when={message().cancelled}>
+                                                                        <span class="cancelled-badge">{reviewText.chat.cancelled}</span>
+                                                                      </Show>
+                                                                      <Show when={message().text && !canShowTurnFooter()}>
+                                                                        <div class="message-head-actions">
+                                                                          <MessageCopyButton text={copyBody()} />
+                                                                        </div>
+                                                                      </Show>
+                                                                    </div>
+                                                                    <Show
+                                                                      when={hasSegments()}
+                                                                      fallback={
+                                                                        <>
+                                                                          <Show
+                                                                            when={
+                                                                              !showLiveFeed() &&
+                                                                              message().activities &&
+                                                                              message().activities!.length > 0
+                                                                            }
+                                                                          >
+                                                                            <AssistantActivityTrace
+                                                                              folds={folds}
+                                                                              activities={message().activities!}
+                                                                              toolCount={message().toolCount ?? 0}
+                                                                            />
+                                                                          </Show>
+                                                                          <Show
+                                                                            when={message().text}
+                                                                            fallback={
+                                                                              <Show
+                                                                                when={
+                                                                                  !message().cancelled &&
+                                                                                  !showLiveFeed() &&
+                                                                                  !(message().activities?.length ?? 0)
+                                                                                }
+                                                                              >
+                                                                                <ThinkingDots label={t.chat.thinking} />
+                                                                              </Show>
+                                                                            }
+                                                                          >
+                                                                            <MarkdownMessage
+                                                                              readingFolds={folds}
+                                                                              host={selectedHost()}
+                                                                              project={selectedPath() || undefined}
+                                                                              role="assistant"
+                                                                              text={message().text}
+                                                                              streaming={isStreamingThis()}
+                                                                              showSuggestions={false}
+                                                                              showActions={false}
+                                                                              onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                                              onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                                              onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                                              onOpenSwarm={() => selectPanel("Swarm")}
+                                                                              onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                              onOpenLightbox={setLightboxItem}
+                                                                              mermaidLabels={mermaidBlockText}
+                                                                              onForkHere={!canShowTurnFooter() && canForkTurn() ? forkTurn : undefined}
+                                                                              onQuote={canShowTurnFooter() ? undefined : (txt) => quoteTextToComposer(txt)}
+                                                                              onAskBtw={canShowTurnFooter() ? undefined : (txt) => openBtwCard(txt)}
+                                                                            />
+                                                                          </Show>
+                                                                          {turnFooterEl()}
+                                                                        </>
+                                                                      }
+                                                                    >
+                                                                      <AssistantTimeline
+                                                                        readingFolds={folds}
+                                                                        host={selectedHost()}
+                                                                        project={selectedPath() || undefined}
+                                                                        segments={message().segments!}
+                                                                        streaming={isStreamingThis()}
+                                                                        liveActivities={isStreamingThis() ? (chat()?.liveActivities ?? []) : undefined}
+                                                                        startedAtMs={isStreamingThis() ? (chat()?.turnStartedAtMs ?? null) : null}
+                                                                        durationMs={turnDurationMs()}
+                                                                        turnLabels={ASSISTANT_TURN_LABELS}
+                                                                        openSubagentLabel={assistantTimelineText.openSubagent}
+                                                                        onOpenSubagent={(info) => openSubagentFromInfo(info)}
+                                                                        onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                                        onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                                        onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                                        onOpenSwarm={() => selectPanel("Swarm")}
+                                                                        onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                        onOpenLightbox={setLightboxItem}
+                                                                        mermaidLabels={mermaidBlockText}
+                                                                        onForkHere={canForkTurn() ? forkTurn : undefined}
+                                                                        onQuote={(txt) => quoteTextToComposer(txt)}
+                                                                        onAskBtw={(txt) => openBtwCard(txt)}
+                                                                        turnFooter={turnFooterEl()}
+                                                                      />
+                                                                    </Show>
+                                                                    <Show when={showLiveFeed() && !hasSegments()}>
+                                                                      <LiveActivityFeed
+                                                                        items={chat()?.liveActivities ?? []}
+                                                                        streaming={isStreamingThis()}
+                                                                        onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                                      />
+                                                                    </Show>
+                                                                  </div>
+                                                                </article>
+                                                              );
+                                                            })()}
+                                                          </Show>
                                                         </Show>
-                                                        <Show
-                                                          when={message.text}
-                                                          fallback={
-                                                            <Show
-                                                              when={
-                                                                !message.cancelled &&
-                                                                !showLiveFeed() &&
-                                                                !(message.activities?.length ?? 0)
-                                                              }
-                                                            >
-                                                              <ThinkingDots label={t.chat.thinking} />
-                                                            </Show>
-                                                          }
-                                                        >
-                                                          <MarkdownMessage
-                                                            readingFolds={folds}
-                                                            host={selectedHost()}
-                                                            project={selectedPath() || undefined}
-                                                            role="assistant"
-                                                            text={message.text}
-                                                            streaming={isStreamingThis()}
-                                                            showSuggestions={false}
-                                                            showActions={!isStreamingThis() && Boolean(message.text)}
-                                                            onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
-                                                            onOpenFileAtLine={(info) => openFileAtLine(info)}
-                                                            onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
-                                                            onOpenSwarm={() => selectPanel("Swarm")}
-                                                            onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
-                                                            onForkHere={
-                                                              activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
-                                                                ? () =>
-                                                                    void forkConversation(
-                                                                      selectedHost(),
-                                                                      activePersistedCascade(),
-                                                                      message.stepIndex,
-                                                                    )
-                                                                : undefined
-                                                            }
-                                                            onQuote={(txt) => quoteTextToComposer(txt)}
-                                                            onAskBtw={(txt) => openBtwCard(txt)}
-                                                          />
-                                                        </Show>
-                                                      </>
-                                                    }
-                                                  >
-                                                    <AssistantTimeline
-                                                      readingFolds={folds}
-                                                      host={selectedHost()}
-                                                      project={selectedPath() || undefined}
-                                                      segments={message.segments!}
-                                                      streaming={isStreamingThis()}
-                                                      onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
-                                                      onOpenFileAtLine={(info) => openFileAtLine(info)}
-                                                      onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
-                                                      onOpenSwarm={() => selectPanel("Swarm")}
-                                                      onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
-                                                      onForkHere={
-                                                        activePersistedCascade() && !isResending(chatKey()) && !chat()?.pending
-                                                          ? () =>
-                                                              void forkConversation(
-                                                                selectedHost(),
-                                                                activePersistedCascade(),
-                                                                message.stepIndex,
-                                                              )
-                                                          : undefined
-                                                      }
-                                                      onQuote={(txt) => quoteTextToComposer(txt)}
-                                                      onAskBtw={(txt) => openBtwCard(txt)}
-                                                    />
-                                                  </Show>
-                                                  <Show when={showLiveFeed()}>
-                                                    <LiveActivityFeed
-                                                      items={chat()?.liveActivities ?? []}
-                                                      streaming={isStreamingThis()}
-                                                      onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
-                                                    />
-                                                  </Show>
-                                                </div>
-                                              </article>
-                                            </Show>
-                                          </Show>
-                                        </Show>
-                                      );
-                                    }}
-                                  </For>
+                                                      </Show>
+                                                    </Show>
+                                                  )}
+                                                </Show>
+                                              </div>
+                                            </div>
+                                          );
+                                        }}
+                                      </For>
+                                    </div>
+                                  </Show>
                                   <Show when={pendingUserEcho[chatKey()]}>
                                     {(echo) => (
                                       <>
@@ -7732,6 +8835,8 @@ function App() {
                                                 slashCommands={activeSlashCommands()}
                                                 showSuggestions={false}
                                                 showActions={false}
+                                                onOpenLightbox={setLightboxItem}
+                                                mermaidLabels={mermaidBlockText}
                                               />
                                             </div>
                                           </div>
@@ -7858,9 +8963,227 @@ function App() {
                             </Show>
                             <ChatMinimap
                               items={minimapItems()}
+                              modelEntries={minimapModelEntries()}
+                              getActiveIndex={(st, vh) => {
+                                const el = messageListEl();
+                                const listTop = el ? getVirtualListOffsetTop(el) : 0;
+                                return findActiveMinimapIndex({
+                                  offsets: minimapActiveOffsets(),
+                                  totalHeight: virtualLayout().totalHeight,
+                                  scrollTop: Math.max(0, st - listTop),
+                                  viewportHeight: vh,
+                                });
+                              }}
                               scrollContainer={messageListEl}
                               onJump={jumpToMessage}
                             />
+                            </SubagentUnderlay>
+                            <SubagentLayer
+                              subagent={activeSubagent()}
+                              onClose={closeSubagentLayer}
+                              onSelectSubagent={(next) => {
+                                if (next.cascadeId) {
+                                  openSubagentConversation(next.cascadeId, next.title);
+                                } else {
+                                  void loadSubagentData(next);
+                                }
+                              }}
+                              labels={subagentLayerText}
+                              loading={Boolean(activeSubagent()?.loading)}
+                              error={activeSubagent()?.error ?? null}
+                              empty={Boolean(
+                                activeSubagent() &&
+                                  !activeSubagent()!.loading &&
+                                  !activeSubagent()!.error &&
+                                  activeSubagent()!.messages.length === 0 &&
+                                  activeSubagent()!.transcriptEntries.length === 0 &&
+                                  !activeSubagent()!.fallbackDetail?.trim(),
+                              )}
+                              onRetry={retryActiveSubagent}
+                              scrollRef={(el) => setSubagentScrollEl(el)}
+                              headerActions={
+                                <Show when={activeSubagent()?.cascadeId}>
+                                  {(cid) => (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      class="ag-subagent-open-btn"
+                                      title={subagentLayerText.openFullConversationTitle}
+                                      onClick={() => {
+                                        const cur = activeSubagent();
+                                        const host = cur?.host || selectedHost();
+                                        closeSubagentLayer();
+                                        void openOrphanConversation(host, cid());
+                                      }}
+                                    >
+                                      <ExternalLink size={ICON_SIZE.xs} aria-hidden="true" />
+                                      <span>{subagentLayerText.openFullConversation}</span>
+                                    </Button>
+                                  )}
+                                </Show>
+                              }
+                            >
+                              {(item) => (
+                                <div class="ag-subagent-messages">
+                                  <Show
+                                    when={item().messages.length > 0}
+                                    fallback={
+                                      <Show
+                                        when={item().transcriptEntries.length > 0}
+                                        fallback={
+                                          <Show when={item().fallbackDetail?.trim()}>
+                                            {(detail) => (
+                                              <div class="ag-subagent-detail-card">
+                                                <div class="ag-subagent-detail-label">
+                                                  {subagentLayerText.detailOnlyLabel}
+                                                </div>
+                                                <MarkdownMessage
+                                                  host={item().host || selectedHost()}
+                                                  project={item().project || selectedPath() || undefined}
+                                                  role="assistant"
+                                                  text={detail()}
+                                                  showSuggestions={false}
+                                                  showActions={false}
+                                                  onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                  onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                  onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                  onOpenSwarm={() => selectPanel("Swarm")}
+                                                  onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                  onOpenLightbox={setLightboxItem}
+                                                  mermaidLabels={mermaidBlockText}
+                                                />
+                                              </div>
+                                            )}
+                                          </Show>
+                                        }
+                                      >
+                                        <For each={item().transcriptEntries}>
+                                          {(entry) => (
+                                            <div
+                                              class="ag-subagent-entry"
+                                              classList={{
+                                                "is-user": entry.role === "user",
+                                                "is-error": entry.role === "error",
+                                              }}
+                                            >
+                                              <span class="ag-subagent-entry-role">
+                                                {entry.role === "user"
+                                                  ? subagentLayerText.roleUser
+                                                  : entry.role === "error"
+                                                    ? subagentLayerText.roleError
+                                                    : subagentLayerText.roleAgent}
+                                              </span>
+                                              <MarkdownMessage
+                                                host={item().host || selectedHost()}
+                                                project={item().project || selectedPath() || undefined}
+                                                role={entry.role === "user" ? "user" : "assistant"}
+                                                text={entry.text}
+                                                showSuggestions={false}
+                                                showActions={false}
+                                                onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                onOpenSwarm={() => selectPanel("Swarm")}
+                                                onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                onOpenLightbox={setLightboxItem}
+                                                mermaidLabels={mermaidBlockText}
+                                              />
+                                            </div>
+                                          )}
+                                        </For>
+                                      </Show>
+                                    }
+                                  >
+                                    <For each={item().messages}>
+                                      {(subMsg) => (
+                                        <Show
+                                          when={subMsg.role !== "error"}
+                                          fallback={<div class="notice error">{subMsg.text}</div>}
+                                        >
+                                          <Show
+                                            when={subMsg.role === "assistant"}
+                                            fallback={
+                                              <article class="message you">
+                                                <div class="message-user-wrap">
+                                                  <div class="message-body">
+                                                    <MarkdownMessage
+                                                      host={item().host || selectedHost()}
+                                                      project={item().project || selectedPath() || undefined}
+                                                      role="user"
+                                                      text={subMsg.text}
+                                                      images={subMsg.images}
+                                                      showSuggestions={false}
+                                                      showActions={false}
+                                                      onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                      onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                      onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                      onOpenLightbox={setLightboxItem}
+                                                      mermaidLabels={mermaidBlockText}
+                                                    />
+                                                  </div>
+                                                </div>
+                                              </article>
+                                            }
+                                          >
+                                            <article class="message assistant">
+                                              <div class="avatar assistant">
+                                                <OrbitMark />
+                                              </div>
+                                              <div class="message-body">
+                                                <div class="message-head">
+                                                  <strong>{item().title || t.chat.roleAssistant}</strong>
+                                                  <Show when={subMsg.cancelled}>
+                                                    <span class="cancelled-badge">{reviewText.chat.cancelled}</span>
+                                                  </Show>
+                                                </div>
+                                                <Show
+                                                  when={(subMsg.segments?.length ?? 0) > 0}
+                                                  fallback={
+                                                    <Show when={subMsg.text}>
+                                                      <MarkdownMessage
+                                                        host={item().host || selectedHost()}
+                                                        project={item().project || selectedPath() || undefined}
+                                                        role="assistant"
+                                                        text={subMsg.text}
+                                                        showSuggestions={false}
+                                                        showActions={false}
+                                                        onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                        onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                        onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                        onOpenSwarm={() => selectPanel("Swarm")}
+                                                        onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                        onOpenLightbox={setLightboxItem}
+                                                        mermaidLabels={mermaidBlockText}
+                                                      />
+                                                    </Show>
+                                                  }
+                                                >
+                                                  <AssistantTimeline
+                                                    host={item().host || selectedHost()}
+                                                    project={item().project || selectedPath() || undefined}
+                                                    segments={subMsg.segments!}
+                                                    turnLabels={ASSISTANT_TURN_LABELS}
+                                                    openSubagentLabel={assistantTimelineText.openSubagent}
+                                                    onOpenSubagent={(info) => openSubagentFromInfo(info)}
+                                                    onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                    onOpenFileAtLine={(info) => openFileAtLine(info)}
+                                                    onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                    onOpenSwarm={() => selectPanel("Swarm")}
+                                                    onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                    onOpenLightbox={setLightboxItem}
+                                                    mermaidLabels={mermaidBlockText}
+                                                  />
+                                                </Show>
+                                              </div>
+                                            </article>
+                                          </Show>
+                                        </Show>
+                                      )}
+                                    </For>
+                                  </Show>
+                                </div>
+                              )}
+                            </SubagentLayer>
                           </div>
                           <div class="compose-wrap">
                             <Show
@@ -7943,6 +9266,7 @@ function App() {
                               onSelectApprovalPolicy={setActiveConversationApprovalPolicy}
                               images={composerImages[chatKey()] ?? []}
                               onImagesChange={(next) => setComposerImages(chatKey(), next)}
+                              onOpenLightbox={setLightboxItem}
                               quotes={composerQuotes[chatKey()] ?? []}
                               onQuotesChange={(next) => setComposerQuotes(chatKey(), next)}
                               pastedBlocks={composerPastes[chatKey()] ?? []}
@@ -7994,15 +9318,7 @@ function App() {
                                   if (ok) showToast(zh.text6, "success");
                                 });
                               }}
-                              replySuggestions={(() => {
-                                if (settings().showReplySuggestions === false) return [];
-                                const c = chat();
-                                if (!c || c.pending || isResending(chatKey()) || !c.messages.length) return [];
-                                const lastIdx = c.messages.length - 1;
-                                const lastMsg = c.messages[lastIdx];
-                                if (!lastMsg || lastMsg.role !== "assistant" || !lastMsg.text) return [];
-                                return extractNextButtons(lastMsg.text, false).suggestions;
-                              })()}
+                              replySuggestions={activeReplySuggestions()}
                               onSelectReplySuggestion={(suggestion) => {
                                 const key = chatKey();
                                 const draft = readComposerDraft(key);
@@ -8038,17 +9354,50 @@ function App() {
                   </Show>
                 </div>
               </main>
-              <Show when={panelOpen()}>
-                <div class="workspace-handle">
-                  <ResizeHandle
-                    direction="horizontal"
-                    onResize={resizeWorkspaceSplit}
-                    onReset={resetWorkspaceSplit}
-                    ariaLabel={t.sidebar.resizeSplit}
-                  />
-                </div>
-              </Show>
-              <aside class="inspector" hidden={!panelOpen()} aria-label={ui("panel")}>
+              <div class="workspace-handle">
+                <ResizeHandle
+                  direction="horizontal"
+                  hidden={!panelOpen()}
+                  onResize={resizeWorkspaceSplit}
+                  onReset={resetWorkspaceSplit}
+                  onDragStart={() => {
+                    splitDragMode = workspaceMode();
+                    splitDragStart = splitDragMode === "ide" ? ideChatWidth() : inspectorWidth();
+                    splitDragDraft = splitDragStart;
+                  }}
+                  onDragMove={({ totalDelta }) => {
+                    const [min, max, varName] =
+                      splitDragMode === "ide"
+                        ? ([320, 680, "--ide-chat-width"] as const)
+                        : ([320, 860, "--inspector-width"] as const);
+                    splitDragDraft = clampNumber(splitDragStart - totalDelta, min, max);
+                    workspaceRef?.style.setProperty(varName, `${splitDragDraft}px`);
+                  }}
+                  onDragEnd={() => {
+                    if (splitDragDraft <= 0) return;
+                    if (splitDragMode === "ide") {
+                      if (splitDragDraft !== ideChatWidth()) {
+                        setIdeChatWidth(splitDragDraft);
+                        writeStorage(STORAGE_IDE_CHAT_WIDTH, String(splitDragDraft));
+                      }
+                    } else {
+                      if (splitDragDraft !== inspectorWidth()) {
+                        setInspectorWidth(splitDragDraft);
+                        writeStorage(STORAGE_INSPECTOR_WIDTH, String(splitDragDraft));
+                      }
+                    }
+                  }}
+                  ariaLabel={t.sidebar.resizeSplit}
+                />
+              </div>
+              <aside
+                class="inspector"
+                classList={{ "is-collapsed": !panelOpen() }}
+                aria-hidden={!panelOpen() || undefined}
+                inert={!panelOpen()}
+                aria-label={ui("panel")}
+              >
+                <div class="inspector-inner">
                 <Show when={workspaceMode() === "agent"}>
                   <button type="button" class="panel-back-chat" onClick={() => setInspector(false)}>
                     <ChevronLeft size={14} />
@@ -8070,16 +9419,25 @@ function App() {
                         aria-label={item.label}
                         onClick={() => selectPanel(item.name)}
                       >
-                        <item.icon size={13} />
+                        <item.icon size={ICON_SIZE.sm} />
                         <span class="panel-tab-label">{item.label}</span>
                         <Show when={item.name === "Git" && activeGitDirtyCount() > 0}>
-                          <span class="count">{activeGitDirtyCount()}</span>
+                          <span class="count">{activeGitDirtyCount() > 99 ? "99+" : activeGitDirtyCount()}</span>
                         </Show>
                         <Show when={item.name === "Changes" && effectiveDiffItems().length > 0}>
-                          <span class="count">{effectiveDiffItems().length}</span>
+                          <span class="count">{effectiveDiffItems().length > 99 ? "99+" : effectiveDiffItems().length}</span>
                         </Show>
                         <Show when={item.name === "Terminal" && terminalCount() > 0}>
                           <span class="count">{terminalCount()}</span>
+                        </Show>
+                        <Show when={item.name === "Diagnostics" && activeDiagnosticsErrorCount() > 0}>
+                          <span class="count count-danger">{activeDiagnosticsErrorCount()}</span>
+                        </Show>
+                        <Show when={item.name === "Swarm" && (activeSwarmBadge()?.workingCount ?? 0) > 0}>
+                          <span class="count count-live">
+                            <span class="count-pulse" aria-hidden="true" />
+                            {activeSwarmBadge()!.workingCount}
+                          </span>
                         </Show>
                       </button>
                     )}
@@ -8122,6 +9480,8 @@ function App() {
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
                       onPreviewHtml={(path) => setArtifactPreviewPath(path)}
+                      onOpenLightbox={setLightboxItem}
+                      mermaidLabels={mermaidBlockText}
                       codeFont={codeFontSettings()}
                       closeActiveTabSeq={closeFileTabSeq()}
                     />
@@ -8334,6 +9694,7 @@ function App() {
                     </p>
                   </div>
                 </Show>
+                </div>
               </aside>
             </div>
           </div>
@@ -8460,6 +9821,13 @@ function App() {
           }}
         />
 
+        {/* Global Shared Image & Diagram Lightbox */}
+        <LightboxModal
+          item={lightboxItem()}
+          onClose={() => setLightboxItem(null)}
+          labels={lightboxText}
+        />
+
         {/* Quick Open File Modal (Ctrl+P) */}
         <QuickOpenModal
           open={quickOpenVisible()}
@@ -8513,6 +9881,121 @@ function App() {
           )}
         </Show>
       </div>
+    </div>
+  );
+}
+
+function AssistantTurnFooter(props: {
+  copyText: string;
+  isLast?: boolean;
+  onQuote?: () => void;
+  onAskBtw?: () => void;
+  onForkHere?: () => void;
+  tokensText?: string | null;
+  durationText?: string | null;
+  modelLabel?: string | null;
+}) {
+  const [copied, setCopied] = createSignal(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  onCleanup(() => {
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
+  });
+
+  const handleCopy = async () => {
+    if (!props.copyText) return;
+    if (!(await copyText(props.copyText))) return;
+    setCopied(true);
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => {
+      copyTimer = null;
+      setCopied(false);
+    }, 1600);
+  };
+
+  const metaItems = createMemo(() => {
+    const out: string[] = [];
+    if (props.tokensText) out.push(props.tokensText);
+    if (props.durationText) out.push(props.durationText);
+    if (props.modelLabel) out.push(props.modelLabel);
+    return out;
+  });
+
+  return (
+    <div
+      class="ag-turn-footer"
+      classList={{ "is-last": Boolean(props.isLast || copied()) }}
+      role="toolbar"
+      aria-label={assistantTimelineText.turnFooterAriaLabel}
+    >
+      <div class="ag-turn-footer-actions">
+        <Show when={props.copyText}>
+          <button
+            type="button"
+            class="ag-turn-footer-btn"
+            classList={{ "is-copied": copied() }}
+            title={copied() ? assistantTimelineText.turnFooterCopied : assistantTimelineText.turnFooterCopy}
+            aria-label={copied() ? assistantTimelineText.turnFooterCopied : assistantTimelineText.turnFooterCopy}
+            onClick={() => void handleCopy()}
+          >
+            <Show when={copied()} fallback={<Copy size={ICON_SIZE.xs} aria-hidden="true" />}>
+              <Check size={ICON_SIZE.xs} aria-hidden="true" />
+            </Show>
+            <span>{copied() ? assistantTimelineText.turnFooterCopied : assistantTimelineText.turnFooterCopy}</span>
+          </button>
+        </Show>
+        <Show when={props.onQuote}>
+          <button
+            type="button"
+            class="ag-turn-footer-btn"
+            title={assistantTimelineText.turnFooterQuote}
+            aria-label={assistantTimelineText.turnFooterQuote}
+            onClick={() => props.onQuote?.()}
+          >
+            <Quote size={ICON_SIZE.xs} aria-hidden="true" />
+            <span>{assistantTimelineText.turnFooterQuote}</span>
+          </button>
+        </Show>
+        <Show when={props.onAskBtw}>
+          <button
+            type="button"
+            class="ag-turn-footer-btn"
+            title={assistantTimelineText.turnFooterAskBtw}
+            aria-label={assistantTimelineText.turnFooterAskBtw}
+            onClick={() => props.onAskBtw?.()}
+          >
+            <CornerDownRight size={ICON_SIZE.xs} aria-hidden="true" />
+            <span>{assistantTimelineText.turnFooterAskBtw}</span>
+          </button>
+        </Show>
+        <Show when={props.onForkHere}>
+          <button
+            type="button"
+            class="ag-turn-footer-btn"
+            title={assistantTimelineText.turnFooterFork}
+            aria-label={assistantTimelineText.turnFooterFork}
+            onClick={() => props.onForkHere?.()}
+          >
+            <GitFork size={ICON_SIZE.xs} aria-hidden="true" />
+            <span>{assistantTimelineText.turnFooterFork}</span>
+          </button>
+        </Show>
+      </div>
+      <Show when={metaItems().length > 0}>
+        <div class="ag-turn-footer-meta">
+          <For each={metaItems()}>
+            {(item, i) => (
+              <>
+                <Show when={i() > 0}>
+                  <span class="ag-turn-footer-sep" aria-hidden="true">·</span>
+                </Show>
+                <span class="ag-turn-footer-meta-item" title={item}>
+                  {item}
+                </span>
+              </>
+            )}
+          </For>
+        </div>
+      </Show>
     </div>
   );
 }

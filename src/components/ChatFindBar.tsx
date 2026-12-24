@@ -1,6 +1,7 @@
 import { ChevronDown, ChevronUp, Search, X } from "lucide-solid";
 import {
   createEffect,
+  createMemo,
   createSignal,
   on,
   onCleanup,
@@ -31,6 +32,11 @@ export type ChatFindHighlightResult = {
   marks: HTMLElement[];
 };
 
+export type ChatFindVirtualMessage = {
+  index: number;
+  text: string;
+};
+
 export type ChatFindBarProps = {
   open: boolean;
   onClose: () => void;
@@ -41,11 +47,19 @@ export type ChatFindBarProps = {
   contentVersion?: unknown;
   enableShortcut?: boolean;
   placeholder?: string;
+  /** Virtualized feed mode: full message text model for accurate cross-turn counts & indexing */
+  virtualMessages?: readonly ChatFindVirtualMessage[];
+  /** Called when navigating to an unmounted turn so the host virtualizer mounts & scrolls to it */
+  onEnsureTurnMounted?: (turnIndex: number) => void;
+  /** Called with the active hit's turn index to pin it in the virtualizer, or null when cleared/closed */
+  onActiveTurnChange?: (turnIndex: number | null) => void;
 };
 
 const MARK_ATTR = "data-ag-find-mark";
 const MARK_SELECTOR = `mark[${MARK_ATTR}="true"]`;
 const DEFAULT_MAX_MATCHES = 500;
+const VIRTUAL_MAX_MATCHES = 5000;
+const MAX_MOUNT_WAIT_FRAMES = 8;
 const SKIP_SELECTOR = [
   '[data-ag-find-ignore="true"]', '[hidden]', '[aria-hidden="true"]',
   'button', 'script', 'style', 'noscript', 'textarea', 'input', 'select',
@@ -59,6 +73,10 @@ const enum FindElementState { Inline = 0, Boundary = 1, Preview = 2, Skip = 4 }
 type HitAnchor = ChatFindHitAnchor<Element, Text>;
 type TextPart = ChatFindTextSlice & { node: Text };
 type HighlightSlice = ChatFindTextSlice & { mark: HTMLElement };
+type VirtualFindHit = {
+  turnIndex: number;
+  matchIndexInTurn: number;
+};
 const matchFragments = new WeakMap<HTMLElement, HTMLElement[]>();
 const restoreTextNode = new WeakMap<HTMLElement, () => void>();
 
@@ -109,7 +127,7 @@ function affectsChatFind(record: MutationRecord, container: HTMLElement, states:
   if (before === undefined) return after !== FindElementState.Skip;
   if (before !== after) return true;
   if (after === FindElementState.Skip) return false;
-  if (attributeName === "open" || attributeName === "data-reading-id") return true;
+  if (attributeName === "open" || attributeName === "data-reading-id" || attributeName === "data-turn-index") return true;
   if (attributeName === "class") {
     const oldClasses = (oldValue ?? "").split(/\s+/);
     return FOLD_CLASSES.some((name) => oldClasses.includes(name) !== el.classList.contains(name));
@@ -298,26 +316,98 @@ export function focusChatFindMatch(
   return target;
 }
 
+function toggleMarkCurrent(mark: HTMLElement | null | undefined, isCurrent: boolean): void {
+  if (!mark) return;
+  for (const fragment of matchFragments.get(mark) ?? [mark]) {
+    fragment.classList.toggle("is-current", isCurrent);
+  }
+}
+
+function collectVirtualFindHits(
+  messages: readonly ChatFindVirtualMessage[],
+  query: string,
+  caseSensitive: boolean,
+  maxMatches: number,
+): { hits: VirtualFindHit[]; matchedTurns: Set<number> } {
+  const hits: VirtualFindHit[] = [];
+  const matchedTurns = new Set<number>();
+  if (!query || messages.length === 0) return { hits, matchedTurns };
+  const literal = chatFindLiteral(query, caseSensitive);
+  for (let i = 0; i < messages.length && hits.length < maxMatches; i += 1) {
+    const msg = messages[i];
+    if (!msg.text) continue;
+    let matchIndexInTurn = 0;
+    for (const { start, end } of chatFindLineSlices(msg.text)) {
+      if (start >= end) continue;
+      const line = msg.text.slice(start, end);
+      for (const _hit of chatFindMatchSlices([line], literal)) {
+        hits.push({ turnIndex: msg.index, matchIndexInTurn });
+        matchedTurns.add(msg.index);
+        matchIndexInTurn += 1;
+        if (hits.length >= maxMatches) break;
+      }
+      if (hits.length >= maxMatches) break;
+    }
+  }
+  return { hits, matchedTurns };
+}
+
+function resolveVirtualActiveIndex(
+  previous: readonly VirtualFindHit[],
+  current: readonly VirtualFindHit[],
+  previousIndex: number,
+): number {
+  if (current.length === 0) return -1;
+  const prevHit = previous[previousIndex];
+  if (!prevHit) return 0;
+  const exact = current.findIndex(
+    (hit) => hit.turnIndex === prevHit.turnIndex && hit.matchIndexInTurn === prevHit.matchIndexInTurn,
+  );
+  if (exact >= 0) return exact;
+  return Math.min(previousIndex, current.length - 1);
+}
+
+function findMountedTurnElement(container: HTMLElement, turnIndex: number): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-turn-index="${turnIndex}"]`);
+}
+
 export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
   const [query, setQuery] = createSignal("");
   const [caseSensitive, setCaseSensitive] = createSignal(false);
   const [matchCount, setMatchCount] = createSignal(0);
   const [activeIndex, setActiveIndex] = createSignal(-1);
+  const isVirtualMode = createMemo(() => props.virtualMessages !== undefined);
 
   let inputRef: HTMLInputElement | undefined;
   let markedContainer: HTMLElement | undefined;
   let currentMarks: HTMLElement[] = [];
   let requestRefresh: (() => void) | undefined;
+  let refreshVirtualModel: (() => void) | undefined;
+  let activeStepHandler: ((delta: 1 | -1) => void) | undefined;
+  let lastReportedTurn: number | null = null;
+
+  function emitActiveTurnChange(turnIndex: number | null): void {
+    if (lastReportedTurn === turnIndex) return;
+    lastReportedTurn = turnIndex;
+    untrack(() => props.onActiveTurnChange)?.(turnIndex);
+  }
 
   function resetHighlights(): void {
     clearChatFindHighlights(markedContainer);
     markedContainer = undefined;
     currentMarks = [];
+    activeStepHandler = undefined;
+    refreshVirtualModel = undefined;
     setMatchCount(0);
     setActiveIndex(-1);
+    emitActiveTurnChange(null);
   }
 
   function stepMatch(delta: 1 | -1): void {
+    if (activeStepHandler) {
+      activeStepHandler(delta);
+      return;
+    }
     const total = currentMarks.length;
     if (total === 0) return;
     const prev = activeIndex();
@@ -347,7 +437,10 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     window.addEventListener("keydown", handleWindowKeyDown);
     onCleanup(() => window.removeEventListener("keydown", handleWindowKeyDown));
   });
-  onCleanup(() => clearChatFindHighlights(markedContainer));
+  onCleanup(() => {
+    clearChatFindHighlights(markedContainer);
+    emitActiveTurnChange(null);
+  });
 
   createEffect(() => {
     if (!props.open) return;
@@ -363,6 +456,7 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     const container = props.targetContainer();
     const q = query();
     const cs = caseSensitive();
+    const virtualMode = isVirtualMode();
     if (!isOpen || !container || !q) {
       if (isOpen && container && container !== markedContainer) clearChatFindHighlights(container);
       resetHighlights();
@@ -375,39 +469,265 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
     const doc = root.ownerDocument;
     const view = doc.defaultView ?? window;
     let states = new WeakMap<Element, FindElementState>();
-    let anchors: HitAnchor[] = [];
     let dirty = false;
     let frame: number | undefined;
 
-    function runHighlight(passive: boolean) {
-      states = new WeakMap();
-      const result = scanChatFindMatches(root, q, { caseSensitive: cs }, states);
-      observer.takeRecords(); // The scan consumed prior edits; don't observe its own mark writes.
-      const next = passive ? chatFindActiveIndex(anchors, result.anchors, untrack(activeIndex)) : result.count ? 0 : -1;
-      anchors = result.anchors;
-      currentMarks = result.marks;
-      setMatchCount(result.count);
-      setActiveIndex(next);
-      // A background refresh can find a new first hit, but must not move the reader.
-      focusChatFindMatch(currentMarks, next, passive ? () => {} : untrack(() => props.onJump));
+    if (!virtualMode) {
+      emitActiveTurnChange(null);
+      activeStepHandler = undefined;
+      refreshVirtualModel = undefined;
+      let anchors: HitAnchor[] = [];
+
+      function runHighlight(passive: boolean) {
+        states = new WeakMap();
+        const result = scanChatFindMatches(root, q, { caseSensitive: cs }, states);
+        observer.takeRecords(); // The scan consumed prior edits; don't observe its own mark writes.
+        const next = passive ? chatFindActiveIndex(anchors, result.anchors, untrack(activeIndex)) : result.count ? 0 : -1;
+        anchors = result.anchors;
+        currentMarks = result.marks;
+        setMatchCount(result.count);
+        setActiveIndex(next);
+        // A background refresh can find a new first hit, but must not move the reader.
+        focusChatFindMatch(currentMarks, next, passive ? () => {} : untrack(() => props.onJump));
+      }
+
+      function scheduleRefresh() {
+        if (!dirty || frame !== undefined || hasChatSelection(root)) return;
+        frame = view.requestAnimationFrame(() => {
+          frame = undefined;
+          // Replacing decorated text moves native range endpoints; let copy/quote
+          // keep using the live selection until the user or renderer clears it.
+          if (hasChatSelection(root)) return;
+          dirty = false;
+          runHighlight(true);
+        });
+      }
+
+      requestRefresh = () => {
+        dirty = true;
+        scheduleRefresh();
+      };
+      const observer = new MutationObserver((records) => {
+        if (!dirty && records.some((record) => affectsChatFind(record, container, states))) requestRefresh?.();
+      });
+      observer.observe(container, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        characterDataOldValue: true,
+        attributes: true,
+        attributeOldValue: true,
+        attributeFilter: ["class", "style", "hidden", "aria-hidden", "data-ag-find-ignore", "open", "data-reading-id", "data-turn-index"],
+      });
+      doc.addEventListener("selectionchange", scheduleRefresh);
+      onCleanup(() => {
+        requestRefresh = undefined;
+        observer.disconnect();
+        doc.removeEventListener("selectionchange", scheduleRefresh);
+        if (frame !== undefined) view.cancelAnimationFrame(frame);
+      });
+      runHighlight(false);
+      return;
     }
 
-    function scheduleRefresh() {
+    // Virtual-aware hybrid find mode:
+    // Full counts/index table come from virtualMessages; DOM <mark> highlights are
+    // scoped strictly to currently mounted [data-turn-index] elements.
+    currentMarks = [];
+    let virtualHits: VirtualFindHit[] = [];
+    let matchedTurns = new Set<number>();
+    const mountedMarksByTurn = new Map<number, HTMLElement[]>();
+    let activeMark: HTMLElement | null = null;
+    let jumpToken = 0;
+    let pendingJumpFrame: number | undefined;
+    let pendingJumpTurn: number | null = null;
+    let pendingJumpHit: VirtualFindHit | null = null;
+
+    function cancelPendingJump() {
+      jumpToken += 1;
+      pendingJumpTurn = null;
+      pendingJumpHit = null;
+      if (pendingJumpFrame !== undefined) {
+        view.cancelAnimationFrame(pendingJumpFrame);
+        pendingJumpFrame = undefined;
+      }
+    }
+
+    function clearCurrentMark() {
+      if (activeMark) {
+        toggleMarkCurrent(activeMark, false);
+        activeMark = null;
+      }
+    }
+
+    function resolveMarkForHit(hit: VirtualFindHit): HTMLElement | null {
+      const turnMarks = mountedMarksByTurn.get(hit.turnIndex);
+      if (!turnMarks || turnMarks.length === 0) return null;
+      const idx = Math.min(hit.matchIndexInTurn, turnMarks.length - 1);
+      const mark = turnMarks[idx];
+      return mark && mark.isConnected ? mark : null;
+    }
+
+    function syncCurrentMarkOnly() {
+      clearCurrentMark();
+      const idx = untrack(activeIndex);
+      const hit = idx >= 0 ? virtualHits[idx] : undefined;
+      if (!hit) return;
+      const mark = resolveMarkForHit(hit);
+      if (mark) {
+        toggleMarkCurrent(mark, true);
+        activeMark = mark;
+      }
+    }
+
+    function scanMountedTurns(): boolean {
+      if (hasChatSelection(root)) return false;
+      clearChatFindHighlights(root);
+      mountedMarksByTurn.clear();
+      activeMark = null;
+      states = new WeakMap();
+      if (matchedTurns.size > 0) {
+        const turnNodes = root.querySelectorAll<HTMLElement>("[data-turn-index]");
+        for (let i = 0; i < turnNodes.length; i += 1) {
+          const turnEl = turnNodes[i];
+          const rawTurnIndex = turnEl.dataset.turnIndex;
+          if (!rawTurnIndex) continue;
+          const turnIndex = Number(rawTurnIndex);
+          if (!Number.isInteger(turnIndex) || !matchedTurns.has(turnIndex)) continue;
+          const result = scanChatFindMatches(turnEl, q, { caseSensitive: cs }, states);
+          if (result.marks.length > 0) mountedMarksByTurn.set(turnIndex, result.marks);
+        }
+      }
+      observer.takeRecords();
+      syncCurrentMarkOnly();
+      return true;
+    }
+
+    function ensureTurnHighlighted(turnEl: HTMLElement, turnIndex: number): HTMLElement[] {
+      const existing = mountedMarksByTurn.get(turnIndex);
+      if (existing && existing.length > 0 && existing[0].isConnected && turnEl.contains(existing[0])) {
+        return existing;
+      }
+      if (hasChatSelection(root)) {
+        return existing && existing[0]?.isConnected ? existing : [];
+      }
+      const result = scanChatFindMatches(turnEl, q, { caseSensitive: cs }, states);
+      observer.takeRecords();
+      if (result.marks.length > 0) mountedMarksByTurn.set(turnIndex, result.marks);
+      else mountedMarksByTurn.delete(turnIndex);
+      return result.marks;
+    }
+
+    function focusMountedTurn(turnEl: HTMLElement, hit: VirtualFindHit) {
+      const turnMarks = ensureTurnHighlighted(turnEl, hit.turnIndex);
+      clearCurrentMark();
+      const onJump = untrack(() => props.onJump);
+      if (turnMarks.length > 0) {
+        const targetIdx = Math.min(hit.matchIndexInTurn, turnMarks.length - 1);
+        activeMark = focusChatFindMatch(turnMarks, targetIdx, onJump);
+      } else if (onJump) {
+        onJump(turnEl);
+      }
+    }
+
+    function activateVirtualHit(nextIndex: number, shouldScroll: boolean) {
+      if (nextIndex < 0 || nextIndex >= virtualHits.length) {
+        cancelPendingJump();
+        setActiveIndex(-1);
+        clearCurrentMark();
+        emitActiveTurnChange(null);
+        return;
+      }
+      const hit = virtualHits[nextIndex];
+      setActiveIndex(nextIndex);
+      emitActiveTurnChange(hit.turnIndex);
+      if (!shouldScroll) {
+        if (pendingJumpFrame !== undefined && hit.turnIndex === pendingJumpTurn) {
+          pendingJumpHit = hit;
+        } else {
+          cancelPendingJump();
+        }
+        syncCurrentMarkOnly();
+        return;
+      }
+
+      cancelPendingJump();
+      const token = jumpToken;
+      const existingEl = findMountedTurnElement(root, hit.turnIndex);
+      if (existingEl) {
+        focusMountedTurn(existingEl, hit);
+        return;
+      }
+
+      pendingJumpTurn = hit.turnIndex;
+      pendingJumpHit = hit;
+      untrack(() => props.onEnsureTurnMounted)?.(hit.turnIndex);
+
+      const waitForMount = (remaining: number) => {
+        if (token !== jumpToken) return;
+        const mountedEl = findMountedTurnElement(root, hit.turnIndex);
+        if (mountedEl) {
+          const targetHit = pendingJumpHit ?? hit;
+          pendingJumpFrame = undefined;
+          pendingJumpTurn = null;
+          pendingJumpHit = null;
+          focusMountedTurn(mountedEl, targetHit);
+          return;
+        }
+        if (remaining <= 0) {
+          pendingJumpFrame = undefined;
+          pendingJumpTurn = null;
+          pendingJumpHit = null;
+          return;
+        }
+        pendingJumpFrame = view.requestAnimationFrame(() => waitForMount(remaining - 1));
+      };
+      pendingJumpFrame = view.requestAnimationFrame(() => waitForMount(MAX_MOUNT_WAIT_FRAMES));
+    }
+
+    function scheduleMountedRefresh() {
       if (!dirty || frame !== undefined || hasChatSelection(root)) return;
       frame = view.requestAnimationFrame(() => {
         frame = undefined;
-        // Replacing decorated text moves native range endpoints; let copy/quote
-        // keep using the live selection until the user or renderer clears it.
         if (hasChatSelection(root)) return;
         dirty = false;
-        runHighlight(true);
+        scanMountedTurns();
       });
+    }
+
+    function syncVirtualModel(passive: boolean) {
+      const messages = untrack(() => props.virtualMessages) ?? [];
+      const prevHits = virtualHits;
+      const { hits, matchedTurns: nextTurns } = collectVirtualFindHits(messages, q, cs, VIRTUAL_MAX_MATCHES);
+      virtualHits = hits;
+      matchedTurns = nextTurns;
+      setMatchCount(hits.length);
+      const nextIdx = passive
+        ? resolveVirtualActiveIndex(prevHits, hits, untrack(activeIndex))
+        : hits.length > 0 ? 0 : -1;
+
+      if (!passive) {
+        scanMountedTurns();
+        activateVirtualHit(nextIdx, true);
+        return;
+      }
+      activateVirtualHit(nextIdx, false);
+      requestRefresh?.();
     }
 
     requestRefresh = () => {
       dirty = true;
-      scheduleRefresh();
+      scheduleMountedRefresh();
     };
+    refreshVirtualModel = () => syncVirtualModel(true);
+    activeStepHandler = (delta: 1 | -1) => {
+      const total = virtualHits.length;
+      if (total === 0) return;
+      const prev = untrack(activeIndex);
+      const next = prev < 0 ? (delta > 0 ? 0 : total - 1) : (prev + delta + total) % total;
+      activateVirtualHit(next, true);
+    };
+
     const observer = new MutationObserver((records) => {
       if (!dirty && records.some((record) => affectsChatFind(record, container, states))) requestRefresh?.();
     });
@@ -418,17 +738,23 @@ export function ChatFindBar(props: ChatFindBarProps): JSX.Element {
       characterDataOldValue: true,
       attributes: true,
       attributeOldValue: true,
-      attributeFilter: ["class", "style", "hidden", "aria-hidden", "data-ag-find-ignore", "open", "data-reading-id"],
+      attributeFilter: ["class", "style", "hidden", "aria-hidden", "data-ag-find-ignore", "open", "data-reading-id", "data-turn-index"],
     });
-    doc.addEventListener("selectionchange", scheduleRefresh);
+    doc.addEventListener("selectionchange", scheduleMountedRefresh);
     onCleanup(() => {
+      cancelPendingJump();
       requestRefresh = undefined;
+      refreshVirtualModel = undefined;
+      activeStepHandler = undefined;
       observer.disconnect();
-      doc.removeEventListener("selectionchange", scheduleRefresh);
+      doc.removeEventListener("selectionchange", scheduleMountedRefresh);
       if (frame !== undefined) view.cancelAnimationFrame(frame);
     });
-    runHighlight(false);
+    syncVirtualModel(false);
   });
+
+  // Refresh virtual match index passively when streaming updates virtualMessages
+  createEffect(on(() => props.virtualMessages, () => refreshVirtualModel?.(), { defer: true }));
 
   // Keep the existing caller's version signal, but batch it with rendered DOM
   // edits and leave the observer subscribed across streaming updates.

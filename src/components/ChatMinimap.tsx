@@ -1,8 +1,9 @@
-import { For, Show, createEffect, createMemo, createSelector, createSignal, onCleanup, untrack, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSelector, createSignal, on, onCleanup, untrack, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import "./ChatMinimap.css";
 import { commonText, chatMinimapText as zh } from "../locales/zh-CN";
 import { closestVerticalItem } from "../lib/closestVerticalItem";
+import type { MinimapModelEntry } from "../lib/virtualFeed";
 
 export type MinimapItem = {
   index: number;
@@ -10,12 +11,27 @@ export type MinimapItem = {
   text: string;
 };
 
-type HoverPreview = {
-  item: MinimapItem;
-  turnOrder: number;
+type ResolvedMinimapEntry = {
+  index: number;
+  role: "you" | "assistant" | "error";
+  snippet: string;
   hasCode: boolean;
+  barWidthPx: number;
+};
+
+type HoverPreview = {
+  entry: ResolvedMinimapEntry;
+  turnOrder: number;
   top: number;
   right: number;
+};
+
+export type ChatMinimapProps = {
+  items?: readonly MinimapItem[];
+  modelEntries?: readonly MinimapModelEntry[];
+  getActiveIndex?: (scrollTop: number, viewportHeight: number) => number;
+  scrollContainer: () => HTMLDivElement | undefined;
+  onJump: (index: number) => void;
 };
 
 const FENCED_CODE_RE = /(?:^|\n) {0,3}(?:`{3,}|~{3,})/;
@@ -58,15 +74,77 @@ function barWidthPx(item: MinimapItem): number {
   return 22;
 }
 
-export function ChatMinimap(props: {
-  items: readonly MinimapItem[];
-  scrollContainer: () => HTMLDivElement | undefined;
-  onJump: (index: number) => void;
-}): JSX.Element {
+export function ChatMinimap(props: ChatMinimapProps): JSX.Element {
   const [activeIndex, setActiveIndex] = createSignal<number>(-1);
   const isActiveIndex = createSelector(activeIndex);
-  const hasMinimap = createMemo(() => props.items.length >= 3);
   const [hoverPreview, setHoverPreview] = createSignal<HoverPreview | null>(null);
+  let triggerRecompute: (() => void) | undefined;
+
+  const displayEntries = createMemo<readonly ResolvedMinimapEntry[]>((prev) => {
+    const models = props.modelEntries;
+    if (models !== undefined) {
+      const next: ResolvedMinimapEntry[] = new Array(models.length);
+      let changed = models.length !== prev.length;
+      for (let i = 0; i < models.length; i += 1) {
+        const m = models[i];
+        const snippet = m.snippet || zh.formatSnippet;
+        const old = prev[i];
+        if (
+          old &&
+          old.index === m.index &&
+          old.role === m.role &&
+          old.snippet === snippet &&
+          old.hasCode === m.hasCode &&
+          old.barWidthPx === m.barWidthPx
+        ) {
+          next[i] = old;
+        } else {
+          next[i] = {
+            index: m.index,
+            role: m.role,
+            snippet,
+            hasCode: m.hasCode,
+            barWidthPx: m.barWidthPx,
+          };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    }
+
+    const items = props.items ?? [];
+    const next: ResolvedMinimapEntry[] = new Array(items.length);
+    let changed = items.length !== prev.length;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      const snippet = formatSnippet(item.text);
+      const hasCode = hasFencedCode(item);
+      const width = barWidthPx(item);
+      const old = prev[i];
+      if (
+        old &&
+        old.index === item.index &&
+        old.role === item.role &&
+        old.snippet === snippet &&
+        old.hasCode === hasCode &&
+        old.barWidthPx === width
+      ) {
+        next[i] = old;
+      } else {
+        next[i] = {
+          index: item.index,
+          role: item.role,
+          snippet,
+          hasCode,
+          barWidthPx: width,
+        };
+        changed = true;
+      }
+    }
+    return changed ? next : prev;
+  }, []);
+
+  const hasMinimap = createMemo(() => displayEntries().length >= 3);
 
   // Sync active message index with scroll position of scrollContainer
   createEffect(() => {
@@ -78,7 +156,7 @@ export function ChatMinimap(props: {
 
     const container = props.scrollContainer();
     if (!container) {
-      setActiveIndex(untrack(() => props.items.at(-1)?.index ?? -1));
+      setActiveIndex(untrack(() => displayEntries().at(-1)?.index ?? -1));
       return;
     }
 
@@ -86,25 +164,36 @@ export function ChatMinimap(props: {
 
     const computeActive = () => {
       rafId = null;
-      const currentItems = props.items;
-      if (currentItems.length === 0) {
+      const currentEntries = displayEntries();
+      if (currentEntries.length === 0) {
         setActiveIndex(-1);
+        return;
+      }
+
+      const customGetActive = props.getActiveIndex;
+      if (customGetActive) {
+        const resolved = customGetActive(container.scrollTop, container.clientHeight);
+        if (Number.isInteger(resolved) && resolved >= 0) {
+          setActiveIndex(resolved);
+          return;
+        }
+        setActiveIndex(currentEntries[currentEntries.length - 1].index);
         return;
       }
 
       const maxScroll = container.scrollHeight - container.clientHeight;
       if (maxScroll <= 4) {
-        setActiveIndex(currentItems[currentItems.length - 1].index);
+        setActiveIndex(currentEntries[currentEntries.length - 1].index);
         return;
       }
 
       // Snap cleanly at top and bottom boundaries
       if (container.scrollTop <= 12) {
-        setActiveIndex(currentItems[0].index);
+        setActiveIndex(currentEntries[0].index);
         return;
       }
       if (maxScroll - container.scrollTop <= 16) {
-        setActiveIndex(currentItems[currentItems.length - 1].index);
+        setActiveIndex(currentEntries[currentEntries.length - 1].index);
         return;
       }
 
@@ -120,8 +209,8 @@ export function ChatMinimap(props: {
 
       // Graceful ratio fallback if data-msg-index is absent
       const ratio = Math.min(1, Math.max(0, container.scrollTop / maxScroll));
-      const pos = Math.round(ratio * (currentItems.length - 1));
-      setActiveIndex(currentItems[pos]?.index ?? currentItems[0].index);
+      const pos = Math.round(ratio * (currentEntries.length - 1));
+      setActiveIndex(currentEntries[pos]?.index ?? currentEntries[0].index);
     };
 
     const scheduleCompute = () => {
@@ -129,6 +218,7 @@ export function ChatMinimap(props: {
       rafId = requestAnimationFrame(computeActive);
     };
 
+    triggerRecompute = scheduleCompute;
     scheduleCompute();
     container.addEventListener("scroll", scheduleCompute, { passive: true });
     window.addEventListener("resize", scheduleCompute, { passive: true });
@@ -140,6 +230,7 @@ export function ChatMinimap(props: {
     }
 
     onCleanup(() => {
+      if (triggerRecompute === scheduleCompute) triggerRecompute = undefined;
       container.removeEventListener("scroll", scheduleCompute);
       window.removeEventListener("resize", scheduleCompute);
       resizeObserver?.disconnect();
@@ -147,15 +238,23 @@ export function ChatMinimap(props: {
     });
   });
 
-  function showPreview(item: MinimapItem, turnOrder: number, el: HTMLButtonElement) {
+  // Re-evaluate active marker when model entries or active-index resolver update
+  createEffect(
+    on(
+      () => [props.modelEntries, props.items, props.getActiveIndex] as const,
+      () => triggerRecompute?.(),
+      { defer: true },
+    ),
+  );
+
+  function showPreview(entry: ResolvedMinimapEntry, turnOrder: number, el: HTMLButtonElement) {
     const rect = el.getBoundingClientRect();
     const centerY = rect.top + rect.height / 2;
     const clampedTop = Math.min(Math.max(52, centerY), Math.max(52, window.innerHeight - 52));
     const rightOffset = Math.max(16, window.innerWidth - rect.left + 12);
     setHoverPreview({
-      item,
+      entry,
       turnOrder,
-      hasCode: hasFencedCode(item),
       top: clampedTop,
       right: rightOffset,
     });
@@ -166,38 +265,37 @@ export function ChatMinimap(props: {
   }
 
   return (
-    <Show when={props.items.length >= 3}>
+    <Show when={hasMinimap()}>
       <nav class="chat-minimap" aria-label={zh.ariaLabel}>
         <div class="chat-minimap-rail" onMouseLeave={clearPreview}>
-          <For each={props.items}>
-            {(item, idx) => {
-              const isActive = () => isActiveIndex(item.index);
-              const withCode = () => hasFencedCode(item);
-              const label = () => `${roleLabel(item.role)} #${idx() + 1}: ${formatSnippet(item.text)}`;
+          <For each={displayEntries()}>
+            {(entry, idx) => {
+              const isActive = () => isActiveIndex(entry.index);
+              const label = () => `${roleLabel(entry.role)} #${idx() + 1}: ${entry.snippet}`;
               return (
                 <button
                   type="button"
                   class="minimap-item"
                   classList={{
-                    "role-you": item.role === "you",
-                    "role-assistant": item.role === "assistant",
-                    "role-error": item.role === "error",
-                    "has-code": withCode(),
+                    "role-you": entry.role === "you",
+                    "role-assistant": entry.role === "assistant",
+                    "role-error": entry.role === "error",
+                    "has-code": entry.hasCode,
                     active: isActive(),
                   }}
                   aria-label={label()}
                   aria-current={isActive() ? "location" : undefined}
-                  onMouseEnter={(e) => showPreview(item, idx() + 1, e.currentTarget)}
-                  onFocus={(e) => showPreview(item, idx() + 1, e.currentTarget)}
+                  onMouseEnter={(e) => showPreview(entry, idx() + 1, e.currentTarget)}
+                  onFocus={(e) => showPreview(entry, idx() + 1, e.currentTarget)}
                   onBlur={clearPreview}
-                  onClick={() => props.onJump(item.index)}
+                  onClick={() => props.onJump(entry.index)}
                 >
-                  <Show when={withCode()}>
+                  <Show when={entry.hasCode}>
                     <span class="minimap-code-dot" aria-hidden="true" />
                   </Show>
                   <span
                     class="minimap-bar"
-                    style={{ width: `${barWidthPx(item)}px` }}
+                    style={{ width: `${entry.barWidthPx}px` }}
                     aria-hidden="true"
                   />
                 </button>
@@ -221,19 +319,19 @@ export function ChatMinimap(props: {
                   <span
                     class="chat-minimap-role"
                     classList={{
-                      "role-you": preview().item.role === "you",
-                      "role-assistant": preview().item.role === "assistant",
-                      "role-error": preview().item.role === "error",
+                      "role-you": preview().entry.role === "you",
+                      "role-assistant": preview().entry.role === "assistant",
+                      "role-error": preview().entry.role === "error",
                     }}
                   >
-                    {roleLabel(preview().item.role)}
+                    {roleLabel(preview().entry.role)}
                   </span>
                   <span class="chat-minimap-turn">#{preview().turnOrder}</span>
-                  <Show when={preview().hasCode}>
+                  <Show when={preview().entry.hasCode}>
                     <span class="chat-minimap-code-tag">{zh.chatMinimapCodeTag}</span>
                   </Show>
                 </div>
-                <p class="chat-minimap-snippet">{formatSnippet(preview().item.text)}</p>
+                <p class="chat-minimap-snippet">{preview().entry.snippet}</p>
               </div>
             </Portal>
           )}

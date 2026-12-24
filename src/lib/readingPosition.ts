@@ -165,3 +165,68 @@ export function childReadingFolds(parent: ReadingFolds | undefined, prefix: stri
     write: (key, open) => parent.write(`${prefix}/${key}`, open),
   };
 }
+
+export type ReadingUnanchorInput =
+  | { kind: "wheel"; deltaY: number; maxScroll: number }
+  | { kind: "keydown"; key: string; maxScroll: number; inEditable?: boolean }
+  | { kind: "scrollbar-drag"; maxScroll: number };
+
+const UNANCHOR_KEYS = new Set(["PageUp", "ArrowUp", "Home"]);
+
+/**
+ * Determine whether a direct user scroll interaction should immediately release
+ * bottom-following mode (e.g. upward wheel, PageUp/ArrowUp/Home, scrollbar drag).
+ */
+export function shouldUnanchorOnUserInput(input: ReadingUnanchorInput): boolean {
+  if (!Number.isFinite(input.maxScroll) || input.maxScroll <= 0) return false;
+  if (input.kind === "wheel") {
+    return Number.isFinite(input.deltaY) && input.deltaY < 0;
+  }
+  if (input.kind === "keydown") {
+    return !input.inEditable && UNANCHOR_KEYS.has(input.key);
+  }
+  return true;
+}
+
+export type VirtualReadingOffsetLike = {
+  key: string;
+  start: number;
+  end: number;
+};
+
+/**
+ * Capture a `ReadingAnchor` directly from virtualized item offsets without DOM queries.
+ * Returns `{ id, offset }` where `offset = item.start - scrollTop` matches DOM
+ * `row.getBoundingClientRect().top - container.getBoundingClientRect().top`.
+ */
+export function captureVirtualReadingAnchor(
+  offsets: readonly VirtualReadingOffsetLike[],
+  scrollTop: number,
+): ReadingAnchor | undefined {
+  if (offsets.length === 0) return undefined;
+  const safeTop = Math.max(0, Number.isFinite(scrollTop) ? scrollTop : 0);
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid].end <= safeTop) low = mid + 1;
+    else high = mid;
+  }
+  const row = offsets[low] ?? offsets[offsets.length - 1];
+  return row ? { id: row.key, offset: row.start - safeTop } : undefined;
+}
+
+/**
+ * Resolve a reading ID's viewport-relative offset (`item.start - scrollTop`) from
+ * a virtual layout lookup, seamlessly bridging `readingScrollPlan` to unmounted turns.
+ */
+export function virtualReadingOffsetOf(
+  getOffsetByKey: (id: string) => { start: number } | undefined,
+  scrollTop: number,
+): (id: string) => number | undefined {
+  const safeTop = Math.max(0, Number.isFinite(scrollTop) ? scrollTop : 0);
+  return (id: string) => {
+    const item = getOffsetByKey(id);
+    return item ? item.start - safeTop : undefined;
+  };
+}
