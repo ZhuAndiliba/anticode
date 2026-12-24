@@ -1,5 +1,5 @@
 import { invoke } from "../lib/backend";
-import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles, X } from "lucide-solid";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles, X } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 import { Portal } from "solid-js/web";
@@ -28,6 +28,16 @@ import {
   type ExtractedSlashCommand,
   type SlashCommandMeta,
 } from "../lib/slashCommand";
+import { completeStreamingMarkdown, isStreamingLinkHref } from "../lib/streamMarkdown";
+import { isBlockMathStart, matchBlockMath, matchInlineMath } from "../lib/math";
+import type { LightboxItem } from "./LightboxModal";
+import {
+  DEFAULT_MERMAID_BLOCK_LABELS,
+  MermaidBlock,
+  type MermaidBlockLabels,
+  type MermaidFallbackMeta,
+} from "./MermaidBlock";
+import { ICON_SIZE } from "./ui";
 
 export type FileLinkInfo = {
   label: string;
@@ -69,9 +79,54 @@ export type MarkdownMessageProps = {
   onForkHere?: () => void;
   onEditResend?: (payload: ComposerSendPayload) => void;
   editComposerContext?: Pick<ChatComposerProps, "slashCommands" | "fileCandidates" | "mentionScope" | "mentionConversationKey" | "mentionConversations" | "longPasteThreshold" | "onOpenFileCitation">;
+  // Phase 3 optional upgrades
+  onOpenLightbox?: (item: LightboxItem) => void;
+  mermaidLabels?: MermaidBlockLabels;
 };
 
 const DEFAULT_CODE_COLLAPSE_LINES = 25;
+
+// Lazy-loaded KaTeX module (loaded only when a message actually renders math)
+type KatexApi = {
+  renderToString: (
+    tex: string,
+    options?: { displayMode?: boolean; throwOnError?: boolean; strict?: boolean | string },
+  ) => string;
+};
+
+const [katexModule, setKatexModule] = createSignal<KatexApi | null>(null);
+let katexLoadPromise: Promise<KatexApi | null> | null = null;
+
+function ensureKatexLoaded(): void {
+  if (katexModule() || katexLoadPromise) return;
+  katexLoadPromise = Promise.all([
+    import("katex"),
+    import("katex/dist/katex.min.css"),
+  ])
+    .then(([mod]) => {
+      const api = (mod.default ?? mod) as KatexApi;
+      setKatexModule(() => api);
+      return api;
+    })
+    .catch(() => {
+      katexLoadPromise = null;
+      return null;
+    });
+}
+
+function resolveMermaidFallbackHint(
+  meta?: MermaidFallbackMeta,
+  labels?: MermaidBlockLabels,
+): string | undefined {
+  if (!meta) return undefined;
+  if (meta.reason === "too-large") {
+    return labels?.fallbackTooLarge ?? DEFAULT_MERMAID_BLOCK_LABELS.fallbackTooLarge;
+  }
+  if (meta.reason === "parse-error") {
+    return labels?.fallbackParseError ?? DEFAULT_MERMAID_BLOCK_LABELS.fallbackParseError;
+  }
+  return undefined;
+}
 
 type ParsedActionLink = {
   kind: "swarm" | "sidecar" | "conversation";
@@ -535,6 +590,8 @@ type InlineNode =
   | { type: "em"; children: InlineNode[] }
   | { type: "del"; children: InlineNode[] }
   | { type: "link"; href: string; children: InlineNode[] }
+  | { type: "pendingLink"; children: InlineNode[] }
+  | { type: "math"; tex: string; raw: string; display: boolean }
   | {
       type: "fileLink";
       label: string;
@@ -551,7 +608,7 @@ type InlineNode =
       rawUrl: string;
     }
   | { type: "imageRef"; index: number }
-  | { type: "mdImage"; alt: string; src: string }
+  | { type: "mdImage"; alt: string; src: string; title?: string }
   | { type: "br" };
 
 function parseInline(input: string, depth = 0): InlineNode[] {
@@ -582,8 +639,23 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       continue;
     }
 
-    // Backslash escape
-    if (ch === "\\" && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|>]/.test(input[i + 1])) {
+    // Inline math: \(...\), $$...$$, $...$ (strictly excludes currency & env vars)
+    if ((ch === "\\" && input[i + 1] === "(") || ch === "$") {
+      const mathHit = matchInlineMath(input, i);
+      if (mathHit) {
+        nodes.push({
+          type: "math",
+          tex: mathHit.tex,
+          raw: mathHit.raw,
+          display: mathHit.display,
+        });
+        i = mathHit.nextIndex;
+        continue;
+      }
+    }
+
+    // Backslash escape (includes \$ so escaped dollars render literally)
+    if (ch === "\\" && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|>$]/.test(input[i + 1])) {
       pushText(input[i + 1]);
       i += 2;
       continue;
@@ -825,9 +897,11 @@ function tryParseMarkdownImage(
   if (!srcRaw) return null;
 
   // Strip optional Markdown title suffix: ("title") or ('title')
-  const titleMatch = srcRaw.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
+  let title: string | undefined;
+  const titleMatch = srcRaw.match(/^(.+?)\s+(?:"([^"]*)"|'([^']*)')\s*$/);
   if (titleMatch) {
     srcRaw = titleMatch[1].trim();
+    title = (titleMatch[2] ?? titleMatch[3] ?? "").trim() || undefined;
   }
   if (srcRaw.startsWith("<") && srcRaw.endsWith(">")) {
     srcRaw = srcRaw.slice(1, -1).trim();
@@ -835,7 +909,7 @@ function tryParseMarkdownImage(
   if (!srcRaw || /[\u0000-\u001f\u007f]/.test(srcRaw)) return null;
 
   return {
-    node: { type: "mdImage", alt, src: srcRaw },
+    node: { type: "mdImage", alt, src: srcRaw, title },
     nextIndex: closeParen + 1,
   };
 }
@@ -893,6 +967,16 @@ function tryParseLink(
   }
   if (urlRaw.startsWith("<") && urlRaw.endsWith(">")) {
     urlRaw = urlRaw.slice(1, -1);
+  }
+
+  if (isStreamingLinkHref(urlRaw)) {
+    return {
+      node: {
+        type: "pendingLink",
+        children: label ? parseInline(label, depth + 1) : [],
+      },
+      nextIndex: closeParen + 1,
+    };
   }
 
   const fileLink = parseFileHref(urlRaw);
@@ -957,6 +1041,7 @@ type BlockNode =
   | { type: "heading"; level: 1 | 2 | 3 | 4; content: string }
   | { type: "paragraph"; content: string }
   | { type: "code"; lang: string; code: string; unclosed: boolean }
+  | { type: "math"; tex: string; raw: string }
   | { type: "blockquote"; blocks: BlockNode[] }
   | { type: "hr" }
   | { type: "list"; ordered: boolean; start: number; items: ListItemNode[] }
@@ -1028,6 +1113,7 @@ function isBlockStart(lines: string[], idx: number): boolean {
   const line = lines[idx];
   if (line.trim() === "") return true;
   if (FENCE_OPEN_RE.test(line)) return true;
+  if (isBlockMathStart(lines, idx)) return true;
   if (HEADING_RE.test(line)) return true;
   if (HR_RE.test(line)) return true;
   if (BLOCKQUOTE_RE.test(line)) return true;
@@ -1183,6 +1269,14 @@ function parseBlocks(lines: string[], depth: number): BlockNode[] {
         code: codeLines.join("\n"),
         unclosed: !closed,
       });
+      continue;
+    }
+
+    // 1b. Display math block ($$...$$ or \[...\])
+    const mathBlock = matchBlockMath(lines, i);
+    if (mathBlock) {
+      blocks.push({ type: "math", tex: mathBlock.tex, raw: mathBlock.raw });
+      i = mathBlock.nextIndex;
       continue;
     }
 
@@ -1363,7 +1457,75 @@ type FileLinkHandlers = {
   onOpenConversation?: (conversationId: string) => void;
   images?: readonly MessageImage[];
   onPreviewImage?: (img: MessageImage) => void;
+  onOpenLightbox?: (item: LightboxItem) => void;
+  mermaidLabels?: MermaidBlockLabels;
 };
+
+function MathView(props: {
+  tex: string;
+  raw: string;
+  display: boolean;
+  inlineContext?: boolean;
+}): JSX.Element {
+  createEffect(() => {
+    if (props.tex) ensureKatexLoaded();
+  });
+
+  const renderedHtml = createMemo<string | null>(() => {
+    const katex = katexModule();
+    if (!katex) return null;
+    try {
+      return katex.renderToString(props.tex, {
+        displayMode: props.display,
+        throwOnError: false,
+        strict: false,
+      });
+    } catch {
+      return null;
+    }
+  });
+
+  return (
+    <Show
+      when={props.display}
+      fallback={
+        <Show
+          when={renderedHtml()}
+          fallback={<code class="md-math-inline md-math-fallback">{props.raw}</code>}
+        >
+          {(html) => <span class="md-math-inline" innerHTML={html()} />}
+        </Show>
+      }
+    >
+      <Show
+        when={props.inlineContext}
+        fallback={
+          <Show
+            when={renderedHtml()}
+            fallback={
+              <div class="md-math-block md-math-fallback">
+                <code>{props.raw}</code>
+              </div>
+            }
+          >
+            {(html) => <div class="md-math-block" innerHTML={html()} />}
+          </Show>
+        }
+      >
+        <Show
+          when={renderedHtml()}
+          fallback={
+            <span class="md-math-block md-math-fallback is-inline-display">
+              <code>{props.raw}</code>
+            </span>
+          }
+        >
+          {(html) => <span class="md-math-block is-inline-display" innerHTML={html()} />}
+        </Show>
+      </Show>
+    </Show>
+  );
+}
 
 type InlineImagePayload = {
   dataUrl: string;
@@ -1395,6 +1557,7 @@ function putCachedInlineImage(key: string, value: InlineImagePayload): void {
 function InlineMarkdownImage(props: {
   alt: string;
   src: string;
+  title?: string;
   handlers?: FileLinkHandlers;
 }): JSX.Element {
   const [data, setData] = createSignal<InlineImagePayload | null>(null);
@@ -1402,6 +1565,7 @@ function InlineMarkdownImage(props: {
   const [error, setError] = createSignal<string | null>(null);
 
   const displayName = () => {
+    if (props.title?.trim()) return props.title.trim();
     if (props.alt.trim()) return props.alt.trim();
     const cleaned = props.src.replace(/^file:\/\//i, "").replace(/\\/g, "/");
     return cleaned.split("/").filter(Boolean).pop() || props.src;
@@ -1479,9 +1643,22 @@ function InlineMarkdownImage(props: {
     });
   });
 
+  const canOpenLightbox = () =>
+    Boolean(props.handlers?.onOpenLightbox || props.handlers?.onPreviewImage);
+
   function openPreview() {
     const img = data();
     if (!img) return;
+    if (props.handlers?.onOpenLightbox) {
+      props.handlers.onOpenLightbox({
+        kind: "image",
+        src: img.dataUrl,
+        alt: props.alt.trim() || displayName(),
+        title: props.title?.trim() || displayName(),
+        filename: displayName(),
+      });
+      return;
+    }
     props.handlers?.onPreviewImage?.({
       index: 0,
       name: displayName(),
@@ -1534,10 +1711,12 @@ function InlineMarkdownImage(props: {
           <button
             type="button"
             class="md-inline-img-frame"
-            title={zh.title(displayName())}
+            classList={{ "md-image-zoomable": canOpenLightbox() }}
+            title={canOpenLightbox() ? zh.title(displayName()) : displayName()}
+            aria-label={canOpenLightbox() ? zh.title(displayName()) : displayName()}
             onClick={openPreview}
           >
-            <img src={img().dataUrl} alt={displayName()} loading="lazy" />
+            <img src={img().dataUrl} alt={props.alt.trim() || displayName()} loading="lazy" />
           </button>
           <Show when={props.alt.trim()}>
             <figcaption class="md-inline-img-caption">{props.alt.trim()}</figcaption>
@@ -1615,7 +1794,18 @@ function InlineImageChip(props: {
         onClick={() => {
           hoverCtrl.clear();
           const img = matched();
-          if (img) props.handlers?.onPreviewImage?.(img);
+          if (!img) return;
+          if (props.handlers?.onOpenLightbox) {
+            props.handlers.onOpenLightbox({
+              kind: "image",
+              src: img.dataUrl,
+              alt: img.name,
+              title: img.index > 0 ? zh.span9(img.index, img.name) : img.name,
+              filename: img.name,
+            });
+            return;
+          }
+          props.handlers?.onPreviewImage?.(img);
         }}
       >
         <Show
@@ -1745,6 +1935,23 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
               </a>
             )}
           </Match>
+          <Match when={node.type === "pendingLink" && node}>
+            {(n) => (
+              <span class="md-link-pending" aria-disabled="true">
+                {renderInlineNodes(n().children, handlers)}
+              </span>
+            )}
+          </Match>
+          <Match when={node.type === "math" && node}>
+            {(n) => (
+              <MathView
+                tex={n().tex}
+                raw={n().raw}
+                display={n().display}
+                inlineContext
+              />
+            )}
+          </Match>
           <Match when={node.type === "fileLink" && node}>
             {(n) => (
               <FileLinkChip
@@ -1792,7 +1999,14 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
             {(n) => <InlineImageChip index={n().index} handlers={handlers} />}
           </Match>
           <Match when={node.type === "mdImage" && node}>
-            {(n) => <InlineMarkdownImage alt={n().alt} src={n().src} handlers={handlers} />}
+            {(n) => (
+              <InlineMarkdownImage
+                alt={n().alt}
+                src={n().src}
+                title={n().title}
+                handlers={handlers}
+              />
+            )}
           </Match>
         </Switch>
       )}
@@ -1810,6 +2024,8 @@ function CodeBlockCard(props: {
   code: string;
   streamingCursor: boolean;
   collapseThreshold: number;
+  headerHint?: string;
+  extraHeaderAction?: JSX.Element;
 }): JSX.Element {
   const [copied, setCopied] = createSignal(false);
   const [localExpanded, setLocalExpanded] = createSignal(false);
@@ -1849,8 +2065,14 @@ function CodeBlockCard(props: {
           <Show when={lineCount() > 1}>
             <span class="md-code-lines">{lineCount()}{zh.mdCodeLines}</span>
           </Show>
+          <Show when={props.headerHint}>
+            <span class="md-code-hint">{props.headerHint}</span>
+          </Show>
         </div>
         <div class="md-code-header-actions">
+          <Show when={props.extraHeaderAction}>
+            {props.extraHeaderAction}
+          </Show>
           <Show when={isCollapsible()}>
             <button
               type="button"
@@ -2026,6 +2248,7 @@ function BlockList(props: {
   readingFolds?: ReadingFolds;
   blocks: BlockNode[];
   showTrailingCursor?: boolean;
+  streaming?: boolean;
   handlers?: FileLinkHandlers;
   codeCollapseThreshold: number;
 }): JSX.Element {
@@ -2084,26 +2307,79 @@ function BlockList(props: {
             </Match>
 
             <Match when={asBlock(block(), "code")}>
+              {(b) => {
+                const normalizedLang = () => b().lang.trim().toLowerCase();
+                return (
+                  <Switch
+                    fallback={
+                      <CodeBlockCard
+                        readingFolds={folds()}
+                        lang={b().lang}
+                        code={b().code}
+                        streamingCursor={isLast()}
+                        collapseThreshold={props.codeCollapseThreshold}
+                      />
+                    }
+                  >
+                    <Match when={normalizedLang() === "carousel"}>
+                      <CarouselBlockCard
+                        readingFolds={folds()}
+                        code={b().code}
+                        handlers={props.handlers}
+                        codeCollapseThreshold={props.codeCollapseThreshold}
+                      />
+                    </Match>
+                    <Match when={normalizedLang() === "mermaid"}>
+                      <MermaidBlock
+                        code={b().code}
+                        streaming={props.streaming}
+                        fenceOpen={Boolean(b().unclosed && props.streaming)}
+                        labels={props.handlers?.mermaidLabels}
+                        onOpenLightbox={props.handlers?.onOpenLightbox}
+                        renderFallbackCode={(code, meta) => {
+                          const viewDiagramLabel = () =>
+                            props.handlers?.mermaidLabels?.viewDiagram ??
+                            DEFAULT_MERMAID_BLOCK_LABELS.viewDiagram;
+                          return (
+                            <CodeBlockCard
+                              readingFolds={folds()}
+                              lang="mermaid"
+                              code={code}
+                              streamingCursor={isLast()}
+                              collapseThreshold={props.codeCollapseThreshold}
+                              headerHint={resolveMermaidFallbackHint(
+                                meta,
+                                props.handlers?.mermaidLabels,
+                              )}
+                              extraHeaderAction={
+                                meta?.canViewDiagram ? (
+                                  <button
+                                    type="button"
+                                    class="md-code-copy"
+                                    onClick={() => meta.onViewDiagram()}
+                                    title={viewDiagramLabel()}
+                                  >
+                                    <Eye size={ICON_SIZE.sm} />
+                                    <span>{viewDiagramLabel()}</span>
+                                  </button>
+                                ) : undefined
+                              }
+                            />
+                          );
+                        }}
+                      />
+                    </Match>
+                  </Switch>
+                );
+              }}
+            </Match>
+
+            <Match when={asBlock(block(), "math")}>
               {(b) => (
-                <Show
-                  when={b().lang.trim().toLowerCase() === "carousel"}
-                  fallback={
-                    <CodeBlockCard
-                      readingFolds={folds()}
-                      lang={b().lang}
-                      code={b().code}
-                      streamingCursor={isLast()}
-                      collapseThreshold={props.codeCollapseThreshold}
-                    />
-                  }
-                >
-                  <CarouselBlockCard
-                    readingFolds={folds()}
-                    code={b().code}
-                    handlers={props.handlers}
-                    codeCollapseThreshold={props.codeCollapseThreshold}
-                  />
-                </Show>
+                <>
+                  <MathView tex={b().tex} raw={b().raw} display={true} />
+                  <Show when={isLast()}><StreamCursor /></Show>
+                </>
               )}
             </Match>
 
@@ -2114,6 +2390,7 @@ function BlockList(props: {
                     blocks={b().blocks}
                     readingFolds={folds()}
                     showTrailingCursor={isLast()}
+                    streaming={props.streaming}
                     handlers={props.handlers}
                     codeCollapseThreshold={props.codeCollapseThreshold}
                   />
@@ -2159,6 +2436,7 @@ function BlockList(props: {
                                 blocks={item().children}
                                 readingFolds={childReadingFolds(folds(), `item:${itemIdx}`)}
                                 showTrailingCursor={isLastItem()}
+                                streaming={props.streaming}
                                 handlers={props.handlers}
                                 codeCollapseThreshold={props.codeCollapseThreshold}
                               />
@@ -2357,9 +2635,33 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           plainCopy: parsed().body,
         },
   );
-  const blocks = createMemo<BlockNode[]>((prev) =>
-    reuseUnchangedBlocks(prev, parseMarkdown(skillExtract().cleanBody)),
-  );
+  const blocks = createMemo<BlockNode[]>((prev) => {
+    const cleanBody = skillExtract().cleanBody;
+    const isStreaming = Boolean(props.streaming);
+    const katex = isStreaming ? katexModule() : null;
+    const source = isStreaming
+      ? completeStreamingMarkdown(
+          cleanBody,
+          katex
+            ? {
+                validateTex: (tex, displayMode) => {
+                  try {
+                    katex.renderToString(tex, {
+                      displayMode,
+                      throwOnError: true,
+                      strict: false,
+                    });
+                    return true;
+                  } catch {
+                    return false;
+                  }
+                },
+              }
+            : undefined,
+        )
+      : cleanBody;
+    return reuseUnchangedBlocks(prev, parseMarkdown(source));
+  });
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
 
@@ -2373,6 +2675,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     get onOpenSwarm() { return props.onOpenSwarm; },
     get onOpenConversation() { return props.onOpenConversation; },
     get images() { return props.images; },
+    get onOpenLightbox() { return props.onOpenLightbox; },
+    get mermaidLabels() { return props.mermaidLabels; },
     onPreviewImage: (img) => setLightboxImg(img),
   };
 
@@ -2541,6 +2845,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
               blocks={blocks()}
               readingFolds={props.readingFolds}
               showTrailingCursor={Boolean(props.streaming)}
+              streaming={Boolean(props.streaming)}
               handlers={fileHandlers}
               codeCollapseThreshold={collapseThreshold()}
             />

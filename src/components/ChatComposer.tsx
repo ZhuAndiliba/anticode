@@ -58,6 +58,7 @@ import { restoreOverlayFocus, trapOverlayTab } from "../lib/overlayFocus";
 import { crossProjectCitation, formatFileCitation } from "../lib/droppedFiles";
 import { extractCitationDisplayPath, parseFileLocation } from "../lib/paths";
 import { FileTypeIcon } from "./FileTypeIcon";
+import type { LightboxItem } from "./LightboxModal";
 import { createFileCandidateLookup, fileMentionAtCaret, fileMentionFolder, shortlistMentions, type FileCandidateScope, type FileCandidateService } from "../lib/fileCandidates";
 import {
   bindHoverPreviewDismiss,
@@ -263,6 +264,7 @@ export type ChatComposerProps = {
   // Phase 2 optional multimodal, autocomplete, PowerSlider, queue & status pills
   images?: readonly ComposerImageAttachment[];
   onImagesChange?: (images: ComposerImageAttachment[]) => void;
+  onOpenLightbox?: (item: LightboxItem) => void;
   quotes?: readonly ComposerQuoteAttachment[];
   onQuotesChange?: (quotes: ComposerQuoteAttachment[]) => void;
   pastedBlocks?: readonly PastedTextCapsule[];
@@ -1651,6 +1653,24 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
     });
     chip.addEventListener("mouseleave", () => {
       imgHover.hide((cur) => cur.img.id === img.id && cur.anchor === chip);
+    });
+    if (props.onOpenLightbox) {
+      chip.style.cursor = "pointer";
+    }
+    chip.addEventListener("click", (e) => {
+      if (props.disabled || !props.onOpenLightbox) return;
+      if (e.target instanceof Node && del.contains(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      imgHover.clear();
+      const latest = activeImages().find((item) => item.id === img.id) ?? img;
+      props.onOpenLightbox({
+        kind: "image",
+        src: latest.previewUrl,
+        alt: latest.name,
+        title: latest.name || copy.imageLabel(latest.index),
+        filename: latest.name,
+      });
     });
 
     chip.append(thumb, label, del);

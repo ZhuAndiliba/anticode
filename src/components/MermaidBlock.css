@@ -1,0 +1,235 @@
+/* ==========================================================================
+   MermaidBlock — Native-themed Mermaid Diagram Container
+   Strictly consumes design tokens from tokens.css and .ag-* button primitives.
+   Compatible with Light/Dark, theme plugins, mode-agent/mode-ide, and reduced motion.
+   ========================================================================== */
+
+.ag-mermaid-block {
+  position: relative;
+  margin: var(--space-3) 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* Streaming & Loading Skeleton */
+.ag-mermaid-skeleton {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 168px;
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.ag-mermaid-skeleton-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--bg-hover) 50%,
+    transparent 100%
+  );
+  animation: ag-shimmer 1.6s var(--ease-out) infinite;
+  pointer-events: none;
+}
+
+.ag-mermaid-skeleton.is-quiet .ag-mermaid-skeleton-sheen {
+  animation: none;
+  opacity: 0;
+}
+
+.ag-mermaid-skeleton-label {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  user-select: none;
+}
+
+/* Rendered Diagram Card */
+.ag-mermaid-surface {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  overflow: hidden;
+  box-sizing: border-box;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-mermaid-surface:hover,
+.ag-mermaid-surface:focus-within {
+  border-color: var(--border-default);
+}
+
+.ag-mermaid-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: var(--space-4);
+  overflow-x: auto;
+  box-sizing: border-box;
+}
+
+.ag-mermaid-canvas.is-clickable {
+  cursor: zoom-in;
+}
+
+.ag-mermaid-canvas:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -2px;
+  border-radius: var(--radius-lg);
+}
+
+.ag-mermaid-svg {
+  display: block;
+  flex-shrink: 0;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.ag-mermaid-svg > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Hover Floating Toolbar */
+.ag-mermaid-toolbar {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  padding: var(--space-0-5);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  transform: translateY(-2px);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.ag-mermaid-surface:hover .ag-mermaid-toolbar,
+.ag-mermaid-surface:focus-within .ag-mermaid-toolbar,
+.ag-mermaid-surface.is-toolbar-pinned .ag-mermaid-toolbar {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.ag-mermaid-spin {
+  animation: ag-spin 0.9s linear infinite;
+}
+
+/* Fallback / Source View Card */
+.ag-mermaid-fallback {
+  width: 100%;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-code);
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+  box-sizing: border-box;
+}
+
+.ag-mermaid-fallback-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ag-mermaid-fallback-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ag-mermaid-lang {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.ag-mermaid-fallback-hint {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-mermaid-fallback-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.ag-mermaid-code-pre {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
+  color: var(--text-primary);
+  tab-size: 2;
+}
+
+.ag-mermaid-code-pre > code {
+  font-family: inherit;
+  font-size: inherit;
+  background: transparent;
+}
+
+/* Reduced Motion Compatibility (System & App Preference) */
+@media (prefers-reduced-motion: reduce) {
+  .ag-mermaid-skeleton-sheen,
+  .ag-mermaid-spin {
+    animation: none;
+  }
+
+  .ag-mermaid-toolbar {
+    transform: none;
+  }
+}
+
+[data-motion-level="reduced"] .ag-mermaid-skeleton-sheen,
+[data-motion-level="reduced"] .ag-mermaid-spin {
+  animation: none;
+}
+
+[data-motion-level="reduced"] .ag-mermaid-toolbar {
+  transform: none;
+}
