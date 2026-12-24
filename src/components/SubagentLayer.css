@@ -1,0 +1,324 @@
+/* ==========================================================================
+   Subagent Single-Layer Slide View (.ag-subagent-*)
+   Single active subagent view overlaid on .conversation-stage without stacking.
+   Strictly consumes design tokens from src/styles/tokens.css and primitives.css.
+   ========================================================================== */
+
+:root {
+  --subagent-slide-dur: 300ms;
+  --subagent-slide-ease-in: cubic-bezier(0.215, 0.61, 0.355, 1);
+  --subagent-slide-ease-out: cubic-bezier(0.55, 0.055, 0.675, 0.19);
+}
+
+/* Underlay wrapper for main conversation inside .conversation-stage.
+   Preserves original DOM and scroll position; shifts left and fades when covered. */
+.ag-subagent-underlay {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+  transition:
+    opacity var(--subagent-slide-dur) var(--subagent-slide-ease-in),
+    transform var(--subagent-slide-dur) var(--subagent-slide-ease-in);
+}
+
+.ag-subagent-underlay.is-covered {
+  opacity: 0;
+  transform: translateX(-40px);
+  pointer-events: none;
+}
+
+/* Active single subagent overlay layer */
+.ag-subagent-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  isolation: isolate;
+  animation: ag-subagent-layer-in var(--subagent-slide-dur) var(--subagent-slide-ease-in);
+  transition:
+    opacity var(--subagent-slide-dur) var(--subagent-slide-ease-out),
+    transform var(--subagent-slide-dur) var(--subagent-slide-ease-out);
+}
+
+.workspace.mode-ide .ag-subagent-layer {
+  background: var(--bg-surface);
+}
+
+.ag-subagent-layer.is-leaving {
+  opacity: 0;
+  transform: translateX(40px);
+  pointer-events: none;
+}
+
+@keyframes ag-subagent-layer-in {
+  from {
+    opacity: 0;
+    transform: translateX(40px);
+  }
+}
+
+/* Minimal top header aligned with --chat-column and --chat-gutter */
+.ag-subagent-header {
+  flex: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.workspace.mode-ide .ag-subagent-header {
+  background: var(--bg-surface);
+}
+
+.ag-subagent-header-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: calc(
+    var(--chat-column, clamp(720px, 76cqi, 1040px))
+    + 2 * var(--chat-gutter, clamp(16px, 3cqi, 28px))
+  );
+  margin: 0 auto;
+  padding: var(--space-2) var(--chat-gutter, clamp(16px, 3cqi, 28px));
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.ag-subagent-header-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-subagent-back-btn {
+  padding-left: var(--space-2);
+  padding-right: var(--space-2);
+  flex-shrink: 0;
+}
+
+.ag-subagent-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+
+.ag-subagent-title-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-subagent-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+  line-height: var(--line-control);
+}
+
+.ag-subagent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.ag-subagent-status-pill {
+  gap: var(--space-1);
+}
+
+.ag-subagent-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.ag-subagent-status-pill.is-running .ag-subagent-status-dot {
+  animation: ag-pulse 1.4s var(--ease-out) infinite;
+}
+
+.ag-subagent-model-pill {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-subagent-duration {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Scrollable content viewport aligned with main conversation reading column */
+.ag-subagent-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.ag-subagent-body {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  max-width: calc(
+    var(--chat-column, clamp(720px, 76cqi, 1040px))
+    + 2 * var(--chat-gutter, clamp(16px, 3cqi, 28px))
+  );
+  margin: 0 auto;
+  padding: var(--space-4) var(--chat-gutter, clamp(16px, 3cqi, 28px)) var(--space-6);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.workspace.mode-ide .ag-subagent-body {
+  padding-top: var(--space-3);
+  padding-bottom: var(--space-5);
+}
+
+/* Built-in state views (loading / error / empty) */
+.ag-subagent-state {
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.ag-subagent-loading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-base);
+  color: var(--text-secondary);
+}
+
+.ag-subagent-spinner {
+  animation: ag-spin 1s linear infinite;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ag-subagent-error-card {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-lg);
+  background: var(--danger-soft);
+  color: var(--text-primary);
+  box-sizing: border-box;
+}
+
+.ag-subagent-error-icon {
+  color: var(--danger);
+}
+
+.ag-subagent-error-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  line-height: var(--line-control);
+}
+
+.ag-subagent-error-message {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+/* Narrow pane adaptation (e.g. .workspace.mode-ide docked chat) */
+@container chat (max-width: 460px) {
+  .ag-subagent-kbd,
+  .ag-subagent-model-pill {
+    display: none;
+  }
+
+  .ag-subagent-header-inner {
+    padding-top: var(--space-1-5);
+    padding-bottom: var(--space-1-5);
+  }
+}
+
+/* Reduced motion safeguards (both OS media query & explicit app setting) */
+@media (prefers-reduced-motion: reduce) {
+  .ag-subagent-underlay,
+  .ag-subagent-layer {
+    transition: none;
+    animation: none;
+  }
+
+  .ag-subagent-underlay.is-covered,
+  .ag-subagent-layer.is-leaving {
+    transform: none;
+  }
+
+  .ag-subagent-status-pill.is-running .ag-subagent-status-dot,
+  .ag-subagent-spinner {
+    animation: none;
+  }
+}
+
+[data-motion-level="reduced"] .ag-subagent-underlay,
+[data-motion-level="reduced"] .ag-subagent-layer {
+  transition: none;
+  animation: none;
+}
+
+[data-motion-level="reduced"] .ag-subagent-underlay.is-covered,
+[data-motion-level="reduced"] .ag-subagent-layer.is-leaving {
+  transform: none;
+}
+
+[data-motion-level="reduced"] .ag-subagent-status-pill.is-running .ag-subagent-status-dot,
+[data-motion-level="reduced"] .ag-subagent-spinner {
+  animation: none;
+}

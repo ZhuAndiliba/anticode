@@ -1,16 +1,23 @@
+/* 1px hairline divider with 7px transparent hit strip & anti-flash hover bar */
 .ag-resize-handle {
   position: relative;
   flex: none;
   user-select: none;
+  -webkit-user-select: none;
   touch-action: none;
   z-index: 8;
   overflow: visible;
   outline: none;
+  background: var(--border-subtle);
+  transition:
+    width var(--dur-slow) var(--ease-out),
+    height var(--dur-slow) var(--ease-out),
+    opacity var(--dur-base) var(--ease-out);
 }
 
 .ag-resize-handle.horizontal {
-  width: 0;
-  min-width: 0;
+  width: 1px;
+  min-width: 1px;
   align-self: stretch;
   justify-self: center;
   cursor: col-resize;
@@ -18,13 +25,33 @@
 
 .ag-resize-handle.vertical {
   width: 100%;
-  height: 0;
-  min-height: 0;
+  height: 1px;
+  min-height: 1px;
   align-self: stretch;
   cursor: row-resize;
 }
 
-/* Wide 8px invisible hit zone centered on the divider seam */
+.ag-resize-handle.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ag-resize-handle.horizontal.is-hidden {
+  width: 0;
+  min-width: 0;
+}
+
+.ag-resize-handle.vertical.is-hidden {
+  height: 0;
+  min-height: 0;
+}
+
+.ag-resize-handle.is-hidden::before,
+.ag-resize-handle.is-hidden::after {
+  display: none;
+}
+
+/* 7px transparent hit zone centered on the 1px divider */
 .ag-resize-handle::before {
   content: "";
   position: absolute;
@@ -33,76 +60,106 @@
 .ag-resize-handle.horizontal::before {
   top: 0;
   bottom: 0;
-  left: -4px;
-  width: 8px;
+  left: -3px;
+  width: 7px;
   cursor: col-resize;
 }
 
 .ag-resize-handle.vertical::before {
   left: 0;
   right: 0;
-  top: -4px;
-  height: 8px;
+  top: -3px;
+  height: 7px;
   cursor: row-resize;
 }
 
-/* Crisp 1px-to-2px accent bar on hover / drag / keyboard focus */
+/* 3px indicator bar: 160ms hover delay to avoid accidental flash, 0ms while dragging or focused */
 .ag-resize-handle::after {
   content: "";
   position: absolute;
   pointer-events: none;
-  background: transparent;
-  border-radius: 1px;
+  background: var(--accent);
   opacity: 0;
-  transition: background-color var(--dur-fast) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out),
-    width var(--dur-fast) var(--ease-out),
-    height var(--dur-fast) var(--ease-out),
-    box-shadow var(--dur-fast) var(--ease-out);
+  transition:
+    width var(--dur-fast) var(--ease-out) 0ms,
+    height var(--dur-fast) var(--ease-out) 0ms,
+    opacity var(--dur-fast) var(--ease-out) 0ms;
 }
 
 .ag-resize-handle.horizontal::after {
   top: 0;
   bottom: 0;
-  left: 0;
-  width: 1px;
+  left: 50%;
+  width: 0;
   transform: translateX(-50%);
 }
 
 .ag-resize-handle.vertical::after {
   left: 0;
   right: 0;
-  top: 0;
-  height: 1px;
+  top: 50%;
+  height: 0;
   transform: translateY(-50%);
 }
 
 .ag-resize-handle:hover::after {
-  background: var(--accent);
-  opacity: 0.72;
+  opacity: 0.85;
+  transition-delay: 160ms;
 }
 
 .ag-resize-handle.horizontal:hover::after {
-  width: 2px;
+  width: 3px;
 }
 
 .ag-resize-handle.vertical:hover::after {
-  height: 2px;
+  height: 3px;
 }
 
 .ag-resize-handle.dragging::after,
 .ag-resize-handle:focus-visible::after {
-  background: var(--accent);
   opacity: 1;
   box-shadow: 0 0 8px var(--accent-glow);
+  transition-delay: 0ms;
 }
 
 .ag-resize-handle.horizontal.dragging::after,
 .ag-resize-handle.horizontal:focus-visible::after {
-  width: 2px;
+  width: 3px;
 }
 
 .ag-resize-handle.vertical.dragging::after,
 .ag-resize-handle.vertical:focus-visible::after {
-  height: 2px;
+  height: 3px;
+}
+
+/* Global resize guards applied via followDrag on document.body */
+body.is-resizing,
+body.is-resizing-col,
+body.is-resizing-row {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+body.is-resizing-col {
+  cursor: col-resize;
+}
+
+body.is-resizing-row {
+  cursor: row-resize;
+}
+
+body[class*="is-resizing-"] iframe,
+body.is-resizing iframe {
+  pointer-events: none;
+}
+
+body.is-resizing .ag-resize-handle {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ag-resize-handle,
+  .ag-resize-handle::after {
+    transition: none !important;
+  }
 }

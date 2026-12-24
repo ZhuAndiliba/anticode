@@ -1,105 +1,158 @@
-import { createSignal, onCleanup, type JSX } from "solid-js";
+import { createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 import "./ResizeHandle.css";
+import { followDrag, type DragEndReason, type DragMovePayload } from "../lib/followDrag";
 import { resizeHandleText as zh } from "../locales/zh-CN";
 
 const KEYBOARD_STEP = 16;
 
-export function ResizeHandle(props: {
+export interface ResizeDragMoveDetail {
+  delta: number;
+  totalDelta: number;
+  clientX: number;
+  clientY: number;
+}
+
+export interface ResizeDragEndDetail {
+  totalDelta: number;
+  reason: DragEndReason;
+  clientX: number;
+  clientY: number;
+}
+
+export interface ResizeHandleProps {
   direction?: "horizontal" | "vertical";
-  onResize: (delta: number) => void;
+  /** 兼容既有接口：每次增量调整与键盘方向键步进回调。若提供了 onDragMove，指针拖拽走 onDragMove，键盘仍走 onResize。 */
+  onResize?: (delta: number) => void;
   onReset?: () => void;
+  /** 指针拖拽开始时回调，可在此记录起始尺寸 */
+  onDragStart?: (event: PointerEvent) => void;
+  /** 指针拖拽移动时按帧合并回调，适合直接更新目标容器 CSS 变量而不触发高频持久化 */
+  onDragMove?: (detail: ResizeDragMoveDetail) => void;
+  /** 指针拖拽结束时回调（仅触发一次），适合提交最终尺寸到响应式状态与本地存储 */
+  onDragEnd?: (detail: ResizeDragEndDetail) => void;
+  /** 隐藏分割线（兼容折叠态平滑隐藏，如侧栏收起时） */
+  hidden?: boolean;
   ariaLabel?: string;
-}): JSX.Element {
+  class?: string;
+}
+
+export function ResizeHandle(props: ResizeHandleProps): JSX.Element {
   const [dragging, setDragging] = createSignal(false);
-  let activePointerId: number | null = null;
-  let lastPos = 0;
-  let prevBodyCursor = "";
-  let prevBodyUserSelect = "";
-  let bodyLocked = false;
+  let cancelActiveDrag: (() => void) | null = null;
+  let rafId = 0;
 
   const isVertical = () => props.direction === "vertical";
 
-  function lockBody(vertical: boolean): void {
-    if (bodyLocked || typeof document === "undefined") return;
-    prevBodyCursor = document.body.style.cursor;
-    prevBodyUserSelect = document.body.style.userSelect;
-    document.body.style.cursor = vertical ? "row-resize" : "col-resize";
-    document.body.style.userSelect = "none";
-    bodyLocked = true;
-  }
-
-  function unlockBody(): void {
-    if (!bodyLocked || typeof document === "undefined") return;
-    document.body.style.cursor = prevBodyCursor;
-    document.body.style.userSelect = prevBodyUserSelect;
-    bodyLocked = false;
-  }
-
-  function finishDrag(target?: HTMLElement): void {
-    if (activePointerId !== null && target) {
-      try {
-        if (target.hasPointerCapture(activePointerId)) {
-          target.releasePointerCapture(activePointerId);
-        }
-      } catch {
-        // Ignore if pointer already released.
-      }
+  function cancelPendingFrame(): void {
+    if (rafId !== 0 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
     }
-    activePointerId = null;
-    setDragging(false);
-    unlockBody();
+    rafId = 0;
   }
+
+  function stopDrag(): void {
+    cancelPendingFrame();
+    const cancel = cancelActiveDrag;
+    cancelActiveDrag = null;
+    cancel?.();
+  }
+
+  createEffect(() => {
+    if (props.hidden && cancelActiveDrag) {
+      stopDrag();
+    }
+  });
 
   onCleanup(() => {
-    unlockBody();
+    stopDrag();
   });
 
   function handlePointerDown(event: PointerEvent & { currentTarget: HTMLDivElement }): void {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || props.hidden) return;
     event.preventDefault();
+    stopDrag();
+
     const vertical = isVertical();
-    activePointerId = event.pointerId;
-    lastPos = vertical ? event.clientY : event.clientX;
+    const useDragCallbacks = typeof props.onDragMove === "function";
+    let pendingDelta = 0;
+    let lastMove: DragMovePayload | null = null;
+
+    const flushMove = () => {
+      rafId = 0;
+      if (!lastMove || pendingDelta === 0) return;
+      const delta = pendingDelta;
+      const snapshot = lastMove;
+      pendingDelta = 0;
+      if (useDragCallbacks) {
+        props.onDragMove?.({
+          delta,
+          totalDelta: snapshot.totalDelta,
+          clientX: snapshot.clientX,
+          clientY: snapshot.clientY,
+        });
+      } else {
+        props.onResize?.(delta);
+      }
+    };
+
     setDragging(true);
-    lockBody(vertical);
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Fallback gracefully if pointer capture is unavailable.
-    }
-  }
+    props.onDragStart?.(event);
 
-  function handlePointerMove(event: PointerEvent): void {
-    if (activePointerId === null || event.pointerId !== activePointerId) return;
-    const pos = isVertical() ? event.clientY : event.clientX;
-    const delta = pos - lastPos;
-    if (delta !== 0) {
-      lastPos = pos;
-      props.onResize(delta);
-    }
-  }
-
-  function handlePointerEnd(event: PointerEvent & { currentTarget: HTMLDivElement }): void {
-    if (activePointerId === null || event.pointerId !== activePointerId) return;
-    finishDrag(event.currentTarget);
+    cancelActiveDrag = followDrag(event, {
+      axis: vertical ? "y" : "x",
+      onMove: (payload) => {
+        if (payload.delta === 0) return;
+        pendingDelta += payload.delta;
+        lastMove = payload;
+        if (typeof requestAnimationFrame === "function") {
+          if (rafId === 0) {
+            rafId = requestAnimationFrame(flushMove);
+          }
+        } else {
+          flushMove();
+        }
+      },
+      onEnd: (endPayload) => {
+        cancelPendingFrame();
+        flushMove();
+        cancelActiveDrag = null;
+        setDragging(false);
+        props.onDragEnd?.({
+          totalDelta: endPayload.totalDelta,
+          reason: endPayload.reason,
+          clientX: endPayload.clientX,
+          clientY: endPayload.clientY,
+        });
+      },
+    });
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
+    if (props.hidden) return;
     const vertical = isVertical();
     const step = event.shiftKey ? KEYBOARD_STEP * 3 : KEYBOARD_STEP;
 
+    const emitKeyboardStep = (delta: number) => {
+      if (props.onResize) {
+        props.onResize(delta);
+      } else if (props.onDragMove || props.onDragEnd) {
+        props.onDragMove?.({ delta, totalDelta: delta, clientX: 0, clientY: 0 });
+        props.onDragEnd?.({ totalDelta: delta, reason: "pointerup", clientX: 0, clientY: 0 });
+      }
+    };
+
     if (!vertical && event.key === "ArrowLeft") {
       event.preventDefault();
-      props.onResize(-step);
+      emitKeyboardStep(-step);
     } else if (!vertical && event.key === "ArrowRight") {
       event.preventDefault();
-      props.onResize(step);
+      emitKeyboardStep(step);
     } else if (vertical && event.key === "ArrowUp") {
       event.preventDefault();
-      props.onResize(-step);
+      emitKeyboardStep(-step);
     } else if (vertical && event.key === "ArrowDown") {
       event.preventDefault();
-      props.onResize(step);
+      emitKeyboardStep(step);
     } else if ((event.key === "Enter" || event.key === "Home") && props.onReset) {
       event.preventDefault();
       props.onReset();
@@ -109,26 +162,22 @@ export function ResizeHandle(props: {
   return (
     <div
       role="separator"
-      tabIndex={0}
+      tabIndex={props.hidden ? -1 : 0}
       aria-orientation={isVertical() ? "horizontal" : "vertical"}
       aria-label={props.ariaLabel ?? (isVertical() ? zh.agResizeHandle : zh.agResizeHandle2)}
+      aria-hidden={props.hidden || undefined}
       title={props.onReset ? zh.agResizeHandle3 : zh.agResizeHandle4}
-      class="ag-resize-handle"
+      class={props.class ? `ag-resize-handle ${props.class}` : "ag-resize-handle"}
       classList={{
         horizontal: !isVertical(),
         vertical: isVertical(),
         dragging: dragging(),
+        "is-hidden": Boolean(props.hidden),
       }}
       onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerEnd}
-      onPointerCancel={handlePointerEnd}
-      onLostPointerCapture={(event) => {
-        if (activePointerId !== null) {
-          finishDrag(event.currentTarget);
-        }
+      onDblClick={() => {
+        if (!props.hidden) props.onReset?.();
       }}
-      onDblClick={() => props.onReset?.()}
       onKeyDown={handleKeyDown}
     />
   );
