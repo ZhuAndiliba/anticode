@@ -209,6 +209,8 @@ const DEFAULT_OVERSCAN_COUNT = 2;
 const DEFAULT_MAX_CACHE_ENTRIES = 10_000;
 const FENCED_CODE_START_RE = /^ {0,3}(`{3,}|~{3,})/;
 const FENCED_CODE_ANY_RE = /(?:^|\n) {0,3}(?:`{3,}|~{3,})/;
+const NEXT_BUTTON_TAG_RE = /\[next-button:[^\]]*\]/g;
+const MARKDOWN_LINK_RE = /\[([^\]]+)\]\([^)\n]+\)/g;
 
 function normalizeRole(role: string): "you" | "assistant" | "error" {
   if (role === "you" || role === "user") return "you";
@@ -288,9 +290,15 @@ function estimateMarkdownBlockHeight(
     }
 
     blankStreak = 0;
-    const units = visualCharUnits(line);
+    const displayLine = line
+      .replace(NEXT_BUTTON_TAG_RE, "")
+      .replace(MARKDOWN_LINK_RE, "$1");
+    if (displayLine.trim().length === 0) {
+      continue;
+    }
+    const units = visualCharUnits(displayLine);
     const wrappedLines = Math.max(1, Math.ceil(units / charsPerLine));
-    const isHeading = /^ {0,3}#{1,6}\s/.test(line);
+    const isHeading = /^ {0,3}#{1,6}\s/.test(displayLine);
     totalHeight += wrappedLines * (isHeading ? lineHeightPx + 6 : lineHeightPx);
   }
 
@@ -861,22 +869,28 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
   let indexByKey = new Map<string, number>();
   let totalHeight = paddingStart + paddingEnd;
 
-  function recomputeFrom(startIndex: number): void {
-    const count = offsets.length;
+  function recomputeFrom(startIndex: number, sourceOffsets: VirtualItemOffset[] = offsets): void {
+    const count = sourceOffsets.length;
     if (count === 0) {
+      offsets = [];
       totalHeight = paddingStart + paddingEnd;
       return;
     }
 
     const from = Math.max(0, Math.min(count - 1, startIndex));
-    let cursor = from === 0 ? paddingStart : offsets[from - 1].end + gap;
+    const nextOffsets = sourceOffsets === offsets ? offsets.slice() : sourceOffsets;
+    let cursor = from === 0 ? paddingStart : nextOffsets[from - 1].end + gap;
     for (let i = from; i < count; i++) {
-      const item = offsets[i];
-      item.start = cursor;
-      item.end = cursor + item.size;
-      cursor = item.end + (i + 1 < count ? gap : 0);
+      const item = nextOffsets[i];
+      const start = cursor;
+      const end = start + item.size;
+      if (item.start !== start || item.end !== end) {
+        nextOffsets[i] = { ...item, start, end };
+      }
+      cursor = end + (i + 1 < count ? gap : 0);
     }
-    totalHeight = offsets[count - 1].end + paddingEnd;
+    offsets = nextOffsets;
+    totalHeight = nextOffsets[count - 1].end + paddingEnd;
   }
 
   function pruneMeasuredIfNeeded(): void {
@@ -974,10 +988,14 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
     }
 
     measuredSizes.set(item.key, measuredSize);
-    item.measured = true;
 
     if (Math.abs(delta) < safeMinDelta) {
       // First measurement closely matched estimate: cache it without shifting layout
+      if (!item.measured) {
+        const nextOffsets = offsets.slice();
+        nextOffsets[index] = { ...item, measured: true };
+        offsets = nextOffsets;
+      }
       return {
         changed: false,
         index,
@@ -990,8 +1008,9 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
       };
     }
 
-    item.size = measuredSize;
-    recomputeFrom(index);
+    const nextOffsets = offsets.slice();
+    nextOffsets[index] = { ...item, size: measuredSize, measured: true };
+    recomputeFrom(index, nextOffsets);
 
     return {
       changed: true,
@@ -1046,6 +1065,7 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
     let changedCount = 0;
     let minChangedIndex = offsets.length;
     let scrollDelta = 0;
+    let nextOffsets: VirtualItemOffset[] | null = null;
 
     // Evaluate above-viewport compensation against pre-batch geometry so multiple
     // simultaneous above-viewport resizes accumulate accurately without cascading drift.
@@ -1060,7 +1080,8 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
       if (Math.abs(delta) < safeMinDelta) {
         if (!item.measured) {
           measuredSizes.set(item.key, measuredSize);
-          item.measured = true;
+          if (!nextOffsets) nextOffsets = offsets.slice();
+          nextOffsets[idx] = { ...item, measured: true };
         }
         continue;
       }
@@ -1077,8 +1098,8 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
       }
 
       measuredSizes.set(item.key, measuredSize);
-      item.measured = true;
-      item.size = measuredSize;
+      if (!nextOffsets) nextOffsets = offsets.slice();
+      nextOffsets[idx] = { ...item, size: measuredSize, measured: true };
       changedCount += 1;
       if (idx < minChangedIndex) minChangedIndex = idx;
 
@@ -1094,11 +1115,13 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
       });
     }
 
-    if (changedCount > 0) {
-      recomputeFrom(minChangedIndex);
+    if (changedCount > 0 && nextOffsets) {
+      recomputeFrom(minChangedIndex, nextOffsets);
       for (let i = 0; i < updates.length; i++) {
         updates[i].totalHeight = totalHeight;
       }
+    } else if (nextOffsets) {
+      offsets = nextOffsets;
     }
 
     return { changedCount, scrollDelta, updates, totalHeight };
@@ -1109,20 +1132,31 @@ export function createVirtualFeedState(options?: VirtualFeedOptions): VirtualFee
       clearMeasured();
       return;
     }
+    let nextOffsets: VirtualItemOffset[] | null = null;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       measuredSizes.delete(key);
       const idx = indexByKey.get(key);
-      if (idx !== undefined && offsets[idx]) {
-        offsets[idx].measured = false;
+      if (idx !== undefined && offsets[idx]?.measured) {
+        if (!nextOffsets) nextOffsets = offsets.slice();
+        nextOffsets[idx] = { ...offsets[idx], measured: false };
       }
+    }
+    if (nextOffsets) {
+      offsets = nextOffsets;
     }
   }
 
   function clearMeasured(): void {
     measuredSizes.clear();
-    for (let i = 0; i < offsets.length; i++) {
-      offsets[i].measured = false;
+    let changed = false;
+    const nextOffsets = offsets.map((item) => {
+      if (!item.measured) return item;
+      changed = true;
+      return { ...item, measured: false };
+    });
+    if (changed) {
+      offsets = nextOffsets;
     }
   }
 

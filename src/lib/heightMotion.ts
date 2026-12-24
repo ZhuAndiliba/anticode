@@ -592,12 +592,25 @@ export function createHeightMotionController(
     const batch: HeightMotionMeasureEntry[] = [];
     let hasRealHeightChange = false;
     for (const { item, entry } of latestByKey.values()) {
-      const prevHeight =
-        (armed ? armedSnapshot?.get(item.key)?.height : undefined) ?? item.lastRect.height;
+      const lastReportedHeight = item.lastRect.height;
+      const armedPrevHeight = armed ? armedSnapshot?.get(item.key)?.height : undefined;
+      const prevHeight = armedPrevHeight ?? lastReportedHeight;
       const measured = readElementRect(item.element, measureRect, entry);
-      const deltaHeight = measured.height - prevHeight;
-      const isRealDelta =
-        Number.isFinite(deltaHeight) && Math.abs(deltaHeight) >= HEIGHT_CHANGE_EPSILON_PX;
+      const deltaFromArmed = measured.height - prevHeight;
+      const deltaFromReported = measured.height - lastReportedHeight;
+      const hasArmedDelta =
+        Number.isFinite(deltaFromArmed) && Math.abs(deltaFromArmed) >= HEIGHT_CHANGE_EPSILON_PX;
+      const hasReportedDelta =
+        Number.isFinite(deltaFromReported) && Math.abs(deltaFromReported) >= HEIGHT_CHANGE_EPSILON_PX;
+      const isRealDelta = hasArmedDelta || hasReportedDelta;
+      const deltaHeight = hasArmedDelta
+        ? deltaFromArmed
+        : hasReportedDelta
+          ? deltaFromReported
+          : Number.isFinite(deltaFromArmed)
+            ? deltaFromArmed
+            : 0;
+      const effectivePrevHeight = hasArmedDelta ? prevHeight : lastReportedHeight;
       const isInitialReport =
         reportInitialMeasurements && !item.initialReported && measured.height > 0;
       if (!isRealDelta && !isInitialReport) {
@@ -613,9 +626,9 @@ export function createHeightMotionController(
         key: item.key,
         index: item.index,
         element: item.element,
-        prevHeight,
+        prevHeight: effectivePrevHeight,
         nextHeight: measured.height,
-        deltaHeight: Number.isFinite(deltaHeight) ? deltaHeight : 0,
+        deltaHeight,
       });
     }
 
@@ -821,7 +834,24 @@ export function createHeightMotionController(
   const arm = (triggerIndex?: number): void => {
     if (disposed) return;
     const currentNow = now();
+    const alreadyArmed =
+      isHeightMotionArmed(armedUntilMs, currentNow) && armedSnapshot !== null;
     armedUntilMs = currentNow + armWindowMs;
+    if (alreadyArmed) {
+      // Preserve the original pre-mutation snapshot if re-armed within the same click/write burst
+      // (e.g. capture-phase click + writeTurnFoldOpen's dual folds.write calls after synchronous DOM mutation).
+      if (armedTriggerIndex === undefined && triggerIndex !== undefined) {
+        armedTriggerIndex = triggerIndex;
+      } else if (
+        triggerIndex !== undefined &&
+        armedTriggerIndex !== undefined &&
+        armedTriggerIndex !== triggerIndex
+      ) {
+        armedTriggerIndex = triggerIndex;
+        armedSnapshot = captureCurrentRects();
+      }
+      return;
+    }
     armedTriggerIndex = triggerIndex;
     armedSnapshot = captureCurrentRects();
   };

@@ -781,3 +781,58 @@ test("end-to-end synergy with readingPosition anchor capture and scroll restorat
   );
   assert.deepEqual(jumpPlan, { delta: 500 - scrollTop, jumped: true });
 });
+
+test("measured updates replace shifted VirtualItemOffset objects immutably so reactive memos never short-circuit", () => {
+  const { state } = makeUniformLayout(5, 100);
+  const before0 = state.getOffsetByKey("m-0");
+  const before1 = state.getOffsetByKey("m-1");
+  const before2 = state.getOffsetByKey("m-2");
+  const before4 = state.getOffsetByKey("m-4");
+  const beforeOffsetsArr = state.getLayout().offsets;
+
+  const batch = state.updateMeasuredSizesBatch([{ key: "m-1", size: 260 }]);
+  assert.equal(batch.changedCount, 1);
+
+  const afterOffsetsArr = state.getLayout().offsets;
+  assert.notEqual(afterOffsetsArr, beforeOffsetsArr);
+  // Untouched prefix preserves reference; changed item & shifted suffix must be fresh objects
+  assert.equal(state.getOffsetByKey("m-0"), before0);
+  assert.notEqual(state.getOffsetByKey("m-1"), before1);
+  assert.notEqual(state.getOffsetByKey("m-2"), before2);
+  assert.notEqual(state.getOffsetByKey("m-4"), before4);
+  // Previously published snapshot objects must remain unmutated
+  assert.equal(before1?.size, 100);
+  assert.equal(before2?.start, 200);
+  assert.equal(before4?.start, 400);
+  assert.equal(state.getOffsetByKey("m-2")?.start, 360);
+  assert.equal(state.getOffsetByKey("m-4")?.start, 560);
+
+  // invalidateMeasured and clearMeasured also replace measured items immutably
+  const measured1 = state.getOffsetByKey("m-1");
+  state.invalidateMeasured(["m-1"]);
+  assert.notEqual(state.getOffsetByKey("m-1"), measured1);
+  assert.equal(measured1?.measured, true);
+  assert.equal(state.getOffsetByKey("m-1")?.measured, false);
+});
+
+test("estimateMessageHeight ignores hidden next-button tags and raw markdown link URLs", () => {
+  const plain = estimateMessageHeight(
+    {
+      role: "assistant",
+      text: "已修复 heightMotion.ts 和 virtualFeed.ts。",
+    },
+    760,
+  );
+  const withLinksAndButtons = estimateMessageHeight(
+    {
+      role: "assistant",
+      text: [
+        "已修复 [heightMotion.ts](file:///Users/zhusiming/code/antigravity-desktop/src/lib/heightMotion.ts#L10-L80) 和 [virtualFeed.ts](file:///Users/zhusiming/code/antigravity-desktop/src/lib/virtualFeed.ts#L850-L1150)。",
+        "",
+        "[next-button:显示正常了，把本地提交推送到远程] [next-button:还有点小问题，我再截个图给你看]",
+      ].join("\n"),
+    },
+    760,
+  );
+  assert.ok(Math.abs(withLinksAndButtons - plain) <= 20, `expected <=20px diff, got ${withLinksAndButtons} vs ${plain}`);
+});

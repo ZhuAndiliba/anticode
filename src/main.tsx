@@ -5367,9 +5367,11 @@ function App() {
           el.scrollTop += res.scrollDelta;
           lastReadingViewport = readViewport(el);
           setVirtualScrollTop(el.scrollTop);
-        } else if (el.scrollTop !== untrack(virtualScrollTop)) {
+        } else {
           lastReadingViewport = readViewport(el);
-          setVirtualScrollTop(el.scrollTop);
+          if (el.scrollTop !== untrack(virtualScrollTop)) {
+            setVirtualScrollTop(el.scrollTop);
+          }
         }
       }
       if (!isPaused) {
@@ -5378,32 +5380,58 @@ function App() {
     }
   }
 
-  const pendingInitialMeasures = new Map<string, { index: () => number; el: HTMLElement }>();
+  const pendingInitialMeasures = new Map<
+    string,
+    { chatKey: string; index: () => number; el: HTMLElement }
+  >();
   let initialMeasureFrame = 0;
 
-  function cancelInitialMeasureFallback() {
-    if (initialMeasureFrame) {
+  function cancelInitialMeasureFallback(keepChatKey?: string) {
+    if (keepChatKey === undefined) {
+      if (initialMeasureFrame) {
+        cancelAnimationFrame(initialMeasureFrame);
+        initialMeasureFrame = 0;
+      }
+      pendingInitialMeasures.clear();
+      return;
+    }
+    for (const [key, item] of pendingInitialMeasures) {
+      if (item.chatKey !== keepChatKey) {
+        pendingInitialMeasures.delete(key);
+      }
+    }
+    if (pendingInitialMeasures.size === 0 && initialMeasureFrame) {
       cancelAnimationFrame(initialMeasureFrame);
       initialMeasureFrame = 0;
     }
-    pendingInitialMeasures.clear();
   }
 
-  function scheduleInitialMeasureFallback(rowKey: string, index: () => number, el: HTMLElement) {
-    pendingInitialMeasures.set(rowKey, { index, el });
+  function scheduleInitialMeasureFallback(
+    rowChatKey: string,
+    rowKey: string,
+    index: () => number,
+    el: HTMLElement,
+  ) {
+    pendingInitialMeasures.set(rowKey, { chatKey: rowChatKey, index, el });
     if (initialMeasureFrame) return;
     initialMeasureFrame = requestAnimationFrame(() => {
       initialMeasureFrame = 0;
       if (pendingInitialMeasures.size === 0) return;
+      const activeChatKey = untrack(chatKey);
       const batch: { key: string; index: number; size: number }[] = [];
       for (const [key, item] of pendingInitialMeasures) {
-        if (!item.el.isConnected) continue;
+        if (item.chatKey !== activeChatKey || !item.el.isConnected) continue;
         const off = virtualFeed.getOffsetByKey(key);
         if (!off || off.measured) continue;
-        const measuredHeight = item.el.getBoundingClientRect().height;
+        const rect = item.el.getBoundingClientRect();
         const idx = untrack(item.index);
-        if (idx >= 0 && Number.isFinite(measuredHeight) && measuredHeight > 0) {
-          batch.push({ key, index: idx, size: measuredHeight });
+        const isLaidOut =
+          rect.width > 0 &&
+          Number.isFinite(rect.height) &&
+          rect.height >= 0 &&
+          (rect.height > 0 || item.el.childElementCount === 0);
+        if (idx >= 0 && isLaidOut) {
+          batch.push({ key, index: idx, size: rect.height });
         }
       }
       pendingInitialMeasures.clear();
@@ -5505,7 +5533,7 @@ function App() {
       () => [chatKey(), (chat()?.messages.length ?? 0) === 0] as const,
       ([key, isEmpty], prev) => {
         if (!prev || key !== prev[0] || (isEmpty && !prev[1])) {
-          cancelInitialMeasureFallback();
+          cancelInitialMeasureFallback(isEmpty ? undefined : key);
           heightMotion.disarm();
           heightMotion.cancelAll();
           longSelectionCtrl?.cancelPendingSelectAll();
@@ -5514,7 +5542,9 @@ function App() {
           setPinnedGlobalHitIndex(null);
           setEditingTurnIndex(null);
           setPinnedJumpTurnIndex(null);
-          setVirtualScrollTop(0);
+          if (isEmpty || untrack(() => chat()?.loading)) {
+            setVirtualScrollTop(0);
+          }
         }
       },
       { defer: true },
@@ -5842,6 +5872,9 @@ function App() {
       }
     };
     syncViewportMetrics();
+    if (!untrack(() => chat()?.loading)) {
+      restoreReadingPosition();
+    }
     const observer = new ResizeObserver(() => {
       syncViewportMetrics();
       restoreReadingPosition();
@@ -8548,10 +8581,16 @@ function App() {
                                     </div>
                                   }
                                 >
-                                  <Show when={(chat()?.messages.length ?? 0) > 0}>
+                                  <Show when={(chat()?.messages.length ?? 0) > 0 ? chatKey() : undefined} keyed>
+                                    {(mountedChatKey) => (
                                     <div
                                       class="conversation-virtual-list"
-                                      ref={setVirtualListEl}
+                                      ref={(el) => {
+                                        setVirtualListEl(el);
+                                        onCleanup(() => {
+                                          if (untrack(virtualListEl) === el) setVirtualListEl(undefined);
+                                        });
+                                      }}
                                       style={{ height: `${virtualLayout().totalHeight}px` }}
                                     >
                                       <For each={visibleVirtualKeys()}>
@@ -8560,9 +8599,9 @@ function App() {
                                             virtualLayout();
                                             return virtualFeed.getIndexByKey(rowKey);
                                           });
-                                          const rowOffset = createMemo(() => {
+                                          const rowStart = createMemo(() => {
                                             virtualLayout();
-                                            return virtualFeed.getOffsetByKey(rowKey);
+                                            return virtualFeed.getOffsetByKey(rowKey)?.start ?? 0;
                                           });
                                           const currentMessage = createMemo(() => {
                                             const idx = index();
@@ -8584,7 +8623,7 @@ function App() {
                                             <div
                                               class="conversation-virtual-row"
                                               style={{
-                                                transform: `translate3d(0, ${rowOffset()?.start ?? 0}px, 0)`,
+                                                transform: `translate3d(0, ${rowStart()}px, 0)`,
                                               }}
                                             >
                                               <div
@@ -8604,9 +8643,11 @@ function App() {
                                                       heightMotion.observeItem(idx, rowKey, motionEl);
                                                     }
                                                   });
-                                                  scheduleInitialMeasureFallback(rowKey, index, el);
+                                                  scheduleInitialMeasureFallback(mountedChatKey, rowKey, index, el);
                                                   onCleanup(() => {
-                                                    pendingInitialMeasures.delete(rowKey);
+                                                    if (pendingInitialMeasures.get(rowKey)?.el === el) {
+                                                      pendingInitialMeasures.delete(rowKey);
+                                                    }
                                                     heightMotion.unobserveItem(rowKey);
                                                   });
                                                 }}
@@ -8853,6 +8894,7 @@ function App() {
                                         }}
                                       </For>
                                     </div>
+                                    )}
                                   </Show>
                                   <Show when={pendingUserEcho[chatKey()]}>
                                     {(echo) => (

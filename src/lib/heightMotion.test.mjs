@@ -805,3 +805,44 @@ test("19. measureAllMounted batch-reports all observed non-zero heights for widt
     { index: 1, key: "t1", nextHeight: 210 },
   ]);
 });
+
+test("20. re-arming same trigger after synchronous DOM mutation preserves pre-mutation snapshot and still updates layout + FLIP", () => {
+  const { FakeResizeObserver, instances } = createFakeResizeObserverEnv();
+  let now = 500;
+  const batches = [];
+  const row0 = createFakeRowElement("t0", 0, 100);
+  const row1 = createFakeRowElement("t1", 100, 80);
+
+  const controller = createHeightMotionController({
+    ResizeObserverCtor: FakeResizeObserver,
+    now: () => now,
+    isReducedMotion: () => false,
+    onMeasureBatch(entries) {
+      batches.push(entries);
+      row1.rect.top = row0.rect.height;
+    },
+  });
+
+  controller.observeItem(0, "t0", row0);
+  controller.observeItem(1, "t1", row1);
+
+  // First arm before DOM mutation (click capture / first folds.write)
+  controller.arm(0);
+  // Synchronous DOM expansion happens immediately
+  row0.rect.height = 160;
+  // Second arm in the same click burst (e.g. writeTurnFoldOpen's second folds.write)
+  controller.arm(0);
+
+  now = 516;
+  instances[0].emit([row0]);
+
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0][0].prevHeight, 100);
+  assert.equal(batches[0][0].nextHeight, 160);
+  assert.equal(batches[0][0].deltaHeight, 60);
+  assert.equal(row1.animations.length, 1);
+  assert.deepEqual(row1.animations[0].keyframes, [
+    { transform: "translateY(-60px)" },
+    { transform: "translateY(0)" },
+  ]);
+});
