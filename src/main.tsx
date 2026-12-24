@@ -1152,6 +1152,8 @@ function App() {
   const [quickOpenVisible, setQuickOpenVisible] = createSignal(false);
   const [artifactPreviewPath, setArtifactPreviewPath] = createSignal<string | null>(null);
   const [lightboxItem, setLightboxItem] = createSignal<LightboxItem | null>(null);
+  const [activeSubagent, setActiveSubagent] = createSignal<ActiveSubagentView | null>(null);
+  const [subagentScrollEl, setSubagentScrollEl] = createSignal<HTMLDivElement | undefined>(undefined);
   const [nativeSuggestionCache, setNativeSuggestionCache] = createSignal<Record<string, string[]>>({});
   const [nativeSuggestionUnsupportedHosts, setNativeSuggestionUnsupportedHosts] = createSignal<Set<string>>(new Set());
   const nativeSuggestionInFlight = new Set<string>();
@@ -7202,8 +7204,7 @@ function App() {
   });
 
   // --- Phase 2.3: Single-layer Subagent Slide View (non-stacking, race-safe) ---
-  const [activeSubagent, setActiveSubagent] = createSignal<ActiveSubagentView | null>(null);
-  const [subagentScrollEl, setSubagentScrollEl] = createSignal<HTMLDivElement | undefined>(undefined);
+  // (activeSubagent & subagentScrollEl signals are hoisted near top state to avoid createMemo TDZ)
   let subagentLoadSeq = 0;
 
   function closeSubagentLayer() {
