@@ -8759,6 +8759,20 @@ function App() {
                                                           <Show when={true}>
                                                             {(() => {
                                                               const hasSegments = () => (message().segments?.length ?? 0) > 0;
+                                                              const hasConcreteLiveActivity = () =>
+                                                                (chat()?.liveActivities ?? []).some((item) => {
+                                                                  const k = item.kind.trim().toLowerCase();
+                                                                  return (
+                                                                    k !== "thinking" &&
+                                                                    k !== "reasoning" &&
+                                                                    k !== "focus" &&
+                                                                    k !== "commentary"
+                                                                  );
+                                                                });
+                                                              const showPlainLiveFeed = () =>
+                                                                showLiveFeed() &&
+                                                                !hasSegments() &&
+                                                                (!message().text?.trim() || hasConcreteLiveActivity());
                                                               const copyBody = () => extractNextButtons(message().text).body;
                                                               const canShowTurnFooter = () => !isStreamingThis() && Boolean(message().text);
                                                               const canForkTurn = () =>
@@ -8821,9 +8835,16 @@ function App() {
                                                                       when={hasSegments()}
                                                                       fallback={
                                                                         <>
+                                                                          <Show when={showPlainLiveFeed()}>
+                                                                            <LiveActivityFeed
+                                                                              items={chat()?.liveActivities ?? []}
+                                                                              streaming={isStreamingThis()}
+                                                                              onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
+                                                                            />
+                                                                          </Show>
                                                                           <Show
                                                                             when={
-                                                                              !showLiveFeed() &&
+                                                                              !showPlainLiveFeed() &&
                                                                               message().activities &&
                                                                               message().activities!.length > 0
                                                                             }
@@ -8840,7 +8861,7 @@ function App() {
                                                                               <Show
                                                                                 when={
                                                                                   !message().cancelled &&
-                                                                                  !showLiveFeed() &&
+                                                                                  !showPlainLiveFeed() &&
                                                                                   !(message().activities?.length ?? 0)
                                                                                 }
                                                                               >
@@ -8896,13 +8917,6 @@ function App() {
                                                                         onQuote={(txt) => quoteTextToComposer(txt)}
                                                                         onAskBtw={(txt) => openBtwCard(txt)}
                                                                         turnFooter={turnFooterEl()}
-                                                                      />
-                                                                    </Show>
-                                                                    <Show when={showLiveFeed() && !hasSegments()}>
-                                                                      <LiveActivityFeed
-                                                                        items={chat()?.liveActivities ?? []}
-                                                                        streaming={isStreamingThis()}
-                                                                        onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                                       />
                                                                     </Show>
                                                                   </div>
