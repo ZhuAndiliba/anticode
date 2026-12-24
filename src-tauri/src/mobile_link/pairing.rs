@@ -21,7 +21,7 @@ pub const LINK_ALPN: &[u8] = b"baocode/link/2";
 pub const PAIRING_SCHEME: &str = "baocode";
 pub const PAIRING_VERSION: u32 = 2;
 pub const DEFAULT_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
-pub const DEFAULT_DIRECT_PORT: u16 = 47_200;
+pub const DEFAULT_DIRECT_PORT: u16 = 47_500;
 pub const DEFAULT_RELAYS: &[&str] = &["https://relay-hk1.baocode.dev"];
 pub const DEFAULT_PUSH_ENDPOINT: &str = "https://push.baocode.dev/v1/push";
 
@@ -559,7 +559,7 @@ mod tests {
             token: [9u8; 16],
             expires_at_ms: 1_800_000_000_000,
             relays: vec!["https://relay-hk1.baocode.dev".to_owned()],
-            addrs: vec!["192.168.1.10:47200".to_owned()],
+            addrs: vec!["192.168.1.10:47500".to_owned()],
             direct: false,
         };
         let uri = offer.uri();
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(decoded["n"], "AntiCode Mac");
         assert_eq!(decoded["x"], 1_800_000_000u64);
         assert_eq!(decoded["r"][0], "https://relay-hk1.baocode.dev");
-        assert_eq!(decoded["a"][0], "192.168.1.10:47200");
+        assert_eq!(decoded["a"][0], "192.168.1.10:47500");
         assert!(decoded.get("d").is_none());
 
         let svg = offer.qr_svg().unwrap();
@@ -592,11 +592,11 @@ mod tests {
         assert_eq!(normalize_relay_url("https://user:pass@bad.example.com"), None);
 
         let discovered: Vec<SocketAddr> = vec![
-            "127.0.0.1:47200".parse().unwrap(),
-            "203.0.113.5:47200".parse().unwrap(),
-            "192.168.1.20:47200".parse().unwrap(),
+            "127.0.0.1:47500".parse().unwrap(),
+            "203.0.113.5:47500".parse().unwrap(),
+            "192.168.1.20:47500".parse().unwrap(),
         ];
         let addrs = select_advertised_addrs(&discovered, None);
-        assert_eq!(addrs, vec!["192.168.1.20:47200", "203.0.113.5:47200"]);
+        assert_eq!(addrs, vec!["192.168.1.20:47500", "203.0.113.5:47500"]);
     }
 }

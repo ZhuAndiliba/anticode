@@ -106,7 +106,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
 
   const [deviceNameDraft, setDeviceNameDraft] = createSignal("");
   const [relayModeDraft, setRelayModeDraft] = createSignal<MobileRelayMode>("auto");
-  const [directPortDraft, setDirectPortDraft] = createSignal("47200");
+  const [directPortDraft, setDirectPortDraft] = createSignal("47500");
   const [publicAddrDraft, setPublicAddrDraft] = createSignal("");
   const [customRelaysDraft, setCustomRelaysDraft] = createSignal("https://relay-hk1.baocode.dev");
   const [formDirty, setFormDirty] = createSignal(false);
@@ -115,7 +115,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
     if (!force && formDirty()) return;
     setDeviceNameDraft(next.config.deviceName || next.deviceName || "");
     setRelayModeDraft((next.config.relayMode as MobileRelayMode) || "auto");
-    setDirectPortDraft(String(next.config.directPort || 47200));
+    setDirectPortDraft(String(next.config.directPort || 47500));
     setPublicAddrDraft(next.config.publicAddress || "");
     setCustomRelaysDraft((next.config.customRelays || ["https://relay-hk1.baocode.dev"]).join("\n"));
     setFormDirty(false);
@@ -218,7 +218,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
       ...st.config,
       deviceName: deviceNameDraft().trim(),
       relayMode: relayModeDraft(),
-      directPort: Number.isFinite(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : 47200,
+      directPort: Number.isFinite(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : 47500,
       publicAddress: publicAddrDraft().trim(),
       customRelays: relays.length > 0 ? relays : ["https://relay-hk1.baocode.dev"],
     };
@@ -602,7 +602,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                 setFormDirty(true);
               }}
             />
-            <small>默认 47200；仅直连模式下请确保该 UDP 端口已在路由器/防火墙放行。</small>
+            <small>默认 47500；仅直连模式下请确保该 UDP 端口已在路由器/防火墙放行。</small>
           </div>
 
           <div class="mobile-link-field is-full">
@@ -610,7 +610,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
             <input
               id="ml-public-addr"
               type="text"
-              placeholder="例如：203.0.113.10:47200 或 home.example.com:47200"
+              placeholder="例如：203.0.113.10:47500 或 home.example.com:47500"
               value={publicAddrDraft()}
               onInput={(e) => {
                 setPublicAddrDraft(e.currentTarget.value);

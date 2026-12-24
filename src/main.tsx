@@ -60,7 +60,7 @@ import {
   type ConversationApprovalOverride,
   type ConversationApprovalOverrides,
 } from "./lib/conversationApproval";
-import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, sentPromptPosition, shouldUnanchorOnUserInput, stableVirtualMessageKeys, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
+import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, shouldUnanchorOnUserInput, stableVirtualMessageKeys, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import {
   buildMinimapModelEntries,
   computeScrollToIndexTop,
@@ -5262,7 +5262,6 @@ function App() {
   const readingPositions = new Map<string, ReadingPosition>();
   const readingTail = new Map<string, ReturnType<typeof readingTailStamp>>();
   const [readingFolds, setReadingFolds] = createStore<Record<string, Record<string, boolean> | undefined>>({});
-  const [followToPrompt, setFollowToPrompt] = createSignal(readStorage("agd-follow-to-prompt") === "true");
   const [readingPaused, setReadingPaused] = createSignal(false);
   const [readingDistToBottom, setReadingDistToBottom] = createSignal(0);
   const [newReadingActivity, setNewReadingActivity] = createSignal(false);
@@ -5663,10 +5662,6 @@ function App() {
       pruneConversationNavigation(locations, index, currentConversationLocation(), host, deleted, replacementCascade));
   }
 
-  function readStorage(key: string) {
-    try { return localStorage.getItem(key); } catch { return null; }
-  }
-
   function messageFolds(id: () => string, globalHitId?: () => string): ReadingFolds {
     return {
       read: (part) => {
@@ -5804,7 +5799,7 @@ function App() {
     if (key !== chatKey()) return;
     explicitReadingId = undefined;
     lastUserScrollInputAt = 0;
-    readingPositions.set(readingKey(), sentPromptPosition(followToPrompt()));
+    readingPositions.set(readingKey(), { kind: "bottom" });
     setReadingPaused(false);
     setReadingDistToBottom(0);
     setNewReadingActivity(false);
@@ -8449,16 +8444,6 @@ function App() {
                                 disabled={conversationNavigation().index >= conversationNavigation().locations.length - 1}
                                 onClick={() => navigateConversation(1)}>
                                 <ArrowRight size={13} />
-                              </button>
-                              <button type="button" class="icon" classList={{ active: followToPrompt() }}
-                                title={zh.readingStopAtPromptHint} aria-label={zh.readingStopAtPrompt}
-                                aria-pressed={followToPrompt()}
-                                onClick={() => {
-                                  const next = !followToPrompt();
-                                  setFollowToPrompt(next);
-                                  writeStorage("agd-follow-to-prompt", String(next));
-                                }}>
-                                <ArrowDown size={13} />
                               </button>
                               <button
                                 type="button"

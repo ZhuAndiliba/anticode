@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const DEFAULT_REMOTE_PORT: u16 = 47_300;
+pub const DEFAULT_REMOTE_PORT: u16 = 47_600;
 pub const INVITE_SCHEME: &str = "anticode";
 pub const MAX_CONTROL_FRAME_BYTES: usize = 32 << 20;
 pub const BINARY_HEADER_BYTES: usize = 9;
@@ -216,7 +216,7 @@ mod tests {
         let invite = ConnectionInvite {
             v: PROTOCOL_VERSION,
             name: "家里 Mac".into(),
-            addr: "203.0.113.10:47300".into(),
+            addr: "203.0.113.10:47600".into(),
             fp: "AA:BB:CC".into(),
             code: "ABCD-EFGH".into(),
             x: 1_900_000_000,

@@ -61,7 +61,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
 
   // Home host config drafts
   const [hostNameDraft, setHostNameDraft] = createSignal("");
-  const [portDraft, setPortDraft] = createSignal("47300");
+  const [portDraft, setPortDraft] = createSignal("47600");
   const [bindHostDraft, setBindHostDraft] = createSignal("0.0.0.0");
   const [publicAddrDraft, setPublicAddrDraft] = createSignal("");
   const [allowSnapshotDraft, setAllowSnapshotDraft] = createSignal(true);
@@ -70,7 +70,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
   function syncDrafts(next: RemoteWorkspaceStatus, force = false) {
     if (!force && hostFormDirty()) return;
     setHostNameDraft(next.hostConfig.hostName || next.hostName || "");
-    setPortDraft(String(next.hostConfig.port || 47300));
+    setPortDraft(String(next.hostConfig.port || 47600));
     setBindHostDraft(next.hostConfig.bindHost || "0.0.0.0");
     setPublicAddrDraft(next.hostConfig.publicAddress || "");
     setAllowSnapshotDraft(next.hostConfig.allowSnapshotHandoff !== false);
@@ -158,7 +158,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
 
   async function handleConnectManual() {
     if (!addrInput().trim()) {
-      setErrorMsg("请输入家里 AntiCode 的 IP:端口 地址（例如 203.0.113.10:47300）。");
+      setErrorMsg("请输入家里 AntiCode 的 IP:端口 地址（例如 203.0.113.10:47600）。");
       return;
     }
     if (!pairCodeInput().trim()) {
@@ -253,7 +253,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
     const config: RemoteHostConfig = {
       ...st.hostConfig,
       hostName: hostNameDraft().trim(),
-      port: Number.isFinite(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : 47300,
+      port: Number.isFinite(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : 47600,
       bindHost: bindHostDraft(),
       publicAddress: publicAddrDraft().trim(),
       allowSnapshotHandoff: allowSnapshotDraft(),
@@ -398,11 +398,11 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                   <input
                     id="rw-addr"
                     type="text"
-                    placeholder="例如：203.0.113.10:47300 或 100.64.0.5:47300"
+                    placeholder="例如：203.0.113.10:47600 或 100.64.0.5:47600"
                     value={addrInput()}
                     onInput={(e) => setAddrInput(e.currentTarget.value)}
                   />
-                  <small>不填端口时默认使用 47300。</small>
+                  <small>不填端口时默认使用 47600。</small>
                 </div>
                 <div class="mobile-link-field">
                   <label for="rw-code">8 位一次性配对码</label>
@@ -664,14 +664,14 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                 setHostFormDirty(true);
               }}
             />
-            <small>默认 47300；路由器端口转发或 Tailscale 放行此 TCP 端口即可。</small>
+            <small>默认 47600；路由器端口转发或 Tailscale 放行此 TCP 端口即可。</small>
           </div>
           <div class="mobile-link-field">
             <label for="rw-public-addr">公网 / DDNS / 组网地址（可选）</label>
             <input
               id="rw-public-addr"
               type="text"
-              placeholder="例如：home.example.com:47300 或 100.64.0.5:47300"
+              placeholder="例如：home.example.com:47600 或 100.64.0.5:47600"
               value={publicAddrDraft()}
               onInput={(e) => {
                 setPublicAddrDraft(e.currentTarget.value);
