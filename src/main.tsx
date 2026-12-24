@@ -5280,6 +5280,15 @@ function App() {
   let scrollFrame = 0;
   let lastReadingViewport: ReadingViewport = { top: 0, max: 0 };
   let explicitReadingId: string | undefined;
+  let lastUserScrollInputAt = 0;
+  let pointerActiveInConversation = false;
+  const USER_SCROLL_INPUT_WINDOW_MS = 800;
+  const markUserScrollInput = () => {
+    lastUserScrollInputAt = performance.now();
+  };
+  const hasRecentUserScrollInput = () =>
+    pointerActiveInConversation ||
+    (lastUserScrollInputAt > 0 && performance.now() - lastUserScrollInputAt <= USER_SCROLL_INPUT_WINDOW_MS);
 
   // Phase 5: Virtualized conversation feed + single-observer FLIP height motion + cross-row long selection
   const EMPTY_PINNED_TURNS: ReadonlySet<number> = new Set();
@@ -5567,14 +5576,22 @@ function App() {
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
       const inEditable = isTextNavigationTarget(event.target);
       if (shouldUnanchorOnUserInput({ kind: "keydown", key: event.key, maxScroll, inEditable })) {
+        markUserScrollInput();
         pauseReading(el);
       }
     };
+    const handlePointerRelease = () => {
+      pointerActiveInConversation = false;
+    };
     window.addEventListener("keydown", handleUnanchorKeyDown);
+    window.addEventListener("pointerup", handlePointerRelease);
+    window.addEventListener("pointercancel", handlePointerRelease);
     onCleanup(() => {
       longSelectionCtrl?.dispose();
       longSelectionCtrl = undefined;
       window.removeEventListener("keydown", handleUnanchorKeyDown);
+      window.removeEventListener("pointerup", handlePointerRelease);
+      window.removeEventListener("pointercancel", handlePointerRelease);
     });
   });
 
@@ -5760,11 +5777,18 @@ function App() {
       }
     }
     const current = readViewport(el);
-    const intent = readingScrollIntent(lastReadingViewport, current, readingPaused());
+    const wasPaused = readingPaused();
+    const intent = readingScrollIntent(lastReadingViewport, current, wasPaused);
     lastReadingViewport = current;
     if (intent === "anchor") {
-      explicitReadingId = undefined;
-      pauseReading(el);
+      if (wasPaused || hasRecentUserScrollInput()) {
+        explicitReadingId = undefined;
+        pauseReading(el);
+      } else {
+        // Layout/composer resize or browser clamp produced an async scroll event without user input:
+        // keep bottom-following intact instead of falsely pausing and freezing the feed.
+        scroll();
+      }
     } else if (intent === "bottom") {
       readingPositions.set(activeReadingKey, { kind: "bottom" });
       setReadingPaused(false);
@@ -5779,9 +5803,16 @@ function App() {
   function startPromptFollow(key: string) {
     if (key !== chatKey()) return;
     explicitReadingId = undefined;
+    lastUserScrollInputAt = 0;
     readingPositions.set(readingKey(), sentPromptPosition(followToPrompt()));
     setReadingPaused(false);
+    setReadingDistToBottom(0);
     setNewReadingActivity(false);
+    const el = untrack(messageListEl);
+    if (el) {
+      lastReadingViewport = readViewport(el);
+      restoreReadingPosition();
+    }
   }
 
   onCleanup(() => cancelAnimationFrame(scrollFrame));
@@ -6616,41 +6647,43 @@ function App() {
     // Show instant 0ms user bubble echo without mutating LS-owned `messages` array.
     const existingMsgs = chats[activeKey]?.messages ?? [];
     const prevYouCount = existingMsgs.filter((m) => m.role === "you").length;
-    setPendingUserEcho(activeKey, {
-      text: text || displayText,
-      images: imageList.map((img, i) => ({
-        index: img.index || i + 1,
-        name: img.name,
-        mimeType: img.mimeType,
-        dataUrl: img.previewUrl || `data:${img.mimeType};base64,${img.base64}`,
-      })),
-      prevYouCount,
-    });
-
-    // Mark sending immediately; messages themselves come strictly from the persistent
-    // StreamAgentStateUpdates subscription so UI state can never diverge from LS.
-    setChats(activeKey, {
-      cascadeId: backendCascadeId || undefined,
-      messages: existingMsgs,
-      loading: false,
-      error: undefined,
-      lastErrorDiagnosis: null,
-      pending: true,
-      stopping: false,
-      approvals: wasPending ? (chats[activeKey]?.approvals ?? []) : [],
-      diffs: chats[activeKey]?.diffs ?? [],
-      liveActivities: chats[activeKey]?.liveActivities ?? [],
-      planSteps: chats[activeKey]?.planSteps ?? [],
-      telemetry: chats[activeKey]?.telemetry ?? null,
-      speedHistory: chats[activeKey]?.speedHistory ?? [],
-      lastActivityAt: Date.now(),
-      turnStartedAtMs: wasPending ? (chats[activeKey]?.turnStartedAtMs ?? Date.now()) : Date.now(),
-    });
     const failedDraft = params.draftToClear && snapshotComposerDraft(makeUid("failed-draft"), params.draftToClear);
-    if (failedDraft) {
-      writeComposerDraft(activeKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
-    }
-    if (backendCascadeId) clearUnread(host, backendCascadeId);
+    batch(() => {
+      setPendingUserEcho(activeKey, {
+        text: text || displayText,
+        images: imageList.map((img, i) => ({
+          index: img.index || i + 1,
+          name: img.name,
+          mimeType: img.mimeType,
+          dataUrl: img.previewUrl || `data:${img.mimeType};base64,${img.base64}`,
+        })),
+        prevYouCount,
+      });
+
+      // Mark sending immediately; messages themselves come strictly from the persistent
+      // StreamAgentStateUpdates subscription so UI state can never diverge from LS.
+      setChats(activeKey, {
+        cascadeId: backendCascadeId || undefined,
+        messages: existingMsgs,
+        loading: false,
+        error: undefined,
+        lastErrorDiagnosis: null,
+        pending: true,
+        stopping: false,
+        approvals: wasPending ? (chats[activeKey]?.approvals ?? []) : [],
+        diffs: chats[activeKey]?.diffs ?? [],
+        liveActivities: chats[activeKey]?.liveActivities ?? [],
+        planSteps: chats[activeKey]?.planSteps ?? [],
+        telemetry: chats[activeKey]?.telemetry ?? null,
+        speedHistory: chats[activeKey]?.speedHistory ?? [],
+        lastActivityAt: Date.now(),
+        turnStartedAtMs: wasPending ? (chats[activeKey]?.turnStartedAtMs ?? Date.now()) : Date.now(),
+      });
+      if (failedDraft) {
+        writeComposerDraft(activeKey, { rawText: "", images: [], quotes: [], pastedBlocks: [] });
+      }
+      if (backendCascadeId) clearUnread(host, backendCascadeId);
+    });
     if (params.revealPrompt !== false) startPromptFollow(activeKey);
     if (chatKey() === activeKey) scroll();
 
@@ -8520,21 +8553,30 @@ function App() {
                               onWheel={(event) => {
                                 const el = event.currentTarget;
                                 const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+                                const distToBottom = Math.max(0, maxScroll - el.scrollTop);
+                                const shouldUnanchor = shouldUnanchorOnUserInput({
+                                  kind: "wheel",
+                                  deltaY: event.deltaY,
+                                  maxScroll,
+                                  distToBottom,
+                                });
+                                if (shouldUnanchor) {
+                                  markUserScrollInput();
+                                }
                                 if (
                                   activeReadingKey === readingKey() &&
                                   !readingPaused() &&
-                                  shouldUnanchorOnUserInput({
-                                    kind: "wheel",
-                                    deltaY: event.deltaY,
-                                    maxScroll,
-                                    distToBottom: Math.max(0, maxScroll - el.scrollTop),
-                                  })
+                                  shouldUnanchor
                                 ) {
                                   pauseReading(el);
                                 }
                               }}
+                              onTouchStart={markUserScrollInput}
+                              onTouchMove={markUserScrollInput}
                               onPointerDown={(event) => {
                                 const el = event.currentTarget;
+                                pointerActiveInConversation = true;
+                                markUserScrollInput();
                                 if (event.target !== el || activeReadingKey !== readingKey() || readingPaused()) return;
                                 const rect = el.getBoundingClientRect();
                                 const scrollbarWidth = el.offsetWidth - el.clientWidth;
