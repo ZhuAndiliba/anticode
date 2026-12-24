@@ -524,6 +524,7 @@ function buildPanelTokens(themeOuterPanel, resolvedHostTheme) {
     "--bg-canvas": "#f8fbfe",
     "--bg-subtle": "#f1f7fb",
     "--bg-surface": "#ffffff",
+    "--bg-elevated": "#ffffff",
     "--border-subtle": "#dce8f1",
     "--border-default": "#c9dce8",
     "--accent": "#c93338",

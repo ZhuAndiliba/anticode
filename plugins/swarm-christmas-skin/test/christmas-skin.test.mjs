@@ -241,6 +241,7 @@ test("buildChristmasSwarmSkin generates valid presets, snowfall, delivery styles
   const honeyMode = buildChristmasSwarmSkin({ snowfall: "off", deliveryStyle: "honey" }, "light");
   assert.equal(honeyMode.particles.count, 0);
   assert.equal(honeyMode.delivery, undefined);
+  assert.equal(honeyMode.panelTokens["--bg-elevated"], "#ffffff");
 
   assert.deepEqual(normalizeSettings({ preset: "invalid", snowfall: 123 }), DEFAULT_SETTINGS);
 });

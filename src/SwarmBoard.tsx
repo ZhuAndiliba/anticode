@@ -21,10 +21,13 @@ import { createStore, reconcile } from "solid-js/store";
 import { commonText, swarm as t } from "./locales/zh-CN";
 import "./swarm.css";
 import { SwarmScene } from "./components/SwarmScene";
+import { ICON_SIZE } from "./components/ui";
 import { applyScopedTokens } from "./lib/swarm-skin";
 import { useSwarmSkin } from "./plugins/swarmSkin";
 
 type Status = "running" | "stopping" | "idle" | "killed" | "unknown";
+type DisplayStatus = Status | "standby";
+type SyncPillState = "live" | "standby" | "ended" | "error" | "hidden";
 type SwarmGoal = { title: string; line: string };
 type SwarmThread = { id: string; title: string; goal: string; tasks: string[] };
 type Member = {
@@ -62,7 +65,20 @@ const STATUS_ORDER: Record<Status, number> = {
 
 const memberName = (member: Member) => member.name ?? t.coordinator;
 
-function statusLabel(status: Status): string {
+const ACTIVE_POLL_MS = 3000;
+const IDLE_POLL_MS = 12000;
+
+function isMonitorMember(member: Member): boolean {
+  return member.name !== null && /^monitor(?:-\d+)?$/i.test(member.name.trim());
+}
+
+function displayMemberBrief(member: Member): string | null {
+  if (!member.brief) return null;
+  if (isMonitorMember(member)) return t.monitorBrief;
+  return member.brief;
+}
+
+function statusLabel(status: DisplayStatus, monitorPassive = false): string {
   switch (status) {
     case "running":
       return commonText.running;
@@ -70,6 +86,8 @@ function statusLabel(status: Status): string {
       return t.stopping;
     case "idle":
       return t.idle;
+    case "standby":
+      return monitorPassive ? t.monitorStandby : t.monitorWatching;
     case "killed":
       return t.killed;
     default:
@@ -229,13 +247,72 @@ export function SwarmBoard(props: {
   const canLaunch = () =>
     !!task().trim() && (!hasTeam() || !!name().trim()) && props.ready && !props.busy && !requesting();
 
+  const regularWorkers = createMemo(() =>
+    board.members.filter((m) => m.name !== null && !isMonitorMember(m)),
+  );
+  const coordinatorMember = createMemo(() => board.members.find((m) => m.name === null));
+  const allWorkersEndedAndCoordIdle = createMemo(() => {
+    const workers = regularWorkers();
+    if (workers.length === 0) return false;
+    if (!workers.every((m) => m.status === "killed")) return false;
+    const coord = coordinatorMember();
+    return !coord || coord.status === "idle" || coord.status === "killed";
+  });
+
+  function resolveDisplayStatus(entry: Member): DisplayStatus {
+    if (entry.status === "running" || entry.status === "stopping" || entry.status === "killed") {
+      return entry.status;
+    }
+    if (isMonitorMember(entry)) {
+      if (entry.status === "unknown") return "standby";
+      if (entry.status === "idle" && allWorkersEndedAndCoordIdle()) return "standby";
+    }
+    return entry.status;
+  }
+
   const runningCount = createMemo(
     () => board.members.filter((m) => m.status === "running" || m.status === "stopping").length,
   );
   const waitingCount = createMemo(
-    () => board.members.filter((m) => m.status === "idle" || m.status === "unknown").length,
+    () =>
+      board.members.filter((m) => {
+        const s = resolveDisplayStatus(m);
+        return s === "idle" || s === "standby";
+      }).length,
+  );
+  const unknownCount = createMemo(
+    () => board.members.filter((m) => resolveDisplayStatus(m) === "unknown").length,
   );
   const killedCount = createMemo(() => board.members.filter((m) => m.status === "killed").length);
+
+  const allTeamEnded = createMemo(() => {
+    if (!hasTeam() || runningCount() > 0) return false;
+    if (board.members.every((m) => m.status === "killed")) return true;
+    return allWorkersEndedAndCoordIdle();
+  });
+
+  const syncPillState = createMemo<SyncPillState>(() => {
+    if (error()) return "error";
+    if (!hasTeam()) return "hidden";
+    if (runningCount() > 0) return "live";
+    if (allTeamEnded()) return "ended";
+    return "standby";
+  });
+
+  const syncPillLabel = createMemo(() => {
+    switch (syncPillState()) {
+      case "live":
+        return t.live;
+      case "standby":
+        return t.standby;
+      case "ended":
+        return t.ended;
+      case "error":
+        return t.syncError;
+      default:
+        return "";
+    }
+  });
 
   const activeMembers = createMemo(() =>
     board.members
@@ -340,11 +417,22 @@ export function SwarmBoard(props: {
     } finally {
       loading = false;
       if (manual && !disposed) setManualRefreshing(false);
-      if (!disposed) timer = setTimeout(() => void refresh(), 3000);
+      if (!disposed) {
+        const interval =
+          !hasTeam() || (allTeamEnded() && runningCount() === 0) ? IDLE_POLL_MS : ACTIVE_POLL_MS;
+        timer = setTimeout(() => void refresh(), interval);
+      }
     }
   }
 
-  onMount(() => void refresh());
+  onMount(() => {
+    const onVisibility = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    onCleanup(() => document.removeEventListener("visibilitychange", onVisibility));
+    void refresh();
+  });
   onCleanup(() => {
     disposed = true;
     clearTimeout(timer);
@@ -367,7 +455,12 @@ export function SwarmBoard(props: {
       } catch (err) {
         if (!closed) setTranscriptError(String(err));
       } finally {
-        if (!closed) next = setTimeout(() => void update(), 3000);
+        if (!closed) {
+          const current = board.members.find((entry) => entry.id === id);
+          const delay =
+            current?.status === "killed" && runningCount() === 0 ? IDLE_POLL_MS : ACTIVE_POLL_MS;
+          next = setTimeout(() => void update(), delay);
+        }
       }
     }
     void update();
@@ -414,9 +507,11 @@ export function SwarmBoard(props: {
 
   function renderMemberCard(entry: Member, compact = false) {
     const isCoordinator = entry.name === null;
-    const previewText = () => entry.lastPostPreview || entry.brief || "";
+    const displayStatus = () => resolveDisplayStatus(entry);
+    const briefText = () => displayMemberBrief(entry);
+    const previewText = () => entry.lastPostPreview || briefText() || "";
     const showSecondaryPreview = () =>
-      !compact && !!entry.brief && !!entry.lastPostPreview && entry.brief !== entry.lastPostPreview;
+      !compact && !!briefText() && !!entry.lastPostPreview && briefText() !== entry.lastPostPreview;
 
     return (
       <div
@@ -426,6 +521,7 @@ export function SwarmBoard(props: {
           killed: entry.status === "killed",
           running: entry.status === "running",
           coordinator: isCoordinator,
+          standby: displayStatus() === "standby",
         }}
         role="button"
         tabindex="0"
@@ -440,12 +536,12 @@ export function SwarmBoard(props: {
       >
         <div class="swarm-member-card-top">
           <div class="swarm-member-identity">
-            <span class={`swarm-dot ${entry.status}`} aria-hidden="true" />
+            <span class={`swarm-dot ${displayStatus()}`} aria-hidden="true" />
             <strong class="swarm-member-name">{memberName(entry)}</strong>
             <Show when={entry.model}>
               {(model) => (
                 <span class="swarm-model-pill" title={model()}>
-                  <Cpu size={10} />
+                  <Cpu size={ICON_SIZE.xs} />
                   <span>{model()}</span>
                 </span>
               )}
@@ -463,16 +559,18 @@ export function SwarmBoard(props: {
                   void stop(entry);
                 }}
               >
-                <Square size={10} />
+                <Square size={ICON_SIZE.xs} />
                 <span>{t.stopShort}</span>
               </button>
             </Show>
-            <span class={`swarm-status-pill ${entry.status}`}>{statusLabel(entry.status)}</span>
+            <span class={`swarm-status-pill ${displayStatus()}`}>
+              {statusLabel(displayStatus(), allWorkersEndedAndCoordIdle())}
+            </span>
           </div>
         </div>
 
         <Show when={showSecondaryPreview()}>
-          <p class="swarm-member-brief">{entry.brief}</p>
+          <p class="swarm-member-brief">{briefText()}</p>
         </Show>
 
         <Show when={previewText()}>
@@ -504,15 +602,20 @@ export function SwarmBoard(props: {
               <div class="swarm-overview-top">
                 <div class="swarm-overview-title-wrap">
                   <div class="swarm-title-icon">
-                    <LayoutGrid size={15} />
+                    <LayoutGrid size={ICON_SIZE.sm} />
                   </div>
                   <div class="swarm-title-copy">
                     <div class="swarm-title-line">
                       <h2>{headerTitle()}</h2>
-                      <span class="swarm-live-pill" title={t.live}>
-                        <span class="swarm-live-dot" aria-hidden="true" />
-                        <span>{t.live}</span>
-                      </span>
+                      <Show when={syncPillState() !== "hidden"}>
+                        <span
+                          class={`swarm-live-pill ${syncPillState()}`}
+                          title={syncPillState() === "error" ? error() || t.refreshError : syncPillLabel()}
+                        >
+                          <span class="swarm-live-dot" aria-hidden="true" />
+                          <span>{syncPillLabel()}</span>
+                        </span>
+                      </Show>
                     </div>
                   </div>
                 </div>
@@ -524,7 +627,7 @@ export function SwarmBoard(props: {
                     aria-expanded={composerOpen()}
                     onClick={() => setComposerOpen((v) => !v)}
                   >
-                    <Plus size={13} />
+                    <Plus size={ICON_SIZE.sm} />
                     <span>{hasTeam() ? t.add : t.launch}</span>
                   </button>
                   <button
@@ -534,7 +637,7 @@ export function SwarmBoard(props: {
                     aria-label={commonText.refresh}
                     onClick={() => void refresh(true)}
                   >
-                    <RefreshCw size={14} classList={{ spin: manualRefreshing() }} />
+                    <RefreshCw size={ICON_SIZE.sm} classList={{ spin: manualRefreshing() }} />
                   </button>
                   <Show when={!props.embedded}>
                     <button
@@ -544,7 +647,7 @@ export function SwarmBoard(props: {
                       aria-label={t.close}
                       onClick={props.onClose}
                     >
-                      <X size={15} />
+                      <X size={ICON_SIZE.sm} />
                     </button>
                   </Show>
                 </div>
@@ -552,7 +655,7 @@ export function SwarmBoard(props: {
 
               <Show when={showGoalCard()}>
                 <div class="swarm-goal-banner">
-                  <Target size={13} class="swarm-goal-icon" />
+                  <Target size={ICON_SIZE.sm} class="swarm-goal-icon" />
                   <div class="swarm-goal-copy">
                     <Show when={board.goal?.title && board.goal.title !== headerTitle()}>
                       <strong class="swarm-goal-title">{board.goal!.title}</strong>
@@ -572,7 +675,11 @@ export function SwarmBoard(props: {
                     classList={{ active: runningCount() > 0 }}
                     onClick={() => setViewTab("overview")}
                   >
-                    <span class="swarm-dot running" aria-hidden="true" />
+                    <span
+                      class="swarm-dot"
+                      classList={{ running: runningCount() > 0, muted: runningCount() === 0 }}
+                      aria-hidden="true"
+                    />
                     <span class="swarm-stat-label">{commonText.running}</span>
                     <strong class="swarm-stat-value">{runningCount()}</strong>
                   </button>
@@ -581,10 +688,25 @@ export function SwarmBoard(props: {
                     class="swarm-stat-chip waiting"
                     onClick={() => setViewTab("overview")}
                   >
-                    <span class="swarm-dot idle" aria-hidden="true" />
+                    <span
+                      class="swarm-dot"
+                      classList={{ idle: waitingCount() > 0, muted: waitingCount() === 0 }}
+                      aria-hidden="true"
+                    />
                     <span class="swarm-stat-label">{t.waiting}</span>
                     <strong class="swarm-stat-value">{waitingCount()}</strong>
                   </button>
+                  <Show when={unknownCount() > 0}>
+                    <button
+                      type="button"
+                      class="swarm-stat-chip unknown"
+                      onClick={() => setViewTab("overview")}
+                    >
+                      <span class="swarm-dot unknown" aria-hidden="true" />
+                      <span class="swarm-stat-label">{t.unknown}</span>
+                      <strong class="swarm-stat-value">{unknownCount()}</strong>
+                    </button>
+                  </Show>
                   <button
                     type="button"
                     class="swarm-stat-chip killed"
@@ -596,16 +718,6 @@ export function SwarmBoard(props: {
                     <span class="swarm-dot killed" aria-hidden="true" />
                     <span class="swarm-stat-label">{t.killed}</span>
                     <strong class="swarm-stat-value">{killedCount()}</strong>
-                  </button>
-                  <button
-                    type="button"
-                    class="swarm-stat-chip messages"
-                    classList={{ active: viewTab() === "feed" }}
-                    onClick={() => setViewTab("feed")}
-                  >
-                    <MessageSquare size={12} />
-                    <span class="swarm-stat-label">{t.messages}</span>
-                    <strong class="swarm-stat-value">{board.messages.length}</strong>
                   </button>
                 </div>
               </Show>
@@ -623,7 +735,7 @@ export function SwarmBoard(props: {
                     aria-label={commonText.cancel}
                     onClick={() => setComposerOpen(false)}
                   >
-                    <X size={14} />
+                    <X size={ICON_SIZE.sm} />
                   </button>
                 </div>
                 <Show when={hasTeam()}>
@@ -658,7 +770,7 @@ export function SwarmBoard(props: {
                     {commonText.cancel}
                   </button>
                   <button type="submit" class="swarm-btn-primary" disabled={!canLaunch()}>
-                    <Plus size={13} />
+                    <Plus size={ICON_SIZE.sm} />
                     <span>{props.busy || requesting() ? t.busy : hasTeam() ? t.add : t.launch}</span>
                   </button>
                 </div>
@@ -667,30 +779,32 @@ export function SwarmBoard(props: {
 
             {/* Dual Tab Switcher */}
             <Show when={hasTeam()}>
-              <div class="swarm-tabs" role="tablist" aria-label={t.title}>
-                <button
-                  type="button"
-                  role="tab"
-                  class="swarm-tab"
-                  classList={{ active: viewTab() === "overview" }}
-                  aria-selected={viewTab() === "overview"}
-                  onClick={() => setViewTab("overview")}
-                >
-                  <Users size={13} />
-                  <span>{t.tabOverview}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="swarm-tab"
-                  classList={{ active: viewTab() === "feed" }}
-                  aria-selected={viewTab() === "feed"}
-                  onClick={() => setViewTab("feed")}
-                >
-                  <MessageSquare size={13} />
-                  <span>{t.tabFeed}</span>
-                  <span class="swarm-tab-badge">{board.messages.length}</span>
-                </button>
+              <div class="swarm-tabs-bar">
+                <div class="swarm-tabs" role="tablist" aria-label={t.title}>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="swarm-tab"
+                    classList={{ active: viewTab() === "overview" }}
+                    aria-selected={viewTab() === "overview"}
+                    onClick={() => setViewTab("overview")}
+                  >
+                    <Users size={ICON_SIZE.sm} />
+                    <span>{t.tabOverview}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="swarm-tab"
+                    classList={{ active: viewTab() === "feed" }}
+                    aria-selected={viewTab() === "feed"}
+                    onClick={() => setViewTab("feed")}
+                  >
+                    <MessageSquare size={ICON_SIZE.sm} />
+                    <span>{t.tabFeed}</span>
+                    <span class="swarm-tab-badge">{board.messages.length}</span>
+                  </button>
+                </div>
               </div>
             </Show>
 
@@ -722,7 +836,7 @@ export function SwarmBoard(props: {
                   fallback={
                     <div class="swarm-empty">
                       <div class="swarm-empty-icon">
-                        <Users size={20} />
+                        <Users size={ICON_SIZE.lg} />
                       </div>
                       <h3>{t.empty}</h3>
                       <p>{t.intro}</p>
@@ -732,7 +846,7 @@ export function SwarmBoard(props: {
                           class="swarm-btn-primary swarm-empty-cta"
                           onClick={() => setComposerOpen(true)}
                         >
-                          <Plus size={14} />
+                          <Plus size={ICON_SIZE.sm} />
                           <span>{t.launch}</span>
                         </button>
                       </Show>
@@ -754,7 +868,7 @@ export function SwarmBoard(props: {
                           <section class="swarm-section">
                             <div class="swarm-section-head">
                               <h3>
-                                <Users size={13} />
+                                <Users size={ICON_SIZE.sm} />
                                 <span>{t.activeMembers}</span>
                               </h3>
                               <span class="swarm-section-count">{activeMembers().length}</span>
@@ -775,7 +889,7 @@ export function SwarmBoard(props: {
                           <section class="swarm-section">
                             <div class="swarm-section-head">
                               <h3>
-                                <Users size={13} />
+                                <Users size={ICON_SIZE.sm} />
                                 <span>{t.otherActiveMembers}</span>
                               </h3>
                               <span class="swarm-section-count">
@@ -794,7 +908,7 @@ export function SwarmBoard(props: {
                         <section class="swarm-section">
                           <div class="swarm-section-head">
                             <h3>
-                              <Layers size={13} />
+                              <Layers size={ICON_SIZE.sm} />
                               <span>{t.threadsTitle}</span>
                             </h3>
                             <span class="swarm-section-count">{threadGroups().groups.length}</span>
@@ -855,10 +969,10 @@ export function SwarmBoard(props: {
                             onClick={() => setShowKilled((v) => !v)}
                           >
                             <span class="swarm-killed-trigger-left">
-                              <Show when={showKilled()} fallback={<ChevronRight size={14} />}>
-                                <ChevronDown size={14} />
+                              <Show when={showKilled()} fallback={<ChevronRight size={ICON_SIZE.sm} />}>
+                                <ChevronDown size={ICON_SIZE.sm} />
                               </Show>
-                              <Archive size={13} />
+                              <Archive size={ICON_SIZE.sm} />
                               <span>{t.killedMembers}</span>
                             </span>
                             <span class="swarm-killed-count">{killedMembers().length}</span>
@@ -889,7 +1003,7 @@ export function SwarmBoard(props: {
                           class="swarm-sort-btn"
                           onClick={() => setNewestFirst((v) => !v)}
                         >
-                          <ArrowUpDown size={12} />
+                          <ArrowUpDown size={ICON_SIZE.xs} />
                           <span>{newestFirst() ? t.sortNewest : t.sortOldest}</span>
                         </button>
                       </div>
@@ -983,7 +1097,7 @@ export function SwarmBoard(props: {
                   class="swarm-back"
                   onClick={() => setActive("")}
                 >
-                  <ArrowLeft size={14} />
+                  <ArrowLeft size={ICON_SIZE.sm} />
                   <span>{t.back}</span>
                 </button>
                 <Show when={entry().status === "running"}>
@@ -993,29 +1107,29 @@ export function SwarmBoard(props: {
                     disabled={!!stopping()}
                     onClick={() => void stop(entry())}
                   >
-                    <Square size={11} />
+                    <Square size={ICON_SIZE.xs} />
                     <span>{t.stop}</span>
                   </button>
                 </Show>
               </div>
               <div class="swarm-transcript-meta">
                 <div class="swarm-transcript-identity">
-                  <span class={`swarm-dot ${entry().status}`} aria-hidden="true" />
+                  <span class={`swarm-dot ${resolveDisplayStatus(entry())}`} aria-hidden="true" />
                   <h3>{memberName(entry())}</h3>
-                  <span class={`swarm-status-pill ${entry().status}`}>
-                    {statusLabel(entry().status)}
+                  <span class={`swarm-status-pill ${resolveDisplayStatus(entry())}`}>
+                    {statusLabel(resolveDisplayStatus(entry()), allWorkersEndedAndCoordIdle())}
                   </span>
                 </div>
                 <Show when={entry().model}>
                   {(model) => (
                     <span class="swarm-model-pill" title={model()}>
-                      <Cpu size={10} />
+                      <Cpu size={ICON_SIZE.xs} />
                       <span>{model()}</span>
                     </span>
                   )}
                 </Show>
               </div>
-              <Show when={entry().brief}>
+              <Show when={displayMemberBrief(entry())}>
                 {(brief) => <p class="swarm-transcript-brief">{brief()}</p>}
               </Show>
             </header>
