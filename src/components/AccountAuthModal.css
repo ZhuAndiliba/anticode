@@ -8,11 +8,13 @@
   padding: var(--space-4);
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
 .acct-auth-card {
   width: min(500px, calc(100vw - var(--space-4) * 2));
+  max-height: calc(100vh - 48px);
   border-radius: var(--radius-xl);
   border: 1px solid var(--border-default);
   background: var(--bg-elevated);
@@ -30,6 +32,7 @@
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5);
   border-bottom: 1px solid var(--border-subtle);
+  flex: none;
 }
 
 .acct-auth-title-wrap {
@@ -92,6 +95,9 @@
 }
 
 .acct-auth-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: var(--space-4) var(--space-5);
   display: flex;
   flex-direction: column;

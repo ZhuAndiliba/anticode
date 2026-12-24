@@ -14,6 +14,7 @@ type SelectionPopover = {
   text: string;
   left: number;
   top: number;
+  placement: "above" | "below";
 };
 
 const NON_CONTENT = "button, [role='button'], [aria-hidden='true'], [hidden], .md-message-actions, .message-head, .avatar, .md-code-head, .md-inline-editor, .chat-composer";
@@ -94,10 +95,19 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
       return;
     }
     const barWidth = 176;
+    const barHeight = 36;
+    const gap = 8;
+    const topSafeInset = 44 + 8; // 避让 macOS 44px 红绿灯与顶栏安全区
     const center = rect.left + rect.width / 2;
     const left = Math.max(12, Math.min(center - barWidth / 2, window.innerWidth - barWidth - 12));
-    const top = Math.max(48, rect.top - 8);
-    setPopover({ text, left: Math.round(left), top: Math.round(top) });
+    const aboveTop = rect.top - gap;
+    if (aboveTop - barHeight >= topSafeInset) {
+      setPopover({ text, left: Math.round(left), top: Math.round(aboveTop), placement: "above" });
+    } else {
+      const maxBelowTop = Math.max(topSafeInset, window.innerHeight - barHeight - 12);
+      const belowTop = Math.max(topSafeInset, Math.min(rect.bottom + gap, maxBelowTop));
+      setPopover({ text, left: Math.round(left), top: Math.round(belowTop), placement: "below" });
+    }
   }
 
   createEffect(() => {
@@ -171,6 +181,7 @@ export function SelectionQuoteBar(props: SelectionQuoteBarProps): JSX.Element {
         <Portal>
           <div
             class="selection-quote-bar"
+            classList={{ "is-below": pos().placement === "below" }}
             role="toolbar"
             aria-label={zh.ariaLabel}
             style={{

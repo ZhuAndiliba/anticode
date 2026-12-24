@@ -188,7 +188,7 @@
 
 .ag-table-row.is-whole-row .ag-table-num {
   color: var(--accent);
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
 }
 
 /* 左上角交叉格：同时吸顶吸左且层级最高 */
@@ -232,7 +232,7 @@
 }
 
 .ag-table-th:hover {
-  background: var(--bg-hover);
+  background: color-mix(in srgb, var(--text-primary) 7%, var(--bg-subtle));
   color: var(--text-primary);
 }
 

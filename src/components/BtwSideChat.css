@@ -344,13 +344,22 @@
   max-height: 96px;
   padding: 2px 0;
   border: none;
+  border-radius: 0;
   outline: none;
+  box-shadow: none;
   resize: none;
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.45;
+}
+
+.btw-input:focus,
+.btw-input:focus-visible {
+  border: none;
+  box-shadow: none;
+  outline: none;
 }
 
 .btw-input::placeholder {

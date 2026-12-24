@@ -81,10 +81,12 @@
   min-width: 0;
   min-height: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: var(--space-5);
   overflow: auto;
+}
+
+.pv-center-stage > * {
+  margin: auto;
 }
 
 /* --------------------------------------------------------------------------
@@ -107,8 +109,31 @@
   min-width: 0;
   min-height: 0;
   border: 0;
-  /* 默认 HTML 文档假定白底画布，避免深色主题下未声明背景色的页面黑字隐身 */
-  background: #ffffff;
+  color-scheme: light;
+  /* 默认以宿主表面底过渡避免首帧刺眼闪白，color-scheme: light 保障常规白底黑字文档可读 */
+  background: var(--bg-surface);
+}
+
+[data-theme="dark"] .pv-html-stage {
+  padding: var(--space-2);
+  background: var(--bg-canvas);
+}
+
+[data-theme="dark"] .pv-html-frame {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .pv-html-stage {
+    padding: var(--space-2);
+    background: var(--bg-canvas);
+  }
+
+  :root:not([data-theme]) .pv-html-frame {
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -116,17 +141,16 @@
    -------------------------------------------------------------------------- */
 
 .pv-media-image-stage {
-  --pv-checker-a: color-mix(in srgb, var(--text-primary) 4%, var(--bg-canvas));
+  --pv-checker-a: color-mix(in srgb, var(--text-primary) 6%, var(--bg-canvas));
   --pv-checker-b: var(--bg-canvas);
   flex: 1;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  container-type: size;
   padding: var(--space-5);
-  background-color: var(--bg-canvas);
+  background-color: var(--pv-checker-b);
   background-image:
     linear-gradient(45deg, var(--pv-checker-a) 25%, transparent 25%),
     linear-gradient(-45deg, var(--pv-checker-a) 25%, transparent 25%),
@@ -136,16 +160,26 @@
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
+[data-theme="dark"] .pv-media-image-stage {
+  --pv-checker-a: color-mix(in srgb, var(--text-primary) 9%, var(--bg-canvas));
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .pv-media-image-stage {
+    --pv-checker-a: color-mix(in srgb, var(--text-primary) 9%, var(--bg-canvas));
+  }
+}
+
 .pv-media-image-trigger {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
-  margin: 0;
+  margin: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-surface);
+  background: transparent;
   box-shadow: var(--shadow-xs);
   overflow: hidden;
   max-width: 100%;
@@ -172,8 +206,10 @@
 
 .pv-media-img {
   display: block;
-  max-width: min(100%, 100%);
-  max-height: calc(100vh - 180px);
+  max-width: 100%;
+  max-height: 100%;
+  max-width: max(120px, calc(100cqw - var(--space-5) * 2 - 2px));
+  max-height: max(120px, calc(100cqh - var(--space-5) * 2 - 2px));
   width: auto;
   height: auto;
   object-fit: contain;
@@ -253,6 +289,11 @@
 .pv-media-audio-el {
   width: 100%;
   outline: none;
+}
+
+.pv-media-audio-el:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .pv-media-video-el {
@@ -437,6 +478,7 @@
 }
 
 .pv-nb-out-media-btn {
+  --pv-nb-checker-a: color-mix(in srgb, var(--text-primary) 5%, var(--bg-surface));
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -446,11 +488,31 @@
   padding: var(--space-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-surface);
+  background-color: var(--bg-surface);
+  background-image:
+    linear-gradient(45deg, var(--pv-nb-checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--pv-nb-checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--pv-nb-checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--pv-nb-checker-a) 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
   cursor: zoom-in;
   transition:
     border-color var(--dur-fast) var(--ease-out),
     box-shadow var(--dur-fast) var(--ease-out);
+}
+
+/* 暗色下为 Notebook 透明图表（如 Matplotlib 黑字坐标轴）提供柔和浅色棋盘画布，防止隐身 */
+[data-theme="dark"] .pv-nb-out-media-btn {
+  --pv-nb-checker-a: color-mix(in srgb, var(--bg-canvas) 8%, transparent);
+  background-color: color-mix(in srgb, var(--text-primary) 88%, var(--bg-canvas));
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .pv-nb-out-media-btn {
+    --pv-nb-checker-a: color-mix(in srgb, var(--bg-canvas) 8%, transparent);
+    background-color: color-mix(in srgb, var(--text-primary) 88%, var(--bg-canvas));
+  }
 }
 
 .pv-nb-out-media-btn:hover {

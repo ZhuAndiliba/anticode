@@ -1,5 +1,6 @@
 import { Folder, RefreshCw, Search, X } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { Portal } from "solid-js/web";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { parseFileLocation } from "../lib/paths";
@@ -231,13 +232,14 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
 
   return (
     <Show when={props.open}>
-      <div
-        class="qo-backdrop"
-        role="presentation"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
-        }}
-      >
+      <Portal>
+        <div
+          class="qo-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) props.onClose();
+          }}
+        >
         <div
           class="qo-dialog"
           role="dialog"
@@ -366,7 +368,8 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
             </span>
           </footer>
         </div>
-      </div>
+        </div>
+      </Portal>
     </Show>
   );
 }

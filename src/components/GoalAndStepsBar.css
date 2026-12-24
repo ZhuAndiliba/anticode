@@ -18,6 +18,12 @@
   top: 0;
   padding-top: 6px;
   background: var(--bg-canvas);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
+}
+
+.workspace.mode-ide .goal-steps-bar.is-sticky {
+  background: var(--bg-surface);
 }
 
 /* Pinned /goal banner */
@@ -64,6 +70,16 @@
 .goal-check-btn.is-checked {
   background: var(--success);
   border-color: var(--success);
+}
+
+[data-theme="dark"] .goal-check-btn.is-checked {
+  color: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .goal-check-btn.is-checked {
+    color: var(--bg-canvas);
+  }
 }
 
 .goal-check-btn:disabled {

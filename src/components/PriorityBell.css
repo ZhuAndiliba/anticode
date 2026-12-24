@@ -81,8 +81,19 @@
 
 .ag-bell-badge.is-approval {
   background: var(--warn);
+  color: var(--text-primary);
   box-shadow: 0 0 0 2px var(--warn-soft);
   animation: ag-pulse 1.25s ease-in-out infinite;
+}
+
+[data-theme="dark"] .ag-bell-badge.is-approval {
+  color: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .ag-bell-badge.is-approval {
+    color: var(--bg-canvas);
+  }
 }
 
 .ag-bell-badge.is-unread {
@@ -103,6 +114,7 @@
   color: var(--text-primary);
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
   overflow: hidden;
   animation: ag-pop-in var(--dur-fast) var(--ease-spring);
   transform-origin: top right;
@@ -316,7 +328,17 @@
 .ag-bell-status-pill.is-approval {
   background: var(--warn);
   border-color: var(--warn);
-  color: var(--text-on-accent);
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .ag-bell-status-pill.is-approval {
+  color: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .ag-bell-status-pill.is-approval {
+    color: var(--bg-canvas);
+  }
 }
 
 .ag-bell-status-pill.is-running {

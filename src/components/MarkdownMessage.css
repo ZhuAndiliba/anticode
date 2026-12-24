@@ -1208,7 +1208,7 @@
 /* Inline edit & resend mode */
 .md-message.is-user.is-editing {
   width: 100%;
-  min-width: min(360px, 72vw);
+  min-width: 0;
 }
 .md-inline-editor {
   display: flex;
@@ -1270,8 +1270,11 @@
 
 .md-inline-editor-input {
   width: 100%;
+  padding: 0;
   border: none;
+  border-radius: 0;
   outline: none;
+  box-shadow: none;
   resize: vertical;
   background: transparent;
   color: var(--text-primary);
@@ -1279,6 +1282,13 @@
   font-size: var(--text-md);
   line-height: 1.55;
   box-sizing: border-box;
+}
+
+.md-inline-editor-input:focus,
+.md-inline-editor-input:focus-visible {
+  border: none;
+  box-shadow: none;
+  outline: none;
 }
 
 .md-inline-editor-bar {
@@ -1389,12 +1399,14 @@
 .md-img-hover-popover {
   position: fixed;
   transform: translateY(-100%);
-  z-index: 2600;
+  z-index: 950;
   width: 240px;
   padding: 6px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
   background: var(--bg-elevated);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
   box-shadow: var(--shadow-lg);
   pointer-events: none;
   display: flex;

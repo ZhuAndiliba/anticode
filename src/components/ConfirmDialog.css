@@ -7,7 +7,9 @@
   background: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: var(--shadow-dialog);
-  overflow: hidden;
+  max-height: calc(100vh - 48px);
+  overflow-x: hidden;
+  overflow-y: auto;
   animation: ag-dialog-in var(--dur-base) var(--ease-spring);
 }
 
@@ -22,6 +24,7 @@
 .ag-confirm-dialog::backdrop {
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
@@ -168,8 +171,18 @@
 
 .ag-confirm-submit.tone-warn {
   background: var(--warn);
-  color: var(--text-on-accent);
+  color: var(--text-primary);
   box-shadow: var(--shadow-xs);
+}
+
+[data-theme="dark"] .ag-confirm-submit.tone-warn {
+  color: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .ag-confirm-submit.tone-warn {
+    color: var(--bg-canvas);
+  }
 }
 
 .ag-confirm-submit.tone-warn:hover {

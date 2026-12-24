@@ -14,6 +14,7 @@
   z-index: 1250;
   background: var(--lightbox-scrim);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   color: var(--text-primary);
   font-family: var(--font-sans);
   user-select: none;
@@ -119,12 +120,17 @@
   border: 1px solid var(--lightbox-chrome-border);
   background: var(--lightbox-chrome-bg);
   backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   box-shadow: var(--shadow-md);
   pointer-events: auto;
 }
 
 :root[data-platform="macos"] .ag-lightbox-topbar {
-  top: var(--space-4);
+  top: var(--topbar-h);
+}
+
+:root[data-platform="macos"] .ag-lightbox-feedback {
+  top: calc(var(--topbar-h) + var(--control-h-lg) + var(--space-3));
 }
 
 .ag-lightbox-title {
@@ -205,6 +211,7 @@
   background: var(--lightbox-chrome-bg);
   color: var(--text-primary);
   backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   box-shadow: var(--shadow-md);
 }
 
@@ -237,6 +244,7 @@
   border: 1px solid var(--lightbox-chrome-border);
   background: var(--lightbox-chrome-bg);
   backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   box-shadow: var(--shadow-lg);
   max-width: calc(100vw - var(--space-6));
 }
