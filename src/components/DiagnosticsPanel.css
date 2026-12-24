@@ -4,8 +4,17 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
-  background: var(--bg-subtle);
+  background: var(--bg-canvas);
   color: var(--text-primary);
+}
+
+.diag-panel.is-modal-surface {
+  background: var(--bg-elevated);
+}
+
+.diag-panel.is-modal-surface .diag-header,
+.diag-panel.is-modal-surface .diag-tabs {
+  background: transparent;
 }
 
 .diag-modal-backdrop {
@@ -27,7 +36,7 @@
   flex-direction: column;
   border-radius: var(--radius-xl);
   border: 1px solid var(--border-default);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   box-shadow: var(--shadow-dialog);
   overflow: hidden;
   animation: ag-dialog-in var(--dur-base) var(--ease-spring);
@@ -87,7 +96,12 @@
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   overflow-x: auto;
+  scrollbar-width: none;
   flex: none;
+}
+
+.diag-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .diag-tab-btn {

@@ -150,22 +150,22 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Surfaces (neutral obsidian grayscale) */
-  --bg-canvas: #141416;
-  --bg-rail: #1a1a1d;
-  --bg-surface: #18181b;
-  --bg-elevated: #202024;
-  --bg-subtle: #1f1f23;
+  /* Surfaces (neutral obsidian grayscale: canvas < rail ≈ subtle < surface < elevated) */
+  --bg-canvas: #121215;
+  --bg-rail: #16161a;
+  --bg-surface: #1e1e23;
+  --bg-elevated: #26262c;
+  --bg-subtle: #17171b;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: rgba(255, 255, 255, 0.10);
-  --bg-input: #1b1b1f;
-  --bg-code: #1a1a1e;
+  --bg-input: #17171b;
+  --bg-code: #17171b;
   --bg-overlay: rgba(0, 0, 0, 0.65);
 
   /* Borders */
-  --border-subtle: #26262a;
-  --border-default: #2e2e33;
-  --border-strong: #3f3f46;
+  --border-subtle: #27272d;
+  --border-default: #32323a;
+  --border-strong: #464650;
   --border-focus: #6b83ff;
 
   /* Typography colors */
@@ -185,7 +185,7 @@
   /* Monochrome Primary Actions & Workbench Surfaces */
   --btn-primary-bg: #f4f4f5;
   --btn-primary-hover: #e4e4e7;
-  --btn-primary-fg: #141416;
+  --btn-primary-fg: #121215;
   --tool-panel-bg: var(--bg-elevated);
   --shimmer-lo: color-mix(in srgb, var(--text-primary) 28%, transparent);
   --shimmer-hi: color-mix(in srgb, var(--text-primary) 68%, transparent);
@@ -213,7 +213,7 @@
   /* Theme Extension Hooks (Reserved for theme presets & visual plugins) */
   --surface-alpha: 1;
   --backdrop-blur: 0px;
-  --user-bubble-bg: var(--bg-subtle);
+  --user-bubble-bg: var(--bg-elevated);
   --user-bubble-border: transparent;
   --user-bubble-text: var(--text-primary);
   --ambient-gradient: none;
@@ -226,20 +226,20 @@
   :root:not([data-theme]) {
     color-scheme: dark;
 
-    --bg-canvas: #141416;
-    --bg-rail: #1a1a1d;
-    --bg-surface: #18181b;
-    --bg-elevated: #202024;
-    --bg-subtle: #1f1f23;
+    --bg-canvas: #121215;
+    --bg-rail: #16161a;
+    --bg-surface: #1e1e23;
+    --bg-elevated: #26262c;
+    --bg-subtle: #17171b;
     --bg-hover: rgba(255, 255, 255, 0.06);
     --bg-active: rgba(255, 255, 255, 0.10);
-    --bg-input: #1b1b1f;
-    --bg-code: #1a1a1e;
+    --bg-input: #17171b;
+    --bg-code: #17171b;
     --bg-overlay: rgba(0, 0, 0, 0.65);
 
-    --border-subtle: #26262a;
-    --border-default: #2e2e33;
-    --border-strong: #3f3f46;
+    --border-subtle: #27272d;
+    --border-default: #32323a;
+    --border-strong: #464650;
     --border-focus: #6b83ff;
 
     --text-primary: #f4f4f5;
@@ -256,7 +256,7 @@
 
     --btn-primary-bg: #f4f4f5;
     --btn-primary-hover: #e4e4e7;
-    --btn-primary-fg: #141416;
+    --btn-primary-fg: #121215;
     --tool-panel-bg: var(--bg-elevated);
     --shimmer-lo: color-mix(in srgb, var(--text-primary) 28%, transparent);
     --shimmer-hi: color-mix(in srgb, var(--text-primary) 68%, transparent);
@@ -281,7 +281,7 @@
 
     --surface-alpha: 1;
     --backdrop-blur: 0px;
-    --user-bubble-bg: var(--bg-subtle);
+    --user-bubble-bg: var(--bg-elevated);
     --user-bubble-border: transparent;
     --user-bubble-text: var(--text-primary);
     --ambient-gradient: none;

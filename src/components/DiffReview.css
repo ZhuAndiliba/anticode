@@ -43,8 +43,13 @@
   gap: 4px;
   padding: 6px 10px;
   overflow-x: auto;
+  scrollbar-width: none;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.diff-panel .diff-root-filter::-webkit-scrollbar {
+  display: none;
 }
 
 .diff-panel .diff-root-chip {

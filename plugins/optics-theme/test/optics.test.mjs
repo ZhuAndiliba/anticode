@@ -360,6 +360,22 @@ test("all tokens emitted by theme presets, accent tones, corners, and bubbles ma
   }
 });
 
+test("all dark theme presets maintain strictly monotonic surface elevation (canvas < subtle < surface < elevated)", () => {
+  const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  for (const preset of THEME_PRESETS) {
+    const surfaces = preset.palettes?.dark?.surfaces;
+    assert.ok(surfaces, `Dark surfaces missing for preset ${preset.id}`);
+    const c = luminance(surfaces.canvas);
+    const sb = luminance(surfaces.subtle);
+    const sf = luminance(surfaces.surface);
+    const el = luminance(surfaces.elevated);
+    assert.ok(
+      c < sb && sb < sf && sf < el,
+      `Preset ${preset.id} dark surfaces must be strictly increasing: canvas=${c.toFixed(1)}, subtle=${sb.toFixed(1)}, surface=${sf.toFixed(1)}, elevated=${el.toFixed(1)}`,
+    );
+  }
+});
+
 test("extractPaletteFromRgba extracts 3 distinct dual-mode swatches and detects tone", () => {
   // Bright cyan-teal pixels -> light tone + cyan/teal primary bucket
   const pixels = new Uint8Array(48 * 48 * 4);

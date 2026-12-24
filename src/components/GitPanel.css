@@ -20,8 +20,13 @@
   gap: 4px;
   padding: 6px 8px;
   overflow-x: auto;
+  scrollbar-width: none;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.git-root-switcher::-webkit-scrollbar {
+  display: none;
 }
 
 .git-root-tab {
