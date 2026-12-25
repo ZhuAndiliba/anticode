@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildReleaseNotes,
   classifyCommit,
+  isPlaceholderReleaseBody,
   parseSemverTag,
   pickBaseTag,
 } from "./generate-release-notes.mjs";
@@ -52,6 +53,36 @@ test("pickBaseTag chooses previous stable for stable channel and previous dev/st
     pickBaseTag({ tags: ["v0.4.0", "v0.4.1-dev.19"], currentTag: "v0.4.1-dev.19", channel: "dev" }),
     "v0.4.0",
   );
+  // 跳过没有真实更新详情的旧占位版本（v0.4.0 / dev.19~21），自动回溯到 v0.3.11
+  assert.equal(
+    pickBaseTag({
+      tags: ["v0.3.10", "v0.3.11", "v0.4.0", "v0.4.1-dev.19", "v0.4.1-dev.20", "v0.4.1-dev.21", "v0.4.1-dev.22"],
+      currentTag: "v0.4.1-dev.22",
+      channel: "dev",
+      documentedTags: ["v0.3.10", "v0.3.11"],
+    }),
+    "v0.3.11",
+  );
+  // 一旦 dev.22 写过更新详情，dev.23 自动恢复仅列 dev.22 之后的增量
+  assert.equal(
+    pickBaseTag({
+      tags: ["v0.3.11", "v0.4.0", "v0.4.1-dev.22", "v0.4.1-dev.23"],
+      currentTag: "v0.4.1-dev.23",
+      channel: "dev",
+      documentedTags: ["v0.3.11", "v0.4.1-dev.22"],
+    }),
+    "v0.4.1-dev.22",
+  );
+});
+
+test("isPlaceholderReleaseBody detects legacy boilerplate release bodies", () => {
+  assert.equal(isPlaceholderReleaseBody(""), true);
+  assert.equal(isPlaceholderReleaseBody("AntiCode 桌面安装包，支持应用内自动更新。"), true);
+  assert.equal(
+    isPlaceholderReleaseBody("AntiCode 测试版（dev）桌面安装包（目标平台：windows），支持应用内测试通道自动更新。"),
+    true,
+  );
+  assert.equal(isPlaceholderReleaseBody("## AntiCode v0.3.11 更新内容\n- 修复问题"), false);
 });
 
 test("classifyCommit groups conventional commits and skips merge commits", () => {
@@ -72,6 +103,8 @@ test("classifyCommit groups conventional commits and skips merge commits", () =>
     description: "收紧基线",
   });
   assert.equal(classifyCommit("Merge branch 'main' into feature"), null);
+  assert.equal(classifyCommit("chore(release): 升级版本至 v0.4.0"), null);
+  assert.equal(classifyCommit("chore(release): 准备 AntiCode v0.3.12 草稿发布并支持工作流草稿构建"), null);
 });
 
 test("buildReleaseNotes renders categorized Chinese changelog and respects customNotes override", () => {

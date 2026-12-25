@@ -240,6 +240,18 @@ jobs:
                   text=True,
               )
           )
+          PLACEHOLDER_BODY_RE = re.compile(
+              r"^AntiCode\s*(?:测试版（dev）)?桌面安装包(?:（目标平台：[^）]+）)?，支持应用内(?:测试通道)?自动更新。?$"
+          )
+          documented_tags = [
+              r["tag_name"]
+              for r in releases
+              if not r.get("draft")
+              and r.get("tag_name")
+              and (r.get("body") or "").strip()
+              and not PLACEHOLDER_BODY_RE.match((r.get("body") or "").strip())
+          ]
+
           existing = next((r for r in releases if r.get("tag_name") == tag), None)
           if existing is None:
               notes_cmd = [
@@ -256,6 +268,8 @@ jobs:
                   "--repo",
                   repo,
               ]
+              if documented_tags:
+                  notes_cmd.extend(["--documented-tags", ",".join(documented_tags)])
               if input_notes:
                   notes_cmd.extend(["--custom-notes", input_notes])
               body = subprocess.check_output(notes_cmd, text=True).strip()

@@ -6,6 +6,19 @@ const STABLE_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
 const PRERELEASE_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)$/;
 const MERGE_SUBJECT_RE = /^Merge\s+(?:branch|pull request|remote-tracking branch|tag)\b/i;
 const CONVENTIONAL_RE = /^([a-zA-Z]+)(?:\(([^)]*)\))?(!)?:\s*(.+)$/;
+const PLACEHOLDER_BODY_RE =
+  /^AntiCode\s*(?:测试版（dev）)?桌面安装包(?:（目标平台：[^）]+）)?，支持应用内(?:测试通道)?自动更新。?$/;
+const INTERNAL_RELEASE_CHORE_RE = /^(?:升级版本至\s*v?\d|准备\s*AntiCode\s*v?\d.*草稿发布)/i;
+
+/**
+ * 判断 Release 正文是否仅为旧版自动占位一句话（或空白），没有实际更新详情
+ */
+export function isPlaceholderReleaseBody(rawBody) {
+  const body = String(rawBody || "").trim();
+  if (!body) return true;
+  if (PLACEHOLDER_BODY_RE.test(body)) return true;
+  return false;
+}
 
 /**
  * 解析应用版本标签（仅匹配 vX.Y.Z 与 vX.Y.Z-pre.N，自动排除 dev-latest / plugin/* 等非应用标签）
@@ -59,10 +72,12 @@ export function compareParsedSemverDesc(a, b) {
 
 /**
  * 选择基准标签：
+ * - 若传入 documentedTags（真正写过更新详情的历史版本集合），自动跳过只有占位文案的旧版本，
+ *   回溯到最近一个写过更新详情的版本，确保历史漏写的版本内容被完整补齐；
  * - stable 通道优先选最近的正式版标签（汇总跨 dev 的完整正式版变更）
  * - dev 通道选最近的任意应用版本标签（只列相对上一版的增量更新）
  */
-export function pickBaseTag({ tags, currentTag, channel }) {
+export function pickBaseTag({ tags, currentTag, channel, documentedTags = null }) {
   const current = String(currentTag || "").trim();
   const currentParsed = parseSemverTag(current);
   const parsed = (tags || [])
@@ -73,9 +88,24 @@ export function pickBaseTag({ tags, currentTag, channel }) {
     .sort(compareParsedSemverDesc);
 
   if (parsed.length === 0) return null;
+
+  const docSet =
+    Array.isArray(documentedTags) && documentedTags.length > 0
+      ? new Set(documentedTags.map((s) => String(s || "").trim()).filter(Boolean))
+      : null;
+
   if (channel === "stable") {
+    if (docSet) {
+      const latestDocumentedStable = parsed.find((item) => !item.isPrerelease && docSet.has(item.tag));
+      if (latestDocumentedStable) return latestDocumentedStable.tag;
+    }
     const latestStable = parsed.find((item) => !item.isPrerelease);
     return (latestStable ?? parsed[0]).tag;
+  }
+
+  if (docSet) {
+    const latestDocumented = parsed.find((item) => docSet.has(item.tag));
+    if (latestDocumented) return latestDocumented.tag;
   }
   return parsed[0].tag;
 }
@@ -90,8 +120,12 @@ export function classifyCommit(subject) {
   }
 
   const type = match[1].toLowerCase();
+  const scope = (match[2] || "").trim().toLowerCase();
   const description = match[4].trim();
   if (!description) return null;
+  if (type === "chore" && scope === "release" && INTERNAL_RELEASE_CHORE_RE.test(description)) {
+    return null;
+  }
 
   if (type === "feat") return { bucket: "features", description };
   if (type === "fix") return { bucket: "fixes", description };
@@ -179,6 +213,7 @@ export function generateNotesFromGit({
   head = "HEAD",
   customNotes = "",
   repo = "",
+  documentedTags = null,
 }) {
   const manual = String(customNotes || "").trim();
   if (manual) return manual;
@@ -191,7 +226,7 @@ export function generateNotesFromGit({
     mergedTags = [];
   }
 
-  const baseTag = pickBaseTag({ tags: mergedTags, currentTag: tag, channel });
+  const baseTag = pickBaseTag({ tags: mergedTags, currentTag: tag, channel, documentedTags });
   const revRange = baseTag ? `${baseTag}..${head}` : head;
 
   let commits = [];
@@ -232,6 +267,7 @@ function parseCliArgs(argv) {
     head: "HEAD",
     customNotes: "",
     repo: "",
+    documentedTags: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -253,6 +289,13 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (arg === "--repo" && next !== undefined) {
       opts.repo = next;
+      i += 1;
+    } else if (arg === "--documented-tags" && next !== undefined) {
+      const list = next
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      opts.documentedTags = list.length > 0 ? list : null;
       i += 1;
     }
   }
