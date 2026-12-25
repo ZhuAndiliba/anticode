@@ -82,6 +82,9 @@
 
 .bgt-header-pill:focus-visible,
 .bgt-dock-row:focus-visible,
+.bgt-dock-stop-icon:focus-visible,
+.bgt-dock-stop-pill:focus-visible,
+.bgt-term-stop-btn:focus-visible,
 .bgt-term-cmdbar:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
@@ -128,9 +131,20 @@
   overflow-y: auto;
 }
 
+.bgt-dock-row-wrap {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.bgt-dock-header-wrap {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 .bgt-dock-row {
   appearance: none;
-  width: 100%;
+  min-width: 0;
+  flex: 1 1 0;
   height: 30px;
   padding: 0 var(--space-3);
   border: 0;
@@ -151,6 +165,67 @@
 
 .bgt-dock-strip:not(.is-pill) .bgt-dock-row:hover {
   background: var(--bg-hover);
+}
+
+.bgt-dock-stop-icon {
+  appearance: none;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-right: var(--space-1-5);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.bgt-dock-stop-icon:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.bgt-dock-stop-icon:disabled,
+.bgt-dock-stop-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.bgt-dock-stop-pill {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 22px;
+  margin-right: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.bgt-dock-stop-pill:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
 
 .bgt-dock-chevron {
@@ -309,6 +384,11 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+}
+
+.bgt-term-stop-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .bgt-term-autorefresh {

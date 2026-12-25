@@ -246,6 +246,7 @@ import { sharedQuotaTracker } from "./lib/quotaTracker";
 import { locale, t as reviewText, ui } from "./i18n";
 import {
   assistantTimelineText,
+  backgroundTasksText,
   commonText,
   closeGuard,
   diffReviewText,
@@ -1089,6 +1090,7 @@ function App() {
     taskId?: string | null;
     nonce: number;
   } | null>(null);
+  const [stoppingBgTasks, setStoppingBgTasks] = createSignal(false);
   const [overviewInit, setOverviewInit] = createSignal<{
     subTab?: OverviewSubTab;
     eventFilter?: OverviewEventFilter;
@@ -7340,6 +7342,66 @@ function App() {
     }
   }
 
+  async function stopBackgroundTasks() {
+    if (stoppingBgTasks()) return;
+    const host = selectedHost();
+    const project = selectedPath();
+    const key = chatKey();
+    const cascadeId = activePersistedCascade() || null;
+    const runningCount = activeBackgroundTasks().runningCount;
+    if (!host || runningCount <= 0) return;
+
+    if (runningCount > 1) {
+      const confirmed = await askConfirm({
+        title: backgroundTasksText.stopConfirmTitle,
+        message: backgroundTasksText.stopConfirmMessage(runningCount),
+        confirmLabel: backgroundTasksText.stopConfirmAction,
+        tone: "danger",
+      });
+      if (!confirmed) return;
+    }
+
+    const epoch = epochs.get(host);
+    setStoppingBgTasks(true);
+    try {
+      await invoke("cancel_chat", { host, project, cascadeId });
+      void loadHistory(host, epoch, true);
+      if (cascadeId) {
+        const syncAfterStop = async (): Promise<boolean> => {
+          if (epochs.get(host) !== epoch) return true;
+          try {
+            const loaded = await invoke<LoadedConversationResponse>("load_conversation", {
+              host,
+              cascadeId,
+            });
+            if (epochs.get(host) !== epoch) return true;
+            const prev = chats[key];
+            if (prev && !prev.pending && Array.isArray(loaded.messages)) {
+              const merged = reconcileSnapshotMessages(prev.messages, loaded.messages);
+              setChats(key, "messages", merged);
+              return summarizeSessionBackgroundTasks(merged).runningCount === 0;
+            }
+          } catch {
+            // Fall back to subscription stream refresh
+          }
+          return false;
+        };
+        const settled = await syncAfterStop();
+        if (!settled) {
+          window.setTimeout(() => {
+            void syncAfterStop();
+            void loadHistory(host, epoch, true);
+          }, 700);
+        }
+      }
+    } catch (error) {
+      if (epochs.get(host) === epoch && chats[key]) {
+        setChats(key, "error", `${backgroundTasksText.stopErrorPrefix}${String(error)}`);
+      }
+    } finally {
+      setStoppingBgTasks(false);
+    }
+  }
   async function stopChat() {
     const key = chatKey();
     const currentChat = chats[key];
@@ -9781,7 +9843,9 @@ function App() {
                             <Show when={activeBackgroundTasks().runningCount > 0}>
                               <BackgroundTasksStatusBar
                                 runningTasks={activeBackgroundTasks().runningTasks}
+                                stopping={stoppingBgTasks()}
                                 onOpen={(taskId) => openBackgroundTaskInTerminal(taskId)}
+                                onStopAll={() => void stopBackgroundTasks()}
                               />
                             </Show>
                             <SlotHost slotId="composer.status" />
@@ -10148,8 +10212,10 @@ function App() {
                   terminalSettings={terminalRuntimeSettings()}
                   closeActiveTabSeq={closeTerminalTabSeq()}
                   backgroundTasks={activeBackgroundTasks().tasks}
+                  stoppingBackgroundTasks={stoppingBgTasks()}
                   selectedTaskRequest={terminalTaskReq()}
                   onJumpToMessage={(msgIdx) => jumpToMessage(msgIdx)}
+                  onStopBackgroundTasks={() => void stopBackgroundTasks()}
                 />
 
                 {/* Usage & Overview */}

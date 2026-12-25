@@ -7,6 +7,7 @@ import {
   CornerUpLeft,
   Loader2,
   RefreshCw,
+  Square,
   Terminal,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
@@ -32,7 +33,7 @@ type TaskLogTail = {
   exists: boolean;
 };
 
-const MAX_UNFOLDED_TASKS = 3;
+const DEFAULT_LOG_MAX_BYTES = 32_768;
 
 function statusLabel(task: SessionBackgroundTask): string {
   if (isBackgroundTaskRunning(task.status)) return t.statusRunning;
@@ -88,16 +89,16 @@ export function BackgroundTasksPill(props: BackgroundTasksPillProps) {
 
 export type BackgroundTasksStatusBarProps = {
   runningTasks: readonly SessionBackgroundTask[];
+  stopping?: boolean;
   onOpen: (taskId?: string) => void;
+  onStopAll?: () => void;
 };
 
 export function BackgroundTasksStatusBar(props: BackgroundTasksStatusBarProps) {
   const [expanded, setExpanded] = createSignal(true);
-  const showHeader = () => props.runningTasks.length > MAX_UNFOLDED_TASKS;
+  const showHeader = () => props.runningTasks.length > 1;
   const showRows = () => props.runningTasks.length > 0 && (!showHeader() || expanded());
-  const visibleRowCount = () =>
-    (showHeader() ? 1 : 0) + (showRows() ? props.runningTasks.length : 0);
-  const isSinglePill = () => visibleRowCount() === 1;
+  const isSinglePill = () => props.runningTasks.length === 1;
 
   return (
     <Show when={props.runningTasks.length > 0}>
@@ -108,21 +109,40 @@ export function BackgroundTasksStatusBar(props: BackgroundTasksStatusBarProps) {
         aria-label={t.stripTasksRunning(props.runningTasks.length)}
       >
         <Show when={showHeader()}>
-          <button
-            type="button"
-            class="bgt-dock-row bgt-dock-header"
-            aria-expanded={expanded()}
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            <ChevronRight
-              size={ICON_SIZE.sm}
-              class="bgt-dock-chevron"
-              classList={{ "is-open": expanded() }}
-              aria-hidden="true"
-            />
-            <span class="bgt-status-ring" aria-hidden="true" />
-            <span class="bgt-dock-title">{t.stripTasksRunning(props.runningTasks.length)}</span>
-          </button>
+          <div class="bgt-dock-row-wrap bgt-dock-header-wrap">
+            <button
+              type="button"
+              class="bgt-dock-row bgt-dock-header"
+              aria-expanded={expanded()}
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              <ChevronRight
+                size={ICON_SIZE.sm}
+                class="bgt-dock-chevron"
+                classList={{ "is-open": expanded() }}
+                aria-hidden="true"
+              />
+              <span class="bgt-status-ring" aria-hidden="true" />
+              <span class="bgt-dock-title">{t.stripTasksRunning(props.runningTasks.length)}</span>
+            </button>
+            <Show when={props.onStopAll}>
+              <button
+                type="button"
+                class="bgt-dock-stop-pill"
+                disabled={Boolean(props.stopping)}
+                title={t.stopAllTooltip(props.runningTasks.length)}
+                onClick={() => props.onStopAll?.()}
+              >
+                <Show
+                  when={!props.stopping}
+                  fallback={<Loader2 size={ICON_SIZE.xs} class="spin" aria-hidden="true" />}
+                >
+                  <Square size={ICON_SIZE.xs} aria-hidden="true" />
+                </Show>
+                <span>{props.stopping ? t.stoppingLabel : t.stopAllBtn}</span>
+              </button>
+            </Show>
+          </div>
         </Show>
 
         <Show when={showRows()}>
@@ -145,40 +165,59 @@ export function BackgroundTasksStatusBar(props: BackgroundTasksStatusBarProps) {
                   isCmd() && (!secondaryDetail() || primaryText() === cmdPreview());
 
                 return (
-                  <button
-                    type="button"
-                    class="bgt-dock-row"
-                    title={t.stripRowTitle(task.command?.trim() || primaryText())}
-                    onClick={() => props.onOpen(task.taskId)}
-                  >
-                    <span class="bgt-dock-kind-icon" aria-hidden="true">
-                      <Show when={isCmd()} fallback={<Clock size={ICON_SIZE.sm} />}>
-                        <Terminal size={ICON_SIZE.sm} />
-                      </Show>
-                    </span>
-                    <span class="bgt-dock-main">
-                      <span
-                        class="bgt-dock-title"
-                        classList={{ "is-mono": isMonoTitle() }}
-                      >
-                        {primaryText()}
+                  <div class="bgt-dock-row-wrap">
+                    <button
+                      type="button"
+                      class="bgt-dock-row"
+                      title={t.stripRowTitle(task.command?.trim() || primaryText())}
+                      onClick={() => props.onOpen(task.taskId)}
+                    >
+                      <span class="bgt-dock-kind-icon" aria-hidden="true">
+                        <Show when={isCmd()} fallback={<Clock size={ICON_SIZE.sm} />}>
+                          <Terminal size={ICON_SIZE.sm} />
+                        </Show>
                       </span>
-                      <Show when={secondaryDetail()}>
-                        {(detail) => (
-                          <span class="bgt-dock-detail">· {detail()}</span>
-                        )}
-                      </Show>
-                    </span>
-                    <span class="bgt-dock-meta">
-                      <span class="bgt-status-ring" aria-hidden="true" />
-                      <span>{task.duration || t.statusRunning}</span>
-                      <ArrowUpRight
-                        size={ICON_SIZE.xs}
-                        class="bgt-dock-open-icon"
-                        aria-hidden="true"
-                      />
-                    </span>
-                  </button>
+                      <span class="bgt-dock-main">
+                        <span
+                          class="bgt-dock-title"
+                          classList={{ "is-mono": isMonoTitle() }}
+                        >
+                          {primaryText()}
+                        </span>
+                        <Show when={secondaryDetail()}>
+                          {(detail) => (
+                            <span class="bgt-dock-detail">· {detail()}</span>
+                          )}
+                        </Show>
+                      </span>
+                      <span class="bgt-dock-meta">
+                        <span class="bgt-status-ring" aria-hidden="true" />
+                        <span>{task.duration || t.statusRunning}</span>
+                        <ArrowUpRight
+                          size={ICON_SIZE.xs}
+                          class="bgt-dock-open-icon"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </button>
+                    <Show when={isSinglePill() && props.onStopAll}>
+                      <button
+                        type="button"
+                        class="bgt-dock-stop-icon"
+                        disabled={Boolean(props.stopping)}
+                        title={props.stopping ? t.stoppingLabel : t.stopSingleTooltip}
+                        aria-label={props.stopping ? t.stoppingLabel : t.stopSingleTooltip}
+                        onClick={() => props.onStopAll?.()}
+                      >
+                        <Show
+                          when={!props.stopping}
+                          fallback={<Loader2 size={ICON_SIZE.xs} class="spin" aria-hidden="true" />}
+                        >
+                          <Square size={ICON_SIZE.xs} aria-hidden="true" />
+                        </Show>
+                      </button>
+                    </Show>
+                  </div>
                 );
               }}
             </For>
@@ -193,8 +232,11 @@ export type TerminalTaskLogViewProps = {
   visible: boolean;
   host: string;
   task: SessionBackgroundTask;
+  runningCount?: number;
+  stopping?: boolean;
   terminalSettings?: EditorTerminalSettingsInput;
   onJumpToMessage?: (messageIndex: number) => void;
+  onStopAll?: () => void;
 };
 
 export function TerminalTaskLogView(props: TerminalTaskLogViewProps) {
@@ -227,7 +269,7 @@ export function TerminalTaskLogView(props: TerminalTaskLogViewProps) {
       const res = await invoke<TaskLogTail>("read_task_log_tail", {
         host: props.host,
         path,
-        maxBytes: 32_768,
+        maxBytes: DEFAULT_LOG_MAX_BYTES,
       });
       if (seq !== fetchSeq) return;
       setTail(res);
@@ -345,6 +387,35 @@ export function TerminalTaskLogView(props: TerminalTaskLogViewProps) {
         </div>
 
         <div class="bgt-term-actions">
+          <Show when={isRunning() && props.onStopAll}>
+            <button
+              type="button"
+              class="icon bgt-term-stop-btn"
+              disabled={Boolean(props.stopping)}
+              title={
+                props.stopping
+                  ? t.stoppingLabel
+                  : (props.runningCount ?? 1) > 1
+                    ? t.stopAllTooltip(props.runningCount ?? 1)
+                    : t.stopSingleTooltip
+              }
+              aria-label={
+                props.stopping
+                  ? t.stoppingLabel
+                  : (props.runningCount ?? 1) > 1
+                    ? t.stopAllTooltip(props.runningCount ?? 1)
+                    : t.stopSingleTooltip
+              }
+              onClick={() => props.onStopAll?.()}
+            >
+              <Show
+                when={!props.stopping}
+                fallback={<Loader2 size={ICON_SIZE.sm} class="spin" />}
+              >
+                <Square size={ICON_SIZE.xs} />
+              </Show>
+            </button>
+          </Show>
           <Show when={props.onJumpToMessage}>
             <button
               type="button"

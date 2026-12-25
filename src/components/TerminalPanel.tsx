@@ -6,11 +6,13 @@ import {
   Box,
   Clock,
   Eraser,
+  Loader2,
   Monitor,
   PanelRight,
   Plus,
   RotateCw,
   Server,
+  Square,
   Terminal as TerminalIcon,
   X,
 } from "lucide-solid";
@@ -85,8 +87,10 @@ type Props = {
   terminalSettings?: EditorTerminalSettingsInput;
   closeActiveTabSeq?: number;
   backgroundTasks?: readonly SessionBackgroundTask[];
+  stoppingBackgroundTasks?: boolean;
   selectedTaskRequest?: { taskId?: string | null; nonce: number } | null;
   onJumpToMessage?: (messageIndex: number) => void;
+  onStopBackgroundTasks?: () => void;
 };
 
 function resolveLiveXtermTheme(modeHint?: ThemePolarity): ITheme {
@@ -781,8 +785,11 @@ export function TerminalPanel(props: Props) {
                 visible={props.visible}
                 host={props.host}
                 task={task()}
+                runningCount={runningTasks().length}
+                stopping={props.stoppingBackgroundTasks}
                 terminalSettings={props.terminalSettings}
                 onJumpToMessage={props.onJumpToMessage}
+                onStopAll={props.onStopBackgroundTasks}
               />
             )}
           </Show>
@@ -910,7 +917,38 @@ export function TerminalPanel(props: Props) {
             <div class="term-side-group">
               <div class="term-side-group-head">
                 <span>{bgt.terminalGroupTasks}</span>
-                <span class="term-side-count">{tasks().length}</span>
+                <div class="term-side-group-tools">
+                  <span class="term-side-count">{tasks().length}</span>
+                  <Show when={runningTasks().length > 0 && props.onStopBackgroundTasks}>
+                    <button
+                      type="button"
+                      class="term-side-add term-side-stop"
+                      disabled={Boolean(props.stoppingBackgroundTasks)}
+                      title={
+                        props.stoppingBackgroundTasks
+                          ? bgt.stoppingLabel
+                          : runningTasks().length > 1
+                            ? bgt.stopAllTooltip(runningTasks().length)
+                            : bgt.stopSingleTooltip
+                      }
+                      aria-label={
+                        props.stoppingBackgroundTasks
+                          ? bgt.stoppingLabel
+                          : runningTasks().length > 1
+                            ? bgt.stopAllTooltip(runningTasks().length)
+                            : bgt.stopSingleTooltip
+                      }
+                      onClick={() => props.onStopBackgroundTasks?.()}
+                    >
+                      <Show
+                        when={!props.stoppingBackgroundTasks}
+                        fallback={<Loader2 size={ICON_SIZE.xs} class="spin" />}
+                      >
+                        <Square size={ICON_SIZE.xs} />
+                      </Show>
+                    </button>
+                  </Show>
+                </div>
               </div>
               <Show when={runningTasks().length > 0}>
                 <div class="term-side-subhead">{bgt.groupRunning}</div>

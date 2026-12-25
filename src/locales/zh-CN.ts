@@ -1259,6 +1259,15 @@ export const backgroundTasksText = {
   logMissing: "日志文件尚未生成或已被清理。",
   logErrorPrefix: "读取实时日志失败：",
   lastUpdatedAt: (time: string) => `更新于 ${time}`,
+  stopSingleTooltip: "停止此后台任务",
+  stopAllTooltip: (count: number) => `停止本会话全部 ${count} 个运行中后台任务`,
+  stopAllBtn: "停止全部",
+  stoppingLabel: "停止中…",
+  stopConfirmTitle: "停止全部后台任务",
+  stopConfirmMessage: (count: number) =>
+    `Antigravity 底层仅支持按会话整体停止后台任务。确定一次性停止当前会话中的全部 ${count} 个运行中后台任务吗？`,
+  stopConfirmAction: "停止全部",
+  stopErrorPrefix: "停止后台任务失败：",
 };
 
 export const btwSideChatText = {
