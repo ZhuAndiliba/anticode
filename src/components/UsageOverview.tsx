@@ -74,7 +74,9 @@ import {
   type PricingCatalogResponse,
 } from "../lib/pricing";
 import { sharedQuotaTracker } from "../lib/quotaTracker";
+import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { ICON_SIZE } from "./ui";
 import "./UsageOverview.css";
 import { commonText, usageOverviewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -831,6 +833,20 @@ export function UsageOverview(props: UsageOverviewProps) {
     sharedQuotaTracker.resetAccountCalibrationBaseline(host, email, Date.now());
     setTrackerRev((v) => v + 1);
   };
+  const confirmAndResetCalibrationBaseline = async () => {
+    const host = selectedHost();
+    const email = currentAccountEmail();
+    if (!host || !email) return;
+    const ok = await askConfirm({
+      title: "重置当前账号起算点",
+      message:
+        "将从此刻起重新统计当前账号的本轮周限额消耗，并清空此前的校准采样点。不会删除任何聊天记录或会话数据，但清空后无法撤销，需要重新使用几次后才能再次推算满额金额。确定重置吗？",
+      confirmLabel: "确认重置",
+      tone: "warn",
+    });
+    if (!ok) return;
+    resetCalibrationBaseline();
+  };
   const estimateByPoolKey = createMemo(() => {
     const m = new Map<string, WeeklyPoolEstimate>();
     for (const est of weeklyEstimates()) m.set(est.key, est);
@@ -1204,6 +1220,25 @@ export function UsageOverview(props: UsageOverviewProps) {
             </div>
           </div>
 
+          <Show when={Boolean(currentAccountEmail()) && hasSuspectCrossAccount()}>
+            <div class="ov-calibration-warn" role="status">
+              <div class="ov-calibration-warn-main">
+                <AlertTriangle size={ICON_SIZE.sm} />
+                <span>
+                  检测到本轮周限额消耗与剩余比例存在偏差，疑似包含切号前旧账号的本地记录。
+                </span>
+              </div>
+              <button
+                type="button"
+                class="ov-calibration-warn-btn"
+                onClick={() => void confirmAndResetCalibrationBaseline()}
+              >
+                <RotateCcw size={ICON_SIZE.xs} />
+                <span>重置本轮起算点</span>
+              </button>
+            </div>
+          </Show>
+
           <Show
             when={quotaPools().length > 0}
             fallback={
@@ -1292,7 +1327,7 @@ export function UsageOverview(props: UsageOverviewProps) {
                               );
                             }
                             if (e.suspectCrossAccount) {
-                              return "当前本轮消耗金额与剩余比例严重失衡，疑似包含切号前旧账号在本地库的历史记录；可点击下方「重置校准起点」从此刻起仅统计当前账号。";
+                              return "当前本轮消耗金额与剩余比例严重失衡，疑似包含切号前旧账号在本地库的历史记录；可点击上方提示条中的「重置本轮起算点」从此刻起仅统计当前账号。";
                             }
                             if (e.hadGap) {
                               const segPct = ((e.calibratedDelta ?? 0) * 100).toFixed(1);
@@ -1330,6 +1365,28 @@ export function UsageOverview(props: UsageOverviewProps) {
                 }}
               </For>
             </div>
+            <Show
+              when={
+                Boolean(currentAccountEmail()) &&
+                isHostOnline() &&
+                !hasSuspectCrossAccount()
+              }
+            >
+              <div class="ov-quota-calibration-foot">
+                <span class="ov-quota-calibration-note">
+                  周限额估算基于当前账号本轮采样自动校准
+                </span>
+                <button
+                  type="button"
+                  class="ov-baseline-link"
+                  title="手动重置当前账号的本轮周限额起算点（需二次确认，不删除会话数据）"
+                  onClick={() => void confirmAndResetCalibrationBaseline()}
+                >
+                  <RotateCcw size={ICON_SIZE.xs} />
+                  <span>重置本轮起算点</span>
+                </button>
+              </div>
+            </Show>
           </Show>
 
           {/* Compact Cache Keepalive & Auto-Compact Quick Config Bar */}
@@ -1428,23 +1485,6 @@ export function UsageOverview(props: UsageOverviewProps) {
                 <ShieldCheck size={12} />
                 <span>仅计当前账号</span>
               </span>
-            </Show>
-            <Show
-              when={
-                Boolean(currentAccountEmail()) &&
-                (hasSuspectCrossAccount() || (preset() === "weeklyQuota" && isHostOnline()))
-              }
-            >
-              <button
-                type="button"
-                class="ov-baseline-btn"
-                classList={{ "is-warn": hasSuspectCrossAccount() }}
-                title="将当前时刻设为当前账号的新起算点（用于排除升级前切号残留的旧账号消费，不删除任何会话数据）"
-                onClick={resetCalibrationBaseline}
-              >
-                <RotateCcw size={11} />
-                <span>{hasSuspectCrossAccount() ? "重置校准起点" : "校准起点"}</span>
-              </button>
             </Show>
             <span class="ov-muted ov-range-note">{rangeSummaryLabel()}</span>
           </div>

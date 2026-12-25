@@ -704,32 +704,110 @@
   font-weight: var(--weight-medium);
 }
 
-.ov-baseline-btn {
+/* Calibration anomaly inline banner & quiet manual reset footer */
+.ov-calibration-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin: var(--space-3) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.ov-calibration-warn-main {
   display: inline-flex;
   align-items: center;
-  height: var(--control-h-sm);
-  gap: var(--space-1);
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 220px;
 }
 
-.ov-baseline-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  border-color: var(--border-strong, var(--border-default));
-}
-
-.ov-baseline-btn.is-warn {
-  border-color: var(--warn-border, var(--warn));
-  background: var(--warn-soft);
+.ov-calibration-warn-main svg {
   color: var(--warn);
-  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.ov-calibration-warn-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--bg-surface);
+  color: var(--warn);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.ov-calibration-warn-btn:hover {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: var(--text-on-accent);
+}
+
+.ov-calibration-warn-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.ov-quota-calibration-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: 0 var(--space-4) var(--space-3);
+}
+
+.ov-quota-calibration-note {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ov-baseline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-1-5);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.ov-baseline-link:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.ov-baseline-link:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .ov-range-note {

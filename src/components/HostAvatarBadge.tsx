@@ -242,9 +242,12 @@ export function HostAvatarBadge(props: HostAvatarBadgeProps) {
                                 <span class="host-quota-pct" data-tone={win().tone}>
                                   {win().pct}%
                                 </span>
-                                <Show when={win().resetLabel}>
-                                  <span class="host-quota-reset">{win().resetLabel}</span>
-                                </Show>
+                                <span
+                                  class="host-quota-reset"
+                                  aria-hidden={!win().resetLabel || undefined}
+                                >
+                                  {win().resetLabel || ""}
+                                </span>
                               </div>
                             )}
                           </Show>
@@ -262,9 +265,12 @@ export function HostAvatarBadge(props: HostAvatarBadgeProps) {
                                 <span class="host-quota-pct" data-tone={win().tone}>
                                   {win().pct}%
                                 </span>
-                                <Show when={win().resetLabel}>
-                                  <span class="host-quota-reset">{win().resetLabel}</span>
-                                </Show>
+                                <span
+                                  class="host-quota-reset"
+                                  aria-hidden={!win().resetLabel || undefined}
+                                >
+                                  {win().resetLabel || ""}
+                                </span>
                               </div>
                             )}
                           </Show>
@@ -284,9 +290,12 @@ export function HostAvatarBadge(props: HostAvatarBadgeProps) {
                           <span class="host-quota-pct" data-tone={item.tone}>
                             {item.pct}%
                           </span>
-                          <Show when={item.resetLabel}>
-                            <span class="host-quota-reset">{item.resetLabel}</span>
-                          </Show>
+                          <span
+                            class="host-quota-reset"
+                            aria-hidden={!item.resetLabel || undefined}
+                          >
+                            {item.resetLabel || ""}
+                          </span>
                         </div>
                       )}
                     </For>
@@ -303,7 +312,7 @@ export function HostAvatarBadge(props: HostAvatarBadgeProps) {
                   <div class="host-quota-pools">
                     <For each={model().credits}>
                       {(credit) => (
-                        <div class="host-quota-row">
+                        <div class="host-quota-credit-row">
                           <span class="host-quota-credit-label">
                             {credit.kind === "prompt"
                               ? t.sidebar.hostQuotaPromptCredits
