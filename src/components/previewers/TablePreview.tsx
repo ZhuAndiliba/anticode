@@ -43,7 +43,7 @@ import type {
   TableWorkerRequest,
   TableWorkerResponse,
 } from "../../workers/tableWorker";
-import { ICON_SIZE, IconButton } from "../ui";
+import { Button, EmptyState, ICON_SIZE, IconButton } from "../ui";
 import "./TablePreview.css";
 
 const ROW_HEIGHT = 26;
@@ -1057,7 +1057,12 @@ export function TablePreview(props: TablePreviewProps) {
     >
       <div class="ag-table-toolbar">
         <div class="ag-table-toolbar-meta">
-          <Table2 size={ICON_SIZE.sm} class="ag-table-toolbar-icon" />
+          <Table2 size={ICON_SIZE.sm} class="ag-table-toolbar-icon" aria-hidden="true" />
+          <Show when={fileName()}>
+            <span class="ag-table-toolbar-name" title={filePath()}>
+              {fileName()}
+            </span>
+          </Show>
           <Show
             when={meta()}
             fallback={<span class="ag-table-meta-text">{txt().loading}</span>}
@@ -1130,9 +1135,25 @@ export function TablePreview(props: TablePreviewProps) {
 
       <Show when={error()}>
         {(msg) => (
-          <div class="ag-table-state ag-table-state--error" role="alert">
-            <AlertCircle size={ICON_SIZE.md} />
-            <span>{msg()}</span>
+          <div class="ag-table-state" role="alert">
+            <EmptyState
+              class="ag-table-error-card"
+              icon={<AlertCircle size={ICON_SIZE.lg} aria-hidden="true" />}
+              title={txt().loadFailed}
+              description={msg() !== txt().loadFailed ? msg() : undefined}
+              actions={
+                <Show when={props.onRefresh}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => props.onRefresh?.()}
+                  >
+                    <RefreshCw size={ICON_SIZE.sm} aria-hidden="true" />
+                    <span>{txt().refresh}</span>
+                  </Button>
+                </Show>
+              }
+            />
           </div>
         )}
       </Show>
@@ -1146,7 +1167,10 @@ export function TablePreview(props: TablePreviewProps) {
 
       <Show when={!error() && isEmptyFile()}>
         <div class="ag-table-state">
-          <span>{txt().emptyFile}</span>
+          <EmptyState
+            icon={<Table2 size={ICON_SIZE.lg} aria-hidden="true" />}
+            title={txt().emptyFile}
+          />
         </div>
       </Show>
 
@@ -1237,6 +1261,7 @@ export function TablePreview(props: TablePreviewProps) {
                         </span>
                         <span
                           class="ag-table-col-resize"
+                          classList={{ "is-last": colIdx === m().columnCount - 1 }}
                           title={txt().resizeHint}
                           onPointerDown={(e) => handleColumnResizeStart(e, colIdx)}
                           onClick={(e) => e.stopPropagation()}

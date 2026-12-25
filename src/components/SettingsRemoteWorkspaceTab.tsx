@@ -25,6 +25,7 @@ import type {
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { ICON_SIZE, IconButton } from "./ui";
 import "./SettingsMobileLinkTab.css";
 import "./SettingsRemoteWorkspaceTab.css";
 
@@ -313,7 +314,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
             disabled={!!busy()}
             onClick={() => void refresh(false)}
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={ICON_SIZE.sm} />
             刷新
           </button>
         </div>
@@ -321,7 +322,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
 
       <Show when={errorMsg() || status()?.hostError}>
         <div class="mobile-link-error-banner" role="alert">
-          <AlertTriangle size={16} />
+          <AlertTriangle size={ICON_SIZE.md} />
           <div>{errorMsg() || status()?.hostError}</div>
         </div>
       </Show>
@@ -330,7 +331,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
       <div class="settings-card">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <PlugZap size={16} />
+            <PlugZap size={ICON_SIZE.md} />
             <h3>连接远程 AntiCode（公司端）</h3>
           </div>
           <span class="mobile-link-badge">TLS 1.3 · WSS</span>
@@ -341,11 +342,8 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
             <div class="remote-ws-active-banner">
               <div class="remote-ws-active-info">
                 <strong>
-                  <ShieldCheck
-                    size={15}
-                    style={{ display: "inline", "vertical-align": "-2px", "margin-right": "6px" }}
-                  />
-                  正在远程操控：{sess().hostName}
+                  <ShieldCheck size={ICON_SIZE.md} aria-hidden="true" />
+                  <span>正在远程操控：{sess().hostName}</span>
                 </strong>
                 <span>
                   地址：<span class="mobile-link-mono">{sess().address}</span> · 指纹已钉扎：
@@ -368,7 +366,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                   disabled={!!busy()}
                   onClick={() => void handleDisconnect()}
                 >
-                  <Unplug size={13} />
+                  <Unplug size={ICON_SIZE.sm} />
                   断开并切回本机
                 </button>
               </div>
@@ -397,7 +395,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
           </div>
 
           <Show when={connectTab() === "manual"}>
-            <div class="remote-ws-connect-form" style={{ "margin-top": "10px" }}>
+            <div class="remote-ws-connect-form">
               <div class="mobile-link-form-grid">
                 <div class="mobile-link-field">
                   <label for="rw-addr">家里 IP:端口（或域名:端口）</label>
@@ -439,7 +437,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                   disabled={!!busy()}
                   onClick={() => void handleConnectManual()}
                 >
-                  <Link2 size={13} />
+                  <Link2 size={ICON_SIZE.sm} />
                   {busy() === "connect" ? "正在加密连接…" : "配对并连接家里 AntiCode"}
                 </button>
               </div>
@@ -447,7 +445,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
           </Show>
 
           <Show when={connectTab() === "invite"}>
-            <div class="remote-ws-connect-form" style={{ "margin-top": "10px" }}>
+            <div class="remote-ws-connect-form">
               <div class="mobile-link-field">
                 <label for="rw-invite">粘贴家里生成的连接码</label>
                 <textarea
@@ -465,7 +463,7 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                   disabled={!!busy()}
                   onClick={() => void handleConnectInvite()}
                 >
-                  <Link2 size={13} />
+                  <Link2 size={ICON_SIZE.sm} />
                   {busy() === "connect" ? "正在加密连接…" : "一键配对并连接"}
                 </button>
               </div>
@@ -509,14 +507,16 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                             {busy() === `connect:${profile.id}` ? "连接中…" : "一键连接"}
                           </button>
                         </Show>
-                        <button
-                          type="button"
-                          class="secondary compact"
+                        <IconButton
+                          size="md"
+                          variant="secondary"
+                          class="danger-text"
+                          label={`移除远程电脑「${profile.name}」`}
                           disabled={!!busy()}
                           onClick={() => void handleRemoveProfile(profile)}
                         >
-                          <Trash2 size={13} />
-                        </button>
+                          <Trash2 size={ICON_SIZE.sm} />
+                        </IconButton>
                       </div>
                     </div>
                   );
@@ -580,11 +580,11 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                     )
                   }
                 >
-                  <KeyRound size={13} />
+                  <KeyRound size={ICON_SIZE.sm} />
                   生成一次性配对码（10 分钟有效）
                 </button>
                 <Show when={status()?.fingerprint}>
-                  <span style={{ "font-size": "12px", color: "var(--text-muted)" }}>
+                  <span class="remote-ws-fingerprint-hint">
                     TLS 指纹：<span class="mobile-link-mono">{status()!.fingerprint}</span>
                   </span>
                 </Show>
@@ -608,8 +608,8 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                     class="primary compact"
                     onClick={() => void handleCopy("uri", inv().uri)}
                   >
-                    <Show when={copiedKey() === "uri"} fallback={<Copy size={13} />}>
-                      <Check size={13} />
+                    <Show when={copiedKey() === "uri"} fallback={<Copy size={ICON_SIZE.sm} />}>
+                      <Check size={ICON_SIZE.sm} />
                     </Show>
                     {copiedKey() === "uri" ? "已复制完整连接码" : "复制完整连接码"}
                   </button>
@@ -618,8 +618,8 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                     class="secondary compact"
                     onClick={() => void handleCopy("code", inv().code)}
                   >
-                    <Show when={copiedKey() === "code"} fallback={<Copy size={13} />}>
-                      <Check size={13} />
+                    <Show when={copiedKey() === "code"} fallback={<Copy size={ICON_SIZE.sm} />}>
+                      <Check size={ICON_SIZE.sm} />
                     </Show>
                     {copiedKey() === "code" ? "已复制配对码" : "仅复制配对码"}
                   </button>
@@ -780,11 +780,11 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
                     </div>
                     <button
                       type="button"
-                      class="secondary compact"
+                      class="secondary compact danger-text"
                       disabled={!!busy()}
                       onClick={() => void handleRevokeClient(dev)}
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={ICON_SIZE.sm} />
                       撤销权限
                     </button>
                   </div>

@@ -26,6 +26,7 @@ import {
 } from "../lib/editorTerminalSettings";
 import { settingsEditorTerminalText as zh } from "../locales/zh-CN";
 import type { AppSettings } from "../types";
+import { ICON_SIZE } from "./ui";
 
 export type SettingsEditorTerminalCardsProps = {
   settings: AppSettings;
@@ -187,7 +188,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
       <div class="settings-card" id="settings-card-code-font">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <Type size={16} />
+            <Type size={ICON_SIZE.md} />
             <div>
               <h3>{zh.codeCardTitle}</h3>
               <p>{zh.codeCardSubtitle}</p>
@@ -199,7 +200,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
             disabled={props.savingSettings || isDefaultCodeFontSettings(codeCfg())}
             onClick={resetCodeFontDefaults}
           >
-            <RotateCcw size={12} />
+            <RotateCcw size={ICON_SIZE.xs} />
             {zh.resetDefaults}
           </button>
         </div>
@@ -352,7 +353,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
       <div class="settings-card" id="settings-card-terminal">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <TerminalIcon size={16} />
+            <TerminalIcon size={ICON_SIZE.md} />
             <div>
               <h3>{zh.terminalCardTitle}</h3>
               <p>{zh.terminalCardSubtitle}</p>
@@ -364,7 +365,7 @@ export function SettingsEditorTerminalCards(props: SettingsEditorTerminalCardsPr
             disabled={props.savingSettings || isDefaultTerminalSettings(termCfg())}
             onClick={resetTerminalDefaults}
           >
-            <RotateCcw size={12} />
+            <RotateCcw size={ICON_SIZE.xs} />
             {zh.resetDefaults}
           </button>
         </div>

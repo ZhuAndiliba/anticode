@@ -28,17 +28,18 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  min-height: var(--control-h-lg);
+  min-height: 36px;
   padding: 0 var(--space-3);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .ag-table-toolbar-meta {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1-5);
   min-width: 0;
   overflow: hidden;
 }
@@ -48,13 +49,22 @@
   flex-shrink: 0;
 }
 
-.ag-table-meta-text {
-  font-size: var(--text-xs);
+.ag-table-toolbar-name {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
   color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ag-table-meta-text {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ag-table-status-inline {
@@ -80,18 +90,21 @@
 /* 加载态 / 空态 / 错误态 */
 .ag-table-state {
   flex: 1;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: var(--space-6);
+  padding: var(--space-5);
   color: var(--text-muted);
   font-size: var(--text-base);
+  overflow: auto;
 }
 
-.ag-table-state--error {
-  color: var(--danger);
+.ag-table-error-card .ag-empty-state-icon {
   background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
 }
 
 /* 双向虚拟滚动视口 */
@@ -282,6 +295,10 @@
   width: 6px;
   cursor: col-resize;
   transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-table-col-resize.is-last {
+  right: 0;
 }
 
 .ag-table-col-resize:hover {

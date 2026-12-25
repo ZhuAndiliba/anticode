@@ -48,7 +48,7 @@ import type {
 } from "../plugins/types";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
-import { Button, ICON_SIZE } from "./ui";
+import { Button, ICON_SIZE, ModalShell } from "./ui";
 import "./SettingsPluginsTab.css";
 
 export type SettingsPluginsTabProps = {
@@ -126,7 +126,6 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
   let devDirBrowseBtnRef: HTMLButtonElement | undefined;
   let packagePathInputRef: HTMLInputElement | undefined;
   let packageBrowseBtnRef: HTMLButtonElement | undefined;
-  let installDialogRef: HTMLDialogElement | undefined;
 
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [busyAction, setBusyAction] = createSignal<string | null>(null);
@@ -223,18 +222,6 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
       setSelectedId(picked.id);
     } else if (!picked && selectedId() !== null) {
       setSelectedId(null);
-    }
-  });
-
-  // Open/close native <dialog> when pendingInstall changes
-  createEffect(() => {
-    const pending = pendingInstall();
-    const dlg = installDialogRef;
-    if (!dlg) return;
-    if (pending && !dlg.open) {
-      dlg.showModal();
-    } else if (!pending && dlg.open) {
-      dlg.close();
     }
   });
 
@@ -879,7 +866,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   class="secondary compact"
                   onClick={() => setSourceEditorOpen((prev) => !prev)}
                 >
-                  <Globe size={13} />
+                  <Globe size={ICON_SIZE.sm} />
                   <span>{zh.discoverSourceBtn}</span>
                 </button>
                 <button
@@ -888,7 +875,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   disabled={registryLoading()}
                   onClick={() => void loadRegistry()}
                 >
-                  <RefreshCw size={13} classList={{ spin: registryLoading() }} />
+                  <RefreshCw size={ICON_SIZE.sm} classList={{ spin: registryLoading() }} />
                   <span>{zh.discoverRefresh}</span>
                 </button>
               </>
@@ -904,7 +891,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                 })
               }
             >
-              <RefreshCw size={13} classList={{ spin: pluginHost.loading() }} />
+              <RefreshCw size={ICON_SIZE.sm} classList={{ spin: pluginHost.loading() }} />
               <span>{zh.refresh}</span>
             </button>
           </Show>
@@ -976,12 +963,12 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   disabled={!nativeDialogAvailable || busyAction() !== null || isBrowsing()}
                   onClick={() => void handleBrowsePackage()}
                 >
-                  <FolderOpen size={13} />
+                  <FolderOpen size={ICON_SIZE.sm} />
                   <span>{commonText.browse}</span>
                 </button>
                 <button
                   type="submit"
-                  class="primary"
+                  class="primary compact"
                   disabled={!packagePathInput().trim() || busyAction() !== null || isBrowsing()}
                 >
                   {zh.installPackageBtn}
@@ -991,7 +978,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
 
             <form class="plugin-path-form" onSubmit={(ev) => void handleDevMount(ev)}>
               <label class="plugin-path-label" for="plugin-dev-mount-input">
-                <FolderOpen size={14} />
+                <FolderOpen size={ICON_SIZE.sm} />
                 <span>{zh.devMountLabel}</span>
               </label>
               <div class="plugin-path-row">
@@ -1015,12 +1002,12 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   disabled={!nativeDialogAvailable || busyAction() !== null || isBrowsing()}
                   onClick={() => void handleBrowseDevDir()}
                 >
-                  <FolderOpen size={13} />
+                  <FolderOpen size={ICON_SIZE.sm} />
                   <span>{commonText.browse}</span>
                 </button>
                 <button
                   type="submit"
-                  class="secondary"
+                  class="secondary compact"
                   disabled={!devDirInput().trim() || busyAction() !== null || isBrowsing()}
                 >
                   {zh.devMountBtn}
@@ -1034,7 +1021,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
           when={pluginHost.plugins().length > 0}
           fallback={
             <div class="settings-card plugin-empty-state">
-              <Box size={28} />
+              <Box size={ICON_SIZE.lg} />
               <h3>{zh.emptyTitle}</h3>
               <p>{zh.emptyDesc}</p>
               <button
@@ -1047,7 +1034,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                   }
                 }}
               >
-                <Compass size={13} />
+                <Compass size={ICON_SIZE.sm} />
                 <span>{zh.emptyGoDiscover}</span>
               </button>
             </div>
@@ -1109,20 +1096,20 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                             {plugin.source === "dev" ? zh.sourceDev : zh.sourceInstalled}
                           </span>
                           <span class={`plugin-tag ${plugin.trusted ? "trust-ok" : "trust-warn"}`}>
-                            {plugin.trusted ? <ShieldCheck size={11} /> : <ShieldAlert size={11} />}
+                            {plugin.trusted ? <ShieldCheck size={ICON_SIZE.xs} /> : <ShieldAlert size={ICON_SIZE.xs} />}
                             <span>{plugin.trusted ? zh.trustVerified : zh.trustUnsigned}</span>
                           </span>
                           <Show when={upgradeRel()}>
                             {(rel) => (
                               <span class="plugin-tag tag-update">
-                                <ArrowUpCircle size={11} />
+                                <ArrowUpCircle size={ICON_SIZE.xs} />
                                 <span>{zh.updateAvailableBadge(rel().version)}</span>
                               </span>
                             )}
                           </Show>
                           <Show when={plugin.manifestError || runtimeErr()}>
                             <span class="plugin-tag tag-error">
-                              <AlertTriangle size={11} />
+                              <AlertTriangle size={ICON_SIZE.xs} />
                               <span>{commonText.error}</span>
                             </span>
                           </Show>
@@ -1471,7 +1458,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
           when={!registryLoading() || registry() !== null}
           fallback={
             <div class="settings-card plugin-empty-state">
-              <RefreshCw size={22} class="spin" />
+              <RefreshCw size={ICON_SIZE.lg} class="spin" />
               <p>{zh.discoverLoading}</p>
             </div>
           }
@@ -1480,7 +1467,7 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
             when={(registry()?.plugins.length ?? 0) > 0}
             fallback={
               <div class="settings-card plugin-empty-state">
-                <Compass size={28} />
+                <Compass size={ICON_SIZE.lg} />
                 <h3>{zh.discoverEmptyTitle}</h3>
                 <p>{zh.discoverEmptyDesc}</p>
               </div>
@@ -1534,9 +1521,9 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                           <div class="plugin-item-badges">
                             <span class={`plugin-tag ${hasSignature() ? "trust-ok" : "trust-warn"}`}>
                               {hasSignature() ? (
-                                <ShieldCheck size={11} />
+                                <ShieldCheck size={ICON_SIZE.xs} />
                               ) : (
-                                <ShieldAlert size={11} />
+                                <ShieldAlert size={ICON_SIZE.xs} />
                               )}
                               <span>
                                 {hasSignature() ? zh.discoverSignedTag : zh.discoverUnsignedTag}
@@ -1669,21 +1656,70 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
       </Show>
 
       {/* ==================== PERMISSION & TRUST CONFIRMATION MODAL ==================== */}
-      <dialog
-        ref={(el) => {
-          installDialogRef = el;
-        }}
-        class="plugin-install-dialog"
-        classList={{ "is-unsigned": Boolean(pendingInstall() && !pendingInstall()!.trusted) }}
-        onCancel={(ev) => {
-          ev.preventDefault();
-          closeInstallModal();
-        }}
-        onClick={(ev) => {
-          if (ev.target === ev.currentTarget) {
-            closeInstallModal();
-          }
-        }}
+      <ModalShell
+        open={Boolean(pendingInstall())}
+        size="md"
+        onClose={closeInstallModal}
+        closeOnBackdrop={!installModalBusy()}
+        closeOnEscape={!installModalBusy()}
+        showCloseButton={!installModalBusy()}
+        modalClass={
+          pendingInstall() && !pendingInstall()!.trusted
+            ? "plugin-install-modal is-unsigned"
+            : "plugin-install-modal"
+        }
+        bodyClass="plugin-install-modal-body"
+        title={
+          pendingInstall()
+            ? zh.confirmInstallTitle(Boolean(pendingInstall()!.fromVersion))
+            : undefined
+        }
+        subtitle={
+          <Show when={pendingInstall()}>
+            {(pending) => (
+              <span class="plugin-install-modal-sub">
+                <strong>{pending().name}</strong>
+                <code>{pending().id}</code>
+                <span>
+                  {pending().fromVersion
+                    ? `v${pending().fromVersion} → v${pending().version}`
+                    : `v${pending().version}`}
+                </span>
+              </span>
+            )}
+          </Show>
+        }
+        footer={
+          <Show when={pendingInstall()}>
+            {(pending) => {
+              const isUpgrade = () => Boolean(pending().fromVersion);
+              return (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    disabled={installModalBusy()}
+                    onClick={closeInstallModal}
+                  >
+                    {commonText.cancel}
+                  </Button>
+                  <Button
+                    variant={pending().trusted ? "primary" : "danger"}
+                    size="md"
+                    loading={installModalBusy()}
+                    onClick={() => void confirmPendingInstall()}
+                  >
+                    {installModalBusy()
+                      ? pending().kind === "remote"
+                        ? zh.confirmInstallBusy
+                        : zh.confirmLocalBusy
+                      : zh.confirmInstallSubmit(isUpgrade(), pending().trusted)}
+                  </Button>
+                </>
+              );
+            }}
+          </Show>
+        }
       >
         <Show when={pendingInstall()}>
           {(pending) => {
@@ -1691,35 +1727,15 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
             const prevDeclaredSet = () => new Set(pending().existingDeclaredPermissions);
 
             return (
-              <div class="plugin-install-dialog-body">
-                <div class="plugin-install-dialog-head">
-                  <div>
-                    <h3>{zh.confirmInstallTitle(isUpgrade())}</h3>
-                    <div class="plugin-install-dialog-sub">
-                      <strong>{pending().name}</strong>
-                      <code>{pending().id}</code>
-                      <span>
-                        {isUpgrade()
-                          ? `v${pending().fromVersion} → v${pending().version}`
-                          : `v${pending().version}`}
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    class="ag-confirm-close"
-                    aria-label={commonText.close}
-                    disabled={installModalBusy()}
-                    onClick={closeInstallModal}
-                  >
-                    <X size={15} />
-                  </button>
-                </div>
-
+              <>
                 <div
                   class={`plugin-install-trust-box ${pending().trusted ? "trusted" : "unsigned"}`}
                 >
-                  {pending().trusted ? <ShieldCheck size={16} /> : <ShieldAlert size={16} />}
+                  {pending().trusted ? (
+                    <ShieldCheck size={ICON_SIZE.md} />
+                  ) : (
+                    <ShieldAlert size={ICON_SIZE.md} />
+                  )}
                   <span>
                     {pending().trusted
                       ? pending().kind === "remote"
@@ -1787,34 +1803,11 @@ export function SettingsPluginsTab(props: SettingsPluginsTabProps): JSX.Element 
                     <span>{installModalError()}</span>
                   </div>
                 </Show>
-
-                <div class="plugin-install-dialog-actions">
-                  <button
-                    type="button"
-                    class="secondary"
-                    disabled={installModalBusy()}
-                    onClick={closeInstallModal}
-                  >
-                    {commonText.cancel}
-                  </button>
-                  <Button
-                    variant={pending().trusted ? "primary" : "danger"}
-                    size="lg"
-                    disabled={installModalBusy()}
-                    onClick={() => void confirmPendingInstall()}
-                  >
-                    {installModalBusy()
-                      ? pending().kind === "remote"
-                        ? zh.confirmInstallBusy
-                        : zh.confirmLocalBusy
-                      : zh.confirmInstallSubmit(isUpgrade(), pending().trusted)}
-                  </Button>
-                </div>
-              </div>
+              </>
             );
           }}
         </Show>
-      </dialog>
+      </ModalShell>
     </section>
   );
 }

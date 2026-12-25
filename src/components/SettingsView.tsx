@@ -79,6 +79,7 @@ import { remoteSession } from "../lib/backend";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { pluginHost } from "../plugins/host";
 import { ThemeToggle } from "./ThemeToggle";
+import { ICON_SIZE } from "./ui";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -299,7 +300,7 @@ const sourceLabel = (source: InstalledLsVersion["source"]): string => {
 };
 
 export function HostKindIcon(props: { kind: TargetKind; size?: number }) {
-  const size = () => props.size ?? 15;
+  const size = () => props.size ?? ICON_SIZE.sm;
   return (
     <Show
       when={props.kind === "local"}
@@ -1089,7 +1090,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "clients" ? "page" : undefined}
             onClick={() => setActiveTab("clients")}
           >
-            <Cpu size={15} />
+            <Cpu size={ICON_SIZE.sm} />
             <span>{zh.span2}</span>
             <span class="settings-nav-count">{props.hosts.length}</span>
           </button>
@@ -1100,7 +1101,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "ssh" ? "page" : undefined}
             onClick={() => setActiveTab("ssh")}
           >
-            <KeyRound size={15} />
+            <KeyRound size={ICON_SIZE.sm} />
             <span>{zh.span3}</span>
           </button>
           <button
@@ -1110,7 +1111,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "workflow" ? "page" : undefined}
             onClick={() => setActiveTab("workflow")}
           >
-            <Sliders size={15} />
+            <Sliders size={ICON_SIZE.sm} />
             <span>{zh.span4}</span>
           </button>
           <button
@@ -1120,7 +1121,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "extensions" ? "page" : undefined}
             onClick={() => setActiveTab("extensions")}
           >
-            <Plug size={15} />
+            <Plug size={ICON_SIZE.sm} />
             <span>{zh.span5}</span>
           </button>
           <button
@@ -1130,7 +1131,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "plugins" ? "page" : undefined}
             onClick={() => setActiveTab("plugins")}
           >
-            <Box size={15} />
+            <Box size={ICON_SIZE.sm} />
             <span>{zh.spanPlugins}</span>
             <Show when={pluginHost.plugins().length > 0}>
               <span class="settings-nav-count">{pluginHost.plugins().length}</span>
@@ -1143,7 +1144,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "mobile_link" ? "page" : undefined}
             onClick={() => setActiveTab("mobile_link")}
           >
-            <Smartphone size={15} />
+            <Smartphone size={ICON_SIZE.sm} />
             <span>{zh.spanMobileLink}</span>
             <Show when={mobileConnectedCount() > 0}>
               <span class="settings-nav-count">{mobileConnectedCount()}</span>
@@ -1156,7 +1157,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "remote_workspace" ? "page" : undefined}
             onClick={() => setActiveTab("remote_workspace")}
           >
-            <Monitor size={15} />
+            <Monitor size={ICON_SIZE.sm} />
             <span>{zh.spanRemoteWorkspace}</span>
             <Show when={remoteSession()?.connected}>
               <span class="settings-nav-count">连</span>
@@ -1169,7 +1170,7 @@ export function SettingsView(props: SettingsViewProps) {
             aria-current={activeTab() === "shortcuts_data" ? "page" : undefined}
             onClick={() => setActiveTab("shortcuts_data")}
           >
-            <Keyboard size={15} />
+            <Keyboard size={ICON_SIZE.sm} />
             <span>{zh.span6}</span>
           </button>
         </nav>
@@ -1190,7 +1191,7 @@ export function SettingsView(props: SettingsViewProps) {
                     disabled={scanning()}
                     onClick={() => void scanLocalTargets()}
                   >
-                    <RefreshCw size={13} classList={{ spin: scanning() }} />
+                    <RefreshCw size={ICON_SIZE.sm} classList={{ spin: scanning() }} />
                     {zh.secondary2}
                   </button>
                   <button
@@ -1199,11 +1200,11 @@ export function SettingsView(props: SettingsViewProps) {
                     disabled={fetchingReleases()}
                     onClick={() => void fetchOfficialReleases()}
                   >
-                    <Download size={13} classList={{ spin: fetchingReleases() }} />
+                    <Download size={ICON_SIZE.sm} classList={{ spin: fetchingReleases() }} />
                     {zh.secondary3}
                   </button>
                   <button type="button" class="primary" onClick={props.onAddSshHost}>
-                    <Plus size={14} />
+                    <Plus size={ICON_SIZE.sm} />
                     {zh.primary}
                   </button>
                 </div>
@@ -1214,7 +1215,7 @@ export function SettingsView(props: SettingsViewProps) {
                   <div class={`settings-banner ${item().kind}`}>
                     <span>{item().text}</span>
                     <button type="button" class="icon" aria-label={commonText.dismissNotice} onClick={() => setBanner(null)}>
-                      <X size={13} />
+                      <X size={ICON_SIZE.sm} />
                     </button>
                   </div>
                 )}
@@ -1247,11 +1248,11 @@ export function SettingsView(props: SettingsViewProps) {
                 when={filteredHosts().length > 0}
                 fallback={
                   <div class="settings-empty-card">
-                    <Server size={22} />
+                    <Server size={ICON_SIZE.lg} />
                     <p>{zh.p2}</p>
                     <Show when={filter() === "ssh"}>
                       <button type="button" class="primary" onClick={props.onAddSshHost}>
-                        <Plus size={14} />
+                        <Plus size={ICON_SIZE.sm} />
                         {zh.primary}
                       </button>
                     </Show>
@@ -1278,7 +1279,7 @@ export function SettingsView(props: SettingsViewProps) {
                         <article class="client-card" classList={{ "ls-selected": isLsSelected() }}>
                           <div class="client-card-top">
                             <div class={`client-kind-icon kind-${host.kind}`}>
-                              <HostKindIcon kind={host.kind} size={17} />
+                              <HostKindIcon kind={host.kind} size={ICON_SIZE.md} />
                             </div>
                             <div class="client-main-info">
                               <div class="client-title-row">
@@ -1294,7 +1295,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   <span class="auth-pill">{authMethodLabel(host.authMethod)}</span>
                                 </Show>
                                 <span class={`ls-summary-pill tone-${badge().tone}`}>
-                                  <HardDrive size={11} />
+                                  <HardDrive size={ICON_SIZE.xs} />
                                   {badge().text}
                                 </span>
                               </div>
@@ -1517,7 +1518,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   disabled={!!testState()?.busy}
                                   onClick={() => void testSshHost(host)}
                                 >
-                                  <RefreshCw size={13} classList={{ spin: !!testState()?.busy }} />
+                                  <RefreshCw size={ICON_SIZE.sm} classList={{ spin: !!testState()?.busy }} />
                                 </button>
                               </Show>
                               <button
@@ -1528,7 +1529,7 @@ export function SettingsView(props: SettingsViewProps) {
                                 aria-label={zh.lsSummaryBadgeText4}
                                 onClick={() => void openLsManager(host.alias)}
                               >
-                                <Wrench size={13} />
+                                <Wrench size={ICON_SIZE.sm} />
                               </button>
                               <Show when={host.kind === "ssh"}>
                                 <button
@@ -1538,7 +1539,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   aria-label={zh.title}
                                   onClick={() => props.onEditSshHost(host)}
                                 >
-                                  <Pencil size={13} />
+                                  <Pencil size={ICON_SIZE.sm} />
                                 </button>
                                 <button
                                   type="button"
@@ -1548,7 +1549,7 @@ export function SettingsView(props: SettingsViewProps) {
                                   disabled={deletingAlias() === host.alias}
                                   onClick={() => void deleteSshHost(host)}
                                 >
-                                  <Trash2 size={13} />
+                                  <Trash2 size={ICON_SIZE.sm} />
                                 </button>
                               </Show>
                             </div>
@@ -1676,13 +1677,15 @@ export function SettingsView(props: SettingsViewProps) {
                             disabled={browsingLsPath()}
                             onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }}
                           >
-                            <X size={15} />
+                            <X size={ICON_SIZE.md} />
                           </button>
                         </div>
                       </div>
 
                       <Show when={error()}>
-                        <div class="notice error">{error()}</div>
+                        <div class="settings-banner error" role="alert">
+                          <span>{error()}</span>
+                        </div>
                       </Show>
 
                       <Show
@@ -1710,7 +1713,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       fallback={
                                         <div class="ls-hero-card is-warn">
                                           <div class="ls-hero-main">
-                                            <AlertTriangle size={18} class="ls-hero-icon" />
+                                            <AlertTriangle size={ICON_SIZE.lg} class="ls-hero-icon" />
                                             <div>
                                               <strong>尚未安装可用版本</strong>
                                               <p>
@@ -1725,7 +1728,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       {(rec) => (
                                         <div class="ls-hero-card is-action">
                                           <div class="ls-hero-main">
-                                            <Download size={18} class="ls-hero-icon" />
+                                            <Download size={ICON_SIZE.lg} class="ls-hero-icon" />
                                             <div>
                                               <strong>推荐安装 v{rec().version}</strong>
                                               <p>
@@ -1739,7 +1742,7 @@ export function SettingsView(props: SettingsViewProps) {
                                             disabled={!!busy()}
                                             onClick={() => void installLsRelease(alias(), rec())}
                                           >
-                                            <Download size={13} />
+                                            <Download size={ICON_SIZE.sm} />
                                             {busy() === `install:${rec().version}`
                                               ? zh.button4
                                               : `一键下载 v${rec().version}（推荐）`}
@@ -1754,7 +1757,7 @@ export function SettingsView(props: SettingsViewProps) {
                                     return (
                                       <div class="ls-hero-card is-action">
                                         <div class="ls-hero-main">
-                                          <FolderInput size={18} class="ls-hero-icon" />
+                                          <FolderInput size={ICON_SIZE.lg} class="ls-hero-icon" />
                                           <div>
                                             <strong>推荐一键复用官方版本（免下载）</strong>
                                             <p>
@@ -1778,7 +1781,7 @@ export function SettingsView(props: SettingsViewProps) {
                                             )
                                           }
                                         >
-                                          <FolderInput size={13} />
+                                          <FolderInput size={ICON_SIZE.sm} />
                                           {busy() === `import:${best().path}`
                                             ? zh.button
                                             : "一键免下载导入（推荐）"}
@@ -1791,7 +1794,7 @@ export function SettingsView(props: SettingsViewProps) {
                             >
                               <div class="ls-hero-card is-ready">
                                 <div class="ls-hero-main">
-                                  <CheckCircle2 size={18} class="ls-hero-icon" />
+                                  <CheckCircle2 size={ICON_SIZE.lg} class="ls-hero-icon" />
                                   <div>
                                     <strong>
                                       已就绪，可直接连接使用
@@ -1830,7 +1833,7 @@ export function SettingsView(props: SettingsViewProps) {
                                       disabled={!!busy()}
                                       onClick={() => void installLsRelease(alias(), rec())}
                                     >
-                                      <Download size={13} />
+                                      <Download size={ICON_SIZE.sm} />
                                       {busy() === `install:${rec().version}`
                                         ? zh.button4
                                         : `升级到 v${rec().version}`}
@@ -1929,7 +1932,7 @@ export function SettingsView(props: SettingsViewProps) {
                                               }
                                             >
                                               <span class="active-pill">
-                                                <CheckCircle2 size={11} />
+                                                <CheckCircle2 size={ICON_SIZE.xs} />
                                                 当前使用中
                                               </span>
                                             </Show>
@@ -2002,7 +2005,7 @@ export function SettingsView(props: SettingsViewProps) {
                                               </span>
                                               <Show when={item.active}>
                                                 <span class="active-pill">
-                                                  <CheckCircle2 size={11} />
+                                                  <CheckCircle2 size={ICON_SIZE.xs} />
                                                   {zh.activePill}
                                                 </span>
                                               </Show>
@@ -2257,7 +2260,7 @@ export function SettingsView(props: SettingsViewProps) {
                                         disabled={!nativeDialogAvailable || busy() === "customPath" || browsingLsPath()}
                                         onClick={() => void handleBrowseCustomLsPath(alias())}
                                       >
-                                        <FolderOpen size={13} />
+                                        <FolderOpen size={ICON_SIZE.sm} />
                                         {commonText.browse}
                                       </button>
                                     </Show>
@@ -2308,13 +2311,15 @@ export function SettingsView(props: SettingsViewProps) {
                   disabled={keyLoading() || knownLoading()}
                   onClick={() => void loadSshSecurityData()}
                 >
-                  <RefreshCw size={13} classList={{ spin: keyLoading() || knownLoading() }} />
+                  <RefreshCw size={ICON_SIZE.sm} classList={{ spin: keyLoading() || knownLoading() }} />
                   {commonText.refresh}
                 </button>
               </div>
 
               <Show when={sshTabError()}>
-                <div class="notice error">{sshTabError()}</div>
+                <div class="settings-banner error" role="alert">
+                  <span>{sshTabError()}</span>
+                </div>
               </Show>
 
               <div class="settings-card">
@@ -2352,7 +2357,7 @@ export function SettingsView(props: SettingsViewProps) {
                   {keyLoading() ? zh.pubkeyCode : publicKey() || zh.pubkeyCode2}
                 </pre>
                 <div class="settings-card-footnote">
-                  <ShieldCheck size={13} />
+                  <ShieldCheck size={ICON_SIZE.sm} />
                   <span>{zh.span12}</span>
                 </div>
               </div>
@@ -2434,14 +2439,16 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
                 <Show when={settingsSavedHint()}>
                   <span class="saved-indicator">
-                    <Check size={13} />
+                    <Check size={ICON_SIZE.sm} />
                     {settingsSavedHint()}
                   </span>
                 </Show>
               </div>
 
               <Show when={settingsError()}>
-                <div class="notice error">{settingsError()}</div>
+                <div class="settings-banner error" role="alert">
+                  <span>{settingsError()}</span>
+                </div>
               </Show>
 
               {/* 对话与工作流核心偏好 */}

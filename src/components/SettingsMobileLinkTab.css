@@ -76,8 +76,16 @@
 }
 
 .mobile-link-pending-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
   font-size: var(--text-md);
   color: var(--text-primary);
+}
+
+.mobile-link-pending-head strong svg {
+  flex-shrink: 0;
+  color: var(--accent);
 }
 
 .mobile-link-pending-head p {
@@ -323,6 +331,19 @@
   color: var(--text-primary);
   font-size: var(--text-base);
   font-family: inherit;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.mobile-link-field input::placeholder,
+.mobile-link-field textarea::placeholder {
+  color: var(--text-faint);
+}
+
+.mobile-link-field input:hover:not(:disabled):not(:focus),
+.mobile-link-field textarea:hover:not(:disabled):not(:focus) {
+  border-color: var(--border-strong);
 }
 
 .mobile-link-field input {

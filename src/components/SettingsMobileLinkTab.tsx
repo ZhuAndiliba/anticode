@@ -24,6 +24,7 @@ import type {
   PairedPhone,
 } from "../types";
 import { askConfirm } from "./ConfirmDialog";
+import { ICON_SIZE } from "./ui";
 import "./SettingsMobileLinkTab.css";
 
 export type SettingsMobileLinkTabProps = {
@@ -273,7 +274,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
             disabled={!!busy()}
             onClick={() => void refreshStatus(false)}
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={ICON_SIZE.sm} />
             刷新
           </button>
         </div>
@@ -281,7 +282,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
 
       <Show when={errorMsg() || status()?.lastError}>
         <div class="mobile-link-error-banner" role="alert">
-          <AlertTriangle size={16} />
+          <AlertTriangle size={ICON_SIZE.md} />
           <div>{errorMsg() || status()?.lastError}</div>
         </div>
       </Show>
@@ -292,12 +293,11 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
             <div class="mobile-link-pending-head">
               <div>
                 <strong>
-                  <ShieldCheck
-                    size={15}
-                    style={{ display: "inline", "vertical-align": "-2px", "margin-right": "6px" }}
-                  />
-                  正在与「{pending().name}」配对
-                  <Show when={pending().system}>（{pending().system}）</Show>
+                  <ShieldCheck size={ICON_SIZE.md} aria-hidden="true" />
+                  <span>
+                    正在与「{pending().name}」配对
+                    <Show when={pending().system}>（{pending().system}）</Show>
+                  </span>
                 </strong>
                 <p>
                   {pending().needsApproval
@@ -322,7 +322,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                   )
                 }
               >
-                <X size={13} />
+                <X size={ICON_SIZE.sm} />
                 {pending().needsApproval ? "拒绝" : "取消配对"}
               </button>
               <Show when={pending().needsApproval}>
@@ -336,7 +336,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                     )
                   }
                 >
-                  <Check size={13} />
+                  <Check size={ICON_SIZE.sm} />
                   安全码一致，允许配对
                 </button>
               </Show>
@@ -379,7 +379,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
               when={status()?.offer && offerRemainingSec() > 0 ? status()!.offer : null}
               fallback={
                 <div class="mobile-link-qr-placeholder">
-                  <QrCode size={32} />
+                  <QrCode size={ICON_SIZE.lg} />
                   <span>点击右侧按钮生成临时配对二维码（10 分钟有效）</span>
                 </div>
               }
@@ -415,7 +415,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                     )
                   }
                 >
-                  <QrCode size={13} />
+                  <QrCode size={ICON_SIZE.sm} />
                   {status()?.offer && offerRemainingSec() > 0 ? "刷新二维码" : "生成配对二维码"}
                 </button>
                 <Show when={status()?.offer && offerRemainingSec() > 0}>
@@ -424,8 +424,8 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                     class="secondary compact"
                     onClick={() => void handleCopy("uri", status()!.offer!.uri)}
                   >
-                    <Show when={copiedKey() === "uri"} fallback={<Copy size={13} />}>
-                      <Check size={13} />
+                    <Show when={copiedKey() === "uri"} fallback={<Copy size={ICON_SIZE.sm} />}>
+                      <Check size={ICON_SIZE.sm} />
                     </Show>
                     {copiedKey() === "uri" ? "已复制配对链接" : "复制配对链接"}
                   </button>
@@ -499,7 +499,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                         <span class={`mobile-link-badge ${pBadge().cls}`}>{pBadge().label}</span>
                         <Show when={phone.push?.token}>
                           <span class="mobile-link-badge">
-                            <Bell size={10} />
+                            <Bell size={ICON_SIZE.xs} />
                             推送已注册
                           </span>
                         </Show>
@@ -518,11 +518,11 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
                     </div>
                     <button
                       type="button"
-                      class="secondary compact"
+                      class="secondary compact danger-text"
                       disabled={!!busy()}
                       onClick={() => void handleUnpair(phone)}
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={ICON_SIZE.sm} />
                       取消配对
                     </button>
                   </div>

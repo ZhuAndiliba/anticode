@@ -2,6 +2,8 @@ import {
   AlertCircle,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
 } from "lucide-solid";
@@ -10,6 +12,7 @@ import {
   Match,
   Show,
   Switch,
+  createEffect,
   createMemo,
   createSignal,
   onCleanup,
@@ -45,6 +48,8 @@ export type NotebookPreviewLabels = {
   outputImageAlt?: string;
   openLightbox?: string;
   openExternal?: string;
+  expandOutput?: (lines: number, chars: number) => string;
+  collapseOutput?: string;
 };
 
 export const DEFAULT_NOTEBOOK_PREVIEW_LABELS: Required<NotebookPreviewLabels> = {
@@ -60,7 +65,15 @@ export const DEFAULT_NOTEBOOK_PREVIEW_LABELS: Required<NotebookPreviewLabels> = 
   outputImageAlt: "Notebook 输出图片",
   openLightbox: "点击放大预览",
   openExternal: "外部打开",
+  expandOutput: (lines, chars) =>
+    `展开全部输出（${lines.toLocaleString()} 行 · ${chars.toLocaleString()} 字符）`,
+  collapseOutput: "收起输出",
 };
+
+const OUTPUT_COLLAPSE_MAX_LINES = 24;
+const OUTPUT_COLLAPSE_MAX_CHARS = 2000;
+const OUTPUT_PREVIEW_LINES = 20;
+const OUTPUT_PREVIEW_CHARS = 1800;
 
 export type NotebookPreviewProps = {
   path?: string;
@@ -166,6 +179,83 @@ function NotebookCodeCell(props: {
   );
 }
 
+function CollapsibleOutputPre(props: {
+  text: string;
+  class?: string;
+  isStderr?: boolean;
+  ariaLabel?: string;
+  labels: Required<NotebookPreviewLabels>;
+}): JSX.Element {
+  const [expanded, setExpanded] = createSignal(false);
+
+  createEffect(() => {
+    void props.text;
+    setExpanded(false);
+  });
+
+  const metrics = createMemo(() => {
+    const raw = props.text;
+    const lines = raw.split(/\r\n|\r|\n/);
+    const lineCount = lines.length;
+    const charCount = raw.length;
+    const isLong = lineCount > OUTPUT_COLLAPSE_MAX_LINES || charCount > OUTPUT_COLLAPSE_MAX_CHARS;
+    if (!isLong) {
+      return { isLong: false, lineCount, charCount, preview: raw };
+    }
+    let preview =
+      lineCount > OUTPUT_PREVIEW_LINES ? lines.slice(0, OUTPUT_PREVIEW_LINES).join("\n") : raw;
+    if (preview.length > OUTPUT_PREVIEW_CHARS) {
+      preview = `${preview.slice(0, OUTPUT_PREVIEW_CHARS)}…`;
+    } else if (lineCount > OUTPUT_PREVIEW_LINES) {
+      preview = `${preview}\n…`;
+    }
+    return { isLong: true, lineCount, charCount, preview };
+  });
+
+  const visibleText = () => (expanded() || !metrics().isLong ? props.text : metrics().preview);
+
+  return (
+    <div
+      class="pv-nb-out-collapsible"
+      classList={{
+        "is-collapsed": metrics().isLong && !expanded(),
+        "is-stderr": Boolean(props.isStderr),
+      }}
+    >
+      <pre
+        class={props.class ?? "pv-nb-out-pre"}
+        classList={{ "is-stderr": Boolean(props.isStderr) }}
+        aria-label={props.ariaLabel}
+      >
+        {visibleText()}
+      </pre>
+      <Show when={metrics().isLong}>
+        <button
+          type="button"
+          class="pv-nb-out-toggle"
+          aria-expanded={expanded()}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <Show
+            when={expanded()}
+            fallback={
+              <>
+                <ChevronDown size={ICON_SIZE.xs} aria-hidden="true" />
+                <span>
+                  {props.labels.expandOutput(metrics().lineCount, metrics().charCount)}
+                </span>
+              </>
+            }
+          >
+            <ChevronUp size={ICON_SIZE.xs} aria-hidden="true" />
+            <span>{props.labels.collapseOutput}</span>
+          </Show>
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 function NotebookOutputBlock(props: {
   output: NotebookOutput;
   cellIndex: number;
@@ -191,18 +281,17 @@ function NotebookOutputBlock(props: {
     <Switch>
       <Match when={props.output.kind === "stream" ? props.output : null}>
         {(stream) => (
-          <pre
-            class="pv-nb-out-pre"
-            classList={{ "is-stderr": stream().name === "stderr" }}
-            aria-label={stream().name === "stderr" ? props.labels.stderrBadge : undefined}
-          >
-            {stream().text}
-          </pre>
+          <CollapsibleOutputPre
+            text={stream().text}
+            isStderr={stream().name === "stderr"}
+            ariaLabel={stream().name === "stderr" ? props.labels.stderrBadge : undefined}
+            labels={props.labels}
+          />
         )}
       </Match>
 
       <Match when={props.output.kind === "text" ? props.output : null}>
-        {(txt) => <pre class="pv-nb-out-pre">{txt().text}</pre>}
+        {(txt) => <CollapsibleOutputPre text={txt().text} labels={props.labels} />}
       </Match>
 
       <Match when={props.output.kind === "markdown" ? props.output : null}>
@@ -232,7 +321,11 @@ function NotebookOutputBlock(props: {
               <Badge tone="muted">{props.labels.htmlSummaryBadge}</Badge>
             </div>
             <Show when={html().text}>
-              <pre class="pv-nb-out-html-pre">{html().text}</pre>
+              <CollapsibleOutputPre
+                text={html().text}
+                class="pv-nb-out-html-pre"
+                labels={props.labels}
+              />
             </Show>
           </div>
         )}

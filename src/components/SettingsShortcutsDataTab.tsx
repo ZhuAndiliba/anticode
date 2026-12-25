@@ -296,7 +296,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       <div class="settings-card">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <Keyboard size={16} />
+            <Keyboard size={ICON_SIZE.md} />
             <div>
               <h3>{zh.h3}</h3>
               <p>{zh.p2}</p>
@@ -309,7 +309,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
               disabled={props.savingSettings}
               onClick={resetAllShortcuts}
             >
-              <RotateCcw size={13} />
+              <RotateCcw size={ICON_SIZE.sm} />
               {zh.secondary}
             </button>
           </Show>
@@ -344,10 +344,11 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
                         type="button"
                         class="secondary compact"
                         title={zh.title}
+                        aria-label={zh.title}
                         disabled={props.savingSettings}
                         onClick={() => resetShortcut(def.id)}
                       >
-                        <RotateCcw size={12} />
+                        <RotateCcw size={ICON_SIZE.xs} />
                       </button>
                     </Show>
                   </div>
@@ -362,7 +363,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       <div class="settings-card">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <Download size={16} />
+            <Download size={ICON_SIZE.md} />
             <div>
               <h3>{zh.h32}</h3>
               <p>{zh.p3}</p>
@@ -371,24 +372,24 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
         </div>
 
         <div class="data-action-row">
-          <button type="button" class="secondary" onClick={exportSettingsJson}>
-            <Download size={14} />
+          <Button variant="secondary" size="md" onClick={exportSettingsJson}>
+            <Download size={ICON_SIZE.sm} />
             {zh.secondary4}
-          </button>
-          <button
-            type="button"
-            class="secondary"
+          </Button>
+          <Button
+            variant="secondary"
+            size="md"
             disabled={props.savingSettings}
             onClick={() => importInputEl?.click()}
           >
-            <Upload size={14} />
+            <Upload size={ICON_SIZE.sm} />
             {zh.secondary5}
-          </button>
+          </Button>
           <input
             ref={importInputEl}
             type="file"
             accept="application/json,.json"
-            style={{ display: "none" }}
+            hidden
             onChange={(e) => {
               const f = e.currentTarget.files?.[0];
               if (f) void handleImportFile(f);
@@ -402,7 +403,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       <div class="settings-card">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <Database size={16} />
+            <Database size={ICON_SIZE.md} />
             <div>
               <h3>{zh.h33}</h3>
               <p>{zh.p4}</p>
@@ -414,7 +415,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
             disabled={loadingStats()}
             onClick={() => void refreshStats()}
           >
-            <RefreshCw size={13} classList={{ spin: loadingStats() }} />
+            <RefreshCw size={ICON_SIZE.sm} classList={{ spin: loadingStats() }} />
             {zh.secondary6}
           </button>
         </div>

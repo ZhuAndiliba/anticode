@@ -3,7 +3,7 @@
    ========================================================================== */
 
 .plugin-settings-section {
-  max-width: 1040px;
+  max-width: 960px;
   container: plugin-settings / inline-size;
   position: relative;
 }
@@ -37,24 +37,22 @@
 }
 
 .plugin-subnav-tabs {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-default);
-  background: var(--bg-subtle);
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
 }
 
 .plugin-subnav-tab {
+  appearance: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
   height: var(--control-h-md);
   padding: 0 var(--space-3);
-  border-radius: var(--radius-md);
-  border: 1px solid transparent;
-  background: transparent;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
@@ -62,27 +60,47 @@
   transition:
     background-color var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .plugin-subnav-tab:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
+.plugin-subnav-tab:active {
+  transform: scale(0.975);
+}
+
+.plugin-subnav-tab:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .plugin-subnav-tab.active {
-  background: var(--bg-surface);
-  border-color: var(--border-default);
-  color: var(--text-primary);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
   box-shadow: var(--shadow-xs);
 }
 
 .plugin-subnav-count {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   padding: 0 var(--space-1-5);
   border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
+  background: var(--bg-subtle);
   color: var(--text-muted);
+}
+
+.plugin-subnav-tab.active .plugin-subnav-count {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
 }
 
 .plugin-subnav-update-dot {
@@ -130,6 +148,12 @@
   color: var(--text-primary);
 }
 
+.plugin-install-summary:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -2px;
+  border-radius: var(--radius-lg);
+}
+
 .plugin-install-details[open] .plugin-install-summary {
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-primary);
@@ -166,9 +190,9 @@
 .plugin-path-row input {
   flex: 1 1 0;
   min-width: 0;
-  height: var(--control-h-lg);
+  height: var(--control-h-md);
   padding: 0 var(--space-3);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
   background: var(--bg-input);
   color: var(--text-primary);
@@ -184,8 +208,8 @@
 
 .plugin-path-row button {
   flex: none;
-  height: var(--control-h-lg);
-  padding: 0 var(--space-4);
+  height: var(--control-h-md);
+  padding: 0 var(--space-3);
   font-size: var(--text-sm);
 }
 
@@ -249,6 +273,11 @@
 .plugin-list-item:hover {
   border-color: var(--border-strong);
   background: var(--bg-elevated);
+}
+
+.plugin-list-item:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .plugin-list-item.selected {
@@ -537,6 +566,11 @@
   color: var(--text-primary);
 }
 
+.plugin-perm-state-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .plugin-perm-state-btn.granted {
   border-color: var(--success-border);
   background: var(--success-soft);
@@ -655,58 +689,33 @@
   font-family: var(--font-mono);
 }
 
-/* Install & Permission Confirmation Dialog */
-.plugin-install-dialog {
-  width: min(500px, calc(100vw - var(--space-4) * 2));
-  padding: 0;
-  margin: auto;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-xl);
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-dialog);
-  overflow: hidden;
-  animation: ag-dialog-in var(--dur-base) var(--ease-spring);
-}
-
-.plugin-install-dialog.is-unsigned {
+/* Install & Permission Confirmation Modal (hosted inside ModalShell) */
+.plugin-install-modal.is-unsigned {
   border-color: var(--warn-border);
 }
 
-.plugin-install-dialog::backdrop {
-  background: var(--bg-overlay);
-  backdrop-filter: blur(4px);
-}
-
-.plugin-install-dialog-body {
-  padding: var(--space-5);
+.plugin-install-modal-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  max-height: min(82vh, 680px);
-  overflow-y: auto;
 }
 
-.plugin-install-dialog-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.plugin-install-dialog-head h3 {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: var(--weight-semibold);
-  color: var(--text-primary);
-}
-
-.plugin-install-dialog-sub {
-  margin-top: 4px;
-  display: flex;
+.plugin-install-modal-sub {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.plugin-install-modal-sub strong {
+  color: var(--text-secondary);
+  font-weight: var(--weight-semibold);
+}
+
+.plugin-install-modal-sub code {
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-muted);
 }
@@ -772,6 +781,11 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.plugin-install-perm-item:hover {
+  border-color: var(--border-default);
 }
 
 .plugin-install-perm-item input[type="checkbox"] {
@@ -787,14 +801,6 @@
   background: var(--warn-soft);
   border: 1px solid var(--warn-border);
   color: var(--warn);
-}
-
-.plugin-install-dialog-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  padding-top: var(--space-1-5);
 }
 
 .plugin-detail-block {
@@ -864,17 +870,35 @@
   min-width: 170px;
   height: var(--control-h-md);
   padding: 0 var(--space-3);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: var(--text-sm);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.plugin-schema-input:hover:not(:disabled):not(:focus) {
+  border-color: var(--border-strong);
 }
 
 .plugin-schema-input:focus {
   outline: none;
   border-color: var(--border-focus);
   box-shadow: var(--focus-ring);
+}
+
+/* 暗色下 --bg-input 与外层 .plugin-schema-row 的 --bg-subtle 同色，输入槽略深一档以明确边界 */
+[data-theme="dark"] .plugin-schema-row .plugin-schema-input {
+  background: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .plugin-schema-row .plugin-schema-input {
+    background: var(--bg-canvas);
+  }
 }
 
 .plugin-schema-select {
@@ -888,11 +912,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 与 SettingsView.css 中的 .switch / .switch-slider 规格完全对齐 */
 .plugin-switch {
   position: relative;
   display: inline-flex;
   align-items: center;
+  width: 40px;
+  height: var(--control-h-sm);
+  flex: none;
   cursor: pointer;
+}
+
+.plugin-switch:has(input:disabled) {
+  cursor: not-allowed;
 }
 
 .plugin-switch input {
@@ -903,12 +935,13 @@
 }
 
 .plugin-switch-track {
-  width: 40px;
-  height: var(--control-h-sm);
+  position: absolute;
+  inset: 0;
   border-radius: var(--radius-pill);
   background: var(--border-strong);
-  position: relative;
-  transition: background-color var(--dur-fast) var(--ease-out);
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out);
 }
 
 .plugin-switch-track::after {
@@ -921,7 +954,7 @@
   border-radius: 50%;
   background: var(--text-on-accent);
   box-shadow: var(--shadow-xs);
-  transition: transform var(--dur-fast) var(--ease-spring);
+  transition: transform var(--dur-base) var(--ease-spring);
 }
 
 .plugin-switch input:checked + .plugin-switch-track {
@@ -930,6 +963,11 @@
 
 .plugin-switch input:checked + .plugin-switch-track::after {
   transform: translateX(16px);
+}
+
+.plugin-switch input:disabled + .plugin-switch-track {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .plugin-switch input:focus-visible + .plugin-switch-track {
@@ -947,4 +985,35 @@
   font-size: var(--text-xs);
   color: var(--text-muted);
   margin-bottom: 10px;
+}
+
+/* Reduced Motion Safeguards */
+@media (prefers-reduced-motion: reduce) {
+  .plugin-subnav-tab,
+  .plugin-list-item,
+  .plugin-perm-state-btn,
+  .plugin-install-perm-item,
+  .plugin-schema-input,
+  .plugin-switch-track,
+  .plugin-switch-track::after {
+    transition: none;
+  }
+
+  .plugin-subnav-tab:active {
+    transform: none;
+  }
+}
+
+[data-motion-level="reduced"] .plugin-subnav-tab,
+[data-motion-level="reduced"] .plugin-list-item,
+[data-motion-level="reduced"] .plugin-perm-state-btn,
+[data-motion-level="reduced"] .plugin-install-perm-item,
+[data-motion-level="reduced"] .plugin-schema-input,
+[data-motion-level="reduced"] .plugin-switch-track,
+[data-motion-level="reduced"] .plugin-switch-track::after {
+  transition: none;
+}
+
+[data-motion-level="reduced"] .plugin-subnav-tab:active {
+  transform: none;
 }

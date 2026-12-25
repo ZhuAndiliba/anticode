@@ -19,7 +19,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
 import { CustomSelect } from "./CustomSelect";
-import { Badge } from "./ui";
+import { Badge, ICON_SIZE } from "./ui";
 import { commonText, settingsExtensionsTabText as zh } from "../locales/zh-CN";
 
 type McpServerItem = {
@@ -310,7 +310,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             disabled={loading()}
             onClick={() => void refreshInventory()}
           >
-            <RefreshCw size={13} classList={{ spin: loading() }} />
+            <RefreshCw size={ICON_SIZE.sm} classList={{ spin: loading() }} />
             {commonText.refresh}
           </button>
         </div>
@@ -338,7 +338,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             classList={{ active: subTab() === "mcp" }}
             onClick={() => setSubTab("mcp")}
           >
-            <Plug size={13} />
+            <Plug size={ICON_SIZE.sm} />
             <span>{zh.span}</span>
             <span class="ext-count">{inventory()?.mcpServers.length ?? 0}</span>
           </button>
@@ -350,7 +350,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             classList={{ active: subTab() === "rules" }}
             onClick={() => setSubTab("rules")}
           >
-            <BookOpen size={13} />
+            <BookOpen size={ICON_SIZE.sm} />
             <span>Rules</span>
             <span class="ext-count">{inventory()?.rules.length ?? 0}</span>
           </button>
@@ -362,7 +362,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             classList={{ active: subTab() === "skills" }}
             onClick={() => setSubTab("skills")}
           >
-            <Sparkles size={13} />
+            <Sparkles size={ICON_SIZE.sm} />
             <span>Skills</span>
             <span class="ext-count">{inventory()?.skills.length ?? 0}</span>
           </button>
@@ -374,7 +374,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             classList={{ active: subTab() === "workflows" }}
             onClick={() => setSubTab("workflows")}
           >
-            <Layers size={13} />
+            <Layers size={ICON_SIZE.sm} />
             <span>Workflows</span>
             <span class="ext-count">{inventory()?.workflows.length ?? 0}</span>
           </button>
@@ -386,7 +386,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             classList={{ active: subTab() === "plugins" }}
             onClick={() => setSubTab("plugins")}
           >
-            <Wrench size={13} />
+            <Wrench size={ICON_SIZE.sm} />
             <span>Plugins</span>
             <span class="ext-count">{inventory()?.plugins.length ?? 0}</span>
           </button>
@@ -399,7 +399,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             disabled={loadingFile()}
             onClick={() => void openFileEditor("mcp_config", zh.text)}
           >
-            <Code2 size={13} />
+            <Code2 size={ICON_SIZE.sm} />
             {zh.text}
           </button>
           <button
@@ -408,7 +408,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             disabled={loadingFile()}
             onClick={() => void openFileEditor("gemini_md", zh.text2)}
           >
-            <FileText size={13} />
+            <FileText size={ICON_SIZE.sm} />
             {zh.secondary2}
           </button>
           <Show when={subTab() === "rules" || subTab() === "skills" || subTab() === "workflows"}>
@@ -421,7 +421,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 )
               }
             >
-              <Plus size={13} />
+              <Plus size={ICON_SIZE.sm} />
               {zh.primary}{subTab() === "skills" ? " Skill" : subTab() === "workflows" ? " Workflow" : " Rule"}
             </button>
           </Show>
@@ -443,7 +443,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 disabled={savingFile()}
                 onClick={() => void saveFileEditor()}
               >
-                <Save size={13} />
+                <Save size={ICON_SIZE.sm} />
                 {savingFile() ? zh.primary2 : commonText.save}
               </button>
               <button
@@ -451,7 +451,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                 class="secondary compact"
                 onClick={() => setEditingPath(null)}
               >
-                <X size={13} />
+                <X size={ICON_SIZE.sm} />
                 {commonText.close}
               </button>
             </div>
@@ -485,7 +485,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                   disabled={creatingBusy() || !createName().trim()}
                   onClick={() => void submitCreateItem()}
                 >
-                  <Save size={13} />
+                  <Save size={ICON_SIZE.sm} />
                   {creatingBusy() ? zh.primary4 : zh.primary5}
                 </button>
                 <button
@@ -493,7 +493,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                   class="secondary compact"
                   onClick={() => setCreatingKind(null)}
                 >
-                  <X size={13} />
+                  <X size={ICON_SIZE.sm} />
                   {commonText.cancel}
                 </button>
               </div>
@@ -524,14 +524,14 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             when={filteredMcp().length > 0}
             fallback={
               <div class="ext-empty">
-                <Plug size={20} />
+                <Plug size={ICON_SIZE.lg} />
                 <p>{loading() ? zh.p2 : zh.p3}</p>
                 <button
                   type="button"
                   class="secondary compact"
                   onClick={() => void openFileEditor("mcp_config", zh.text)}
                 >
-                  <Code2 size={13} />
+                  <Code2 size={ICON_SIZE.sm} />
                   {zh.secondary5}
                 </button>
               </div>
@@ -567,8 +567,8 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                             const requiresOAuth = () => res().authRequirement === "oauth";
                             return (
                               <div class="ext-probe-banner" classList={{ ok: res().ok, bad: !res().ok }}>
-                                <Show when={res().ok} fallback={<XCircle size={13} />}>
-                                  <CheckCircle2 size={13} />
+                                <Show when={res().ok} fallback={<XCircle size={ICON_SIZE.sm} />}>
+                                  <CheckCircle2 size={ICON_SIZE.sm} />
                                 </Show>
                                 <Show when={requiresOAuth()}>
                                   <Badge tone="warn">{zh.mcpOAuthBadge}</Badge>
@@ -590,7 +590,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                           disabled={probingName() === srv.name}
                           onClick={() => void handleProbeMcp(srv)}
                         >
-                          <Activity size={13} classList={{ spin: probingName() === srv.name }} />
+                          <Activity size={ICON_SIZE.sm} classList={{ spin: probingName() === srv.name }} />
                           {probingName() === srv.name ? zh.secondary6 : zh.secondary7}
                         </button>
                         <label class="switch" aria-label={zh.ariaLabel2(srv.name)}>
@@ -619,7 +619,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             when={currentItems().length > 0}
             fallback={
               <div class="ext-empty">
-                <FileCode2 size={20} />
+                <FileCode2 size={ICON_SIZE.lg} />
                 <p>{loading() ? zh.p4 : zh.p5}</p>
               </div>
             }
@@ -653,7 +653,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                             disabled={loadingFile()}
                             onClick={() => void openFileEditor(item.path, zh.text3(item.name))}
                           >
-                            <FileText size={13} />
+                            <FileText size={ICON_SIZE.sm} />
                             {zh.secondary8}
                           </button>
                         </Show>
