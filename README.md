@@ -210,9 +210,8 @@ website/                       零构建依赖静态官网与独立图文教程�
 
 ## 致谢
 
-特别感谢开源项目 **[BaoCode](https://github.com/baocode-dev/baocode)**（官网：[baocode.dev](https://baocode.dev)）。AntiCode 的手机互联模块直接实现了 `BaoCode Link v2` 协议并复用 BaoCode 手机客户端，默认跨网中继同样依托 BaoCode 社区节点，部分桌面工作台的交互细节也受其启发。
-
-BaoCode 本身是一款基于 Flutter 与 Rust / Iroh P2P 构建的开源 AI 编程代理桌面控制面与手机客户端，支持 Claude Code、Antigravity 等开发工具。使用手机互联功能时，请前往 [BaoCode 官网](https://baocode.dev) 获取 Android APK / iOS TestFlight 客户端，也欢迎体验 BaoCode 原项目并在 [GitHub](https://github.com/baocode-dev/baocode) 给原作者点 Star 支持。
+- **[BaoCode](https://github.com/baocode-dev/baocode)**（官网：[baocode.dev](https://baocode.dev)）：AntiCode 的手机互联模块直接实现了 `BaoCode Link v2` 协议并复用 BaoCode 手机客户端，默认跨网中继同样依托 BaoCode 社区节点，部分桌面工作台的交互细节也受其启发。BaoCode 本身是一款基于 Flutter 与 Rust / Iroh P2P 构建的开源 AI 编程代理桌面控制面与手机客户端，支持 Claude Code、Antigravity 等开发工具。使用手机互联时请前往 [BaoCode 官网](https://baocode.dev) 获取 Android APK / iOS TestFlight 客户端，也欢迎体验原项目并在 [GitHub](https://github.com/baocode-dev/baocode) 给原作者点 Star 支持。
+- **[LINUX DO](https://linux.do)**：感谢 LINUX DO 社区提供的优质技术交流环境，也感谢社区内各位佬友在日常试用、问题反馈、思路交流与分享上的热心支持——真诚、友善、团结、专业，共建你我引以为荣之社区。
 
 ## 协议与声明
 
