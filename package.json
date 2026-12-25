@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "demo:swarm": "node scripts/build-swarm-demo.mjs",
+    "demo:swarm:website": "node scripts/build-swarm-demo.mjs --out website/demos/swarm-3d.html",
     "plugin:pack": "node scripts/pack-plugin.mjs",
     "plugin:registry": "node scripts/plugin-registry.mjs",
     "dev": "vite",

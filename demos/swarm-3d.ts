@@ -4,14 +4,31 @@ import { swarmScene as sceneText } from "../src/locales/zh-CN";
 import { demoText as t } from "./swarm-zh-CN";
 import "./swarm-3d.css";
 
+type ThemeMode = "light" | "dark";
+interface AntiCodeEmbedConfig {
+  embed?: boolean;
+  theme?: string;
+}
+
+const embedCfg = (window as Window & { __ANTICODE_EMBED__?: AntiCodeEmbedConfig }).__ANTICODE_EMBED__ ?? {};
+const params = new URLSearchParams(location.search);
+const isEmbed = Boolean(embedCfg.embed || params.get("embed") === "1");
+const resolveTheme = (raw: unknown): ThemeMode => (raw === "dark" ? "dark" : "light");
+let theme: ThemeMode = resolveTheme(embedCfg.theme ?? params.get("theme"));
+
 document.title = t.title;
 document.documentElement.lang = "zh-CN";
+if (isEmbed) document.documentElement.setAttribute("data-embed", "1");
+
 document.body.innerHTML = `<div class="app" id="app">
   <header class="topbar"><span class="mark" aria-hidden="true">⬡</span><span class="brand">Antigravity</span><span class="path">${t.branch} / PIXEL GARDEN</span><span class="mock-badge">${t.mock}</span></header>
   <main>
-    <section class="garden" aria-label="${t.header}">
+    <section class="garden" id="garden" aria-label="${t.header}">
       <header class="garden-top"><div class="eyebrow">THE LITTLE HIVE / DAYTIME</div><h1>${t.task}</h1><p>${t.taskHint}</p><span class="live">${t.live}</span></header>
-      <div class="metrics"><div class="metric"><strong id="running">0</strong><span>${t.running}</span></div><div class="metric"><strong id="waiting">0</strong><span>${t.waiting}</span></div><div class="metric"><strong id="done">0</strong><span>${t.done}</span></div></div>
+      <div class="embed-hud">
+        <div class="metrics"><div class="metric" data-kind="running"><strong id="running">0</strong><span>${t.running}</span></div><div class="metric" data-kind="waiting"><strong id="waiting">0</strong><span>${t.waiting}</span></div><div class="metric" data-kind="done"><strong id="done">0</strong><span>${t.done}</span></div></div>
+        <button type="button" class="embed-ticker" id="embed-ticker" title="${t.feedHint}"><span class="embed-ticker-dot" aria-hidden="true"></span><span class="embed-ticker-route" id="ticker-route"></span><span class="embed-ticker-text" id="ticker-text"></span><time class="embed-ticker-seq" id="ticker-seq"></time></button>
+      </div>
       <div id="stage" class="swarm-scene-host stage" aria-label="${sceneText.title}"></div><div id="flat" class="flat-list" hidden></div><p class="flat-message" id="fallback-note" hidden></p>
       <span class="stage-caption" id="stage-caption">A VERY BUSY LITTLE WORLD</span><span class="garden-hint">${t.hints}</span>
     </section>
@@ -27,11 +44,50 @@ restButton.setAttribute("aria-pressed", "false");
 get("finish").after(restButton);
 let members: SwarmMember[] = structuredClone(t.members) as SwarmMember[];
 let messages: SwarmMessage[] = structuredClone(t.initialMessages);
-let seq = 3, step = 0, spawnCount = 0, paused = false, flat = false, resting = false;
+let seq = 3, step = 0, spawnCount = 0, userPaused = false, hostPaused = false, flat = false, resting = false;
+let tickerMemberId: string | null = null;
 let scene: SwarmScene | undefined;
-let toastTimer: ReturnType<typeof setTimeout>;
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let readyFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+let readyRafId = 0;
+let readyNotified = false;
 const media = matchMedia("(prefers-reduced-motion: reduce)");
 let unavailable = false;
+
+const isEffectivePaused = () => userPaused || hostPaused;
+
+function syncPaused() {
+  scene?.setPaused(isEffectivePaused());
+}
+
+function applyTheme(next: ThemeMode) {
+  theme = next;
+  document.documentElement.setAttribute("data-theme", next);
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) meta.content = next;
+  scene?.setDarkMode(next === "dark");
+}
+
+function notifyReady() {
+  if (readyNotified) return;
+  readyNotified = true;
+  if (readyFallbackTimer !== undefined) {
+    clearTimeout(readyFallbackTimer);
+    readyFallbackTimer = undefined;
+  }
+  if (readyRafId) {
+    cancelAnimationFrame(readyRafId);
+    readyRafId = 0;
+  }
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(
+      { type: "anticode-swarm-ready", webgl: !unavailable && !flat && !media.matches },
+      "*",
+    );
+  }
+}
+
+applyTheme(theme);
 
 function toast(text: string) { clearTimeout(toastTimer); get("toast").textContent = text; get("toast").hidden = false; toastTimer = setTimeout(() => { get("toast").hidden = true; }, 3500); }
 function openSession(id: string) {
@@ -50,6 +106,23 @@ function update() {
   scene?.setData(members, messages);
   const states = members.filter((m) => m.name !== null).map((m) => beeState(m, messages));
   for (const state of ["running", "waiting", "done"] as const) get(state).textContent = String(states.filter((s) => s === state).length).padStart(2, "0");
+  const latest = messages[messages.length - 1];
+  if (latest) {
+    const receiver = latest.text.match(/@([\w-]+)/)?.[1] ?? "coordinator";
+    const bodyText = latest.text.replace(/@[\w-]+\s*/, "");
+    get("ticker-route").textContent = `${latest.agent} → ${receiver}`;
+    get("ticker-text").textContent = bodyText;
+    get("ticker-seq").textContent = `#${String(latest.seq).padStart(2, "0")}`;
+    get("embed-ticker").title = `${latest.agent} → ${receiver}: ${bodyText}`;
+    const senderMember = members.find((m) => (m.name ?? "coordinator") === latest.agent);
+    tickerMemberId = senderMember?.id ?? null;
+  } else {
+    get("ticker-route").textContent = t.feed;
+    get("ticker-text").textContent = t.noMessages;
+    get("ticker-seq").textContent = "";
+    get("embed-ticker").title = t.feedHint;
+    tickerMemberId = null;
+  }
   const feed = get("feed"); feed.replaceChildren();
   for (const message of messages.slice(-4).reverse()) {
     const item = document.createElement("article"); item.className = "feed-item";
@@ -63,9 +136,11 @@ function update() {
   }
   const list = get("flat"); list.replaceChildren();
   for (const member of members) {
+    const state = beeState(member, messages);
     const button = document.createElement("button"); button.className = "flat-member"; button.type = "button";
+    button.dataset.state = state;
     button.textContent = member.name ?? sceneText.coordinator;
-    const status = document.createElement("small"); status.textContent = `${sceneText.states[beeState(member, messages)]} · ${member.brief ?? ""}`;
+    const status = document.createElement("small"); status.textContent = `${sceneText.states[state]} · ${member.brief ?? ""}`;
     button.append(status); button.onclick = () => openSession(member.id); list.append(button);
   }
   get<HTMLButtonElement>("spawn").disabled = members.length >= 18;
@@ -81,17 +156,24 @@ function send() {
 function setMode() {
   scene?.dispose(); scene = undefined;
   const useFlat = flat || media.matches || unavailable;
+  const showFallback = media.matches || unavailable;
   get("stage").hidden = useFlat; get("stage-caption").hidden = useFlat; get("flat").hidden = !useFlat;
   get("toggle").textContent = useFlat ? t.space : t.board;
-  get<HTMLButtonElement>("toggle").disabled = media.matches || unavailable;
-  get("fallback-note").hidden = !media.matches && !unavailable;
+  get<HTMLButtonElement>("toggle").disabled = showFallback;
+  get("fallback-note").hidden = !showFallback;
   get("fallback-note").textContent = media.matches ? t.reduced : t.unavailable;
+  get("garden").classList.toggle("has-fallback-note", showFallback);
   if (!useFlat) {
-    try { scene = new SwarmScene(get("stage"), openSession, () => { unavailable = true; setMode(); }); scene.setData(members, messages); scene.setPaused(paused); }
+    try {
+      scene = new SwarmScene(get("stage"), openSession, () => { unavailable = true; setMode(); }, null, theme === "dark");
+      scene.setData(members, messages);
+      syncPaused();
+    }
     catch { unavailable = true; setMode(); }
   }
   update();
 }
+get("embed-ticker").onclick = () => { if (tickerMemberId) openSession(tickerMemberId); };
 get("spawn").onclick = () => {
   if (members.length >= 18) { toast(t.cap); return; }
   const name = `worker-${++spawnCount}`;
@@ -123,11 +205,32 @@ restButton.onclick = () => {
 };
 get("fail").onclick = () => change("failed", t.errored);
 get("reset").onclick = () => { members = structuredClone(t.members) as SwarmMember[]; messages = structuredClone(t.initialMessages); seq = 3; step = spawnCount = 0; resting = false; restButton.textContent = t.rest; restButton.setAttribute("aria-pressed", "false"); setMode(); };
-get("pause").onclick = () => { paused = !paused; scene?.setPaused(paused); get("pause").textContent = paused ? t.resume : t.pause; get("pause").setAttribute("aria-pressed", String(paused)); };
+get("pause").onclick = () => { userPaused = !userPaused; syncPaused(); get("pause").textContent = userPaused ? t.resume : t.pause; get("pause").setAttribute("aria-pressed", String(userPaused)); };
 get("focus").onclick = () => { const focused = get("app").classList.toggle("focused"); get("focus").textContent = focused ? t.unfocus : t.focus; get("focus").setAttribute("aria-pressed", String(focused)); };
 get("toggle").onclick = () => { flat = !flat; setMode(); };
 get("close").onclick = () => get<HTMLDialogElement>("session").close();
+function handleMessage(event: MessageEvent) {
+  const data = event.data;
+  if (!data || typeof data !== "object") return;
+  if (data.type === "anticode-theme" && (data.theme === "dark" || data.theme === "light")) {
+    applyTheme(data.theme);
+  } else if (data.type === "anticode-swarm-pause" && typeof data.paused === "boolean") {
+    hostPaused = data.paused;
+    syncPaused();
+  }
+}
+window.addEventListener("message", handleMessage);
 media.addEventListener("change", setMode);
-const interval = setInterval(() => { if (!paused && !document.hidden && !media.matches && !flat && !unavailable) send(); }, 4200);
-window.addEventListener("pagehide", () => { scene?.dispose(); scene = undefined; clearInterval(interval); clearTimeout(toastTimer); });
+const interval = setInterval(() => { if (!isEffectivePaused() && !document.hidden && !media.matches && !flat && !unavailable) send(); }, 4200);
+window.addEventListener("pagehide", () => {
+  scene?.dispose();
+  scene = undefined;
+  clearInterval(interval);
+  clearTimeout(toastTimer);
+  clearTimeout(readyFallbackTimer);
+  if (readyRafId) cancelAnimationFrame(readyRafId);
+  window.removeEventListener("message", handleMessage);
+});
 setMode();
+readyRafId = requestAnimationFrame(notifyReady);
+readyFallbackTimer = setTimeout(notifyReady, 150);

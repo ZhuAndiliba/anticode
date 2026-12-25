@@ -22,7 +22,30 @@ const css = files.filter((file) => file.type === "asset" && file.fileName.endsWi
 const fontLicense = await readFile(path.join(root, "demos/assets/OFL.txt"), "utf8");
 const threeLicense = await readFile(path.join(root, "node_modules/three/LICENSE"), "utf8");
 const html = `<!doctype html>\n<!-- Noto Sans SC subset font license:\n${fontLicense}\nThree.js license:\n${threeLicense}\n-->\n<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>白日蜂群花园 · Antigravity</title><style>${css}</style></head><body><script>${script.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
-const output = path.join(root, "dist-demo/swarm-3d.html");
-await mkdir(path.dirname(output), { recursive: true });
-await writeFile(output, html);
-console.log(`Standalone offline demo: ${output} (${Math.round(Buffer.byteLength(html) / 1024)} KiB)`);
+const outputList = [];
+let includeWebsite = false;
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--out" && args[i + 1]) {
+    outputList.push(path.resolve(root, args[++i]));
+  } else if (arg.startsWith("--out=")) {
+    const val = arg.slice("--out=".length);
+    if (val) outputList.push(path.resolve(root, val));
+  } else if (arg === "--website") {
+    includeWebsite = true;
+  }
+}
+if (!outputList.length) {
+  outputList.push(path.join(root, "dist-demo/swarm-3d.html"));
+}
+if (includeWebsite) {
+  outputList.push(path.join(root, "website/demos/swarm-3d.html"));
+}
+const uniqueOutputs = [...new Set(outputList)];
+const byteLength = Buffer.byteLength(html);
+for (const output of uniqueOutputs) {
+  await mkdir(path.dirname(output), { recursive: true });
+  await writeFile(output, html);
+  console.log(`Standalone offline demo: ${output} (${Math.round(byteLength / 1024)} KiB, ${byteLength} bytes)`);
+}
