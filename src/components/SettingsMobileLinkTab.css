@@ -118,6 +118,54 @@
   gap: var(--space-2);
 }
 
+.mobile-link-baocode-card {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface)) 0%,
+    var(--bg-surface) 58%
+  );
+  border-color: color-mix(in srgb, var(--accent-border) 65%, var(--border-default));
+}
+
+.mobile-link-baocode-card .settings-card-title {
+  align-items: center;
+}
+
+.mobile-link-baocode-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.mobile-link-baocode-body p {
+  margin: 0;
+  font-size: var(--text-base);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.mobile-link-baocode-body strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+
+.mobile-link-baocode-body code {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+.mobile-link-baocode-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .mobile-link-pair-grid {
   display: grid;
   grid-template-columns: 224px minmax(0, 1fr);

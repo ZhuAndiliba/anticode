@@ -2425,6 +2425,29 @@
           ]),
         ]));
 
+        xdevBody.appendChild(el("div", { class: "ac-baocode-bar" }, [
+          el("span", {
+            class: "ac-baocode-note",
+            text: "复用开源项目 BaoCode 手机端（Android APK / iOS TestFlight）",
+          }),
+          el("div", { class: "ac-baocode-actions" }, [
+            el("a", {
+              class: "ac-baocode-pill is-primary",
+              href: "https://baocode.dev",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              text: "下载 BaoCode App ↗",
+            }),
+            el("a", {
+              class: "ac-baocode-pill",
+              href: "https://github.com/baocode-dev/baocode",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              text: "GitHub ↗",
+            }),
+          ]),
+        ]));
+
         const relayStatusTextEl = el("span", { text: st.text });
         const relayWrap = el("div", { class: "ac-relay-box" }, [
           el("span", { class: "ac-card-sub", text: "网络穿透与中继策略" }),

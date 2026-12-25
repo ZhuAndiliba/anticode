@@ -333,6 +333,16 @@ AntiCode 内置了纯 Rust 实现的 SSH 客户端（`russh`），所有主机�
 
 离开电脑去开会、吃饭或在通勤路上时，可以用手机上的 **BaoCode** App 扫码绑定电脑端 AntiCode，随时掏出手机看任务跑到哪了、随手点审批或发下一条指令。底层采用 Rust 原生 Iroh（端到端加密 QUIC 传输）。
 
+#### 前置步骤：先下载 BaoCode 手机客户端
+
+AntiCode 没有单独打包手机 App，直接复用开源项目 **[BaoCode](https://github.com/baocode-dev/baocode)** 的手机客户端与 `BaoCode Link v2` 协议：
+
+1. 前往 **[BaoCode 官网](https://baocode.dev)**，按页面指引下载对应平台的手机客户端（提供 Android APK 与 iOS TestFlight 获取方式；也可以一并了解 BaoCode 原项目的桌面端）。
+2. 想查看源码与最新动态，可前往 **[BaoCode GitHub](https://github.com/baocode-dev/baocode)**。
+3. 电脑前使用 AntiCode 时，也可以直接在客户端 **设置 → 手机互联** 卡片里点按钮打开官网，或复制下载网址发到手机上安装。
+
+> 感谢开源项目 [BaoCode](https://github.com/baocode-dev/baocode) 团队提供的移动端客户端、`BaoCode Link v2` 协议与默认社区中继节点，欢迎前往原项目点 Star 支持。
+
 #### 第 1 步：开启手机互联并选好连接模式
 
 1. 在电脑端打开 **设置 → 手机互联**，在「启用与扫码配对」卡片打开 **启用手机互联** 开关，右上角状态变为 **`已就绪`**（或 **`局域网直连就绪`**）。

@@ -1284,6 +1284,19 @@ main,
   color: var(--ink-2);
 }
 
+.bento-body p a {
+  color: var(--accent);
+  font-weight: 550;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--accent-border);
+  transition: color 0.18s ease, text-decoration-color 0.18s ease;
+}
+
+.bento-body p a:hover {
+  text-decoration-color: var(--accent);
+}
+
 /* Visual 1: Range extraction bar */
 .range-meter {
   background: var(--bg-elevated);
@@ -1897,6 +1910,12 @@ main,
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 3px;
+  text-decoration-color: var(--accent-border);
+  transition: color 0.18s ease, text-decoration-color 0.18s ease;
+}
+
+.faq-item p a:hover {
+  text-decoration-color: var(--accent);
 }
 
 /* Footer */
@@ -1925,6 +1944,55 @@ main,
 
 .footer-links a:hover {
   color: var(--accent);
+}
+
+.footer-thanks {
+  margin-top: 20px;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+
+.footer-thanks-label {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.footer-thanks p {
+  min-width: 0;
+}
+
+.footer-thanks code {
+  font-size: 0.88em;
+}
+
+.footer-thanks a {
+  color: var(--ink);
+  font-weight: 550;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--accent-border);
+  transition: color 0.18s ease, text-decoration-color 0.18s ease;
+}
+
+.footer-thanks a:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
 }
 
 .footer-disclaimer {
@@ -2096,6 +2164,13 @@ main,
 
   .flow-board {
     padding: 18px;
+  }
+
+  .footer-thanks {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px 14px;
   }
 }
 

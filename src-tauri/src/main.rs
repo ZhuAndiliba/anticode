@@ -6379,6 +6379,14 @@ async fn mobile_link_unpair(
 }
 
 #[tauri::command]
+async fn open_baocode_url(app: AppHandle, url: Option<String>) -> CommandResult<()> {
+    let safe_url = mobile_link::pairing::sanitize_baocode_url(url.as_deref());
+    app.opener()
+        .open_url(safe_url, None::<&str>)
+        .map_err(|err| error(anyhow::Error::from(err)))
+}
+
+#[tauri::command]
 async fn remote_workspace_status(
     state: State<'_, AppState>,
 ) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
@@ -6948,6 +6956,7 @@ fn main() {
             mobile_link_cancel_pairing,
             mobile_link_resolve_pairing,
             mobile_link_unpair,
+            open_baocode_url,
             remote_workspace_status,
             remote_workspace_update_host_config,
             remote_workspace_create_invite,

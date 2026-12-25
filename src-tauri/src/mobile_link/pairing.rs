@@ -24,8 +24,43 @@ pub const DEFAULT_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
 pub const DEFAULT_DIRECT_PORT: u16 = 47_500;
 pub const DEFAULT_RELAYS: &[&str] = &["https://relay-hk1.baocode.dev"];
 pub const DEFAULT_PUSH_ENDPOINT: &str = "https://push.baocode.dev/v1/push";
+pub const BAOCODE_WEBSITE_URL: &str = "https://baocode.dev";
+pub const BAOCODE_GITHUB_URL: &str = "https://github.com/baocode-dev/baocode";
 
 const SAFETY_CODE_DOMAIN: &[u8] = b"baocode-safety-v2";
+
+/// Restricts external BaoCode links opened from the desktop UI to official HTTPS origins.
+pub fn sanitize_baocode_url(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BAOCODE_WEBSITE_URL.to_owned();
+    };
+    let Ok(parsed) = url::Url::parse(candidate) else {
+        return BAOCODE_WEBSITE_URL.to_owned();
+    };
+    if parsed.scheme() != "https" {
+        return BAOCODE_WEBSITE_URL.to_owned();
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return BAOCODE_WEBSITE_URL.to_owned();
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return BAOCODE_WEBSITE_URL.to_owned();
+    };
+    let allowed = match host.as_str() {
+        "baocode.dev" | "www.baocode.dev" => true,
+        "github.com" | "www.github.com" => {
+            let path_lower = parsed.path().to_ascii_lowercase();
+            path_lower == "/baocode-dev/baocode"
+                || path_lower.starts_with("/baocode-dev/baocode/")
+        }
+        _ => false,
+    };
+    if allowed {
+        parsed.to_string()
+    } else {
+        BAOCODE_WEBSITE_URL.to_owned()
+    }
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -598,5 +633,65 @@ mod tests {
         ];
         let addrs = select_advertised_addrs(&discovered, None);
         assert_eq!(addrs, vec!["192.168.1.20:47500", "203.0.113.5:47500"]);
+    }
+
+    #[test]
+    fn sanitize_baocode_url_enforces_strict_allowlist() {
+        assert_eq!(
+            sanitize_baocode_url(Some(BAOCODE_WEBSITE_URL)),
+            "https://baocode.dev/"
+        );
+        assert_eq!(
+            sanitize_baocode_url(Some("  https://baocode.dev/download?os=ios#testflight  ")),
+            "https://baocode.dev/download?os=ios#testflight"
+        );
+        assert_eq!(
+            sanitize_baocode_url(Some("https://www.baocode.dev/docs")),
+            "https://www.baocode.dev/docs"
+        );
+        assert_eq!(
+            sanitize_baocode_url(Some(BAOCODE_GITHUB_URL)),
+            "https://github.com/baocode-dev/baocode"
+        );
+        assert_eq!(
+            sanitize_baocode_url(Some("https://github.com/baocode-dev/baocode/releases")),
+            "https://github.com/baocode-dev/baocode/releases"
+        );
+        assert_eq!(
+            sanitize_baocode_url(Some("https://WWW.GITHUB.COM/BaoCode-Dev/BaoCode/issues")),
+            "https://www.github.com/BaoCode-Dev/BaoCode/issues"
+        );
+
+        for rejected in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("not-a-url"),
+            Some("http://baocode.dev"),
+            Some("http://github.com/baocode-dev/baocode"),
+            Some("javascript:alert(1)"),
+            Some("file:///etc/passwd"),
+            Some("data:text/html,<script>alert(1)</script>"),
+            Some("https://user:pass@baocode.dev"),
+            Some("https://user@github.com/baocode-dev/baocode"),
+            Some("https://baocode.dev@evil.example"),
+            Some("https://baocode.dev:8443/"),
+            Some("https://github.com:8443/baocode-dev/baocode"),
+            Some("https://evil.example"),
+            Some("https://evil.baocode.dev"),
+            Some("https://baocode.dev.evil.example"),
+            Some("https://notgithub.com/baocode-dev/baocode"),
+            Some("https://github.com/baocode-dev/baocode-evil"),
+            Some("https://github.com/baocode-dev/baocode2"),
+            Some("https://github.com/baocode-dev"),
+            Some("https://github.com/other/repo"),
+            Some("https://github.com/baocode-dev/baocode/../other"),
+        ] {
+            assert_eq!(
+                sanitize_baocode_url(rejected),
+                BAOCODE_WEBSITE_URL,
+                "expected fallback for {rejected:?}"
+            );
+        }
     }
 }

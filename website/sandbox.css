@@ -2260,6 +2260,71 @@
   flex-wrap: wrap;
 }
 
+.ac-baocode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.ac-baocode-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  min-width: 0;
+}
+
+.ac-baocode-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+}
+
+.ac-baocode-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elevated);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.ac-baocode-pill:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-subtle);
+  color: var(--ink);
+}
+
+.ac-baocode-pill.is-primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.ac-baocode-pill.is-primary:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
 .ac-relay-box {
   display: flex;
   flex-direction: column;
@@ -2337,6 +2402,15 @@
 
   .ac-settings-grid {
     grid-template-columns: 1fr;
+    flex: none;
+    min-height: auto;
+  }
+
+  .ac-settings-col,
+  .ac-xdev-card,
+  .ac-xdev-body {
+    flex: none;
+    min-height: auto;
   }
 }
 
@@ -2424,9 +2498,19 @@
     flex-direction: column;
   }
 
+  .ac-pane-page {
+    flex: none;
+    min-height: auto;
+    overflow: visible;
+  }
+
   .ac-qr-layout {
     flex-direction: column;
     align-items: flex-start;
+  }
+
+  .ac-qr-info {
+    width: 100%;
   }
 }
 

@@ -63,7 +63,7 @@
 | 多环境连接 | 本机直连、Windows WSL2 自动发现（免配 `sshd`）与内置纯 Rust SSH，不读写 `~/.ssh` |
 | 官方 LS 管理 | 全 5 平台按需提取（验 SHA-256）或免下载导入；推荐 `v2.43.0`，支持共享/隔离双开与回滚 |
 | 远程电脑接管 | 经 TLS 1.3 接入主力机，启动时或顶栏一键在本机与远程电脑间切换，界面本地原生渲染 |
-| 手机互联 | BaoCode Link v2（Iroh P2P），扫码看对话、审批工具与 `ask_question`、撤 Diff 及看 Swarm |
+| 手机互联 | 实现 `BaoCode Link v2`（Iroh P2P），手机端前往 [BaoCode 官网](https://baocode.dev) 下载；支持扫码看对话、审批、`ask_question`、撤 Diff 及看 Swarm |
 | 工作台与预览 | 预览 / 文件（全文搜） / Git / 终端 / 用量 / Swarm 6 签页；支持 Monaco 及多格式/媒体预览 |
 | 对话与后台任务 | 多目录工作区、长对话虚拟滚动、子智能体侧滑层、单对话审批策略、回复语言与可停止的后台任务胶囊 |
 | 3D Swarm 与用量 | 原生 Swarm 协议与暗色适配 3D 蜂巢；实时 5 小时 / 周限额、三层动态定价、缓存保活与自动压缩阈值 |
@@ -107,7 +107,7 @@ Windows 会自动扫描本机 WSL2 发行版（也可手动刷新）。远程 Li
 
 电脑接管电脑时，先在主力机「设置 → 远程电脑」开启服务，生成 8 位一次性配对码或 `anticode://connect?d=...` 邀请；再到另一台电脑的启动入口或顶栏切换器输入配对码接入，之后即可在本机和已配对远程电脑间切换。
 
-手机连接电脑时，在「设置 → 手机互联」开启服务，用手机扫 `baocode://pair?d=...` 二维码并核对 12 位安全码完成配对。链路优先局域网直连或 P2P 打洞，受限网络自动走默认或自建加密中继。
+手机连接电脑时，先前往 [BaoCode 官网](https://baocode.dev) 下载手机端 App（提供 Android APK 与 iOS TestFlight 指引），再在电脑端「设置 → 手机互联」开启服务，用手机扫 `baocode://pair?d=...` 二维码并核对 12 位安全码完成配对。链路优先局域网直连或 P2P 打洞，受限网络自动走默认或自建加密中继。
 
 ### 4. 安装主题与桌面插件
 
@@ -207,6 +207,12 @@ website/                       零构建依赖静态官网（部署至 GitHub Pa
 ## 参与贡献
 
 欢迎提交 Issue 和 PR，仓库已内置中文模板（[Issue 模板](.github/ISSUE_TEMPLATE/) 与 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)）。反馈问题请附上桌面系统、应用版本、目标环境（本机 / WSL2 / SSH / 远程电脑 / 手机）、复现步骤与脱敏错误信息，切勿附上 SSH 私钥、密码、账号令牌、配对码或登录回调。提交代码前请运行 `npm test`、`npm run test:plugins`、`npm run lint:ui`、`npm run build` 与 `cargo test --manifest-path src-tauri/Cargo.toml`。
+
+## 致谢
+
+特别感谢开源项目 **[BaoCode](https://github.com/baocode-dev/baocode)**（官网：[baocode.dev](https://baocode.dev)）。AntiCode 的手机互联模块直接实现了 `BaoCode Link v2` 协议并复用 BaoCode 手机客户端，默认跨网中继同样依托 BaoCode 社区节点，部分桌面工作台的交互细节也受其启发。
+
+BaoCode 本身是一款基于 Flutter 与 Rust / Iroh P2P 构建的开源 AI 编程代理桌面控制面与手机客户端，支持 Claude Code、Antigravity 等开发工具。使用手机互联功能时，请前往 [BaoCode 官网](https://baocode.dev) 获取 Android APK / iOS TestFlight 客户端，也欢迎体验 BaoCode 原项目并在 [GitHub](https://github.com/baocode-dev/baocode) 给原作者点 Star 支持。
 
 ## 协议与声明
 

@@ -5,7 +5,9 @@ import {
   Bell,
   Check,
   Copy,
+  ExternalLink,
   Globe,
+  Heart,
   QrCode,
   RefreshCw,
   ShieldCheck,
@@ -31,6 +33,9 @@ export type SettingsMobileLinkTabProps = {
   searchQuery?: string;
   onConnectedCountChange?: (count: number) => void;
 };
+
+const BAOCODE_WEBSITE_URL = "https://baocode.dev";
+const BAOCODE_GITHUB_URL = "https://github.com/baocode-dev/baocode";
 
 const RELAY_MODE_OPTIONS: ReadonlyArray<{
   value: MobileRelayMode;
@@ -238,6 +243,20 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
     }, 1800);
   }
 
+  async function handleOpenBaocodeUrl(url: string) {
+    setErrorMsg(null);
+    try {
+      await invoke("open_baocode_url", { url });
+    } catch {
+      try {
+        await copyText(url);
+        setErrorMsg(`无法自动打开浏览器，已将链接复制到剪贴板：${url}`);
+      } catch {
+        setErrorMsg(`无法自动打开浏览器，请手动访问：${url}`);
+      }
+    }
+  }
+
   async function handleUnpair(phone: PairedPhone) {
     const ok = await askConfirm({
       title: `取消与「${phone.name}」配对？`,
@@ -345,6 +364,69 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
         )}
       </Show>
 
+      <div class="settings-card mobile-link-baocode-card">
+        <div class="settings-card-head">
+          <div class="settings-card-title">
+            <Heart size={ICON_SIZE.sm} aria-hidden="true" />
+            <h3>获取手机端 · 致谢 BaoCode</h3>
+          </div>
+          <span class="mobile-link-badge">Android · iOS</span>
+        </div>
+
+        <div class="mobile-link-baocode-body">
+          <p>
+            AntiCode 手机互联基于开源项目 <strong>BaoCode</strong> 的 <code>BaoCode Link v2</code>{" "}
+            协议实现，直接复用 <strong>BaoCode 手机客户端</strong>{" "}
+            扫码连接（默认跨网中继亦依托 BaoCode 社区节点，可在下方切换为仅直连或自建中继），部分工作台交互设计也受其启发。
+          </p>
+          <p>
+            手机端（Android APK / iOS TestFlight）请前往 BaoCode 官网按指引获取。感谢 BaoCode
+            团队的开源工作，欢迎访问其开源仓库支持原项目。
+          </p>
+        </div>
+
+        <div class="mobile-link-baocode-actions">
+          <button
+            type="button"
+            class="primary compact"
+            onClick={() => void handleOpenBaocodeUrl(BAOCODE_WEBSITE_URL)}
+          >
+            <ExternalLink size={ICON_SIZE.sm} aria-hidden="true" />
+            前往 BaoCode 官网下载手机端
+          </button>
+          <button
+            type="button"
+            class="secondary compact"
+            onClick={() => void handleOpenBaocodeUrl(BAOCODE_GITHUB_URL)}
+          >
+            <ExternalLink size={ICON_SIZE.sm} aria-hidden="true" />
+            访问 BaoCode GitHub
+          </button>
+          <button
+            type="button"
+            class="secondary compact"
+            onClick={() => void handleCopy("baocode-url", BAOCODE_WEBSITE_URL)}
+          >
+            <Show
+              when={copiedKey() === "baocode-url"}
+              fallback={<Copy size={ICON_SIZE.sm} aria-hidden="true" />}
+            >
+              <Check size={ICON_SIZE.sm} aria-hidden="true" />
+            </Show>
+            {copiedKey() === "baocode-url" ? "已复制下载网址" : "复制下载网址"}
+          </button>
+        </div>
+
+        <div class="mobile-link-meta-row">
+          <span>
+            官网：<span class="mobile-link-mono">{BAOCODE_WEBSITE_URL}</span>
+          </span>
+          <span>
+            GitHub：<span class="mobile-link-mono">{BAOCODE_GITHUB_URL}</span>
+          </span>
+        </div>
+      </div>
+
       <div class="settings-card">
         <div class="settings-card-head">
           <div class="settings-card-title">
@@ -398,7 +480,7 @@ export function SettingsMobileLinkTab(props: SettingsMobileLinkTabProps) {
             <div class="mobile-link-pair-info">
               <ol class="mobile-link-steps">
                 <li>
-                  在手机上打开 <strong>BaoCode</strong> App，点击「添加电脑 / 扫码配对」。
+                  在手机上打开 <strong>BaoCode</strong> App，点击「添加电脑 / 扫码配对」（如尚未安装，请先点击上方按钮前往 BaoCode 官网获取）。
                 </li>
                 <li>扫描左侧二维码（或复制配对链接粘贴），核对 12 位安全码一致即可完成配对。</li>
                 <li>配对后即可在手机上实时查看会话流、批准命令/文件操作、浏览代码与 Diff 撤销、切换模型与查看额度。</li>
