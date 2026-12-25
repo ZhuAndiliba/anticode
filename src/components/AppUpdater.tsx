@@ -5,10 +5,11 @@ import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, appUpdaterText as zh, messages } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
-import type { UpdateChannel } from "../types";
+import { normalizeUpdateChannel, type UpdateChannel } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { ICON_SIZE } from "./ui";
 import {
+  extractUpdaterErrorDetail,
   resolveUpdateCheck,
   shouldSurfaceUpdaterStatus,
   type FallbackUpdateCheck,
@@ -23,8 +24,54 @@ const [sharedStage, setSharedStage] = createSignal<"checking" | "downloading" | 
 const [sharedMessage, setSharedMessage] = createSignal("");
 const [sharedCheckFailed, setSharedCheckFailed] = createSignal(false);
 const [sharedPercent, setSharedPercent] = createSignal<number>();
+const [sharedLocalChannel, setSharedLocalChannel] = createSignal<UpdateChannel>("stable");
+const [sharedSavingChannel, setSharedSavingChannel] = createSignal(false);
 let autoCheckStarted = false;
 let latestCheckSeq = 0;
+
+export function currentLocalUpdateChannel(): UpdateChannel {
+  return sharedLocalChannel();
+}
+
+export function isSavingUpdateChannel(): boolean {
+  return sharedSavingChannel();
+}
+
+export async function loadLocalUpdateChannel(): Promise<UpdateChannel> {
+  try {
+    const raw = await invoke<string>("get_local_update_channel");
+    const normalized = normalizeUpdateChannel(raw);
+    setSharedLocalChannel(normalized);
+    return normalized;
+  } catch {
+    return sharedLocalChannel();
+  }
+}
+
+export async function switchLocalUpdateChannel(next: UpdateChannel): Promise<boolean> {
+  const target = normalizeUpdateChannel(next);
+  if (isAppUpdaterInstalling() || sharedSavingChannel()) return false;
+  const prev = sharedLocalChannel();
+  if (target === prev) return true;
+  setSharedSavingChannel(true);
+  setSharedLocalChannel(target);
+  setSharedMessage("");
+  setSharedCheckFailed(false);
+  try {
+    const saved = await invoke<string>("set_local_update_channel", { channel: target });
+    const normalized = normalizeUpdateChannel(saved);
+    setSharedLocalChannel(normalized);
+    void recheckUpdatesForChannel(normalized);
+    return true;
+  } catch (err) {
+    setSharedLocalChannel(prev);
+    const detail = extractUpdaterErrorDetail(err);
+    setSharedMessage(detail ? t.switchChannelErrorDetail(detail) : t.switchChannelError);
+    return false;
+  } finally {
+    setSharedSavingChannel(false);
+  }
+}
 
 export function isAppUpdaterInstalling(): boolean {
   const s = sharedStage();
@@ -193,6 +240,7 @@ export function AppUpdater(
   };
 
   onMount(() => {
+    void loadLocalUpdateChannel();
     if (props.autoCheck !== false && !autoCheckStarted) {
       autoCheckStarted = true;
       void checkForUpdate(false);
@@ -235,7 +283,7 @@ export function AppUpdater(
                   {zh.strong}
                   {messages.brand.version}
                 </strong>
-                <Show when={props.channel === "dev"}>
+                <Show when={(props.channel ?? sharedLocalChannel()) === "dev"}>
                   <span class="ag-badge ag-badge--accent">{t.channelBadgeDev}</span>
                 </Show>
               </div>

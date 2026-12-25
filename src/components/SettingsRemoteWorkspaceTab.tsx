@@ -221,7 +221,13 @@ export function SettingsRemoteWorkspaceTab(props: SettingsRemoteWorkspaceTabProp
   async function handleDisconnect() {
     await runAction(
       "disconnect",
-      () => localInvoke<RemoteWorkspaceStatus>("remote_workspace_disconnect"),
+      async () => {
+        await localInvoke<RemoteWorkspaceStatus>("remote_workspace_disconnect");
+        return localInvoke<RemoteWorkspaceStatus>("remote_workspace_update_startup_prefs", {
+          startupMode: null,
+          lastTarget: "local",
+        });
+      },
       { notifyConnection: true },
     );
   }

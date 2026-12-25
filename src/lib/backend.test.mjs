@@ -6,7 +6,10 @@ test("LOCAL_ONLY_COMMANDS keeps remote control and window shell commands local",
   assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_connect"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_disconnect"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_status"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_update_startup_prefs"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("claim_close_request"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("get_local_update_channel"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("set_local_update_channel"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("check_app_update"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("install_app_update"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("check_github_release_fallback"), true);

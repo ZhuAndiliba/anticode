@@ -67,7 +67,13 @@ import {
   type TargetKind,
   type UserQuotaSummary,
 } from "../types";
-import { AppUpdater, isAppUpdaterInstalling, recheckUpdatesForChannel } from "./AppUpdater";
+import {
+  AppUpdater,
+  currentLocalUpdateChannel,
+  isAppUpdaterInstalling,
+  isSavingUpdateChannel,
+  switchLocalUpdateChannel,
+} from "./AppUpdater";
 import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
@@ -98,7 +104,7 @@ import {
 
 export type ExtendedAppSettings = AppSettings;
 
-type SettingsTab =
+export type SettingsTab =
   | "clients"
   | "ssh"
   | "workflow"
@@ -336,6 +342,7 @@ export type SettingsViewProps = {
   activeHost?: string;
   availableModels?: readonly ComposerModel[];
   initialLsHost?: string;
+  initialTab?: SettingsTab;
   onBack: () => void;
   onOpenWorkspace: (alias: string) => void;
   onConnect: (alias: string, options?: { isolated?: boolean }) => Promise<void>;
@@ -360,7 +367,12 @@ export type SettingsViewProps = {
 };
 
 export function SettingsView(props: SettingsViewProps) {
-  const [activeTab, setActiveTab] = createSignal<SettingsTab>("clients");
+  const [activeTab, setActiveTab] = createSignal<SettingsTab>(props.initialTab ?? "clients");
+  createEffect(() => {
+    if (props.initialTab) {
+      setActiveTab(props.initialTab);
+    }
+  });
   const [mobileConnectedCount, setMobileConnectedCount] = createSignal(0);
   const [settingsSearch, setSettingsSearch] = createSignal("");
   const [filter, setFilter] = createSignal<ClientFilter>("all");
@@ -957,7 +969,7 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
-  async function saveSettingsPatch(patch: Partial<ExtendedAppSettings>): Promise<boolean> {
+  async function updateSettings(patch: Partial<ExtendedAppSettings>): Promise<void> {
     const next: ExtendedAppSettings = { ...props.settings, ...patch };
     setSavingSettings(true);
     setSettingsError("");
@@ -967,17 +979,11 @@ export function SettingsView(props: SettingsViewProps) {
       props.onSettingsSaved(saved);
       setSettingsSavedHint(zh.updateSettings);
       setTimeout(() => setSettingsSavedHint(""), 1800);
-      return true;
     } catch (err) {
       setSettingsError(zh.updateSettings2(String(err)));
-      return false;
     } finally {
       setSavingSettings(false);
     }
-  }
-
-  async function updateSettings(patch: Partial<ExtendedAppSettings>): Promise<void> {
-    await saveSettingsPatch(patch);
   }
 
   async function restoreHiddenProject(hostAlias: string, projectPath: string) {
@@ -3049,18 +3055,13 @@ export function SettingsView(props: SettingsViewProps) {
                   <CustomSelect
                     class="settings-select"
                     ariaLabel={zh.updateChannelLabel}
-                    value={normalizeUpdateChannel(props.settings.updateChannel)}
+                    value={currentLocalUpdateChannel()}
                     options={UPDATE_CHANNEL_OPTIONS}
-                    disabled={savingSettings() || isAppUpdaterInstalling()}
+                    disabled={isSavingUpdateChannel() || isAppUpdaterInstalling()}
                     onChange={(value) => {
                       const next = normalizeUpdateChannel(value);
-                      if (next === normalizeUpdateChannel(props.settings.updateChannel)) return;
-                      void (async () => {
-                        const ok = await saveSettingsPatch({ updateChannel: next });
-                        if (ok) {
-                          void recheckUpdatesForChannel(next);
-                        }
-                      })();
+                      if (next === currentLocalUpdateChannel()) return;
+                      void switchLocalUpdateChannel(next);
                     }}
                   />
                 </div>
@@ -3068,7 +3069,7 @@ export function SettingsView(props: SettingsViewProps) {
                 <AppUpdater
                   variant="panel"
                   autoCheck={false}
-                  channel={normalizeUpdateChannel(props.settings.updateChannel)}
+                  channel={currentLocalUpdateChannel()}
                 />
               </div>
             </section>

@@ -39,8 +39,8 @@ use std::{
     time::Duration,
 };
 use store::{
-    PersistedRemoteWorkspace, RemoteHostConfig, SavedRemoteProfile, TrustedClientDevice,
-    load_store, save_store,
+    PersistedRemoteWorkspace, RemoteHostConfig, RemoteStartupMode, SavedRemoteProfile,
+    TrustedClientDevice, load_store, save_store,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -136,6 +136,9 @@ pub struct RemoteWorkspaceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_session: Option<RemoteClientSessionView>,
     pub saved_profiles: Vec<SavedRemoteProfileView>,
+    pub startup_mode: RemoteStartupMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -360,6 +363,8 @@ impl RemoteWorkspaceManager {
             connected_clients,
             client_session: inner.active_client.as_ref().map(|c| c.view.clone()),
             saved_profiles,
+            startup_mode: inner.persisted.startup_mode,
+            last_target: inner.persisted.last_target.clone(),
         })
     }
 
@@ -1090,6 +1095,7 @@ impl RemoteWorkspaceManager {
                     last_connected_ms: now,
                 },
             );
+            inner.persisted.last_target = Some(profile_id.clone());
             self.persist_locked(&inner).await?;
         }
 
@@ -1231,6 +1237,38 @@ impl RemoteWorkspaceManager {
         self.notify_ui().await;
     }
 
+    pub async fn update_startup_preferences(
+        self: &Arc<Self>,
+        startup_mode: Option<RemoteStartupMode>,
+        last_target: Option<String>,
+    ) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(mode) = startup_mode {
+                inner.persisted.startup_mode = mode;
+            }
+            if let Some(target_raw) = last_target {
+                let trimmed = target_raw.trim();
+                if trimmed.is_empty() {
+                    inner.persisted.last_target = None;
+                } else if trimmed.eq_ignore_ascii_case("local") {
+                    inner.persisted.last_target = Some("local".to_owned());
+                } else if inner
+                    .persisted
+                    .saved_profiles
+                    .iter()
+                    .any(|p| p.id == trimmed)
+                {
+                    inner.persisted.last_target = Some(trimmed.to_owned());
+                }
+            }
+            self.persist_locked(&inner).await?;
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
     pub async fn remove_saved_profile(
         self: &Arc<Self>,
         profile_id: &str,
@@ -1239,6 +1277,9 @@ impl RemoteWorkspaceManager {
         let should_disconnect = {
             let mut inner = self.inner.lock().await;
             inner.persisted.saved_profiles.retain(|p| p.id != profile_id);
+            if inner.persisted.last_target.as_deref() == Some(profile_id) {
+                inner.persisted.last_target = None;
+            }
             self.persist_locked(&inner).await?;
             inner
                 .active_client
@@ -1462,6 +1503,7 @@ mod tests {
         let session_view = connected.client_session.expect("connected session");
         assert_eq!(session_view.host_name, "家里 Mac Studio");
         let saved_profile_id = session_view.profile_id.clone();
+        assert_eq!(connected.last_target.as_deref(), Some(saved_profile_id.as_str()));
 
         // 3. Unary + streaming remote invoke
         let (stx, mut srx) = mpsc::unbounded_channel();
@@ -1508,5 +1550,63 @@ mod tests {
         host_mgr.stop_host_server().await;
         let _ = std::fs::remove_dir_all(host_dir);
         let _ = std::fs::remove_dir_all(client_dir);
+    }
+
+    #[tokio::test]
+    async fn startup_preferences_persist_and_clear_on_profile_removal() {
+        let dir = std::env::temp_dir().join(format!("rw-startup-prefs-{}", Uuid::new_v4()));
+        let mgr = RemoteWorkspaceManager::new(dir.clone());
+        let initial = mgr.status().await.unwrap();
+        assert_eq!(initial.startup_mode, RemoteStartupMode::Ask);
+        assert_eq!(initial.last_target, None);
+
+        {
+            let mut inner = mgr.inner.lock().await;
+            inner.persisted.saved_profiles.push(SavedRemoteProfile {
+                id: "prof-home".into(),
+                host_id: "host-home".into(),
+                name: "家里 Mac".into(),
+                address: "10.0.0.8:47600".into(),
+                fingerprint: "aa:bb".into(),
+                client_id: "cli-1".into(),
+                token: "tok-1".into(),
+                last_connected_ms: 1000,
+            });
+            mgr.persist_locked(&inner).await.unwrap();
+        }
+
+        let updated = mgr
+            .update_startup_preferences(Some(RemoteStartupMode::Last), Some("prof-home".into()))
+            .await
+            .unwrap();
+        assert_eq!(updated.startup_mode, RemoteStartupMode::Last);
+        assert_eq!(updated.last_target.as_deref(), Some("prof-home"));
+
+        // Reload from disk with a fresh manager instance
+        let reloaded_mgr = RemoteWorkspaceManager::new(dir.clone());
+        let reloaded = reloaded_mgr.status().await.unwrap();
+        assert_eq!(reloaded.startup_mode, RemoteStartupMode::Last);
+        assert_eq!(reloaded.last_target.as_deref(), Some("prof-home"));
+
+        // Unknown profile target is ignored while mode updates cleanly
+        let ignored = reloaded_mgr
+            .update_startup_preferences(Some(RemoteStartupMode::Local), Some("non-existent".into()))
+            .await
+            .unwrap();
+        assert_eq!(ignored.startup_mode, RemoteStartupMode::Local);
+        assert_eq!(ignored.last_target.as_deref(), Some("prof-home"));
+
+        // Removing the referenced profile clears last_target
+        let after_rm = reloaded_mgr.remove_saved_profile("prof-home").await.unwrap();
+        assert_eq!(after_rm.last_target, None);
+
+        // Explicitly recording "local" works even without profiles
+        let local_target = reloaded_mgr
+            .update_startup_preferences(None, Some("LOCAL".into()))
+            .await
+            .unwrap();
+        assert_eq!(local_target.last_target.as_deref(), Some("local"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

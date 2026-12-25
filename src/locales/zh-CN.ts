@@ -69,6 +69,8 @@ export const appUpdate = {
   },
   channelBadgeDev: "测试版通道",
   channelTagDev: "dev 测试版",
+  switchChannelError: "切换更新通道失败，请稍后重试。",
+  switchChannelErrorDetail: (detail: string) => `切换更新通道失败：${detail}`,
   checkError: "无法检查更新。请稍后重试，或前往 GitHub 发布页面查看。",
   install: "安装并重启",
   downloadRelease: "前往 GitHub Releases 下载",
@@ -1175,6 +1177,48 @@ export const artifactViewerModalText = {
 export const appUpdaterText = {
   strong: "AntiCode ",
   updaterPanelSub: "检查并安装最新桌面客户端版本。",
+};
+
+export const environmentSwitcherText = {
+  localLabel: "本机",
+  localFullTitle: "本机工作区",
+  localDesc: "使用当前这台电脑上的项目目录、终端与语言服务器",
+  remotePrefix: "远程",
+  switching: "正在切换…",
+  connectingTo: (name: string) => `正在连接 ${name}…`,
+  pillTitleLocal: "当前为本机工作区（点击切换远程电脑）",
+  pillTitleRemote: (hostName: string, address: string) =>
+    `正在远程操控 ${hostName}（${address} · TLS 1.3 加密），点击切换`,
+  ariaSwitchEnv: "切换工作环境",
+  activeRemoteHeader: (hostName: string) => `正在远程操控：${hostName}`,
+  tlsBadge: "TLS 1.3",
+  refreshSync: "刷新同步",
+  switchToLocal: "切回本机",
+  sectionEnvironments: "工作环境",
+  sectionRemoteHosts: "已保存的远程电脑",
+  emptySavedRemotes: "尚未配对远程电脑，可在下方添加或扫码/粘贴连接码配对。",
+  badgeCurrent: "当前",
+  badgeConnected: "已连接",
+  badgeLastUsed: "上次使用",
+  startupLabel: "启动偏好",
+  startupAsk: "每次询问",
+  startupLast: "延续上次",
+  startupLocal: "始终本机",
+  startupAskFull: "每次启动询问",
+  startupLastFull: "自动进入上次选择",
+  startupLocalFull: "总是直接进本机",
+  manageRemoteAction: "连接新远程电脑 / 管理共享…",
+  connectNewRemoteAction: "连接新远程电脑…",
+  modalStartupTitle: "选择工作环境",
+  modalStartupSubtitle: "选择本次要进入的 AntiCode 工作区；选定前不会启动本机语言服务器。",
+  modalSwitchTitle: "切换工作环境",
+  modalSwitchSubtitle: "在本机工作区与已配对的远程电脑之间随时切换。",
+  autoConnectingBanner: (name: string, address: string) =>
+    `正在自动连接上次使用的远程电脑：${name}（${address}）…`,
+  useLocalInstead: "改用本机",
+  lastConnectedPrefix: "上次连接：",
+  relativeJustNow: "刚刚",
+  relativeUnknown: "未知",
 };
 
 export const btwSideChatText = {

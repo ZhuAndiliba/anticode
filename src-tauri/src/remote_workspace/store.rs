@@ -104,6 +104,15 @@ pub struct SavedRemoteProfile {
     pub last_connected_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteStartupMode {
+    #[default]
+    Ask,
+    Last,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedRemoteWorkspace {
@@ -116,6 +125,11 @@ pub struct PersistedRemoteWorkspace {
     pub saved_profiles: Vec<SavedRemoteProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_snapshot: Option<WorkspaceHandoffSnapshot>,
+    #[serde(default)]
+    pub startup_mode: RemoteStartupMode,
+    /// `"local"` or a saved profile id indicating the last explicitly selected environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_target: Option<String>,
 }
 
 impl Default for PersistedRemoteWorkspace {
@@ -127,6 +141,8 @@ impl Default for PersistedRemoteWorkspace {
             trusted_clients: Vec::new(),
             saved_profiles: Vec::new(),
             handoff_snapshot: None,
+            startup_mode: RemoteStartupMode::Ask,
+            last_target: None,
         }
     }
 }

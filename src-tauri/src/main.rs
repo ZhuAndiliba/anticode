@@ -322,11 +322,17 @@ async fn log_frontend_error(message: String) -> CommandResult<()> {
 }
 
 async fn resolve_update_channel(
+    app: &AppHandle,
     state: &AppState,
     channel: Option<String>,
 ) -> updater::UpdateChannel {
     if let Some(raw) = channel {
         return updater::UpdateChannel::parse(Some(&raw));
+    }
+    if let Ok(config_dir) = app.path().app_config_dir()
+        && let Some(local_channel) = updater::load_local_update_channel(&config_dir).await
+    {
+        return local_channel;
     }
     let saved = state
         .ssh
@@ -338,13 +344,38 @@ async fn resolve_update_channel(
 }
 
 #[tauri::command]
+async fn get_local_update_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<updater::UpdateChannel> {
+    Ok(resolve_update_channel(&app, &state, None).await)
+}
+
+#[tauri::command]
+async fn set_local_update_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel: String,
+) -> CommandResult<updater::UpdateChannel> {
+    let parsed = updater::UpdateChannel::parse(Some(&channel));
+    let _guard = state.draft_storage.lock().await;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| error(anyhow::Error::from(err)))?;
+    updater::save_local_update_channel(&config_dir, parsed)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn check_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
     channel: Option<String>,
     timeout_ms: Option<u64>,
 ) -> CommandResult<Option<updater::SignedUpdateInfo>> {
-    let effective_channel = resolve_update_channel(&state, channel).await;
+    let effective_channel = resolve_update_channel(&app, &state, channel).await;
     updater::check_signed_update(&app, &state.pending_update, effective_channel, timeout_ms)
         .await
         .map_err(error)
@@ -363,10 +394,11 @@ async fn install_app_update(
 
 #[tauri::command]
 async fn check_github_release_fallback(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel: Option<String>,
 ) -> CommandResult<updater::FallbackUpdateCheck> {
-    let effective_channel = resolve_update_channel(&state, channel).await;
+    let effective_channel = resolve_update_channel(&app, &state, channel).await;
     updater::check_github_latest_release_for_channel(effective_channel)
         .await
         .map_err(error)
@@ -5120,6 +5152,10 @@ const MENU_CLOSE_TAB_ID: &str = "menu_close_tab";
 const MENU_CLOSE_WINDOW_ID: &str = "menu_close_window";
 #[cfg(target_os = "macos")]
 const MENU_CLOSE_WINDOW_WIN_ID: &str = "menu_close_window_win";
+#[cfg(target_os = "macos")]
+const MENU_SWITCH_ENV_ID: &str = "menu_switch_environment";
+#[cfg(target_os = "macos")]
+const MENU_SWITCH_LOCAL_ID: &str = "menu_switch_local_environment";
 
 #[cfg(target_os = "macos")]
 fn setup_macos_app_menu(app: &tauri::App) -> Result<()> {
@@ -5159,6 +5195,10 @@ fn setup_macos_app_menu(app: &tauri::App) -> Result<()> {
         ],
     )?;
 
+    let switch_env_item =
+        MenuItem::with_id(app, MENU_SWITCH_ENV_ID, "切换工作环境…", true, None::<&str>)?;
+    let switch_local_item =
+        MenuItem::with_id(app, MENU_SWITCH_LOCAL_ID, "切回本机工作区", true, None::<&str>)?;
     let close_tab_item =
         MenuItem::with_id(app, MENU_CLOSE_TAB_ID, "关闭标签页", true, Some("CmdOrCtrl+W"))?;
     let close_window_item = MenuItem::with_id(
@@ -5168,7 +5208,18 @@ fn setup_macos_app_menu(app: &tauri::App) -> Result<()> {
         true,
         Some("Shift+CmdOrCtrl+W"),
     )?;
-    let file_menu = Submenu::with_items(app, "文件", true, &[&close_tab_item, &close_window_item])?;
+    let file_menu = Submenu::with_items(
+        app,
+        "文件",
+        true,
+        &[
+            &switch_env_item,
+            &switch_local_item,
+            &PredefinedMenuItem::separator(app)?,
+            &close_tab_item,
+            &close_window_item,
+        ],
+    )?;
 
     let edit_menu = Submenu::with_items(
         app,
@@ -5223,6 +5274,12 @@ fn setup_macos_app_menu(app: &tauri::App) -> Result<()> {
 
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| match event.id.as_ref() {
+        MENU_SWITCH_ENV_ID => {
+            let _ = app.emit("app:open-env-switcher", ());
+        }
+        MENU_SWITCH_LOCAL_ID => {
+            let _ = app.emit("app:switch-to-local-env", ());
+        }
         MENU_CLOSE_TAB_ID => {
             let _ = app.emit("app:close-active-tab", ());
         }
@@ -5242,6 +5299,8 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
         tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     };
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let switch_env_item =
+        MenuItem::with_id(app, "tray_switch_env", "切换工作环境…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(
         app,
         "tray_quit",
@@ -5249,7 +5308,7 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
         true,
         None::<&str>,
     )?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &switch_env_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("AntiCode")
@@ -5257,6 +5316,10 @@ fn setup_system_tray(app: &tauri::App) -> Result<bool> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_show" => show_main_window(app),
+            "tray_switch_env" => {
+                show_main_window(app);
+                let _ = app.emit("app:open-env-switcher", ());
+            }
             "tray_quit" => request_app_quit(app),
             _ => {}
         })
@@ -6049,6 +6112,19 @@ async fn remote_workspace_remove_profile(
 }
 
 #[tauri::command]
+async fn remote_workspace_update_startup_prefs(
+    state: State<'_, AppState>,
+    startup_mode: Option<remote_workspace::store::RemoteStartupMode>,
+    last_target: Option<String>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .update_startup_preferences(startup_mode, last_target)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn remote_workspace_proxy_invoke(
     state: State<'_, AppState>,
     command: String,
@@ -6283,6 +6359,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,
             log_frontend_error,
+            get_local_update_channel,
+            set_local_update_channel,
             check_app_update,
             install_app_update,
             check_github_release_fallback,
@@ -6454,6 +6532,7 @@ fn main() {
             remote_workspace_connect,
             remote_workspace_disconnect,
             remote_workspace_remove_profile,
+            remote_workspace_update_startup_prefs,
             remote_workspace_proxy_invoke,
             remote_workspace_proxy_stream,
             remote_workspace_get_handoff_snapshot,

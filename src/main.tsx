@@ -3,11 +3,13 @@ import "./styles/primitives.css";
 import {
   Channel,
   invoke,
+  isRemoteWorkspaceConnected,
   localInvoke,
   refreshRemoteWorkspaceSession,
   remoteSession,
   setRemoteWorkspaceSession,
 } from "./lib/backend";
+import { resolveRemoteStartupAction } from "./lib/remoteStartup";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { initPlatform, macDragRegion } from "./lib/platform";
@@ -201,7 +203,11 @@ import {
 } from "./components/ProjectSidebarTree";
 import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
-import { HostKindIcon, SettingsView } from "./components/SettingsView";
+import {
+  EnvironmentPickerModal,
+  EnvironmentSwitcherPill,
+} from "./components/EnvironmentSwitcher";
+import { HostKindIcon, SettingsView, type SettingsTab } from "./components/SettingsView";
 import { SshHostModal } from "./components/SshHostModal";
 import { WorkspaceModal, type WorkspaceModalMode } from "./components/WorkspaceModal";
 import { ThemeToggle } from "./components/ThemeToggle";
@@ -291,6 +297,9 @@ import {
   type PlanStepItem,
   type QuotaBucketItem,
   type QuotaPoolItem,
+  type RemoteStartupMode,
+  type RemoteWorkspaceStatus,
+  type SavedRemoteProfileView,
   type Sidebar,
   type SlashCommandItem,
   type StreamTelemetry,
@@ -1033,6 +1042,11 @@ function App() {
   const [view, setView] = createSignal<"workspace" | "overview" | "settings" | "plugin">("workspace");
   const [activePluginViewKey, setActivePluginViewKey] = createSignal<string | null>(null);
   const [settingsLsTarget, setSettingsLsTarget] = createSignal("");
+  const [settingsInitialTab, setSettingsInitialTab] = createSignal<SettingsTab | undefined>(undefined);
+  const [remoteStatus, setRemoteStatus] = createSignal<RemoteWorkspaceStatus | null>(null);
+  const [envModalMode, setEnvModalMode] = createSignal<"startup" | "switch" | null>(null);
+  const [envSwitchingId, setEnvSwitchingId] = createSignal<string | null>(null);
+  const [envSwitchError, setEnvSwitchError] = createSignal<string | null>(null);
   const [overviewInit, setOverviewInit] = createSignal<{
     subTab?: OverviewSubTab;
     eventFilter?: OverviewEventFilter;
@@ -1871,8 +1885,9 @@ function App() {
     setSshModalOpen(true);
   }
 
-  function openSettings(lsTarget = "") {
+  function openSettings(lsTarget = "", tab?: SettingsTab) {
     setSettingsLsTarget(lsTarget);
+    setSettingsInitialTab(tab);
     setView("settings");
   }
 
@@ -2390,7 +2405,24 @@ function App() {
     }
   }
 
+  let startupBootstrapped = false;
+  let envSwitchingActive = false;
+
+  async function finishBootstrapIntoWorkspace() {
+    if (startupBootstrapped) return;
+    startupBootstrapped = true;
+    await refresh();
+    await restoreStoredDrafts();
+  }
+
+  async function syncLocalRemoteStatus(): Promise<RemoteWorkspaceStatus | null> {
+    const st = await refreshRemoteWorkspaceSession();
+    if (st) setRemoteStatus(st);
+    return st;
+  }
+
   async function handleRemoteConnectionChanged(connected: boolean) {
+    startupBootstrapped = true;
     try {
       await invoke("unsubscribe_conversation", { subscriptionId: null }).catch(() => {});
     } catch {
@@ -2417,13 +2449,90 @@ function App() {
     }
   }
 
-  async function disconnectRemoteFromBanner() {
+  async function switchToLocalEnvironment() {
+    if (envSwitchingActive) return;
+    const wasConnected = isRemoteWorkspaceConnected();
+    const wasStartup = envModalMode() === "startup";
+    envSwitchingActive = true;
+    setEnvSwitchingId("local");
+    setEnvSwitchError(null);
     try {
-      const st = await localInvoke<{ clientSession?: null }>("remote_workspace_disconnect");
-      setRemoteWorkspaceSession(st?.clientSession ?? null);
-      await handleRemoteConnectionChanged(false);
+      if (wasConnected) {
+        const disconnected = await localInvoke<RemoteWorkspaceStatus>("remote_workspace_disconnect");
+        setRemoteStatus(disconnected);
+        setRemoteWorkspaceSession(disconnected.clientSession ?? null);
+      }
+      const updated = await localInvoke<RemoteWorkspaceStatus>(
+        "remote_workspace_update_startup_prefs",
+        { startupMode: null, lastTarget: "local" },
+      ).catch(() => null);
+      if (updated) {
+        setRemoteStatus(updated);
+        setRemoteWorkspaceSession(updated.clientSession ?? null);
+      }
+      setEnvModalMode(null);
+      if (wasConnected) {
+        await handleRemoteConnectionChanged(false);
+      } else if (wasStartup || !startupBootstrapped) {
+        await finishBootstrapIntoWorkspace();
+      }
+    } catch (err) {
+      const msg = String(err);
+      setEnvSwitchError(msg);
+      showToast(msg, "error");
+    } finally {
+      setEnvSwitchingId(null);
+      envSwitchingActive = false;
+    }
+  }
+
+  async function switchToRemoteProfile(profile: SavedRemoteProfileView) {
+    if (envSwitchingActive) return;
+    const wasConnected = isRemoteWorkspaceConnected();
+    envSwitchingActive = true;
+    setEnvSwitchingId(profile.id);
+    setEnvSwitchError(null);
+    try {
+      const st = await localInvoke<RemoteWorkspaceStatus>("remote_workspace_connect", {
+        input: { profileId: profile.id },
+      });
+      setRemoteStatus(st);
+      setRemoteWorkspaceSession(st.clientSession ?? null);
+      setEnvModalMode(null);
+      await handleRemoteConnectionChanged(true);
+    } catch (err) {
+      const latest = await syncLocalRemoteStatus();
+      const msg = String(err);
+      setEnvSwitchError(msg);
+      showToast(msg, "error");
+      if (wasConnected && !latest?.clientSession?.connected) {
+        await handleRemoteConnectionChanged(false);
+      }
+    } finally {
+      setEnvSwitchingId(null);
+      envSwitchingActive = false;
+    }
+  }
+
+  async function updateRemoteStartupMode(mode: RemoteStartupMode) {
+    try {
+      const st = await localInvoke<RemoteWorkspaceStatus>(
+        "remote_workspace_update_startup_prefs",
+        { startupMode: mode, lastTarget: null },
+      );
+      setRemoteStatus(st);
     } catch (err) {
       showToast(String(err), "error");
+    }
+  }
+
+  function openManageRemoteFromSwitcher() {
+    const wasStartup = envModalMode() === "startup";
+    setEnvModalMode(null);
+    setEnvSwitchError(null);
+    openSettings("", "remote_workspace");
+    if (wasStartup && !startupBootstrapped) {
+      void finishBootstrapIntoWorkspace();
     }
   }
 
@@ -2452,13 +2561,32 @@ function App() {
   onMount(() => {
     let wasRemoteConnected = false;
     let unlistenRemoteStatus: UnlistenFn | null = null;
-    void refreshRemoteWorkspaceSession().then((st) => {
-      wasRemoteConnected = Boolean(st?.clientSession?.connected);
-    });
+    let unlistenOpenEnvSwitcher: UnlistenFn | null = null;
+    let unlistenSwitchLocalEnv: UnlistenFn | null = null;
+
+    void syncLocalRemoteStatus()
+      .then((st) => {
+        wasRemoteConnected = Boolean(st?.clientSession?.connected);
+        const decision = resolveRemoteStartupAction(st);
+        if (decision.kind === "ask") {
+          setEnvSwitchError(null);
+          setEnvModalMode("startup");
+        } else if (decision.kind === "autoConnect") {
+          setEnvSwitchError(null);
+          setEnvModalMode("startup");
+          void switchToRemoteProfile(decision.profile);
+        } else {
+          void finishBootstrapIntoWorkspace();
+        }
+      })
+      .catch(() => {
+        void finishBootstrapIntoWorkspace();
+      });
+
     void listen("remote-workspace-status-changed", () => {
-      void refreshRemoteWorkspaceSession().then((st) => {
+      void syncLocalRemoteStatus().then((st) => {
         const nowConnected = Boolean(st?.clientSession?.connected);
-        if (wasRemoteConnected && !nowConnected) {
+        if (!envSwitchingActive && wasRemoteConnected && !nowConnected) {
           wasRemoteConnected = false;
           void handleRemoteConnectionChanged(false);
         } else {
@@ -2468,8 +2596,27 @@ function App() {
     }).then((fn) => {
       unlistenRemoteStatus = fn;
     });
+
+    void listen("app:open-env-switcher", () => {
+      setEnvSwitchError(null);
+      void syncLocalRemoteStatus();
+      setEnvModalMode((prev) => (prev === "startup" ? "startup" : "switch"));
+    }).then((fn) => {
+      unlistenOpenEnvSwitcher = fn;
+    });
+
+    void listen("app:switch-to-local-env", () => {
+      if (isRemoteWorkspaceConnected()) {
+        void switchToLocalEnvironment();
+      }
+    }).then((fn) => {
+      unlistenSwitchLocalEnv = fn;
+    });
+
     onCleanup(() => {
       unlistenRemoteStatus?.();
+      unlistenOpenEnvSwitcher?.();
+      unlistenSwitchLocalEnv?.();
     });
 
     const reportFrontendError = (message: string) => {
@@ -2486,8 +2633,6 @@ function App() {
     };
     window.addEventListener("error", onWindowError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
-
-    void refresh().then(restoreStoredDrafts);
 
     setPluginNoticeHandler((message, level) => {
       const toastKind = level === "error" || level === "warn" ? "error" : level === "success" ? "success" : "info";
@@ -7926,6 +8071,7 @@ function App() {
                   activeHost={selectedHost()}
                   availableModels={session().models ?? []}
                   initialLsHost={settingsLsTarget()}
+                  initialTab={settingsInitialTab()}
                   onBack={() => setView("workspace")}
                   onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
                   onConnect={(alias, opts) => connect(alias, opts)}
@@ -8007,33 +8153,6 @@ function App() {
           }
         >
           <div class="workspace-shell" inert={compactRailOpen()}>
-            <Show when={remoteSession()}>
-              {(sess) => (
-                <div class="remote-ws-top-bar" role="status">
-                  <div class="remote-ws-top-bar-left">
-                    <span class="remote-ws-top-dot" />
-                    <strong>正在远程操控：{sess().hostName}</strong>
-                    <span>({sess().address} · TLS 1.3 加密)</span>
-                  </div>
-                  <div class="remote-ws-top-bar-actions">
-                    <button
-                      type="button"
-                      class="secondary compact"
-                      onClick={() => void refresh()}
-                    >
-                      刷新同步
-                    </button>
-                    <button
-                      type="button"
-                      class="secondary compact"
-                      onClick={() => void disconnectRemoteFromBanner()}
-                    >
-                      切回本机
-                    </button>
-                  </div>
-                </div>
-              )}
-            </Show>
             <header class="topbar" data-tauri-drag-region={macDragRegion()}>
               <div class="breadcrumbs">
                 <button
@@ -8049,7 +8168,20 @@ function App() {
                 >
                   <PanelLeft size={16} />
                 </button>
-                <span title={current()?.label}>{current()?.label ?? t.topbar.workspace}</span>
+                <EnvironmentSwitcherPill
+                  remoteSession={remoteSession()}
+                  remoteStatus={remoteStatus()}
+                  switchingId={envSwitchingId()}
+                  onSelectLocal={() => void switchToLocalEnvironment()}
+                  onSelectProfile={(profile) => void switchToRemoteProfile(profile)}
+                  onRefreshRemote={() => void refresh()}
+                  onOpenManageRemote={openManageRemoteFromSwitcher}
+                  onChangeStartupMode={(mode) => void updateRemoteStartupMode(mode)}
+                />
+                <Show when={current() && current()!.kind !== "local"}>
+                  <span class="slash">/</span>
+                  <span title={current()?.label}>{current()?.label}</span>
+                </Show>
                 <Show
                   when={selectedPath()}
                   fallback={
@@ -9961,6 +10093,23 @@ function App() {
           items={fileMenuItems()}
           onClose={() => setFileMenuState(null)}
           ariaLabel={zh.ariaLabel3}
+        />
+
+        {/* Startup / Menu Environment Switcher Modal */}
+        <EnvironmentPickerModal
+          mode={envModalMode()}
+          remoteSession={remoteSession()}
+          remoteStatus={remoteStatus()}
+          switchingId={envSwitchingId()}
+          error={envSwitchError()}
+          onSelectLocal={() => void switchToLocalEnvironment()}
+          onSelectProfile={(profile) => void switchToRemoteProfile(profile)}
+          onChangeStartupMode={(mode) => void updateRemoteStartupMode(mode)}
+          onOpenManageRemote={openManageRemoteFromSwitcher}
+          onClose={() => {
+            setEnvSwitchError(null);
+            setEnvModalMode(null);
+          }}
         />
 
         {/* Global Confirm Dialog Host */}

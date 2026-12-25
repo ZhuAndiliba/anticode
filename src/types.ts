@@ -635,6 +635,8 @@ export type SavedRemoteProfileView = {
   lastConnectedMs: number;
 };
 
+export type RemoteStartupMode = "ask" | "last" | "local";
+
 export type RemoteWorkspaceStatus = {
   hostEnabled: boolean;
   hostStatus: "offline" | "listening" | "error" | string;
@@ -650,6 +652,8 @@ export type RemoteWorkspaceStatus = {
   connectedClients: ConnectedRemoteClientView[];
   clientSession?: RemoteClientSessionView | null;
   savedProfiles: SavedRemoteProfileView[];
+  startupMode?: RemoteStartupMode;
+  lastTarget?: string | null;
 };
 
 export type WorkspaceHandoffSnapshot = {

@@ -2,12 +2,17 @@ use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 use tauri::{AppHandle, Runtime, ipc::Channel};
 use tauri_plugin_updater::UpdaterExt;
+use tokio::fs;
 use tokio::sync::Mutex;
 use url::Url;
+use uuid::Uuid;
+
+pub const UPDATE_CHANNEL_FILE: &str = "update_channel.json";
 
 pub const GITHUB_REPO_OWNER: &str = "ZhuAndiliba";
 pub const GITHUB_REPO_NAME: &str = "anticode";
@@ -40,6 +45,42 @@ impl UpdateChannel {
             _ => Self::Stable,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredUpdateChannel {
+    channel: UpdateChannel,
+}
+
+fn update_channel_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(UPDATE_CHANNEL_FILE)
+}
+
+pub async fn load_local_update_channel(config_dir: &Path) -> Option<UpdateChannel> {
+    let bytes = fs::read(update_channel_path(config_dir)).await.ok()?;
+    let stored: StoredUpdateChannel = serde_json::from_slice(&bytes).ok()?;
+    Some(stored.channel)
+}
+
+pub async fn save_local_update_channel(
+    config_dir: &Path,
+    channel: UpdateChannel,
+) -> Result<UpdateChannel> {
+    fs::create_dir_all(config_dir)
+        .await
+        .with_context(|| format!("创建配置目录失败：{}", config_dir.display()))?;
+    let path = update_channel_path(config_dir);
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(&StoredUpdateChannel { channel })?;
+    fs::write(&tmp, bytes)
+        .await
+        .with_context(|| format!("写入临时更新通道文件失败：{}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, &path).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(err).with_context(|| format!("保存更新通道配置失败：{}", path.display()));
+    }
+    Ok(channel)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1049,5 +1090,31 @@ mod tests {
                 .expect("should handle non-semver tags");
         assert_eq!(none_res.status, FallbackUpdateStatus::UpToDate);
         assert_eq!(none_res.latest_version, None);
+    }
+
+    #[tokio::test]
+    async fn local_update_channel_persists_independently_on_disk() {
+        let dir = std::env::temp_dir().join(format!("anticode-update-chan-{}", Uuid::new_v4()));
+        assert_eq!(load_local_update_channel(&dir).await, None);
+
+        let saved_dev = save_local_update_channel(&dir, UpdateChannel::Dev)
+            .await
+            .expect("save dev");
+        assert_eq!(saved_dev, UpdateChannel::Dev);
+        assert_eq!(
+            load_local_update_channel(&dir).await,
+            Some(UpdateChannel::Dev)
+        );
+
+        let saved_stable = save_local_update_channel(&dir, UpdateChannel::Stable)
+            .await
+            .expect("save stable");
+        assert_eq!(saved_stable, UpdateChannel::Stable);
+        assert_eq!(
+            load_local_update_channel(&dir).await,
+            Some(UpdateChannel::Stable)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
