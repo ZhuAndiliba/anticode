@@ -63,16 +63,10 @@
       "nonstandard-icon-size": 2
     },
     "src/components/UsageOverview.tsx": {
-      "nonstandard-icon-size": 11
-    },
-    "src/components/WorkspaceSearchPanel.tsx": {
-      "nonstandard-icon-size": 5
+      "nonstandard-icon-size": 10
     },
     "src/main.tsx": {
-      "nonstandard-icon-size": 34
-    },
-    "src/project-files.tsx": {
-      "nonstandard-icon-size": 27
+      "nonstandard-icon-size": 33
     }
   }
 }
