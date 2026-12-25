@@ -56,9 +56,6 @@
     "src/components/SshHostModal.tsx": {
       "nonstandard-icon-size": 5
     },
-    "src/components/TerminalPanel.tsx": {
-      "nonstandard-icon-size": 4
-    },
     "src/components/ThinkingDots.tsx": {
       "nonstandard-icon-size": 2
     },

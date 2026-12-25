@@ -1,8 +1,10 @@
 import {
+  ArrowUpRight,
   Check,
+  ChevronRight,
+  Clock,
   Copy,
   CornerUpLeft,
-  FileText,
   Loader2,
   RefreshCw,
   Terminal,
@@ -13,12 +15,14 @@ import {
   compactTaskCommandPreview,
   isBackgroundTaskFailed,
   isBackgroundTaskRunning,
+  isCommandBackgroundTask,
   type SessionBackgroundTask,
 } from "../lib/backgroundTasks";
 import { copyText } from "../lib/clipboard";
+import type { EditorTerminalSettingsInput } from "../lib/editorTerminalSettings";
 import { backgroundTasksText as t } from "../locales/zh-CN";
 import { formatBytes } from "../types";
-import { Badge, Button, ICON_SIZE, ModalShell } from "./ui";
+import { Badge, ICON_SIZE } from "./ui";
 import "./BackgroundTasksPopover.css";
 
 type TaskLogTail = {
@@ -27,6 +31,8 @@ type TaskLogTail = {
   sizeBytes: number;
   exists: boolean;
 };
+
+const MAX_UNFOLDED_TASKS = 3;
 
 function statusLabel(task: SessionBackgroundTask): string {
   if (isBackgroundTaskRunning(task.status)) return t.statusRunning;
@@ -86,84 +92,126 @@ export type BackgroundTasksStatusBarProps = {
 };
 
 export function BackgroundTasksStatusBar(props: BackgroundTasksStatusBarProps) {
-  const primary = () => props.runningTasks[0] ?? null;
-  const label = () => {
-    const first = primary();
-    if (!first) return "";
-    const preview = compactTaskCommandPreview(first.title || first.command, 68);
-    return props.runningTasks.length > 1
-      ? t.statusBarRunningMulti(props.runningTasks.length, preview)
-      : t.statusBarRunningSingle(preview);
-  };
+  const [expanded, setExpanded] = createSignal(true);
+  const showHeader = () => props.runningTasks.length > MAX_UNFOLDED_TASKS;
+  const showRows = () => props.runningTasks.length > 0 && (!showHeader() || expanded());
+  const visibleRowCount = () =>
+    (showHeader() ? 1 : 0) + (showRows() ? props.runningTasks.length : 0);
+  const isSinglePill = () => visibleRowCount() === 1;
 
   return (
-    <Show when={primary()}>
-      {(first) => (
-        <div class="bgt-status-bar" role="status">
-          <span class="bgt-status-ring" aria-hidden="true" />
-          <span class="bgt-status-bar-text" title={first().command || first().title}>
-            {label()}
-          </span>
+    <Show when={props.runningTasks.length > 0}>
+      <div
+        class="bgt-dock-strip"
+        classList={{ "is-pill": isSinglePill() }}
+        role="status"
+        aria-label={t.stripTasksRunning(props.runningTasks.length)}
+      >
+        <Show when={showHeader()}>
           <button
             type="button"
-            class="bgt-status-bar-btn"
-            onClick={() => props.onOpen(first().taskId)}
+            class="bgt-dock-row bgt-dock-header"
+            aria-expanded={expanded()}
+            onClick={() => setExpanded((prev) => !prev)}
           >
-            <FileText size={ICON_SIZE.xs} />
-            <span>{t.openLogsBtn}</span>
+            <ChevronRight
+              size={ICON_SIZE.sm}
+              class="bgt-dock-chevron"
+              classList={{ "is-open": expanded() }}
+              aria-hidden="true"
+            />
+            <span class="bgt-status-ring" aria-hidden="true" />
+            <span class="bgt-dock-title">{t.stripTasksRunning(props.runningTasks.length)}</span>
           </button>
-        </div>
-      )}
+        </Show>
+
+        <Show when={showRows()}>
+          <div
+            class="bgt-dock-list"
+            classList={{ "is-scrollable": props.runningTasks.length > 4 }}
+          >
+            <For each={props.runningTasks}>
+              {(task) => {
+                const isCmd = () => isCommandBackgroundTask(task);
+                const cmdPreview = () => compactTaskCommandPreview(task.command, 72);
+                const primaryText = () =>
+                  task.title?.trim() || cmdPreview() || t.terminalTabLabel;
+                const secondaryDetail = () => {
+                  const preview = cmdPreview();
+                  if (!preview || preview === primaryText()) return "";
+                  return preview;
+                };
+                const isMonoTitle = () =>
+                  isCmd() && (!secondaryDetail() || primaryText() === cmdPreview());
+
+                return (
+                  <button
+                    type="button"
+                    class="bgt-dock-row"
+                    title={t.stripRowTitle(task.command?.trim() || primaryText())}
+                    onClick={() => props.onOpen(task.taskId)}
+                  >
+                    <span class="bgt-dock-kind-icon" aria-hidden="true">
+                      <Show when={isCmd()} fallback={<Clock size={ICON_SIZE.sm} />}>
+                        <Terminal size={ICON_SIZE.sm} />
+                      </Show>
+                    </span>
+                    <span class="bgt-dock-main">
+                      <span
+                        class="bgt-dock-title"
+                        classList={{ "is-mono": isMonoTitle() }}
+                      >
+                        {primaryText()}
+                      </span>
+                      <Show when={secondaryDetail()}>
+                        {(detail) => (
+                          <span class="bgt-dock-detail">· {detail()}</span>
+                        )}
+                      </Show>
+                    </span>
+                    <span class="bgt-dock-meta">
+                      <span class="bgt-status-ring" aria-hidden="true" />
+                      <span>{task.duration || t.statusRunning}</span>
+                      <ArrowUpRight
+                        size={ICON_SIZE.xs}
+                        class="bgt-dock-open-icon"
+                        aria-hidden="true"
+                      />
+                    </span>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+      </div>
     </Show>
   );
 }
 
-export type BackgroundTasksModalProps = {
-  open: boolean;
+export type TerminalTaskLogViewProps = {
+  visible: boolean;
   host: string;
-  tasks: readonly SessionBackgroundTask[];
-  initialTaskId?: string | null;
+  task: SessionBackgroundTask;
+  terminalSettings?: EditorTerminalSettingsInput;
   onJumpToMessage?: (messageIndex: number) => void;
-  onClose: () => void;
 };
 
-export function BackgroundTasksModal(props: BackgroundTasksModalProps) {
-  const [selectedTaskId, setSelectedTaskId] = createSignal<string | null>(null);
+export function TerminalTaskLogView(props: TerminalTaskLogViewProps) {
   const [autoRefresh, setAutoRefresh] = createSignal(true);
   const [tail, setTail] = createSignal<TaskLogTail | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [loadError, setLoadError] = createSignal<string | null>(null);
   const [lastUpdated, setLastUpdated] = createSignal<string>("");
   const [copied, setCopied] = createSignal(false);
+  const [cmdExpanded, setCmdExpanded] = createSignal(false);
   let logPreRef: HTMLPreElement | undefined;
   let stickToBottom = true;
   let fetchSeq = 0;
 
-  const runningTasks = createMemo(() => props.tasks.filter((item) => isBackgroundTaskRunning(item.status)));
-  const finishedTasks = createMemo(() => props.tasks.filter((item) => !isBackgroundTaskRunning(item.status)));
-
-  createEffect(() => {
-    if (!props.open) return;
-    const preferred = props.initialTaskId?.trim();
-    if (preferred && props.tasks.some((item) => item.taskId === preferred)) {
-      setSelectedTaskId(preferred);
-      return;
-    }
-    const cur = selectedTaskId();
-    if (cur && props.tasks.some((item) => item.taskId === cur)) return;
-    setSelectedTaskId(props.tasks[0]?.taskId ?? null);
-  });
-
-  const activeTask = createMemo<SessionBackgroundTask | null>(() => {
-    const id = selectedTaskId();
-    if (id) {
-      const found = props.tasks.find((item) => item.taskId === id);
-      if (found) return found;
-    }
-    return props.tasks[0] ?? null;
-  });
-
-  const canTailDisk = () => Boolean(props.host && activeTask()?.logPath);
+  const isRunning = () => isBackgroundTaskRunning(props.task.status);
+  const isFailed = () => isBackgroundTaskFailed(props.task);
+  const canTailDisk = () => Boolean(props.host && props.task.logPath);
 
   async function fetchLogTail(task: SessionBackgroundTask, silent = false) {
     const path = task.logPath;
@@ -205,16 +253,21 @@ export function BackgroundTasksModal(props: BackgroundTasksModalProps) {
   }
 
   createEffect(() => {
-    if (!props.open) return;
-    const task = activeTask();
+    const task = props.task;
+    const isVisible = props.visible;
+    const host = props.host;
+    const shouldPoll = isBackgroundTaskRunning(task.status) && autoRefresh();
+
     setTail(null);
     setLoadError(null);
     setLastUpdated("");
+    setCmdExpanded(false);
     stickToBottom = true;
-    if (!task || !props.host || !task.logPath) return;
+
+    if (!isVisible || !host || !task.logPath) return;
 
     void fetchLogTail(task, false);
-    if (!isBackgroundTaskRunning(task.status) || !autoRefresh()) return;
+    if (!shouldPoll) return;
 
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -229,13 +282,28 @@ export function BackgroundTasksModal(props: BackgroundTasksModalProps) {
     if (live?.exists && live.content.trim().length > 0) {
       return live.content;
     }
-    const fallback = activeTask()?.output?.trim();
+    const fallback = props.task.output?.trim();
     if (fallback) return fallback;
     return "";
   });
 
+  const logFontStyle = createMemo(() => {
+    const cfg = props.terminalSettings;
+    const style: Record<string, string> = {};
+    if (cfg?.terminalFontFamily?.trim()) {
+      style["font-family"] = cfg.terminalFontFamily.trim();
+    }
+    if (typeof cfg?.terminalFontSize === "number" && Number.isFinite(cfg.terminalFontSize)) {
+      style["font-size"] = `${Math.max(11, Math.min(20, Math.round(cfg.terminalFontSize)))}px`;
+    }
+    if (typeof cfg?.terminalLineHeight === "number" && Number.isFinite(cfg.terminalLineHeight)) {
+      style["line-height"] = String(Math.max(1.1, Math.min(2.2, cfg.terminalLineHeight)));
+    }
+    return style;
+  });
+
   async function handleCopy() {
-    const text = displayedLogText() || activeTask()?.command || "";
+    const text = displayedLogText() || props.task.command || "";
     if (!text) return;
     const ok = await copyText(text);
     if (ok) {
@@ -250,229 +318,156 @@ export function BackgroundTasksModal(props: BackgroundTasksModalProps) {
     stickToBottom = distance < 32;
   }
 
-  const subtitle = () =>
-    runningTasks().length > 0
-      ? t.modalSubtitleRunning(runningTasks().length, props.tasks.length)
-      : t.modalSubtitleIdle(props.tasks.length);
-
-  function renderTaskRow(task: SessionBackgroundTask) {
-    const selected = () => activeTask()?.taskId === task.taskId;
-    const running = () => isBackgroundTaskRunning(task.status);
-    const failed = () => isBackgroundTaskFailed(task);
-    const preview = () => compactTaskCommandPreview(task.command, 64);
-
-    return (
-      <button
-        type="button"
-        class="bgt-list-item"
-        classList={{ "is-selected": selected() }}
-        onClick={() => setSelectedTaskId(task.taskId)}
-      >
-        <span
-          class="bgt-item-dot"
-          classList={{
-            "is-running": running(),
-            "is-done": task.status === "done" && !failed(),
-            "is-failed": failed(),
-            "is-canceled": task.status === "canceled",
-          }}
-          aria-hidden="true"
-        />
-        <div class="bgt-item-body">
-          <div class="bgt-item-title-row">
-            <span class="bgt-item-title">{task.title}</span>
-            <Show when={task.duration}>
-              {(dur) => <span class="bgt-item-meta">{dur()}</span>}
-            </Show>
-          </div>
-          <Show when={preview() && preview() !== task.title}>
-            <span class="bgt-item-cmd">{preview()}</span>
+  return (
+    <div class="bgt-term-view">
+      <div class="bgt-term-subbar">
+        <div class="bgt-term-subbar-main" title={props.task.title}>
+          <span
+            class="bgt-item-dot"
+            classList={{
+              "is-running": isRunning(),
+              "is-done": props.task.status === "done" && !isFailed(),
+              "is-failed": isFailed(),
+              "is-canceled": props.task.status === "canceled",
+            }}
+            aria-hidden="true"
+          />
+          <span class="bgt-term-title">{props.task.title}</span>
+          <Badge tone={statusBadgeTone(props.task)}>{statusLabel(props.task)}</Badge>
+          <Show when={typeof props.task.exitCode === "number"}>
+            <Badge tone={isFailed() ? "danger" : "muted"}>
+              {t.exitCodeLabel(props.task.exitCode!)}
+            </Badge>
+          </Show>
+          <Show when={props.task.duration}>
+            {(dur) => <span class="bgt-term-duration">{dur()}</span>}
           </Show>
         </div>
-      </button>
-    );
-  }
 
-  return (
-    <ModalShell
-      open={props.open}
-      onClose={props.onClose}
-      size="xl"
-      title={t.modalTitle}
-      subtitle={subtitle()}
-      modalClass="bgt-modal"
-      bodyClass="bgt-modal-body"
-    >
-      <Show
-        when={props.tasks.length > 0}
-        fallback={<p class="bgt-empty">{t.emptyTasks}</p>}
-      >
-        <div class="bgt-layout">
-          <aside class="bgt-sidebar" aria-label={t.modalTitle}>
-            <Show when={runningTasks().length > 0}>
-              <div class="bgt-group">
-                <div class="bgt-group-head">
-                  <span>{t.groupRunning}</span>
-                  <Badge tone="accent">{runningTasks().length}</Badge>
-                </div>
-                <For each={runningTasks()}>{(item) => renderTaskRow(item)}</For>
-              </div>
+        <div class="bgt-term-actions">
+          <Show when={props.onJumpToMessage}>
+            <button
+              type="button"
+              class="icon"
+              title={t.jumpToMessage}
+              aria-label={t.jumpToMessage}
+              onClick={() => props.onJumpToMessage?.(props.task.messageIndex)}
+            >
+              <CornerUpLeft size={ICON_SIZE.sm} />
+            </button>
+          </Show>
+          <Show when={canTailDisk() && isRunning()}>
+            <label class="bgt-term-autorefresh" title={t.autoRefresh}>
+              <input
+                type="checkbox"
+                checked={autoRefresh()}
+                onChange={(e) => setAutoRefresh(e.currentTarget.checked)}
+              />
+              <span>{t.autoRefresh}</span>
+            </label>
+          </Show>
+          <Show when={canTailDisk()}>
+            <button
+              type="button"
+              class="icon"
+              title={t.refreshNow}
+              aria-label={t.refreshNow}
+              disabled={loading()}
+              onClick={() => void fetchLogTail(props.task, false)}
+            >
+              <RefreshCw size={ICON_SIZE.sm} classList={{ spin: loading() }} />
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="icon"
+            title={copied() ? t.copiedLog : t.copyLog}
+            aria-label={copied() ? t.copiedLog : t.copyLog}
+            disabled={!displayedLogText() && !props.task.command}
+            onClick={() => void handleCopy()}
+          >
+            <Show when={copied()} fallback={<Copy size={ICON_SIZE.sm} />}>
+              <Check size={ICON_SIZE.sm} />
             </Show>
-            <Show when={finishedTasks().length > 0}>
-              <div class="bgt-group">
-                <div class="bgt-group-head">
-                  <span>{t.groupFinished}</span>
-                  <Badge tone="muted">{finishedTasks().length}</Badge>
-                </div>
-                <For each={finishedTasks()}>{(item) => renderTaskRow(item)}</For>
-              </div>
-            </Show>
-          </aside>
-
-          <section class="bgt-detail">
-            <Show when={activeTask()}>
-              {(task) => (
-                <>
-                  <div class="bgt-detail-head">
-                    <div class="bgt-detail-title-wrap">
-                      <div class="bgt-detail-title-row">
-                        <strong class="bgt-detail-title">{task().title}</strong>
-                        <Badge tone={statusBadgeTone(task())}>{statusLabel(task())}</Badge>
-                        <Show when={typeof task().exitCode === "number"}>
-                          <Badge tone={isBackgroundTaskFailed(task()) ? "danger" : "muted"}>
-                            {t.exitCodeLabel(task().exitCode!)}
-                          </Badge>
-                        </Show>
-                        <Show when={task().duration}>
-                          {(dur) => <Badge tone="muted">{dur()}</Badge>}
-                        </Show>
-                      </div>
-                      <span class="bgt-detail-id">{task().taskId}</span>
-                    </div>
-
-                    <div class="bgt-detail-actions">
-                      <Show when={props.onJumpToMessage}>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => {
-                            const idx = task().messageIndex;
-                            props.onClose();
-                            props.onJumpToMessage?.(idx);
-                          }}
-                        >
-                          <CornerUpLeft size={ICON_SIZE.xs} />
-                          {t.jumpToMessage}
-                        </Button>
-                      </Show>
-                      <Show when={canTailDisk() && isBackgroundTaskRunning(task().status)}>
-                        <label class="bgt-autorefresh-toggle">
-                          <input
-                            type="checkbox"
-                            checked={autoRefresh()}
-                            onChange={(e) => setAutoRefresh(e.currentTarget.checked)}
-                          />
-                          <span>{t.autoRefresh}</span>
-                        </label>
-                      </Show>
-                      <Show when={canTailDisk()}>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={loading()}
-                          onClick={() => void fetchLogTail(task(), false)}
-                        >
-                          <RefreshCw size={ICON_SIZE.xs} classList={{ spin: loading() }} />
-                          {t.refreshNow}
-                        </Button>
-                      </Show>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={!displayedLogText() && !task().command}
-                        onClick={() => void handleCopy()}
-                      >
-                        <Show when={copied()} fallback={<Copy size={ICON_SIZE.xs} />}>
-                          <Check size={ICON_SIZE.xs} />
-                        </Show>
-                        {copied() ? t.copiedLog : t.copyLog}
-                      </Button>
-                    </div>
-                  </div>
-
-                  <Show when={task().command}>
-                    {(cmd) => (
-                      <div class="bgt-meta-block">
-                        <span class="bgt-meta-label">{t.commandLabel}</span>
-                        <code class="bgt-meta-code">{cmd()}</code>
-                      </div>
-                    )}
-                  </Show>
-
-                  <Show when={task().logPath}>
-                    {(lp) => (
-                      <div class="bgt-meta-row">
-                        <span class="bgt-meta-label">{t.logPathLabel}</span>
-                        <code class="bgt-meta-path" title={lp()}>
-                          {lp()}
-                        </code>
-                        <Show when={tail()?.truncated}>
-                          <span class="bgt-meta-hint">
-                            {t.logTruncatedNote(formatBytes(tail()!.sizeBytes))}
-                          </span>
-                        </Show>
-                        <Show when={lastUpdated()}>
-                          {(ts) => <span class="bgt-meta-hint">{t.lastUpdatedAt(ts())}</span>}
-                        </Show>
-                      </div>
-                    )}
-                  </Show>
-
-                  <Show when={loadError()}>
-                    {(err) => (
-                      <div class="bgt-log-error" role="alert">
-                        {t.logErrorPrefix}
-                        {err()}
-                      </div>
-                    )}
-                  </Show>
-
-                  <div class="bgt-log-box">
-                    <Show
-                      when={!loading() || Boolean(displayedLogText())}
-                      fallback={
-                        <div class="bgt-log-placeholder">
-                          <Loader2 size={ICON_SIZE.sm} class="spin" />
-                          <span>{t.refreshNow}</span>
-                        </div>
-                      }
-                    >
-                      <Show
-                        when={displayedLogText()}
-                        fallback={
-                          <div class="bgt-log-placeholder">
-                            <span>{tail() && !tail()!.exists ? t.logMissing : t.logEmpty}</span>
-                          </div>
-                        }
-                      >
-                        {(text) => (
-                          <pre
-                            ref={logPreRef}
-                            class="bgt-log-pre"
-                            onScroll={handleLogScroll}
-                          >
-                            {text()}
-                          </pre>
-                        )}
-                      </Show>
-                    </Show>
-                  </div>
-                </>
-              )}
-            </Show>
-          </section>
+          </button>
         </div>
+      </div>
+
+      <Show when={props.task.command?.trim()}>
+        {(cmd) => (
+          <button
+            type="button"
+            class="bgt-term-cmdbar"
+            classList={{ "is-expanded": cmdExpanded() }}
+            title={cmd()}
+            onClick={() => setCmdExpanded((prev) => !prev)}
+          >
+            <span class="bgt-term-cmd-prompt" aria-hidden="true">
+              $
+            </span>
+            <code class="bgt-term-cmd-text">{cmd()}</code>
+          </button>
+        )}
       </Show>
-    </ModalShell>
+
+      <Show when={loadError()}>
+        {(err) => (
+          <div class="bgt-term-error" role="alert">
+            {t.logErrorPrefix}
+            {err()}
+          </div>
+        )}
+      </Show>
+
+      <div class="bgt-term-log-stage">
+        <Show
+          when={!loading() || Boolean(displayedLogText())}
+          fallback={
+            <div class="bgt-term-placeholder">
+              <Loader2 size={ICON_SIZE.sm} class="spin" />
+              <span>{t.refreshNow}</span>
+            </div>
+          }
+        >
+          <Show
+            when={displayedLogText()}
+            fallback={
+              <div class="bgt-term-placeholder">
+                <span>{tail() && !tail()!.exists ? t.logMissing : t.logEmpty}</span>
+              </div>
+            }
+          >
+            {(text) => (
+              <pre
+                ref={logPreRef}
+                class="bgt-term-log-pre"
+                style={logFontStyle()}
+                onScroll={handleLogScroll}
+              >
+                {text()}
+              </pre>
+            )}
+          </Show>
+        </Show>
+      </div>
+
+      <Show when={props.task.logPath}>
+        {(lp) => (
+          <div class="bgt-term-footer">
+            <code class="bgt-term-footer-path" title={lp()}>
+              {lp()}
+            </code>
+            <Show when={tail()?.truncated}>
+              <span class="bgt-term-footer-meta">
+                {t.logTruncatedNote(formatBytes(tail()!.sizeBytes))}
+              </span>
+            </Show>
+            <Show when={lastUpdated()}>
+              {(ts) => <span class="bgt-term-footer-meta">{t.lastUpdatedAt(ts())}</span>}
+            </Show>
+          </div>
+        )}
+      </Show>
+    </div>
   );
 }

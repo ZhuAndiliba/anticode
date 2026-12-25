@@ -218,7 +218,6 @@ import {
 import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import {
-  BackgroundTasksModal,
   BackgroundTasksPill,
   BackgroundTasksStatusBar,
 } from "./components/BackgroundTasksPopover";
@@ -1085,8 +1084,11 @@ function App() {
   const [envModalMode, setEnvModalMode] = createSignal<"startup" | "switch" | null>(null);
   const [envSwitchingId, setEnvSwitchingId] = createSignal<string | null>(null);
   const [envSwitchError, setEnvSwitchError] = createSignal<string | null>(null);
-  const [bgTasksModalOpen, setBgTasksModalOpen] = createSignal(false);
-  const [bgTasksInitialId, setBgTasksInitialId] = createSignal<string | null>(null);
+  let terminalTaskReqNonce = 0;
+  const [terminalTaskReq, setTerminalTaskReq] = createSignal<{
+    taskId?: string | null;
+    nonce: number;
+  } | null>(null);
   const [overviewInit, setOverviewInit] = createSignal<{
     subTab?: OverviewSubTab;
     eventFilter?: OverviewEventFilter;
@@ -2283,9 +2285,9 @@ function App() {
     return map;
   }
 
-  function openBackgroundTasksModal(taskId?: string) {
-    setBgTasksInitialId(taskId ?? null);
-    setBgTasksModalOpen(true);
+  function openBackgroundTaskInTerminal(taskId?: string) {
+    setTerminalTaskReq({ taskId: taskId ?? null, nonce: ++terminalTaskReqNonce });
+    selectPanel("Terminal");
   }
 
   function unreadCascadeSetForHost(host: string): Set<string> {
@@ -8829,7 +8831,7 @@ function App() {
                                 activeBackgroundTasks().runningTasks,
                               )}
                               onClick={() =>
-                                openBackgroundTasksModal(
+                                openBackgroundTaskInTerminal(
                                   activeBackgroundTasks().primaryRunningTask?.taskId,
                                 )
                               }
@@ -9731,44 +9733,55 @@ function App() {
                               }
                             >
                               {(sw) => (
-                                <div
+                                <button
+                                  type="button"
                                   class="chat-swarm-status-bar"
                                   classList={{
                                     "is-working": sw().state === "working",
                                     "is-standby": sw().state === "standby",
                                   }}
-                                  role="status"
+                                  title={
+                                    sw().title
+                                      ? `${sw().title}（点击打开蜂群面板）`
+                                      : "点击打开蜂群面板"
+                                  }
+                                  onClick={() => selectPanel("Swarm")}
                                 >
-                                  <span
-                                    class="chat-swarm-pill-dot"
-                                    classList={{
-                                      "is-working": sw().state === "working",
-                                      "is-standby": sw().state === "standby",
-                                    }}
+                                  <LayoutGrid
+                                    size={ICON_SIZE.sm}
+                                    class="chat-swarm-status-icon"
                                     aria-hidden="true"
                                   />
                                   <span class="chat-swarm-status-text">
                                     {sw().state === "working"
                                       ? sw().standbyCount > 0
-                                        ? `蜂群后台执行中：${sw().workingCount} 名成员工作中，${sw().standbyCount} 名待机`
-                                        : `蜂群后台执行中：${sw().workingCount} 名成员工作中`
-                                      : `蜂群待机中：${sw().standbyCount} 名成员挂起等待唤醒，可直接发消息继续协作`}
+                                        ? `蜂群协作 · ${sw().workingCount} 名工作中 / ${sw().standbyCount} 名待机`
+                                        : `蜂群协作 · ${sw().workingCount} 名成员工作中`
+                                      : `蜂群待机 · ${sw().standbyCount} 名成员等待唤醒`}
                                   </span>
-                                  <button
-                                    type="button"
-                                    class="chat-swarm-status-btn"
-                                    onClick={() => selectPanel("Swarm")}
-                                  >
-                                    <LayoutGrid size={12} />
+                                  <span class="chat-swarm-status-meta">
+                                    <span
+                                      class="chat-swarm-pill-dot"
+                                      classList={{
+                                        "is-working": sw().state === "working",
+                                        "is-standby": sw().state === "standby",
+                                      }}
+                                      aria-hidden="true"
+                                    />
                                     <span>查看蜂群</span>
-                                  </button>
-                                </div>
+                                    <ArrowUpRight
+                                      size={ICON_SIZE.xs}
+                                      class="chat-swarm-status-arrow"
+                                      aria-hidden="true"
+                                    />
+                                  </span>
+                                </button>
                               )}
                             </Show>
-                            <Show when={!chat()?.pending && activeBackgroundTasks().runningCount > 0}>
+                            <Show when={activeBackgroundTasks().runningCount > 0}>
                               <BackgroundTasksStatusBar
                                 runningTasks={activeBackgroundTasks().runningTasks}
-                                onOpen={(taskId) => openBackgroundTasksModal(taskId)}
+                                onOpen={(taskId) => openBackgroundTaskInTerminal(taskId)}
                               />
                             </Show>
                             <SlotHost slotId="composer.status" />
@@ -9967,8 +9980,18 @@ function App() {
                         <Show when={item.name === "Changes" && effectiveDiffItems().length > 0}>
                           <span class="count">{effectiveDiffItems().length > 99 ? "99+" : effectiveDiffItems().length}</span>
                         </Show>
-                        <Show when={item.name === "Terminal" && terminalCount() > 0}>
-                          <span class="count">{terminalCount()}</span>
+                        <Show
+                          when={item.name === "Terminal" && activeBackgroundTasks().runningCount > 0}
+                          fallback={
+                            <Show when={item.name === "Terminal" && terminalCount() > 0}>
+                              <span class="count">{terminalCount()}</span>
+                            </Show>
+                          }
+                        >
+                          <span class="count count-live">
+                            <span class="count-pulse" aria-hidden="true" />
+                            {activeBackgroundTasks().runningCount}
+                          </span>
                         </Show>
                         <Show when={item.name === "Swarm" && (activeSwarmBadge()?.workingCount ?? 0) > 0}>
                           <span class="count count-live">
@@ -10124,6 +10147,9 @@ function App() {
                   }}
                   terminalSettings={terminalRuntimeSettings()}
                   closeActiveTabSeq={closeTerminalTabSeq()}
+                  backgroundTasks={activeBackgroundTasks().tasks}
+                  selectedTaskRequest={terminalTaskReq()}
+                  onJumpToMessage={(msgIdx) => jumpToMessage(msgIdx)}
                 />
 
                 {/* Usage & Overview */}
@@ -10376,19 +10402,6 @@ function App() {
           items={fileMenuItems()}
           onClose={() => setFileMenuState(null)}
           ariaLabel={zh.ariaLabel3}
-        />
-
-        {/* Background Tasks & Live Logs Modal */}
-        <BackgroundTasksModal
-          open={bgTasksModalOpen()}
-          host={selectedHost()}
-          tasks={activeBackgroundTasks().tasks}
-          initialTaskId={bgTasksInitialId()}
-          onJumpToMessage={(msgIdx) => jumpToMessage(msgIdx)}
-          onClose={() => {
-            setBgTasksModalOpen(false);
-            setBgTasksInitialId(null);
-          }}
         />
 
         {/* Startup / Menu Environment Switcher Modal */}

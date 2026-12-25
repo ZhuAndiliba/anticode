@@ -8,6 +8,8 @@
   background: var(--bg-canvas);
   color: var(--text-primary);
   overflow: hidden;
+  container-type: inline-size;
+  container-name: term-panel;
 }
 
 .term-panel[hidden] {
@@ -103,6 +105,289 @@
 .term-add-btn {
   flex: none;
   border-radius: var(--radius-pill);
+}
+
+.term-tabs-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 var(--space-1);
+  background: var(--border-default);
+  flex: none;
+}
+
+.term-tasks-tab {
+  appearance: none;
+  padding: 0 var(--space-2) 0 var(--space-2);
+}
+
+.term-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.term-tasks-tab.has-running .term-tab-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.term-sidebar-toggle {
+  display: none;
+}
+
+.term-workspace {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.term-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.term-shell-host {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.term-shell-host.is-hidden {
+  display: none;
+}
+
+/* Narrow-panel task switcher strip (auto-hidden when wide sidebar is active) */
+.term-task-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.term-task-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.term-task-chip {
+  appearance: none;
+  flex: none;
+  max-width: 210px;
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.term-task-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.term-task-chip.active {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.term-task-chip-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.term-task-chip-dur {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Wide-panel BaoCode-style right grouped sidebar (Terminals + Background Tasks) */
+.term-side-list {
+  display: none;
+  width: 216px;
+  flex: none;
+  min-height: 0;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-rail);
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-1-5);
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.term-side-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.term-side-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding: 0 var(--space-2) var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-muted);
+}
+
+.term-side-group-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.term-side-count {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.term-side-add {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.term-side-add:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.term-side-subhead {
+  padding: var(--space-1) var(--space-2) var(--space-0-5);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.term-side-row {
+  appearance: none;
+  width: 100%;
+  height: var(--control-h-md);
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.term-side-row:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.term-side-row.active {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.term-side-row:focus-visible,
+.term-task-chip:focus-visible,
+.term-side-add:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.term-side-row-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
+.term-side-row-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.term-side-row-meta {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+@container term-panel (min-width: 640px) {
+  .term-panel.has-tasks .term-workspace {
+    flex-direction: row;
+  }
+
+  .term-panel.has-tasks .term-side-list {
+    display: flex;
+  }
+
+  .term-panel.has-tasks .term-sidebar-toggle {
+    display: inline-grid;
+  }
+
+  .term-panel.has-tasks .term-workspace:has(.term-side-list) .term-task-strip {
+    display: none;
+  }
 }
 
 .term-actions {

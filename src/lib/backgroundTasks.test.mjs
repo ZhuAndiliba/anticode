@@ -6,6 +6,8 @@ import {
   formatRunningBackgroundTasksTooltip,
   isBackgroundTaskFailed,
   isBackgroundTaskRunning,
+  isCommandBackgroundTask,
+  resolveTerminalTaskSelection,
   summarizeSessionBackgroundTasks,
 } from "./backgroundTasks.ts";
 
@@ -108,4 +110,38 @@ test("summarizeSessionBackgroundTasks and tooltip formatting cover running and e
   assert.ok(tip?.includes("find /Users/zhusiming"));
   assert.equal(compactTaskCommandPreview("  line1\nline2  ", 10), "line1");
   assert.equal(compactTaskCommandPreview("abcdefghijkl", 6), "abcde…");
+});
+
+test("isCommandBackgroundTask distinguishes shell commands from timers", () => {
+  assert.equal(isCommandBackgroundTask({ title: "Cargo build", command: "cargo build" }), true);
+  assert.equal(isCommandBackgroundTask({ title: "20s timer", command: "Timer: 20s" }), false);
+  assert.equal(isCommandBackgroundTask({ title: "Timer: wait", command: "wait" }), false);
+  assert.equal(isCommandBackgroundTask({ title: "Empty cmd", command: "   " }), false);
+});
+
+test("resolveTerminalTaskSelection handles explicit open requests and session switches", () => {
+  const tasks = extractSessionBackgroundTasks([
+    {
+      segments: [
+        { kind: "task", taskId: "t-done", title: "Done", status: "done" },
+        { kind: "task", taskId: "t-run", title: "Running", status: "running" },
+      ],
+    },
+  ]);
+
+  // Explicit request for specific task
+  assert.equal(resolveTerminalTaskSelection(tasks, null, "t-done"), "t-done");
+  // Explicit request without taskId picks running task first
+  assert.equal(resolveTerminalTaskSelection(tasks, null, null), "t-run");
+  // Explicit request for missing taskId falls back to running task
+  assert.equal(resolveTerminalTaskSelection(tasks, null, "missing"), "t-run");
+  // No request and not currently in task view stays in terminal view
+  assert.equal(resolveTerminalTaskSelection(tasks, null), null);
+  // Preserves current selection when still present
+  assert.equal(resolveTerminalTaskSelection(tasks, "t-done"), "t-done");
+  // Conversation switched to another session with tasks falls back to running/newest
+  assert.equal(resolveTerminalTaskSelection(tasks, "old-conv-task"), "t-run");
+  // Conversation switched to session without tasks exits task view
+  assert.equal(resolveTerminalTaskSelection([], "t-run"), null);
+  assert.equal(resolveTerminalTaskSelection([], null, "t-run"), null);
 });

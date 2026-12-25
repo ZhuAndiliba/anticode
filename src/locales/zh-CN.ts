@@ -1225,16 +1225,19 @@ export const environmentSwitcherText = {
 export const backgroundTasksText = {
   pillRunning: (count: number) => `后台任务 (${count})`,
   pillHistory: (count: number) => `后台任务 (${count})`,
-  pillTitleRunning: (count: number) => `当前有 ${count} 个后台任务运行中，点击查看实时日志`,
-  pillTitleHistory: (count: number) => `查看本会话的 ${count} 个后台任务与日志`,
-  statusBarRunningSingle: (title: string) => `后台任务运行中：${title}`,
-  statusBarRunningMulti: (count: number, title: string) =>
-    `后台任务运行中 (${count})：${title}`,
-  openLogsBtn: "查看实时日志",
-  modalTitle: "后台任务与实时日志",
-  modalSubtitleRunning: (running: number, total: number) =>
-    `当前有 ${running} 个运行中任务（本会话共 ${total} 个后台任务）`,
-  modalSubtitleIdle: (total: number) => `本会话共有 ${total} 个已结束的后台任务`,
+  pillTitleRunning: (count: number) => `当前有 ${count} 个后台任务运行中，点击在终端面板查看实时日志`,
+  pillTitleHistory: (count: number) => `在终端面板查看本会话的 ${count} 个后台任务与日志`,
+  stripTasksRunning: (count: number) => `${count} 个后台任务运行中`,
+  stripRowTitle: (title: string) => `${title}（点击在终端面板查看实时日志）`,
+  terminalTabLabel: "后台任务",
+  terminalTabTitle: (running: number, total: number) =>
+    running > 0
+      ? `后台任务：${running} 个运行中，共 ${total} 个`
+      : `后台任务：共 ${total} 个已结束任务`,
+  terminalGroupTerminals: "终端",
+  terminalGroupTasks: "后台任务",
+  backToTerminal: "返回终端",
+  toggleTaskSidebar: "切换任务列表",
   groupRunning: "运行中",
   groupFinished: "已结束",
   emptyTasks: "当前会话暂无后台任务记录。",
@@ -1250,7 +1253,7 @@ export const backgroundTasksText = {
   copiedLog: "已复制",
   commandLabel: "命令",
   logPathLabel: "日志文件",
-  logTruncatedNote: (sizeText: string) => `日志总大小 ${sizeText}，当前展示末尾 32 KB`,
+  logTruncatedNote: (sizeText: string) => `共 ${sizeText}，展示末尾 32 KB`,
   logLiveBadge: "实时同步",
   logEmpty: "暂无日志输出。",
   logMissing: "日志文件尚未生成或已被清理。",

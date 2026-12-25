@@ -4,8 +4,10 @@ import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import {
   Box,
+  Clock,
   Eraser,
   Monitor,
+  PanelRight,
   Plus,
   RotateCw,
   Server,
@@ -14,7 +16,14 @@ import {
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
-import { terminal as terminalText } from "../locales/zh-CN";
+import { backgroundTasksText as bgt, terminal as terminalText } from "../locales/zh-CN";
+import {
+  isBackgroundTaskFailed,
+  isBackgroundTaskRunning,
+  isCommandBackgroundTask,
+  resolveTerminalTaskSelection,
+  type SessionBackgroundTask,
+} from "../lib/backgroundTasks";
 import { terminalFileLocations } from "../lib/paths";
 import { matchesShortcutCombo } from "../lib/hotkeys";
 import { buildXTermOptions, type EditorTerminalSettingsInput } from "../lib/editorTerminalSettings";
@@ -28,7 +37,9 @@ import {
 } from "../lib/editorThemeSync";
 import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
+import { TerminalTaskLogView } from "./BackgroundTasksPopover";
 import { parseHostKeyError } from "./HostKeyModal";
+import { ICON_SIZE } from "./ui";
 import "./terminal.css";
 import { terminalPanelText as zh } from "../locales/zh-CN";
 
@@ -73,6 +84,9 @@ type Props = {
   onOpenLocation?: (host: string, project: string, location: { path: string; startLine?: number; endLine?: number; column?: number }) => void;
   terminalSettings?: EditorTerminalSettingsInput;
   closeActiveTabSeq?: number;
+  backgroundTasks?: readonly SessionBackgroundTask[];
+  selectedTaskRequest?: { taskId?: string | null; nonce: number } | null;
+  onJumpToMessage?: (messageIndex: number) => void;
 };
 
 function resolveLiveXtermTheme(modeHint?: ThemePolarity): ITheme {
@@ -99,15 +113,47 @@ function TargetIcon(props: { kind: TargetKind; size?: number }) {
 export function TerminalPanel(props: Props) {
   const [tabs, setTabs] = createStore<TerminalTab[]>([]);
   const [activeId, setActiveId] = createSignal<string>("");
+  const [selectedTaskId, setSelectedTaskId] = createSignal<string | null>(null);
+  const [taskSidebarOpen, setTaskSidebarOpen] = createSignal(true);
   const [editingTabId, setEditingTabId] = createSignal<string>("");
   const [editingTitle, setEditingTitle] = createSignal<string>("");
   const mounted = new Map<string, MountedTerm>();
   let nextIndex = 1;
+  let lastTaskReqNonce = 0;
 
   const activeTab = createMemo(() => tabs.find((tab) => tab.localId === activeId()));
   const xtermOptions = createMemo(() => buildXTermOptions(props.terminalSettings));
   const currentKind = (): TargetKind => props.hostKind ?? "ssh";
   const currentLabel = () => props.hostLabel || props.host;
+  const tasks = () => props.backgroundTasks ?? [];
+  const runningTasks = createMemo(() => tasks().filter((item) => isBackgroundTaskRunning(item.status)));
+  const finishedTasks = createMemo(() => tasks().filter((item) => !isBackgroundTaskRunning(item.status)));
+  const activeTask = createMemo(() => {
+    const id = selectedTaskId();
+    if (!id) return null;
+    return tasks().find((item) => item.taskId === id) ?? null;
+  });
+  const showingTask = () => activeTask() !== null;
+
+  // Respond to external "open background task in Terminal" requests
+  createEffect(() => {
+    const req = props.selectedTaskRequest;
+    if (!req || req.nonce === lastTaskReqNonce) return;
+    lastTaskReqNonce = req.nonce;
+    const next = resolveTerminalTaskSelection(tasks(), untrack(selectedTaskId), req.taskId ?? null);
+    setSelectedTaskId(next);
+  });
+
+  // Keep selectedTaskId aligned when switching conversations or when tasks disappear
+  createEffect(() => {
+    const currentList = tasks();
+    const cur = untrack(selectedTaskId);
+    if (!cur) return;
+    const next = resolveTerminalTaskSelection(currentList, cur);
+    if (next !== cur) {
+      setSelectedTaskId(next);
+    }
+  });
 
   createEffect(() => {
     props.onCountChange?.(
@@ -173,18 +219,19 @@ export function TerminalPanel(props: Props) {
     }
   });
 
-  // Auto-open the first terminal when the 终端 tab is shown and a client is selected
+  // Auto-open the first terminal when the 终端 tab is shown (skip if inspecting a background task)
   createEffect(() => {
-    if (props.visible && props.host && tabs.length === 0) {
+    if (props.visible && props.host && tabs.length === 0 && !selectedTaskId()) {
       createTab(props.host, currentLabel(), currentKind(), props.cwd);
     }
   });
 
-  // Refit and focus the active terminal whenever the tab becomes visible or switches
+  // Refit and focus the active terminal whenever the tab becomes visible or switches back from a task
   createEffect(() => {
     const isVisible = props.visible;
     const currentId = activeId();
-    if (!isVisible || !currentId) return;
+    const isTaskView = showingTask();
+    if (!isVisible || !currentId || isTaskView) return;
     requestAnimationFrame(() => {
       fitAndFocus(currentId, true);
     });
@@ -220,7 +267,20 @@ export function TerminalPanel(props: Props) {
       status: "connecting",
     };
     setTabs(tabs.length, tab);
+    setSelectedTaskId(null);
     setActiveId(localId);
+  }
+
+  function activateTerminalTab(localId: string) {
+    setSelectedTaskId(null);
+    setActiveId(localId);
+  }
+
+  function openTasksTab() {
+    const list = tasks();
+    if (list.length === 0) return;
+    const next = resolveTerminalTaskSelection(list, selectedTaskId(), null);
+    setSelectedTaskId(next);
   }
 
   function fitAndFocus(localId: string, focus = false) {
@@ -447,7 +507,7 @@ export function TerminalPanel(props: Props) {
     const seq = props.closeActiveTabSeq ?? 0;
     if (seq === lastCloseTabSeq) return;
     lastCloseTabSeq = seq;
-    if (!untrack(() => props.visible)) return;
+    if (!untrack(() => props.visible) || untrack(showingTask)) return;
     const id = untrack(activeId);
     if (id) void closeTab(id);
   });
@@ -512,26 +572,48 @@ export function TerminalPanel(props: Props) {
   const dotStatus = (status: TabStatus) =>
     status === "online" ? "online" : status === "connecting" ? "connecting" : "offline";
 
+  function renderTaskDot(task: SessionBackgroundTask) {
+    const running = isBackgroundTaskRunning(task.status);
+    const failed = isBackgroundTaskFailed(task);
+    return (
+      <span
+        class="bgt-item-dot"
+        classList={{
+          "is-running": running,
+          "is-done": task.status === "done" && !failed,
+          "is-failed": failed,
+          "is-canceled": task.status === "canceled",
+        }}
+        aria-hidden="true"
+      />
+    );
+  }
+
   return (
-    <section class="term-panel" hidden={!props.visible} aria-label={terminalText.title}>
+    <section
+      class="term-panel"
+      classList={{ "has-tasks": tasks().length > 0 }}
+      hidden={!props.visible}
+      aria-label={terminalText.title}
+    >
       <div class="term-header">
         <div class="term-tabs" role="tablist" aria-label={terminalText.title}>
           <For each={tabs}>
             {(tab) => (
               <div
                 class="term-tab"
-                classList={{ active: activeId() === tab.localId }}
+                classList={{ active: !showingTask() && activeId() === tab.localId }}
                 role="tab"
                 tabIndex={0}
-                aria-selected={activeId() === tab.localId}
+                aria-selected={!showingTask() && activeId() === tab.localId}
                 title={zh.title(tab.customTitle || defaultTabTitle(tab), tab.cwd ? ` - ${tab.cwd}` : "")}
-                onClick={() => setActiveId(tab.localId)}
+                onClick={() => activateTerminalTab(tab.localId)}
                 onDblClick={(event) => startRename(tab, event)}
                 onKeyDown={(event) => {
                   if (editingTabId() === tab.localId) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    setActiveId(tab.localId);
+                    activateTerminalTab(tab.localId);
                   }
                 }}
               >
@@ -587,7 +669,7 @@ export function TerminalPanel(props: Props) {
                   aria-label={terminalText.closeTab}
                   onClick={(event) => void closeTab(tab.localId, event)}
                 >
-                  <X size={11} />
+                  <X size={ICON_SIZE.xs} />
                 </button>
               </div>
             )}
@@ -600,13 +682,39 @@ export function TerminalPanel(props: Props) {
               aria-label={terminalText.newTab}
               onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
             >
-              <Plus size={14} />
+              <Plus size={ICON_SIZE.sm} />
+            </button>
+          </Show>
+          <Show when={tasks().length > 0}>
+            <span class="term-tabs-divider" aria-hidden="true" />
+            <button
+              type="button"
+              class="term-tab term-tasks-tab"
+              classList={{
+                active: showingTask(),
+                "has-running": runningTasks().length > 0,
+              }}
+              role="tab"
+              aria-selected={showingTask()}
+              title={bgt.terminalTabTitle(runningTasks().length, tasks().length)}
+              onClick={openTasksTab}
+            >
+              <Show
+                when={runningTasks().length > 0}
+                fallback={<TerminalIcon size={ICON_SIZE.xs} aria-hidden="true" />}
+              >
+                <span class="bgt-status-ring" aria-hidden="true" />
+              </Show>
+              <span class="term-tab-name">{bgt.terminalTabLabel}</span>
+              <span class="term-tab-badge">
+                {runningTasks().length > 0 ? runningTasks().length : tasks().length}
+              </span>
             </button>
           </Show>
         </div>
 
         <div class="term-actions">
-          <Show when={activeTab()}>
+          <Show when={!showingTask() && activeTab()}>
             <button
               type="button"
               class="icon"
@@ -614,7 +722,7 @@ export function TerminalPanel(props: Props) {
               aria-label={terminalText.clear}
               onClick={clearActive}
             >
-              <Eraser size={13} />
+              <Eraser size={ICON_SIZE.sm} />
             </button>
             <button
               type="button"
@@ -623,88 +731,239 @@ export function TerminalPanel(props: Props) {
               aria-label={terminalText.reconnect}
               onClick={() => void reconnectActive()}
             >
-              <RotateCw size={13} />
+              <RotateCw size={ICON_SIZE.sm} />
+            </button>
+          </Show>
+          <Show when={tasks().length > 0}>
+            <button
+              type="button"
+              class="icon term-sidebar-toggle"
+              classList={{ active: taskSidebarOpen() }}
+              title={bgt.toggleTaskSidebar}
+              aria-label={bgt.toggleTaskSidebar}
+              onClick={() => setTaskSidebarOpen((prev) => !prev)}
+            >
+              <PanelRight size={ICON_SIZE.sm} />
             </button>
           </Show>
         </div>
       </div>
 
-      <Show when={activeTab()}>
-        {(tab) => (
-          <div class="term-subbar">
-            <div
-              class="term-subbar-path"
-              title={`${tab().hostLabel}${tab().cwd ? ` - ${tab().cwd}` : ""}`}
-            >
-              <TargetIcon kind={tab().hostKind} size={12} />
-              <span class="term-subbar-host">
-                {terminalText.emptyTitle(tab().hostKind)} ({tab().hostLabel})
-              </span>
-              <Show when={tab().cwd}>
-                <span class="term-path-badge">{tab().cwd}</span>
-              </Show>
-            </div>
-            <div class="term-subbar-status">
-              <span class={"status-dot " + dotStatus(tab().status)} />
-              <span>{statusText(tab().status)}</span>
-            </div>
-          </div>
-        )}
-      </Show>
-
-      <div class="term-body" classList={{ empty: tabs.length === 0 }}>
-        <Show
-          when={tabs.length > 0}
-          fallback={
-            <div class="term-empty">
-              <div class="emblem">
-                <TerminalIcon size={22} />
-              </div>
-              <h3>{props.host ? terminalText.emptyTitle(currentKind()) : terminalText.noHostTitle}</h3>
-              <p>
-                {props.host
-                  ? terminalText.emptyDesc(currentLabel(), currentKind(), props.cwd || undefined)
-                  : terminalText.noHostDesc}
-              </p>
-              <Show when={props.host}>
-                <button
-                  type="button"
-                  class="primary"
-                  onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
-                >
-                  <TerminalIcon size={14} />
-                  {terminalText.openFirst(currentKind())}
-                </button>
-              </Show>
-            </div>
-          }
-        >
-          <For each={tabs}>
-            {(tab) => (
-              <div
-                class="term-viewport"
-                classList={{ inactive: activeId() !== tab.localId }}
-                ref={(el) => mountViewport(el, tab)}
-                onClick={() => mounted.get(tab.localId)?.term.focus()}
-              />
-            )}
-          </For>
-
-          <Show when={activeTab()?.status === "exited" || activeTab()?.status === "error"}>
-            <div
-              class="term-banner"
-              classList={{ error: activeTab()?.status === "error" }}
-              role={activeTab()?.status === "error" ? "alert" : "status"}
-            >
-              <span>
-                {activeTab()?.error ?? activeTab()?.exitInfo ?? terminalText.disconnected}
-              </span>
-              <button type="button" class="secondary" onClick={() => void reconnectActive()}>
-                <RotateCw size={12} />
-                {terminalText.reconnect}
-              </button>
+      <div class="term-workspace">
+        <div class="term-main">
+          <Show when={showingTask() && tasks().length > 1}>
+            <div class="term-task-strip" role="listbox" aria-label={bgt.terminalGroupTasks}>
+              <For each={tasks()}>
+                {(task) => (
+                  <button
+                    type="button"
+                    role="option"
+                    class="term-task-chip"
+                    classList={{ active: selectedTaskId() === task.taskId }}
+                    aria-selected={selectedTaskId() === task.taskId}
+                    title={task.command?.trim() || task.title}
+                    onClick={() => setSelectedTaskId(task.taskId)}
+                  >
+                    {renderTaskDot(task)}
+                    <span class="term-task-chip-title">{task.title}</span>
+                    <Show when={task.duration}>
+                      {(dur) => <span class="term-task-chip-dur">{dur()}</span>}
+                    </Show>
+                  </button>
+                )}
+              </For>
             </div>
           </Show>
+
+          <Show when={activeTask()}>
+            {(task) => (
+              <TerminalTaskLogView
+                visible={props.visible}
+                host={props.host}
+                task={task()}
+                terminalSettings={props.terminalSettings}
+                onJumpToMessage={props.onJumpToMessage}
+              />
+            )}
+          </Show>
+
+          <div class="term-shell-host" classList={{ "is-hidden": showingTask() }}>
+            <Show when={activeTab()}>
+              {(tab) => (
+                <div class="term-subbar">
+                  <div
+                    class="term-subbar-path"
+                    title={`${tab().hostLabel}${tab().cwd ? ` - ${tab().cwd}` : ""}`}
+                  >
+                    <TargetIcon kind={tab().hostKind} size={ICON_SIZE.xs} />
+                    <span class="term-subbar-host">
+                      {terminalText.emptyTitle(tab().hostKind)} ({tab().hostLabel})
+                    </span>
+                    <Show when={tab().cwd}>
+                      <span class="term-path-badge">{tab().cwd}</span>
+                    </Show>
+                  </div>
+                  <div class="term-subbar-status">
+                    <span class={"status-dot " + dotStatus(tab().status)} />
+                    <span>{statusText(tab().status)}</span>
+                  </div>
+                </div>
+              )}
+            </Show>
+
+            <div class="term-body" classList={{ empty: tabs.length === 0 }}>
+              <Show
+                when={tabs.length > 0}
+                fallback={
+                  <div class="term-empty">
+                    <div class="emblem">
+                      <TerminalIcon size={ICON_SIZE.lg} />
+                    </div>
+                    <h3>{props.host ? terminalText.emptyTitle(currentKind()) : terminalText.noHostTitle}</h3>
+                    <p>
+                      {props.host
+                        ? terminalText.emptyDesc(currentLabel(), currentKind(), props.cwd || undefined)
+                        : terminalText.noHostDesc}
+                    </p>
+                    <Show when={props.host}>
+                      <button
+                        type="button"
+                        class="primary"
+                        onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
+                      >
+                        <TerminalIcon size={ICON_SIZE.sm} />
+                        {terminalText.openFirst(currentKind())}
+                      </button>
+                    </Show>
+                  </div>
+                }
+              >
+                <For each={tabs}>
+                  {(tab) => (
+                    <div
+                      class="term-viewport"
+                      classList={{ inactive: activeId() !== tab.localId }}
+                      ref={(el) => mountViewport(el, tab)}
+                      onClick={() => mounted.get(tab.localId)?.term.focus()}
+                    />
+                  )}
+                </For>
+
+                <Show when={activeTab()?.status === "exited" || activeTab()?.status === "error"}>
+                  <div
+                    class="term-banner"
+                    classList={{ error: activeTab()?.status === "error" }}
+                    role={activeTab()?.status === "error" ? "alert" : "status"}
+                  >
+                    <span>
+                      {activeTab()?.error ?? activeTab()?.exitInfo ?? terminalText.disconnected}
+                    </span>
+                    <button type="button" class="secondary" onClick={() => void reconnectActive()}>
+                      <RotateCw size={ICON_SIZE.xs} />
+                      {terminalText.reconnect}
+                    </button>
+                  </div>
+                </Show>
+              </Show>
+            </div>
+          </div>
+        </div>
+
+        <Show when={tasks().length > 0 && taskSidebarOpen()}>
+          <aside class="term-side-list" aria-label={bgt.terminalGroupTasks}>
+            <div class="term-side-group">
+              <div class="term-side-group-head">
+                <span>{bgt.terminalGroupTerminals}</span>
+                <div class="term-side-group-tools">
+                  <Show when={tabs.length > 0}>
+                    <span class="term-side-count">{tabs.length}</span>
+                  </Show>
+                  <Show when={props.host}>
+                    <button
+                      type="button"
+                      class="term-side-add"
+                      title={terminalText.newTab}
+                      aria-label={terminalText.newTab}
+                      onClick={() => createTab(props.host, currentLabel(), currentKind(), props.cwd)}
+                    >
+                      <Plus size={ICON_SIZE.xs} />
+                    </button>
+                  </Show>
+                </div>
+              </div>
+              <For each={tabs}>
+                {(tab) => (
+                  <button
+                    type="button"
+                    class="term-side-row"
+                    classList={{ active: !showingTask() && activeId() === tab.localId }}
+                    title={tab.customTitle || defaultTabTitle(tab)}
+                    onClick={() => activateTerminalTab(tab.localId)}
+                  >
+                    <span class={"status-dot " + dotStatus(tab.status)} />
+                    <span class="term-side-row-title">{tab.customTitle || defaultTabTitle(tab)}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+
+            <div class="term-side-group">
+              <div class="term-side-group-head">
+                <span>{bgt.terminalGroupTasks}</span>
+                <span class="term-side-count">{tasks().length}</span>
+              </div>
+              <Show when={runningTasks().length > 0}>
+                <div class="term-side-subhead">{bgt.groupRunning}</div>
+                <For each={runningTasks()}>
+                  {(task) => (
+                    <button
+                      type="button"
+                      class="term-side-row"
+                      classList={{ active: selectedTaskId() === task.taskId }}
+                      title={task.command?.trim() || task.title}
+                      onClick={() => setSelectedTaskId(task.taskId)}
+                    >
+                      {renderTaskDot(task)}
+                      <span class="term-side-row-icon" aria-hidden="true">
+                        <Show when={isCommandBackgroundTask(task)} fallback={<Clock size={ICON_SIZE.xs} />}>
+                          <TerminalIcon size={ICON_SIZE.xs} />
+                        </Show>
+                      </span>
+                      <span class="term-side-row-title">{task.title}</span>
+                      <Show when={task.duration}>
+                        {(dur) => <span class="term-side-row-meta">{dur()}</span>}
+                      </Show>
+                    </button>
+                  )}
+                </For>
+              </Show>
+              <Show when={finishedTasks().length > 0}>
+                <div class="term-side-subhead">{bgt.groupFinished}</div>
+                <For each={finishedTasks()}>
+                  {(task) => (
+                    <button
+                      type="button"
+                      class="term-side-row"
+                      classList={{ active: selectedTaskId() === task.taskId }}
+                      title={task.command?.trim() || task.title}
+                      onClick={() => setSelectedTaskId(task.taskId)}
+                    >
+                      {renderTaskDot(task)}
+                      <span class="term-side-row-icon" aria-hidden="true">
+                        <Show when={isCommandBackgroundTask(task)} fallback={<Clock size={ICON_SIZE.xs} />}>
+                          <TerminalIcon size={ICON_SIZE.xs} />
+                        </Show>
+                      </span>
+                      <span class="term-side-row-title">{task.title}</span>
+                      <Show when={task.duration}>
+                        {(dur) => <span class="term-side-row-meta">{dur()}</span>}
+                      </Show>
+                    </button>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </aside>
         </Show>
       </div>
     </section>

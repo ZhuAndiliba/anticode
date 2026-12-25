@@ -38,6 +38,47 @@ export function isBackgroundTaskFailed(task: {
   return s === "failed" || s === "error" || (typeof task.exitCode === "number" && task.exitCode !== 0);
 }
 
+/**
+ * Distinguishes shell command background tasks from timer/schedule tasks
+ * so dock strips and terminal lists can pick the right icon & monospace typography.
+ */
+export function isCommandBackgroundTask(task: {
+  title?: string | null;
+  command?: string | null;
+}): boolean {
+  const cmd = (task.command ?? "").trim();
+  if (!cmd) return false;
+  const title = (task.title ?? "").trim().toLowerCase();
+  if (/^(timer|cron|schedule)\b/.test(title) || /\btimer$/.test(title)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves which background task (if any) should stay selected inside the Terminal panel
+ * when either an explicit open request arrives or the active conversation's task list changes.
+ */
+export function resolveTerminalTaskSelection(
+  tasks: readonly SessionBackgroundTask[],
+  currentTaskId: string | null,
+  requestedTaskId?: string | null,
+): string | null {
+  if (tasks.length === 0) return null;
+  const requested = requestedTaskId?.trim();
+  if (requested && tasks.some((t) => t.taskId === requested)) {
+    return requested;
+  }
+  if (requestedTaskId !== undefined) {
+    // Explicit open request without a specific/matching taskId: prefer first running task, else newest task.
+    return tasks.find((t) => isBackgroundTaskRunning(t.status))?.taskId ?? tasks[0].taskId;
+  }
+  if (!currentTaskId) return null;
+  if (tasks.some((t) => t.taskId === currentTaskId)) return currentTaskId;
+  // Previous task no longer exists (e.g. switched conversation): keep task mode only if the new session has tasks.
+  return tasks.find((t) => isBackgroundTaskRunning(t.status))?.taskId ?? tasks[0].taskId;
+}
+
 export function compactTaskCommandPreview(command?: string | null, maxLen = 96): string {
   const trimmed = command?.trim();
   if (!trimmed) return "";
