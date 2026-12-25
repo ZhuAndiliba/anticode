@@ -7,8 +7,10 @@ on:
       - "website/**"
       - ".github/workflows/pages.yml"
   workflow_run:
-    workflows: ["发布官方插件"]
+    workflows: ["发布官方插件", "构建桌面发布包"]
     types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +22,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,6 +34,8 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          ref: main
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
@@ -45,6 +49,52 @@ jobs:
           rm -rf _site
           cp -R website _site
           mkdir -p _site/plugins
+
+          LATEST_RELEASE_JSON="$RUNNER_TEMP/pages-latest-release.json"
+          LATEST_HTTP_CODE="000"
+          if ! LATEST_HTTP_CODE="$(curl -sS --connect-timeout 10 --max-time 30 -o "$LATEST_RELEASE_JSON" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPO/releases/latest")"; then
+            echo "::warning::请求最新正式版 Release 失败，将回退读取 package.json 版本号"
+            LATEST_HTTP_CODE="000"
+          fi
+
+          LATEST_VERSION=""
+          VERSION_SOURCE=""
+          if [ "$LATEST_HTTP_CODE" = "200" ]; then
+            RAW_TAG="$(jq -r '.tag_name // ""' "$LATEST_RELEASE_JSON" 2>/dev/null || true)"
+            if [[ "$RAW_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              LATEST_VERSION="v${RAW_TAG#v}"
+              VERSION_SOURCE="releases/latest ($RAW_TAG)"
+            else
+              echo "::warning::最新 Release 的 tag_name ('$RAW_TAG') 不符合版本号规范，将回退读取 package.json"
+            fi
+          elif [ "$LATEST_HTTP_CODE" != "000" ]; then
+            echo "::warning::查询最新正式版 Release 返回 HTTP $LATEST_HTTP_CODE，将回退读取 package.json"
+          fi
+
+          if [ -z "$LATEST_VERSION" ]; then
+            PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+            LATEST_VERSION="v${PKG_VERSION#v}"
+            VERSION_SOURCE="package.json ($PKG_VERSION)"
+          fi
+
+          LATEST_VERSION="$LATEST_VERSION" VERSION_SOURCE="$VERSION_SOURCE" node -e '
+            const fs = require("node:fs");
+            const file = "_site/index.html";
+            const version = process.env.LATEST_VERSION;
+            const source = process.env.VERSION_SOURCE;
+            const html = fs.readFileSync(file, "utf8");
+            const pattern = /<span id="site-version">[^<]*<\/span>/;
+            if (!pattern.test(html)) {
+              console.error(`::error::未在 ${file} 中找到 <span id="site-version"> 节点`);
+              process.exit(1);
+            }
+            const updated = html.replace(pattern, () => `<span id="site-version">${version}</span>`);
+            fs.writeFileSync(file, updated, "utf8");
+            console.log(`已将正式版本号 ${version}（来源：${source}）注入 ${file}`);
+          '
 
           ARCHIVE_TAG="plugins-archive"
           RELEASE_JSON="$RUNNER_TEMP/pages-archive-release.json"
