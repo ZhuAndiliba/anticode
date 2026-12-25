@@ -213,7 +213,10 @@ jobs:
                   {
                       "runner": item["runner"],
                       "target": item["target"],
-                      "bundles": item["bundles"],
+                      # Windows MSI 要求预发布标识为纯数字且 <= 65535，dev 通道仅打 NSIS（支持完整 SemVer 且为自动更新首选格式）
+                      "bundles": "nsis"
+                      if (channel == "dev" and item["platform_key"] == "windows-x86_64")
+                      else item["bundles"],
                   }
                   for item in selected
               ]
