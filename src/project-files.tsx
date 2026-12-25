@@ -47,6 +47,14 @@ import type { PreviewFileDescriptor, PreviewMatchResult, Previewer } from "./lib
 import { workspaceSearchColumns } from "./lib/workspaceSearch";
 import { toProjectRelativePath } from "./lib/paths";
 import { buildMonacoEditorOptions, type CodeFontSettings } from "./lib/editorTerminalSettings";
+import {
+  buildMonacoThemeData,
+  detectDocumentThemePolarity,
+  observeRootThemeChanges,
+  readHostThemeTokens,
+  serializeThemeKey,
+  type ThemePolarity,
+} from "./lib/editorThemeSync";
 import { buildWorkspaceRootEntries, resolveWorkspaceTargetPath } from "./lib/workspaces";
 
 type Entry = { name: string; directory: boolean };
@@ -147,91 +155,74 @@ const EXPLORER_MAX_WIDTH = 380;
 const editorModule = () => import("./monaco");
 export type MonacoApi = Awaited<ReturnType<typeof editorModule>>["monaco"];
 
-let monacoThemesDefined = false;
+let monacoThemesInitialized = false;
+let activeMonacoApi: MonacoApi | undefined;
+let lastAppliedMonacoThemeKey = "";
+let monacoThemeSyncRefs = 0;
+let hasExternalThemeSyncCaller = false;
+let stopMonacoRootObserver: (() => void) | undefined;
+
+function applyMonacoHostThemes(
+  monaco: MonacoApi,
+  options?: { modeHint?: ThemePolarity; applySetTheme?: boolean },
+): "ag-dark" | "ag-light" {
+  activeMonacoApi = monaco;
+  const mode = detectDocumentThemePolarity(options?.modeHint ?? untrack(resolvedTheme));
+  const activeThemeName = mode === "dark" ? "ag-dark" : "ag-light";
+  const activeData = buildMonacoThemeData(mode, readHostThemeTokens());
+
+  if (!monacoThemesInitialized) {
+    // 首次注册时补充对侧极性的默认主题，避免切极性瞬间闪烁
+    const oppositeMode: ThemePolarity = mode === "dark" ? "light" : "dark";
+    const oppositeThemeName = oppositeMode === "dark" ? "ag-dark" : "ag-light";
+    monaco.editor.defineTheme(oppositeThemeName, buildMonacoThemeData(oppositeMode));
+    monacoThemesInitialized = true;
+  }
+
+  const nextKey = `${activeThemeName}:${serializeThemeKey(activeData)}`;
+  if (nextKey !== lastAppliedMonacoThemeKey) {
+    monaco.editor.defineTheme(activeThemeName, activeData);
+    lastAppliedMonacoThemeKey = nextKey;
+    if (options?.applySetTheme !== false) {
+      monaco.editor.setTheme(activeThemeName);
+    }
+  }
+
+  return activeThemeName;
+}
+
+function ensureGlobalMonacoThemeObserver() {
+  if (stopMonacoRootObserver) return;
+  stopMonacoRootObserver = observeRootThemeChanges(() => {
+    if (!activeMonacoApi) return;
+    applyMonacoHostThemes(activeMonacoApi, { applySetTheme: true });
+  });
+}
+
+function teardownGlobalMonacoThemeObserverIfUnused() {
+  if (monacoThemeSyncRefs === 0 && !hasExternalThemeSyncCaller && stopMonacoRootObserver) {
+    stopMonacoRootObserver();
+    stopMonacoRootObserver = undefined;
+  }
+}
+
+export function retainMonacoThemeSync(monaco: MonacoApi): () => void {
+  applyMonacoHostThemes(monaco, { applySetTheme: false });
+  monacoThemeSyncRefs += 1;
+  ensureGlobalMonacoThemeObserver();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    monacoThemeSyncRefs = Math.max(0, monacoThemeSyncRefs - 1);
+    teardownGlobalMonacoThemeObserverIfUnused();
+  };
+}
 
 export function ensureMonacoThemes(monaco: MonacoApi) {
-  if (monacoThemesDefined) return;
-  monaco.editor.defineTheme("ag-light", {
-    base: "vs",
-    inherit: true,
-    rules: [
-      { token: "comment", foreground: "7a8499", fontStyle: "italic" },
-      { token: "keyword", foreground: "3952d6" },
-      { token: "string", foreground: "1d7a4c" },
-      { token: "number", foreground: "b05e12" },
-      { token: "type", foreground: "0f6f8a" },
-    ],
-    colors: {
-      "editor.background": "#fcfcfd",
-      "editor.foreground": "#181b25",
-      "editor.lineHighlightBackground": "#f4f5f8",
-      "editor.lineHighlightBorder": "#00000000",
-      "editor.selectionBackground": "#d8e0fe",
-      "editor.inactiveSelectionBackground": "#eaedf8",
-      "editorCursor.foreground": "#4560f5",
-      "editorLineNumber.foreground": "#969eb2",
-      "editorLineNumber.activeForeground": "#4a5164",
-      "editorGutter.background": "#fcfcfd",
-      "editorIndentGuide.background1": "#ebedf4",
-      "editorIndentGuide.activeBackground1": "#cfd5e6",
-      "editorWidget.background": "#ffffff",
-      "editorWidget.border": "#e6e8ef",
-      "editorSuggestWidget.background": "#ffffff",
-      "editorSuggestWidget.border": "#e6e8ef",
-      "editorSuggestWidget.selectedBackground": "#eef1ff",
-      "input.background": "#ffffff",
-      "input.border": "#dce0ec",
-      "scrollbarSlider.background": "#969eb233",
-      "scrollbarSlider.hoverBackground": "#6e768a55",
-      "scrollbarSlider.activeBackground": "#4560f566",
-      "diffEditor.insertedLineBackground": "#1f9d6318",
-      "diffEditor.insertedTextBackground": "#1f9d6330",
-      "diffEditor.removedLineBackground": "#d6453a18",
-      "diffEditor.removedTextBackground": "#d6453a30",
-      "diffEditor.border": "#e6e8ef",
-    },
-  });
-  monaco.editor.defineTheme("ag-dark", {
-    base: "vs-dark",
-    inherit: true,
-    rules: [
-      { token: "comment", foreground: "6b7790", fontStyle: "italic" },
-      { token: "keyword", foreground: "8ca0ff" },
-      { token: "string", foreground: "7ee0a8" },
-      { token: "number", foreground: "f4c77b" },
-      { token: "type", foreground: "76d7ea" },
-    ],
-    colors: {
-      "editor.background": "#0e1117",
-      "editor.foreground": "#e9edf5",
-      "editor.lineHighlightBackground": "#161b26",
-      "editor.lineHighlightBorder": "#00000000",
-      "editor.selectionBackground": "#283963",
-      "editor.inactiveSelectionBackground": "#1d2740",
-      "editorCursor.foreground": "#6b83ff",
-      "editorLineNumber.foreground": "#59647c",
-      "editorLineNumber.activeForeground": "#b5bfd2",
-      "editorGutter.background": "#0e1117",
-      "editorIndentGuide.background1": "#1c2231",
-      "editorIndentGuide.activeBackground1": "#313c54",
-      "editorWidget.background": "#161b26",
-      "editorWidget.border": "#2c3548",
-      "editorSuggestWidget.background": "#161b26",
-      "editorSuggestWidget.border": "#2c3548",
-      "editorSuggestWidget.selectedBackground": "#242f4d",
-      "input.background": "#121620",
-      "input.border": "#2c3548",
-      "scrollbarSlider.background": "#59647c44",
-      "scrollbarSlider.hoverBackground": "#7e89a266",
-      "scrollbarSlider.activeBackground": "#6b83ff88",
-      "diffEditor.insertedLineBackground": "#3dd68c1a",
-      "diffEditor.insertedTextBackground": "#3dd68c33",
-      "diffEditor.removedLineBackground": "#f26d631a",
-      "diffEditor.removedTextBackground": "#f26d6333",
-      "diffEditor.border": "#2c3548",
-    },
-  });
-  monacoThemesDefined = true;
+  hasExternalThemeSyncCaller = true;
+  applyMonacoHostThemes(monaco, { applySetTheme: monacoThemesInitialized });
+  ensureGlobalMonacoThemeObserver();
 }
 
 function readExplorerWidth(): number {
@@ -358,6 +349,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   let container!: HTMLDivElement;
   let instance: editor.IStandaloneCodeEditor | undefined;
   let loadedMonaco: MonacoApi | undefined;
+  let releaseMonacoThemeSync: (() => void) | undefined;
   let highlightDecorations: editor.IEditorDecorationsCollection | undefined;
   let highlightTimer: ReturnType<typeof setTimeout> | undefined;
   let hintTimer: ReturnType<typeof setTimeout> | undefined;
@@ -639,10 +631,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   async function startEditor() {
     const { monaco } = await editorModule();
-    ensureMonacoThemes(monaco);
+    if (!alive) return monaco;
+    if (!releaseMonacoThemeSync) {
+      releaseMonacoThemeSync = retainMonacoThemeSync(monaco);
+    }
+    const themeName = applyMonacoHostThemes(monaco, {
+      modeHint: untrack(resolvedTheme),
+      applySetTheme: false,
+    });
     loadedMonaco = monaco;
     if (alive && !instance) {
-      const themeName = untrack(resolvedTheme) === "dark" ? "ag-dark" : "ag-light";
       const typography = untrack(monacoTypography);
       instance = monaco.editor.create(container, {
         model: null,
@@ -683,10 +681,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   }
 
   createEffect(() => {
-    const themeName = resolvedTheme() === "dark" ? "ag-dark" : "ag-light";
-    if (editorReady() && loadedMonaco) {
-      loadedMonaco.editor.setTheme(themeName);
-    }
+    const mode = resolvedTheme();
+    if (!editorReady() || !loadedMonaco) return;
+    const monaco = loadedMonaco;
+    const rafId = requestAnimationFrame(() => {
+      if (alive) {
+        applyMonacoHostThemes(monaco, { modeHint: mode, applySetTheme: true });
+      }
+    });
+    onCleanup(() => cancelAnimationFrame(rafId));
   });
 
   createEffect(() => {
@@ -1554,6 +1557,8 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     requests.clear();
     highlightDecorations?.clear();
     instance?.dispose();
+    releaseMonacoThemeSync?.();
+    releaseMonacoThemeSync = undefined;
     for (const tab of tabs()) {
       tab.listener?.dispose();
       tab.model?.dispose();

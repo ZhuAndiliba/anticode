@@ -1,5 +1,5 @@
 .term-panel {
-  --term-surface: #f8f9fc;
+  --term-surface: var(--bg-code);
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -10,22 +10,12 @@
   overflow: hidden;
 }
 
-[data-theme="dark"] .term-panel {
-  --term-surface: #0f131b;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .term-panel {
-    --term-surface: #0f131b;
-  }
-}
-
 .term-panel[hidden] {
   display: none;
 }
 
 .term-header {
-  height: 38px;
+  height: 36px;
   padding: 0 8px 0 10px;
   display: flex;
   align-items: center;

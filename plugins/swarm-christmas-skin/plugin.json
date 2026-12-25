@@ -4,7 +4,7 @@
   "name": "蜂巢圣诞皮肤",
   "version": "0.1.0",
   "minHostVersion": "0.3.0",
-  "description": "为蜂巢面板与 3D 蜂群场景换上圣诞装扮：雪夜彩灯 / 暖冬雪昼双主题、体素圣诞树、小雪人、花环彩灯蜂巢、蜜蜂圣诞帽与驯鹿角、礼物盒传话及漫天飘雪。",
+  "description": "为蜂巢面板与 3D 蜂群场景换上圣诞装扮：跟随宿主明暗 / 雪夜彩灯 / 暖冬雪昼预设、透出壁纸的节日顶栏点缀、体素圣诞树、小雪人、花环彩灯蜂巢、蜜蜂圣诞帽与驯鹿角、礼物盒传话及漫天飘雪。",
   "category": "appearance",
   "entry": {
     "frontend": "dist/index.mjs"
@@ -20,16 +20,18 @@
         "preset": {
           "type": "string",
           "title": "圣诞氛围预设",
-          "description": "切换 3D 蜂巢场景与卡片的节日光照与配色方案。",
+          "description": "切换 3D 蜂巢场景与卡片的节日光照与配色方案，默认跟随宿主明暗自动切换防止反色。",
           "enum": [
+            "auto",
             "snowy-night",
             "winter-day"
           ],
           "enumLabels": [
+            "跟随明暗",
             "雪夜彩灯",
             "暖冬雪昼"
           ],
-          "default": "snowy-night"
+          "default": "auto"
         },
         "snowfall": {
           "type": "string",
@@ -72,7 +74,7 @@
         "themeOuterPanel": {
           "type": "boolean",
           "title": "同时装饰外层蜂巢面板",
-          "description": "开启后将圣诞红与松绿点缀同步应用到蜂巢侧栏卡片，关闭则仅皮肤化 3D 蜂巢场景。",
+          "description": "开启后仅通过圣诞红绿金边框与融合顶栏点缀蜂巢侧栏，不覆写画布背景以透出壁纸；关闭则仅皮肤化 3D 蜂巢场景。",
           "default": true
         }
       }

@@ -1,7 +1,7 @@
 // Christmas Swarm Skin descriptor builder (Plugin API 4 — pure data, zero dependencies)
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  preset: "snowy-night",
+  preset: "auto",
   snowfall: "gentle",
   deliveryStyle: "gift",
   twinkleLights: true,
@@ -9,6 +9,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 export const PRESET_META = Object.freeze([
+  {
+    id: "auto",
+    name: "跟随明暗",
+    subtitle: "深色自动雪夜彩灯 · 浅色自动暖冬雪昼",
+    swatches: ["#142442", "#dff0fb", "#d9383a", "#2e7d52"],
+  },
   {
     id: "snowy-night",
     name: "雪夜彩灯",
@@ -35,9 +41,16 @@ export const DELIVERY_OPTIONS = Object.freeze([
   { id: "honey", label: "经典蜂蜜" },
 ]);
 
-const VALID_PRESETS = new Set(["snowy-night", "winter-day"]);
+const VALID_PRESETS = new Set(["auto", "snowy-night", "winter-day"]);
 const VALID_SNOWFALL = new Set(["off", "gentle", "heavy"]);
 const VALID_DELIVERY = new Set(["gift", "snowball", "honey"]);
+
+export function resolveEffectivePreset(preset, resolvedHostTheme = "dark") {
+  if (preset === "snowy-night" || preset === "winter-day") {
+    return preset;
+  }
+  return resolvedHostTheme === "light" ? "winter-day" : "snowy-night";
+}
 
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
@@ -503,45 +516,52 @@ function buildSceneTokens(isNight) {
 function buildPanelTokens(themeOuterPanel, resolvedHostTheme) {
   if (!themeOuterPanel) return undefined;
 
+  // 绝不覆写 --bg-canvas / --bg-surface / --bg-subtle / --bg-elevated，
+  // 保留宿主画布透明度与 optics-theme 壁纸透出，仅通过节日红绿金边框、强调色与融合顶栏点缀氛围。
   if (resolvedHostTheme === "dark") {
     return {
-      "--bg-canvas": "#101925",
-      "--bg-subtle": "#152233",
-      "--bg-surface": "#18273a",
-      "--bg-elevated": "#1d2f45",
-      "--border-subtle": "rgba(180, 212, 240, 0.12)",
-      "--border-default": "rgba(180, 212, 240, 0.20)",
+      "--border-subtle": "rgba(246, 201, 91, 0.16)",
+      "--border-default": "rgba(246, 201, 91, 0.28)",
+      "--border-strong": "rgba(246, 201, 91, 0.44)",
       "--accent": "#e05256",
       "--accent-hover": "#ef666a",
       "--accent-soft": "rgba(224, 82, 86, 0.16)",
-      "--accent-border": "rgba(246, 201, 91, 0.36)",
-      "--swarm-panel-header-bg": "linear-gradient(135deg, #162538 0%, #172b28 65%, #291a24 100%)",
-      "--swarm-panel-header-border": "rgba(246, 201, 91, 0.24)",
+      "--accent-border": "rgba(246, 201, 91, 0.42)",
+      "--accent-glow": "rgba(246, 201, 91, 0.24)",
+      "--swarm-panel-header-bg":
+        "linear-gradient(135deg, color-mix(in srgb, var(--bg-subtle) 78%, rgba(28, 62, 102, 0.42)) 0%, color-mix(in srgb, var(--bg-subtle) 78%, rgba(30, 92, 58, 0.42)) 58%, color-mix(in srgb, var(--bg-subtle) 80%, rgba(185, 52, 58, 0.34)) 100%)",
+      "--swarm-panel-header-border": "rgba(246, 201, 91, 0.32)",
+      "--swarm-panel-badge-bg": "rgba(224, 82, 86, 0.20)",
+      "--swarm-panel-badge-border": "rgba(246, 201, 91, 0.46)",
+      "--swarm-panel-badge-color": "#ffe296",
     };
   }
 
   return {
-    "--bg-canvas": "#f8fbfe",
-    "--bg-subtle": "#f1f7fb",
-    "--bg-surface": "#ffffff",
-    "--bg-elevated": "#ffffff",
-    "--border-subtle": "#dce8f1",
-    "--border-default": "#c9dce8",
+    "--border-subtle": "rgba(45, 123, 84, 0.16)",
+    "--border-default": "rgba(45, 123, 84, 0.26)",
+    "--border-strong": "rgba(201, 51, 56, 0.36)",
     "--accent": "#c93338",
     "--accent-hover": "#b0262b",
     "--accent-soft": "rgba(201, 51, 56, 0.10)",
-    "--accent-border": "rgba(201, 51, 56, 0.30)",
-    "--swarm-panel-header-bg": "linear-gradient(135deg, #f3f9fd 0%, #f1faf4 62%, #fff5f5 100%)",
-    "--swarm-panel-header-border": "#cfe1ec",
+    "--accent-border": "rgba(201, 51, 56, 0.32)",
+    "--accent-glow": "rgba(232, 180, 76, 0.22)",
+    "--swarm-panel-header-bg":
+      "linear-gradient(135deg, color-mix(in srgb, var(--bg-subtle) 84%, rgba(184, 224, 248, 0.48)) 0%, color-mix(in srgb, var(--bg-subtle) 84%, rgba(182, 232, 205, 0.46)) 58%, color-mix(in srgb, var(--bg-subtle) 86%, rgba(248, 192, 196, 0.42)) 100%)",
+    "--swarm-panel-header-border": "rgba(201, 51, 56, 0.24)",
+    "--swarm-panel-badge-bg": "rgba(201, 51, 56, 0.10)",
+    "--swarm-panel-badge-border": "rgba(201, 51, 56, 0.32)",
+    "--swarm-panel-badge-color": "#b0262b",
   };
 }
 
 export function buildChristmasSwarmSkin(rawSettings, resolvedHostTheme = "dark") {
   const settings = normalizeSettings(rawSettings);
-  const isNight = settings.preset === "snowy-night";
+  const effectivePreset = resolveEffectivePreset(settings.preset, resolvedHostTheme);
+  const isNight = effectivePreset === "snowy-night";
 
   return {
-    id: `christmas-${settings.preset}`,
+    id: `christmas-${effectivePreset}`,
     name: isNight ? "圣诞雪夜" : "暖冬雪昼",
     badge: isNight ? "❄ 圣诞雪夜" : "❄ 暖冬雪昼",
     panelTokens: buildPanelTokens(settings.themeOuterPanel, resolvedHostTheme),

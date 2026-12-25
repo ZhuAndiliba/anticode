@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 import christmasPlugin from "../dist/index.mjs";
 import {
   DEFAULT_SETTINGS,
+  PRESET_META,
   buildChristmasSwarmSkin,
   normalizeSettings,
+  resolveEffectivePreset,
 } from "../dist/skin.mjs";
 import { PANEL_STYLE_ID } from "../dist/settings-panel.mjs";
 import { packPlugin } from "../../../scripts/pack-plugin.mjs";
@@ -193,6 +195,17 @@ test("manifest conforms to Plugin API 4 and packages cleanly into .agplugin", ()
   assert.equal(manifest.id, "com.antigravity.swarm-christmas");
   assert.equal(manifest.entry.frontend, "dist/index.mjs");
   assert.deepEqual(manifest.contributes.slots, ["settings.panel"]);
+  assert.deepEqual(manifest.contributes.settingsSchema.properties.preset.enum, [
+    "auto",
+    "snowy-night",
+    "winter-day",
+  ]);
+  assert.deepEqual(manifest.contributes.settingsSchema.properties.preset.enumLabels, [
+    "跟随明暗",
+    "雪夜彩灯",
+    "暖冬雪昼",
+  ]);
+  assert.equal(manifest.contributes.settingsSchema.properties.preset.default, "auto");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-christmas-pack-"));
   try {
@@ -209,7 +222,14 @@ test("manifest conforms to Plugin API 4 and packages cleanly into .agplugin", ()
   }
 });
 
-test("buildChristmasSwarmSkin generates valid presets, snowfall, delivery styles, and outer panel modes", () => {
+test("buildChristmasSwarmSkin generates valid presets, auto host-theme tracking, and non-blocking outer panel tokens", () => {
+  assert.equal(DEFAULT_SETTINGS.preset, "auto");
+  assert.ok(PRESET_META.some((p) => p.id === "auto" && p.name === "跟随明暗"));
+  assert.equal(resolveEffectivePreset("auto", "dark"), "snowy-night");
+  assert.equal(resolveEffectivePreset("auto", "light"), "winter-day");
+  assert.equal(resolveEffectivePreset("snowy-night", "light"), "snowy-night");
+  assert.equal(resolveEffectivePreset("winter-day", "dark"), "winter-day");
+
   const night = buildChristmasSwarmSkin(DEFAULT_SETTINGS, "dark");
   assert.equal(night.id, "christmas-snowy-night");
   assert.ok(night.badge.includes("圣诞"));
@@ -221,6 +241,35 @@ test("buildChristmasSwarmSkin generates valid presets, snowfall, delivery styles
   assert.equal(night.bee.hats.length, 4);
   assert.ok(night.delivery?.boxes?.length > 0);
   assert.ok(night.panelTokens && night.panelTokens["--accent"]);
+
+  // Auto preset follows light host mode to avoid dark-on-light contrast inversion
+  const autoLight = buildChristmasSwarmSkin(DEFAULT_SETTINGS, "light");
+  assert.equal(autoLight.id, "christmas-winter-day");
+  assert.ok(autoLight.badge.includes("暖冬"));
+  assert.notEqual(autoLight.sceneTokens["--swarm-scene-bg"], night.sceneTokens["--swarm-scene-bg"]);
+
+  // Outer panel tokens must never clobber host surface tokens so optics-theme wallpapers shine through
+  for (const skin of [night, autoLight]) {
+    assert.equal(skin.panelTokens["--bg-canvas"], undefined);
+    assert.equal(skin.panelTokens["--bg-surface"], undefined);
+    assert.equal(skin.panelTokens["--bg-subtle"], undefined);
+    assert.equal(skin.panelTokens["--bg-elevated"], undefined);
+    assert.ok(
+      skin.panelTokens["--swarm-panel-header-bg"].includes("color-mix("),
+      "header background should blend with host surface via color-mix instead of opaque hex blocks",
+    );
+    assert.ok(skin.panelTokens["--border-default"]);
+    assert.ok(skin.panelTokens["--accent"]);
+  }
+  assert.notEqual(night.panelTokens["--accent"], autoLight.panelTokens["--accent"]);
+  assert.notEqual(
+    night.panelTokens["--swarm-panel-header-bg"],
+    autoLight.panelTokens["--swarm-panel-header-bg"],
+  );
+
+  // Explicit legacy presets remain 100% compatible regardless of host polarity
+  const forcedNightOnLight = buildChristmasSwarmSkin({ preset: "snowy-night" }, "light");
+  assert.equal(forcedNightOnLight.id, "christmas-snowy-night");
 
   const day = buildChristmasSwarmSkin(
     {
@@ -239,9 +288,11 @@ test("buildChristmasSwarmSkin generates valid presets, snowfall, delivery styles
   assert.ok(day.delivery.splashColors.includes(0xffffff));
 
   const honeyMode = buildChristmasSwarmSkin({ snowfall: "off", deliveryStyle: "honey" }, "light");
+  assert.equal(honeyMode.id, "christmas-winter-day");
   assert.equal(honeyMode.particles.count, 0);
   assert.equal(honeyMode.delivery, undefined);
-  assert.equal(honeyMode.panelTokens["--bg-elevated"], "#ffffff");
+  assert.equal(honeyMode.panelTokens["--bg-elevated"], undefined);
+  assert.equal(honeyMode.panelTokens["--accent"], "#c93338");
 
   assert.deepEqual(normalizeSettings({ preset: "invalid", snowfall: 123 }), DEFAULT_SETTINGS);
 });
@@ -273,6 +324,30 @@ test("plugin lifecycle activates, reacts to settings/theme/panel actions, and cl
     });
     assert.ok(doc.getElementById(PANEL_STYLE_ID), "panel style should be injected");
 
+    const autoBtn = container.queryAll((el) => el.getAttribute("data-preset-id") === "auto")[0];
+    assert.ok(autoBtn, "auto preset card should be rendered in settings panel");
+    autoBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(provider.getSkin().id, "christmas-snowy-night");
+    assert.equal(autoBtn.getAttribute("data-resolved-preset"), "snowy-night");
+
+    // Host theme switch updates both auto-tracked scene preset and outer panel accents without covering wallpaper
+    const beforeLightHeader = provider.getSkin().panelTokens["--swarm-panel-header-bg"];
+    mock.setTheme({ resolved: "light" });
+    const lightSkin = provider.getSkin();
+    assert.equal(lightSkin.id, "christmas-winter-day");
+    assert.equal(autoBtn.getAttribute("data-resolved-preset"), "winter-day");
+    assert.notEqual(beforeLightHeader, lightSkin.panelTokens["--swarm-panel-header-bg"]);
+    assert.equal(lightSkin.panelTokens["--bg-canvas"], undefined);
+    assert.equal(lightSkin.panelTokens["--bg-surface"], undefined);
+    assert.equal(lightSkin.panelTokens["--bg-subtle"], undefined);
+
+    // Switching back to dark automatically returns to snowy-night
+    mock.setTheme({ resolved: "dark" });
+    assert.equal(provider.getSkin().id, "christmas-snowy-night");
+    assert.equal(autoBtn.getAttribute("data-resolved-preset"), "snowy-night");
+
+    // Explicit winter-day override still works cleanly
     const dayBtn = container.queryAll((el) => el.getAttribute("data-preset-id") === "winter-day")[0];
     assert.ok(dayBtn);
     dayBtn.dispatch("click");
@@ -280,12 +355,6 @@ test("plugin lifecycle activates, reacts to settings/theme/panel actions, and cl
 
     assert.equal(provider.getSkin().id, "christmas-winter-day");
     assert.ok(notifyCount >= 1);
-
-    // Host theme switch updates outer panel tokens for contrast
-    const beforeLight = provider.getSkin().panelTokens["--bg-canvas"];
-    mock.setTheme({ resolved: "light" });
-    const afterLight = provider.getSkin().panelTokens["--bg-canvas"];
-    assert.notEqual(beforeLight, afterLight);
 
     // Toggle outer panel off
     const outerToggle = container.queryAll((el) => el.getAttribute("data-setting-key") === "themeOuterPanel")[0];

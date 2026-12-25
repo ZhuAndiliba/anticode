@@ -18,6 +18,14 @@ import { terminal as terminalText } from "../locales/zh-CN";
 import { terminalFileLocations } from "../lib/paths";
 import { matchesShortcutCombo } from "../lib/hotkeys";
 import { buildXTermOptions, type EditorTerminalSettingsInput } from "../lib/editorTerminalSettings";
+import {
+  buildXTermTheme,
+  detectDocumentThemePolarity,
+  observeRootThemeChanges,
+  readHostThemeTokens,
+  serializeThemeKey,
+  type ThemePolarity,
+} from "../lib/editorThemeSync";
 import { resolvedTheme } from "../theme";
 import type { ParsedHostKeyError, TargetKind } from "../types";
 import { parseHostKeyError } from "./HostKeyModal";
@@ -67,58 +75,10 @@ type Props = {
   closeActiveTabSeq?: number;
 };
 
-const XTERM_THEME_DARK: ITheme = {
-  background: "#0f131b",
-  foreground: "#e5eaf5",
-  cursor: "#6b83ff",
-  cursorAccent: "#0f131b",
-  selectionBackground: "#2c3f6e",
-  selectionForeground: "#f6f8fd",
-  black: "#1c2333",
-  red: "#f28b82",
-  green: "#6ee2a0",
-  yellow: "#f4ca72",
-  blue: "#7aa2ff",
-  magenta: "#cfa1f5",
-  cyan: "#6ed7eb",
-  white: "#dce3f0",
-  brightBlack: "#69758f",
-  brightRed: "#f7a59e",
-  brightGreen: "#9aebbd",
-  brightYellow: "#f8dc9d",
-  brightBlue: "#a6c2ff",
-  brightMagenta: "#e0bdf9",
-  brightCyan: "#9ee5f3",
-  brightWhite: "#f6f8fd",
-};
-
-const XTERM_THEME_LIGHT: ITheme = {
-  background: "#f8f9fc",
-  foreground: "#1e2433",
-  cursor: "#4560f5",
-  cursorAccent: "#f8f9fc",
-  selectionBackground: "#d7e0ff",
-  selectionForeground: "#181b25",
-  black: "#1e2433",
-  red: "#c93b32",
-  green: "#197a4b",
-  yellow: "#9e6508",
-  blue: "#2f50e0",
-  magenta: "#8b3ec9",
-  cyan: "#0c7489",
-  white: "#5a6378",
-  brightBlack: "#6c758c",
-  brightRed: "#de4f45",
-  brightGreen: "#21945c",
-  brightYellow: "#b8790f",
-  brightBlue: "#4560f5",
-  brightMagenta: "#a152e0",
-  brightCyan: "#118ea6",
-  brightWhite: "#181b25",
-};
-
-const getXtermTheme = (theme: "dark" | "light"): ITheme =>
-  theme === "dark" ? XTERM_THEME_DARK : XTERM_THEME_LIGHT;
+function resolveLiveXtermTheme(modeHint?: ThemePolarity): ITheme {
+  const mode = detectDocumentThemePolarity(modeHint);
+  return buildXTermTheme(mode, readHostThemeTokens());
+}
 
 function TargetIcon(props: { kind: TargetKind; size?: number }) {
   const size = () => props.size ?? 12;
@@ -155,12 +115,34 @@ export function TerminalPanel(props: Props) {
     );
   });
 
-  // Keep every mounted xterm instance synchronized with the resolved light/dark theme
-  createEffect(() => {
-    const nextTheme = getXtermTheme(resolvedTheme());
+  let lastAppliedThemeKey = "";
+
+  function syncMountedThemes(modeHint?: ThemePolarity) {
+    if (mounted.size === 0) return;
+    const nextTheme = resolveLiveXtermTheme(modeHint);
+    const nextKey = serializeThemeKey(nextTheme);
+    if (nextKey === lastAppliedThemeKey) return;
+    lastAppliedThemeKey = nextKey;
     for (const entry of mounted.values()) {
       entry.term.options.theme = nextTheme;
     }
+  }
+
+  // Keep every mounted xterm instance synchronized with the resolved light/dark theme
+  createEffect(() => {
+    const mode = resolvedTheme();
+    const rafId = requestAnimationFrame(() => {
+      syncMountedThemes(mode);
+    });
+    onCleanup(() => cancelAnimationFrame(rafId));
+  });
+
+  // React to live :root data-theme & inline style token changes (e.g. theme plugin presets / wallpaper swatches)
+  const stopRootThemeObserver = observeRootThemeChanges(() => {
+    syncMountedThemes(untrack(resolvedTheme));
+  });
+  onCleanup(() => {
+    stopRootThemeObserver();
   });
 
   // Keep every mounted xterm instance synchronized with live terminal configuration
@@ -333,6 +315,8 @@ export function TerminalPanel(props: Props) {
     const host = tab.host;
     const cwd = tab.cwd;
     const opts = untrack(xtermOptions);
+    const initialTheme = resolveLiveXtermTheme(untrack(resolvedTheme));
+    lastAppliedThemeKey = serializeThemeKey(initialTheme);
     const term = new XTerm({
       cursorBlink: opts.cursorBlink,
       cursorStyle: opts.cursorStyle,
@@ -340,7 +324,7 @@ export function TerminalPanel(props: Props) {
       lineHeight: opts.lineHeight,
       fontFamily: opts.fontFamily,
       scrollback: opts.scrollback,
-      theme: getXtermTheme(untrack(resolvedTheme)),
+      theme: initialTheme,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

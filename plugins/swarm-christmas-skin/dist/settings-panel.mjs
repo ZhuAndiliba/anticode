@@ -4,6 +4,7 @@ import {
   DELIVERY_OPTIONS,
   PRESET_META,
   SNOWFALL_OPTIONS,
+  resolveEffectivePreset,
 } from "./skin.mjs";
 
 export const PANEL_STYLE_ID = "ag-swarm-christmas-panel-style";
@@ -13,8 +14,8 @@ const PANEL_CSS = `
   display: flex;
   flex-direction: column;
   gap: 14px;
-  font-size: 13px;
-  color: var(--text-primary, #e6edf3);
+  font-size: var(--text-base, 13px);
+  color: var(--text-primary);
 }
 .xmas-hero {
   display: flex;
@@ -22,33 +23,44 @@ const PANEL_CSS = `
   justify-content: space-between;
   gap: 12px;
   padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid rgba(246, 201, 91, 0.28);
-  background: linear-gradient(135deg, rgba(22, 42, 72, 0.72), rgba(29, 76, 52, 0.45), rgba(180, 44, 52, 0.35));
+  border-radius: var(--radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--border-default) 65%, rgba(246, 201, 91, 0.45));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--bg-subtle) 82%, rgba(28, 62, 102, 0.36)) 0%,
+    color-mix(in srgb, var(--bg-subtle) 82%, rgba(30, 92, 58, 0.34)) 58%,
+    color-mix(in srgb, var(--bg-subtle) 84%, rgba(185, 52, 58, 0.28)) 100%
+  );
 }
 .xmas-hero-title {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--text-md, 14px);
   font-weight: 600;
-  color: inherit;
+  color: var(--text-primary);
 }
 .xmas-hero-sub {
   margin: 3px 0 0;
-  font-size: 12px;
-  color: var(--text-secondary, #9aa4b2);
+  font-size: var(--text-sm, 12px);
+  color: var(--text-secondary);
 }
 .xmas-reset-btn {
   flex: none;
   padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.16));
-  background: var(--bg-surface, rgba(255, 255, 255, 0.06));
-  color: var(--text-primary, #e6edf3);
-  font-size: 12px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm, 12px);
   cursor: pointer;
 }
 .xmas-reset-btn:hover {
-  border-color: var(--accent, #e05256);
+  border-color: var(--accent);
+}
+.xmas-reset-btn:focus-visible,
+.xmas-preset-card:focus-visible,
+.xmas-pill:focus-visible {
+  outline: var(--focus-outline, 2px solid var(--accent));
+  outline-offset: var(--focus-offset, 2px);
 }
 .xmas-section {
   display: flex;
@@ -56,9 +68,9 @@ const PANEL_CSS = `
   gap: 8px;
 }
 .xmas-section-label {
-  font-size: 12px;
+  font-size: var(--text-sm, 12px);
   font-weight: 600;
-  color: var(--text-secondary, #9aa4b2);
+  color: var(--text-secondary);
 }
 .xmas-preset-grid {
   display: grid;
@@ -71,15 +83,18 @@ const PANEL_CSS = `
   gap: 6px;
   padding: 10px 12px;
   text-align: left;
-  border-radius: 9px;
-  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-  background: var(--bg-surface, rgba(255, 255, 255, 0.04));
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
   color: inherit;
   cursor: pointer;
 }
+.xmas-preset-card[data-preset-id="auto"] {
+  grid-column: 1 / -1;
+}
 .xmas-preset-card.active {
-  border-color: var(--accent, #e05256);
-  box-shadow: 0 0 0 1px var(--accent, #e05256);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 .xmas-preset-head {
   display: flex;
@@ -87,7 +102,7 @@ const PANEL_CSS = `
   justify-content: space-between;
   gap: 8px;
   font-weight: 600;
-  font-size: 13px;
+  font-size: var(--text-base, 13px);
 }
 .xmas-swatches {
   display: inline-flex;
@@ -96,12 +111,12 @@ const PANEL_CSS = `
 .xmas-swatch {
   width: 10px;
   height: 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-strong, rgba(128, 128, 128, 0.3));
 }
 .xmas-preset-sub {
-  font-size: 11px;
-  color: var(--text-muted, #8b95a5);
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
 }
 .xmas-pill-row {
   display: flex;
@@ -110,17 +125,17 @@ const PANEL_CSS = `
 }
 .xmas-pill {
   padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.14));
-  background: var(--bg-surface, rgba(255, 255, 255, 0.04));
-  color: var(--text-secondary, #9aa4b2);
-  font-size: 12px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-sm, 12px);
   cursor: pointer;
 }
 .xmas-pill.active {
-  border-color: var(--accent, #e05256);
-  background: var(--accent-soft, rgba(224, 82, 86, 0.16));
-  color: var(--text-primary, #ffffff);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
   font-weight: 600;
 }
 .xmas-toggle-row {
@@ -129,9 +144,9 @@ const PANEL_CSS = `
   justify-content: space-between;
   gap: 12px;
   padding: 9px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
-  background: var(--bg-surface, rgba(255, 255, 255, 0.03));
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 .xmas-toggle-copy {
   display: flex;
@@ -139,12 +154,12 @@ const PANEL_CSS = `
   gap: 2px;
 }
 .xmas-toggle-title {
-  font-size: 13px;
+  font-size: var(--text-base, 13px);
   font-weight: 500;
 }
 .xmas-toggle-desc {
-  font-size: 11px;
-  color: var(--text-muted, #8b95a5);
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
 }
 `;
 
@@ -194,6 +209,7 @@ export function mountSettingsPanel(container, controller) {
   presetSection.appendChild(el(doc, "span", "xmas-section-label", "圣诞氛围预设"));
   const presetGrid = el(doc, "div", "xmas-preset-grid");
   const presetButtons = new Map();
+  let autoPresetSubEl = null;
 
   for (const preset of PRESET_META) {
     const btn = el(doc, "button", "xmas-preset-card");
@@ -209,7 +225,11 @@ export function mountSettingsPanel(container, controller) {
     }
     head.appendChild(swatches);
     btn.appendChild(head);
-    btn.appendChild(el(doc, "span", "xmas-preset-sub", preset.subtitle));
+    const subEl = el(doc, "span", "xmas-preset-sub", preset.subtitle);
+    if (preset.id === "auto") {
+      autoPresetSubEl = subEl;
+    }
+    btn.appendChild(subEl);
     bind(btn, "click", () => void controller.updateSettings({ preset: preset.id }));
     presetButtons.set(preset.id, btn);
     presetGrid.appendChild(btn);
@@ -275,18 +295,28 @@ export function mountSettingsPanel(container, controller) {
   const outerPanelInput = makeToggle(
     "themeOuterPanel",
     "同时装饰外层蜂巢面板",
-    "仅影响蜂巢侧栏卡片，不改变全局应用主题",
+    "仅点缀顶栏与红绿金边框，保留壁纸透出且不改变全局主题",
   );
 
   container.textContent = "";
   container.appendChild(root);
 
   const update = () => {
-    const { settings } = controller.getState();
+    const { settings, resolvedTheme } = controller.getState();
+    const effectiveAuto = resolveEffectivePreset("auto", resolvedTheme);
+    if (autoPresetSubEl) {
+      autoPresetSubEl.textContent =
+        effectiveAuto === "winter-day"
+          ? "深色自动雪夜彩灯 · 当前浅色已切换为暖冬雪昼"
+          : "浅色自动暖冬雪昼 · 当前深色已切换为雪夜彩灯";
+    }
     for (const [id, btn] of presetButtons) {
       const active = settings.preset === id;
       btn.className = active ? "xmas-preset-card active" : "xmas-preset-card";
       btn.setAttribute("aria-pressed", String(active));
+      if (id === "auto") {
+        btn.setAttribute("data-resolved-preset", effectiveAuto);
+      }
     }
     for (const [id, btn] of snowButtons) {
       const active = settings.snowfall === id;

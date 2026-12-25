@@ -32,17 +32,18 @@
 
 .remote-editor {
   flex: 1 1 0;
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 .remote-toolbar {
   display: flex;
   align-items: center;
+  height: 36px;
   min-height: 36px;
   gap: 2px;
   padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-rail);
+  background: var(--bg-subtle);
   flex: none;
 }
 
@@ -181,7 +182,7 @@
 .remote-filter input:focus {
   outline: none;
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: var(--focus-ring);
 }
 
 .remote-tree {
@@ -333,6 +334,7 @@
 }
 
 .remote-editor-toolbar {
+  height: 36px;
   padding: 0 8px 0 4px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
@@ -442,7 +444,7 @@
   min-height: 28px;
   padding: 3px 10px 3px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  background: transparent;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-muted);
@@ -606,7 +608,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 .remote-preview-too-large {
@@ -618,7 +620,7 @@
   justify-content: center;
   padding: var(--space-5);
   overflow: auto;
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 .remote-preview-too-large-actions {
@@ -634,7 +636,7 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  background: var(--bg-canvas);
+  background: transparent;
   padding: 18px 22px 32px;
 }
 
