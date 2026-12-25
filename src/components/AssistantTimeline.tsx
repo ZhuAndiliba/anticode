@@ -1215,7 +1215,11 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
           };
           const foldKey = createMemo(() => {
             const current = seg();
-            return current.kind === "task" ? `task:${current.taskId}` : `segment:${current.kind}:${idx}`;
+            if (current.kind === "task") {
+              const tid = current.taskId?.trim();
+              return tid ? `task:${tid}` : `segment:task:${idx}`;
+            }
+            return `segment:${current.kind}:${idx}`;
           });
           const folds = createMemo(() => childReadingFolds(props.readingFolds, foldKey()));
           const isLastText = () => idx === lastTextIndex();

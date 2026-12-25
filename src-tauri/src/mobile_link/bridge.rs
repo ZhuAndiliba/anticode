@@ -28,11 +28,13 @@ use std::{
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type MediaImageBytes = (String, Vec<u8>);
+type MediaImageCacheMap = HashMap<(String, String), Option<(String, String)>>;
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 64 * 1024;
 const SWARM_WORKER_ID_PREFIX: &str = "swarm-worker:";
-const MAX_SWARM_WORKER_CHILDREN: usize = 120;
-const MAX_KILLED_WORKER_CHILDREN: usize = 30;
+const MAX_SWARM_WORKER_CHILDREN: usize = 240;
+const MAX_KILLED_WORKER_CHILDREN: usize = 200;
 const MAX_SWARM_FETCH_CONCURRENCY: usize = 6;
 const SWARM_WORKER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SWARM_WORKER_CACHE_ENTRIES: usize = 64;
@@ -40,6 +42,9 @@ const MAX_SESSIONS_LISTED: usize = 120;
 const MAX_PROJECT_FILES: usize = 20_000;
 const MAX_MOBILE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MOBILE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_HISTORY_USER_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SESSION_HISTORY_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MEDIA_IMAGE_CACHE_ENTRIES: usize = 128;
 const FOLLOW_POLL_ACTIVE_MS: u64 = 550;
 const FOLLOW_POLL_IDLE_MS: u64 = 2_400;
 const STATE_POLL_MS: u64 = 3_500;
@@ -91,6 +96,18 @@ pub enum ProjectFileRead {
 pub enum ProjectImageRead {
     Data { mime: String, bytes: Vec<u8> },
     TooLarge(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileExtensionRecord {
+    /// `"skill"` | `"mcp"` | `"plugin"` | `"agent"`
+    pub kind: String,
+    /// `"user"` | `"project"` | `"local"` | `"plugin"`
+    pub scope: String,
+    pub name: String,
+    pub description: String,
+    pub project: Option<String>,
+    pub enabled: Option<bool>,
 }
 
 /// Fused Swarm state plus optional pre-populated worker raw steps keyed by worker `conversation_id`.
@@ -203,6 +220,17 @@ pub trait MobileHostBackend: Send + Sync {
         _member_ref: String,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Err(anyhow::anyhow!("Swarm member stop is not supported")) })
+    }
+    fn list_extensions(&self) -> BoxFuture<'_, Result<Vec<MobileExtensionRecord>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn read_media_image(
+        &self,
+        _host: String,
+        _path_or_uri: String,
+        _max_bytes: usize,
+    ) -> BoxFuture<'_, Result<Option<MediaImageBytes>>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -339,6 +367,7 @@ pub struct MobileSessionBridge {
     run_tag: u64,
     kept_diffs: Mutex<HashMap<String, HashSet<String>>>,
     quota_cache: Mutex<HashMap<String, CachedQuota>>,
+    media_image_cache: Mutex<MediaImageCacheMap>,
     taken_sends: Mutex<HashMap<String, Value>>,
     auto_approved_keys: Mutex<HashSet<String>>,
     last_state_json: Mutex<Option<Value>>,
@@ -366,6 +395,7 @@ impl MobileSessionBridge {
             run_tag: now_epoch_ms(),
             kept_diffs: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(HashMap::new()),
+            media_image_cache: Mutex::new(HashMap::new()),
             taken_sends: Mutex::new(HashMap::new()),
             auto_approved_keys: Mutex::new(HashSet::new()),
             last_state_json: Mutex::new(None),
@@ -454,9 +484,10 @@ impl MobileSessionBridge {
             "folder" => self.handle_folder(&params).await,
             "read" => self.handle_read(&params).await,
             "image" => self.handle_image(&params).await,
+            "extensions" => self.handle_extensions().await,
             "keep" => self.handle_keep(&params).await,
             "undo" => self.handle_undo(&params).await,
-            "download" | "upload" | "uploadPieces" | "extensions" | "edit" | "rewindPlan"
+            "download" | "upload" | "uploadPieces" | "edit" | "rewindPlan"
             | "startPlan" | "screenStatus" | "screenStream" | "polishPrompt" => Err(LinkRpcError::new(
                 link_errors::UNSUPPORTED,
                 format!("Method '{method}' is not enabled in AntiCode Mobile Link yet."),
@@ -1510,6 +1541,15 @@ impl MobileSessionBridge {
         }
     }
 
+    async fn handle_extensions(&self) -> std::result::Result<Value, LinkRpcError> {
+        let records = self
+            .backend
+            .list_extensions()
+            .await
+            .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+        Ok(encode_mobile_extensions(&records))
+    }
+
     async fn handle_keep(
         self: &Arc<Self>,
         params: &Map<String, Value>,
@@ -1693,6 +1733,16 @@ impl MobileSessionBridge {
         let pref = self.prefs.read().await.get(session_id).cloned();
         let models = self.backend.list_models(host.to_owned()).await.unwrap_or_default();
 
+        if let Some(resolved) = resolve_mobile_model_and_effort(
+            &models,
+            pref.as_ref().and_then(|p| p.model.as_deref()),
+            pref.as_ref().and_then(|p| p.effort.as_deref()),
+            defaults.as_ref().map(|d| d.default_model.as_str()),
+            defaults.as_ref().map(|d| d.default_effort.as_str()),
+        ) {
+            return Ok((resolved.actual_model_id, Some(resolved.selected_effort)));
+        }
+
         let model = pick_catalog_model(
             &models,
             pref.as_ref().and_then(|p| p.model.as_deref()),
@@ -1715,80 +1765,12 @@ impl MobileSessionBridge {
         let pref = self.prefs.read().await.get(session_id).cloned();
         let models = self.backend.list_models(host.to_owned()).await.unwrap_or_default();
 
-        let selected_model = pick_catalog_model(
+        let (choices, actual_model) = build_mobile_choices_from_catalog(
             &models,
-            pref.as_ref().and_then(|p| p.model.as_deref()),
-            defaults.as_ref().map(|d| d.default_model.as_str()),
+            pref.as_ref(),
+            defaults.as_ref(),
         );
-
-        let mut choices = Vec::new();
-        if !models.is_empty() {
-            let options: Vec<Value> = models
-                .iter()
-                .map(|m| {
-                    json!({
-                        "id": m.id,
-                        "label": m.label,
-                        "group": model_group_key(&m.label),
-                        "groupLabel": model_group_label(&m.label),
-                    })
-                })
-                .collect();
-            let mut c = json!({
-                "kind": "model",
-                "options": options,
-            });
-            if let Some(ref sm) = selected_model {
-                c["selected"] = json!(sm);
-            }
-            choices.push(c);
-        }
-
-        let selected_effort = pref
-            .as_ref()
-            .and_then(|p| p.effort.clone())
-            .or_else(|| {
-                defaults
-                    .as_ref()
-                    .map(|d| d.default_effort.clone())
-                    .filter(|e| !e.is_empty())
-            })
-            .unwrap_or_else(|| "medium".to_owned());
-        choices.push(json!({
-            "kind": "effort",
-            "selected": selected_effort,
-            "options": [
-                { "id": "low", "label": "低", "description": "快速响应，轻度思考" },
-                { "id": "medium", "label": "中", "description": "均衡速度与推理深度" },
-                { "id": "high", "label": "高", "description": "深入思考，适合复杂问题" },
-                { "id": "xhigh", "label": "极高", "description": "最大推理预算" },
-            ],
-        }));
-
-        let selected_perm = pref
-            .as_ref()
-            .and_then(|p| p.permission.as_deref())
-            .or_else(|| defaults.as_ref().map(|d| d.approval_policy.as_str()))
-            .map(to_baocode_permission)
-            .unwrap_or("default");
-        choices.push(json!({
-            "kind": "permission",
-            "selected": selected_perm,
-            "options": [
-                { "id": "default", "label": "逐项批准", "description": "写文件与执行命令前弹窗审批" },
-                { "id": "acceptEdits", "label": "仅高危询问", "description": "常规文件操作自动通过，命令执行仍确认" },
-                { "id": "bypassPermissions", "label": "全自动放行", "description": "所有审批自动通过（谨慎）", "caution": true },
-            ],
-        }));
-        choices.push(json!({
-            "kind": "mode",
-            "selected": "agent",
-            "options": [
-                { "id": "agent", "label": "Agent", "description": "直接执行并实时交互" },
-            ],
-        }));
-
-        (choices, selected_model)
+        (choices, actual_model)
     }
 
     async fn build_quota_for(
@@ -1936,6 +1918,11 @@ impl MobileSessionBridge {
 
         let board_tz_offset_secs =
             estimate_board_tz_offset_secs(&swarm_snap.members, &swarm_snap.messages);
+        let model_catalog = self
+            .backend
+            .list_models(host.to_owned())
+            .await
+            .unwrap_or_default();
 
         let workers_meta: Vec<&crate::swarm::MobileSwarmMember> = swarm_snap
             .members
@@ -2170,7 +2157,12 @@ impl MobileSessionBridge {
                 name: member.name.clone(),
                 status: status_str,
                 is_running: is_active,
-                model: member.model.clone().filter(|s| !s.trim().is_empty()),
+                model: member
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| friendly_model_display_name(raw, &model_catalog)),
                 prompt: member.brief.clone().filter(|s| !s.trim().is_empty()),
                 tool_uses: (tool_uses > 0).then_some(tool_uses),
                 activity: is_active.then_some(activity).flatten(),
@@ -2246,11 +2238,14 @@ impl MobileSessionBridge {
             .unwrap_or_default();
         let live = coordinator_live || !tasks.is_empty();
 
-        let all_items = steps_to_mobile_items_with_swarm(
+        let user_images = self.resolve_history_user_images(host, &snapshot.steps).await;
+        let all_items = steps_to_mobile_items_inner(
             &snapshot.steps,
             project_path,
             coordinator_live,
             swarm_projection.as_ref(),
+            false,
+            Some(&user_images),
         );
         let total = all_items.len();
 
@@ -2342,6 +2337,94 @@ impl MobileSessionBridge {
             worker_cache,
             worker_first_seen_ms,
         }
+    }
+
+    async fn resolve_history_user_images(
+        &self,
+        host: &str,
+        steps: &[Value],
+    ) -> HashMap<usize, Vec<Value>> {
+        let mut out: HashMap<usize, Vec<Value>> = HashMap::new();
+        let mut total_budget_bytes: usize = 0;
+
+        // Walk newest-to-oldest so recent messages always get priority inside the session image budget.
+        for (idx, step) in steps.iter().enumerate().rev() {
+            if step.get("userInput").is_none() {
+                continue;
+            }
+            let history_imgs = chat::user_input_images(step);
+            if history_imgs.is_empty() {
+                continue;
+            }
+            let text = extract_user_text_from_step(step);
+            let ref_numbers = extract_image_ref_numbers(&text);
+            let mut encoded_list = Vec::with_capacity(history_imgs.len());
+
+            for (pos, img) in history_imgs.iter().enumerate() {
+                if total_budget_bytes >= MAX_SESSION_HISTORY_IMAGE_BYTES {
+                    break;
+                }
+                let resolved_pair: Option<(String, String)> =
+                    if let Some(pair) = extract_data_url_mime_and_b64(&img.data_url) {
+                        Some(pair)
+                    } else if let Some(ref media_path) = img.path {
+                        let cache_key = (host.to_owned(), media_path.clone());
+                        let cached = self.media_image_cache.lock().await.get(&cache_key).cloned();
+                        match cached {
+                            Some(hit) => hit,
+                            None => {
+                                let fetched = self
+                                    .backend
+                                    .read_media_image(
+                                        host.to_owned(),
+                                        media_path.clone(),
+                                        MAX_HISTORY_USER_IMAGE_BYTES,
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|(mime, bytes)| {
+                                        if bytes.is_empty() || bytes.len() > MAX_HISTORY_USER_IMAGE_BYTES {
+                                            return None;
+                                        }
+                                        let effective_mime = if mime.trim().is_empty() {
+                                            img.mime_type.clone()
+                                        } else {
+                                            mime
+                                        };
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                                        Some((effective_mime, b64))
+                                    });
+                                let mut cache = self.media_image_cache.lock().await;
+                                if cache.len() >= MAX_MEDIA_IMAGE_CACHE_ENTRIES {
+                                    cache.clear();
+                                }
+                                cache.insert(cache_key, fetched.clone());
+                                fetched
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((mime, b64)) = resolved_pair {
+                    let approx_bytes = b64.len() * 3 / 4;
+                    if approx_bytes > MAX_HISTORY_USER_IMAGE_BYTES
+                        || total_budget_bytes + approx_bytes > MAX_SESSION_HISTORY_IMAGE_BYTES
+                    {
+                        continue;
+                    }
+                    total_budget_bytes += approx_bytes;
+                    let num = align_image_number(img.index, pos, history_imgs.len(), &ref_numbers);
+                    encoded_list.push(encode_mobile_user_image(&mime, &b64, &img.name, num));
+                }
+            }
+
+            if !encoded_list.is_empty() {
+                out.insert(idx, encoded_list);
+            }
+        }
+        out
     }
 
     async fn maybe_auto_approve(
@@ -2734,6 +2817,449 @@ fn to_baocode_permission(raw: &str) -> &'static str {
     }
 }
 
+fn encode_mobile_extensions(records: &[MobileExtensionRecord]) -> Value {
+    let items: Vec<Value> = records
+        .iter()
+        .filter(|r| !r.name.trim().is_empty())
+        .map(|r| {
+            let mut obj = json!({
+                "kind": r.kind,
+                "scope": r.scope,
+                "name": r.name.trim(),
+                "description": r.description.trim(),
+            });
+            if let Some(ref project) = r.project
+                && !project.trim().is_empty()
+            {
+                obj["project"] = json!(project.trim());
+            }
+            if let Some(enabled) = r.enabled {
+                obj["enabled"] = json!(enabled);
+            }
+            obj
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+const EFFORT_ORDER: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+fn normalize_effort_token(raw: &str) -> Option<&'static str> {
+    let compact: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    match compact.as_str() {
+        "low" | "minimal" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "extrahigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+fn parse_model_effort_suffix(label: &str) -> (String, Option<&'static str>) {
+    let trimmed = label.trim();
+    if let Some(without_close) = trimmed.strip_suffix(')')
+        && let Some(open_idx) = without_close.rfind('(')
+    {
+        let inner = &without_close[open_idx + 1..];
+        if let Some(effort) = normalize_effort_token(inner) {
+            let base = trimmed[..open_idx].trim();
+            if !base.is_empty() {
+                return (base.to_owned(), Some(effort));
+            }
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
+#[derive(Debug, Clone)]
+struct MobileModelFamily {
+    canonical_id: String,
+    base_label: String,
+    variants: HashMap<&'static str, Model>,
+    supported_efforts: Vec<&'static str>,
+    default_model: Model,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMobileModel {
+    family_id: String,
+    actual_model_id: String,
+    selected_effort: String,
+    supported_efforts: Vec<&'static str>,
+}
+
+fn group_mobile_model_families(models: &[Model]) -> Vec<MobileModelFamily> {
+    let mut families: Vec<MobileModelFamily> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for model in models {
+        let raw_label = if model.label.trim().is_empty() {
+            model.id.trim()
+        } else {
+            model.label.trim()
+        };
+        let (base_label, effort) = parse_model_effort_suffix(raw_label);
+        let normalized_base = base_label.to_ascii_lowercase();
+
+        let mut key = normalized_base.clone();
+        if let Some(&idx) = key_to_idx.get(&key) {
+            let existing = &mut families[idx];
+            if let Some(eff) = effort {
+                existing.variants.entry(eff).or_insert_with(|| model.clone());
+                continue;
+            }
+            if existing.variants.is_empty() && existing.default_model.id != model.id {
+                key = format!("{normalized_base}::{}", model.id);
+            } else {
+                continue;
+            }
+        }
+
+        let mut variants = HashMap::new();
+        if let Some(eff) = effort {
+            variants.insert(eff, model.clone());
+        }
+        let idx = families.len();
+        key_to_idx.insert(key, idx);
+        families.push(MobileModelFamily {
+            canonical_id: model.id.clone(),
+            base_label,
+            variants,
+            supported_efforts: Vec::new(),
+            default_model: model.clone(),
+        });
+    }
+
+    for fam in &mut families {
+        fam.supported_efforts = EFFORT_ORDER
+            .iter()
+            .copied()
+            .filter(|eff| fam.variants.contains_key(eff))
+            .collect();
+        if !fam.supported_efforts.is_empty() {
+            let chosen = fam
+                .variants
+                .get("high")
+                .or_else(|| fam.variants.get("medium"))
+                .or_else(|| fam.variants.get(fam.supported_efforts[0]))
+                .cloned()
+                .unwrap_or_else(|| fam.default_model.clone());
+            fam.canonical_id = chosen.id.clone();
+            fam.default_model = chosen;
+        }
+    }
+
+    families
+}
+
+fn find_family_match(
+    families: &[MobileModelFamily],
+    raw: &str,
+) -> Option<(usize, Option<&'static str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (idx, fam) in families.iter().enumerate() {
+        for (&eff, variant) in &fam.variants {
+            if variant.id == trimmed {
+                return Some((idx, Some(eff)));
+            }
+        }
+        if fam.canonical_id == trimmed || fam.default_model.id == trimmed {
+            return Some((idx, None));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (idx, fam) in families.iter().enumerate() {
+        if fam.base_label.to_ascii_lowercase() == lower {
+            return Some((idx, None));
+        }
+        for (&eff, variant) in &fam.variants {
+            if variant.label.to_ascii_lowercase() == lower {
+                return Some((idx, Some(eff)));
+            }
+        }
+        if fam.default_model.label.to_ascii_lowercase() == lower {
+            return Some((idx, None));
+        }
+    }
+    None
+}
+
+fn resolve_mobile_model_and_effort(
+    models: &[Model],
+    preferred_model: Option<&str>,
+    preferred_effort: Option<&str>,
+    default_model: Option<&str>,
+    default_effort: Option<&str>,
+) -> Option<ResolvedMobileModel> {
+    let families = group_mobile_model_families(models);
+    if families.is_empty() {
+        return None;
+    }
+
+    let pref_match = preferred_model.and_then(|raw| find_family_match(&families, raw));
+    let def_match = default_model.and_then(|raw| find_family_match(&families, raw));
+
+    let (fam_idx, implied_effort) = pref_match
+        .or(def_match)
+        .unwrap_or((0, None));
+    let fam = &families[fam_idx];
+
+    let candidate_effort = preferred_effort
+        .and_then(normalize_effort_token)
+        .or(implied_effort)
+        .or_else(|| default_effort.and_then(normalize_effort_token))
+        .unwrap_or("medium");
+
+    let (selected_effort, actual_model_id) = if fam.supported_efforts.is_empty() {
+        (candidate_effort.to_owned(), fam.default_model.id.clone())
+    } else if let Some(variant) = fam.variants.get(candidate_effort) {
+        (candidate_effort.to_owned(), variant.id.clone())
+    } else {
+        let fallback_eff = ["high", "medium", "low", "xhigh"]
+            .into_iter()
+            .find(|e| fam.variants.contains_key(e))
+            .unwrap_or(fam.supported_efforts[0]);
+        let variant_id = fam
+            .variants
+            .get(fallback_eff)
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| fam.default_model.id.clone());
+        (fallback_eff.to_owned(), variant_id)
+    };
+
+    Some(ResolvedMobileModel {
+        family_id: fam.canonical_id.clone(),
+        actual_model_id,
+        selected_effort,
+        supported_efforts: fam.supported_efforts.clone(),
+    })
+}
+
+fn effort_option_json(id: &str) -> Value {
+    match id {
+        "low" => json!({ "id": "low", "label": "低", "description": "快速响应，轻度思考" }),
+        "medium" => json!({ "id": "medium", "label": "中", "description": "均衡速度与推理深度" }),
+        "high" => json!({ "id": "high", "label": "高", "description": "深入思考，适合复杂问题" }),
+        _ => json!({ "id": "xhigh", "label": "极高", "description": "最大推理预算" }),
+    }
+}
+
+fn build_mobile_choices_from_catalog(
+    models: &[Model],
+    pref: Option<&SessionPreferences>,
+    defaults: Option<&HostDefaults>,
+) -> (Vec<Value>, Option<String>) {
+    let families = group_mobile_model_families(models);
+    let resolved = resolve_mobile_model_and_effort(
+        models,
+        pref.and_then(|p| p.model.as_deref()),
+        pref.and_then(|p| p.effort.as_deref()),
+        defaults.map(|d| d.default_model.as_str()),
+        defaults.map(|d| d.default_effort.as_str()),
+    );
+
+    let mut choices = Vec::new();
+    if !families.is_empty() {
+        let options: Vec<Value> = families
+            .iter()
+            .map(|fam| {
+                json!({
+                    "id": fam.canonical_id,
+                    "label": fam.base_label,
+                    "group": model_group_key(&fam.base_label),
+                    "groupLabel": model_group_label(&fam.base_label),
+                })
+            })
+            .collect();
+        let mut c = json!({
+            "kind": "model",
+            "options": options,
+        });
+        if let Some(ref r) = resolved {
+            c["selected"] = json!(r.family_id);
+        }
+        choices.push(c);
+    }
+
+    let effort_ids: Vec<&str> = match resolved.as_ref() {
+        Some(r) if !r.supported_efforts.is_empty() => r.supported_efforts.clone(),
+        _ => EFFORT_ORDER.to_vec(),
+    };
+    let selected_effort = resolved
+        .as_ref()
+        .map(|r| r.selected_effort.clone())
+        .or_else(|| {
+            pref.and_then(|p| p.effort.as_deref())
+                .and_then(normalize_effort_token)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            defaults
+                .and_then(|d| normalize_effort_token(&d.default_effort))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "medium".to_owned());
+
+    choices.push(json!({
+        "kind": "effort",
+        "selected": selected_effort,
+        "options": effort_ids.into_iter().map(effort_option_json).collect::<Vec<_>>(),
+    }));
+
+    let selected_perm = pref
+        .and_then(|p| p.permission.as_deref())
+        .or_else(|| defaults.map(|d| d.approval_policy.as_str()))
+        .map(to_baocode_permission)
+        .unwrap_or("default");
+    choices.push(json!({
+        "kind": "permission",
+        "selected": selected_perm,
+        "options": [
+            { "id": "default", "label": "逐项批准", "description": "写文件与执行命令前弹窗审批" },
+            { "id": "acceptEdits", "label": "仅高危询问", "description": "常规文件操作自动通过，命令执行仍确认" },
+            { "id": "bypassPermissions", "label": "全自动放行", "description": "所有审批自动通过（谨慎）", "caution": true },
+        ],
+    }));
+    choices.push(json!({
+        "kind": "mode",
+        "selected": "agent",
+        "options": [
+            { "id": "agent", "label": "Agent", "description": "直接执行并实时交互" },
+        ],
+    }));
+
+    let actual_model = resolved.map(|r| r.actual_model_id);
+    (choices, actual_model)
+}
+
+fn model_slug_tokens(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn friendly_model_display_name(raw: &str, catalog: &[Model]) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(m) = catalog
+        .iter()
+        .find(|m| m.id == trimmed || m.id.eq_ignore_ascii_case(trimmed))
+    {
+        return m.label.clone();
+    }
+    if let Some(m) = catalog
+        .iter()
+        .find(|m| m.label.eq_ignore_ascii_case(trimmed))
+    {
+        return m.label.clone();
+    }
+
+    // Fuzzy token matching against catalog (e.g. `gemini-4-neon-xhigh` -> `Gemini Neon (XHigh)`)
+    let raw_tokens = model_slug_tokens(trimmed);
+    if !raw_tokens.is_empty() && !catalog.is_empty() {
+        let raw_non_num: Vec<&str> = raw_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        for m in catalog {
+            let cat_tokens = model_slug_tokens(&m.label);
+            if cat_tokens == raw_tokens {
+                return m.label.clone();
+            }
+            let cat_non_num: Vec<&str> = cat_tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !t.chars().all(|c| c.is_ascii_digit()))
+                .collect();
+            if !raw_non_num.is_empty() && cat_non_num == raw_non_num {
+                return m.label.clone();
+            }
+        }
+    }
+
+    // If already human-formatted (contains spaces and uppercase), preserve it
+    if trimmed.contains(' ') && trimmed.chars().any(|c| c.is_ascii_uppercase()) {
+        return trimmed.to_owned();
+    }
+
+    // Fallback slug humanizer (e.g. `gemini-4-neon-xhigh` -> `Gemini 4 Neon (XHigh)`)
+    let parts: Vec<&str> = trimmed
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return trimmed.to_owned();
+    }
+
+    let mut body = parts;
+    let suffix_label = body.last().and_then(|last| match last.to_ascii_lowercase().as_str() {
+        "xhigh" => Some("XHigh"),
+        "high" => Some("High"),
+        "medium" => Some("Medium"),
+        "low" => Some("Low"),
+        _ => None,
+    });
+    if suffix_label.is_some() && body.len() > 1 {
+        body.pop();
+    }
+
+    let mut formatted: Vec<String> = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        let part = body[i];
+        let lower = part.to_ascii_lowercase();
+        if part.chars().all(|c| c.is_ascii_digit())
+            && i + 1 < body.len()
+            && body[i + 1].chars().all(|c| c.is_ascii_digit())
+            && body[i + 1].len() == 1
+        {
+            formatted.push(format!("{part}.{}", body[i + 1]));
+            i += 2;
+            continue;
+        }
+        let nice = match lower.as_str() {
+            "gpt" => "GPT".to_owned(),
+            "o1" | "o3" | "o4" => lower,
+            "ai" => "AI".to_owned(),
+            "pro" => "Pro".to_owned(),
+            "flash" => "Flash".to_owned(),
+            "lite" => "Lite".to_owned(),
+            "mini" => "Mini".to_owned(),
+            _ => {
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        };
+        if !nice.is_empty() {
+            formatted.push(nice);
+        }
+        i += 1;
+    }
+
+    let base = formatted.join(" ");
+    match suffix_label {
+        Some(eff) if !base.is_empty() => format!("{base} ({eff})"),
+        _ if !base.is_empty() => base,
+        _ => trimmed.to_owned(),
+    }
+}
+
 fn pick_catalog_model(
     models: &[Model],
     preferred: Option<&str>,
@@ -2870,7 +3396,7 @@ pub fn steps_to_mobile_items_with_swarm(
     live: bool,
     swarm: Option<&SwarmProjection>,
 ) -> Vec<Value> {
-    steps_to_mobile_items_inner(steps, project_path, live, swarm, false)
+    steps_to_mobile_items_inner(steps, project_path, live, swarm, false, None)
 }
 
 fn worker_cache_key(member: &crate::swarm::MobileSwarmMember) -> String {
@@ -3071,7 +3597,8 @@ fn build_worker_children_and_stats(
 ) -> (Vec<Value>, usize, Option<String>, Option<String>) {
     let is_running = member.status.is_active();
     // Recursive step encoding with swarm=None and is_worker_child=true prevents infinite recursion.
-    let step_items = steps_to_mobile_items_inner(raw_steps, project_path, is_running, None, true);
+    let step_items =
+        steps_to_mobile_items_inner(raw_steps, project_path, is_running, None, true, None);
     let tool_uses = step_items
         .iter()
         .filter(|it| it.get("t").and_then(Value::as_str) == Some("tool"))
@@ -3118,10 +3645,9 @@ fn build_worker_children_and_stats(
         ));
     }
 
-    // 2. Worker's own steps (thinking / tool / text / notice)
-    children.extend(step_items);
-
-    // 3. Earlier board posts by this worker (latest post is surfaced in `AgentItem.result` once done)
+    // 2. Worker's own steps (thinking / tool / text / notice) with earlier board posts interleaved
+    //    in-place right after their matching SendMessage tool call so multi-round reports stay in
+    //    true chronological order with all intervening tool steps visible.
     let earlier_posts_slice: &[&crate::swarm::MobileSwarmMessage] = if is_running
         || (failure.is_some() && member.status != crate::swarm::MobileSwarmStatus::Killed)
     {
@@ -3131,7 +3657,8 @@ fn build_worker_children_and_stats(
     } else {
         &[]
     };
-    for post in earlier_posts_slice {
+
+    let encode_post_text = |post: &crate::swarm::MobileSwarmMessage| -> Value {
         let mut obj = json!({
             "t": "text",
             "text": truncate_chars(post.text.trim(), MAX_TOOL_OUTPUT_CHARS),
@@ -3143,7 +3670,48 @@ fn build_worker_children_and_stats(
         {
             obj["at"] = json!(ms);
         }
-        children.push(obj);
+        obj
+    };
+
+    if step_items.is_empty() {
+        // Fallback when raw worker steps are unavailable: show earlier board posts directly
+        for post in earlier_posts_slice {
+            children.push(encode_post_text(post));
+        }
+    } else {
+        let mut matched_posts: Vec<bool> = vec![false; earlier_posts_slice.len()];
+        for item in step_items {
+            let mut matched_idx: Option<usize> = None;
+            if item.get("t").and_then(Value::as_str) == Some("tool")
+                && item.get("tool").and_then(Value::as_str) == Some("SendMessage")
+                && let Some(out) = item.get("output").and_then(Value::as_str).map(str::trim)
+                && !out.is_empty()
+            {
+                let out_head: String = out.chars().take(80).collect();
+                for (pi, post) in earlier_posts_slice.iter().enumerate() {
+                    if matched_posts[pi] {
+                        continue;
+                    }
+                    let post_trim = post.text.trim();
+                    let post_head: String = post_trim.chars().take(80).collect();
+                    if post_trim == out || (!out_head.is_empty() && post_head == out_head) {
+                        matched_idx = Some(pi);
+                        matched_posts[pi] = true;
+                        break;
+                    }
+                }
+            }
+            children.push(item);
+            if let Some(pi) = matched_idx {
+                children.push(encode_post_text(earlier_posts_slice[pi]));
+            }
+        }
+        // Only append unmatched earlier posts if none matched inside step_items (e.g. legacy steps without args)
+        for (pi, post) in earlier_posts_slice.iter().enumerate() {
+            if !matched_posts[pi] {
+                children.push(encode_post_text(post));
+            }
+        }
     }
 
     let max_children = if member.status == crate::swarm::MobileSwarmStatus::Killed {
@@ -3152,8 +3720,17 @@ fn build_worker_children_and_stats(
         MAX_SWARM_WORKER_CHILDREN
     };
     if children.len() > max_children {
-        let keep_from = children.len() - max_children;
-        children = children.split_off(keep_from);
+        let keep_tail = max_children.saturating_sub(1);
+        let omitted = children.len() - keep_tail;
+        let tail = children.split_off(omitted);
+        let mut trimmed = Vec::with_capacity(keep_tail + 1);
+        trimmed.push(json!({
+            "t": "notice",
+            "kind": "info",
+            "text": format!("已省略更早的 {omitted} 条步骤"),
+        }));
+        trimmed.extend(tail);
+        children = trimmed;
     }
 
     (children, tool_uses, activity, failure)
@@ -3181,7 +3758,7 @@ fn derive_worker_activity(step_items: &[Value]) -> Option<String> {
                 };
                 return Some(truncate_chars(&text, 96));
             }
-            Some("thinking") => return Some("Thinking…".to_owned()),
+            Some("thinking") => return Some("思考中…".to_owned()),
             Some("text") => {
                 if let Some(t) = item.get("text").and_then(Value::as_str)
                     && let Some(line) = first_non_empty_line(t, 96)
@@ -3495,6 +4072,222 @@ fn infer_swarm_board_anchor_seq(args: Option<&Value>, result_json: Option<&Value
     max_seq
 }
 
+fn format_board_time_hm(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let time_part = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once(' '))
+        .map(|(_, t)| t)
+        .unwrap_or(trimmed);
+    let mut parts = time_part.split(':');
+    let h = parts.next()?;
+    let m = parts.next()?;
+    if h.len() == 2 && m.len() == 2 && h.chars().all(|c| c.is_ascii_digit()) && m.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("{h}:{m}"))
+    } else {
+        None
+    }
+}
+
+fn swarm_state_zh(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "working" | "running" | "active" => "运行中",
+        "waiting" | "idle" | "parked" => "等待中",
+        "stopped" => "已暂停",
+        "killed" | "done" | "finished" => "已结束",
+        _ => "未知",
+    }
+}
+
+fn format_swarm_roster_entries(entries: &[Value]) -> String {
+    let mut lines = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("agent"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(name) = name else {
+            continue;
+        };
+        let state = entry
+            .get("state")
+            .or_else(|| entry.get("phase"))
+            .or_else(|| entry.get("status"))
+            .and_then(Value::as_str)
+            .map(swarm_state_zh);
+        let model = entry
+            .get("model_display_name")
+            .or_else(|| entry.get("modelDisplayName"))
+            .or_else(|| entry.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| friendly_model_display_name(m, &[]));
+        let mut parts = vec![format!("@{name}")];
+        if let Some(st) = state {
+            parts.push(st.to_owned());
+        }
+        if let Some(m) = model {
+            parts.push(m);
+        }
+        lines.push(parts.join(" · "));
+    }
+    lines.join("\n")
+}
+
+fn format_swarm_board_output(raw: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS);
+    };
+    if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
+        let head = val
+            .get("head")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+        if msgs.is_empty() {
+            return match head {
+                Some(h) => format!("暂无新消息（最新 #{h}）"),
+                None => "暂无新消息".to_owned(),
+            };
+        }
+        let mut blocks = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            let seq = m
+                .get("seq")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+            let agent = m
+                .get("agent")
+                .or_else(|| m.get("sender"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let time = m
+                .get("time")
+                .or_else(|| m.get("ts"))
+                .or_else(|| m.get("created_at"))
+                .and_then(Value::as_str)
+                .and_then(format_board_time_hm);
+            let text = m
+                .get("text")
+                .or_else(|| m.get("body"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let header = match (seq, time) {
+                (Some(s), Some(t)) => format!("#{s} @{agent} ({t})"),
+                (Some(s), None) => format!("#{s} @{agent}"),
+                (None, Some(t)) => format!("@{agent} ({t})"),
+                (None, None) => format!("@{agent}"),
+            };
+            if text.is_empty() {
+                blocks.push(header);
+            } else {
+                blocks.push(format!("{header}\n{}", truncate_chars(text, 2400)));
+            }
+        }
+        return truncate_chars(&blocks.join("\n\n"), MAX_TOOL_OUTPUT_CHARS);
+    }
+    if let Some(entries) = val
+        .get("members")
+        .or_else(|| val.get("roster"))
+        .and_then(Value::as_array)
+    {
+        let formatted = format_swarm_roster_entries(entries);
+        if !formatted.is_empty() {
+            return truncate_chars(&formatted, MAX_TOOL_OUTPUT_CHARS);
+        }
+    }
+    truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS)
+}
+
+fn format_swarm_tool_output(action: &str, result_json: Option<&Value>, raw: &str) -> String {
+    let Some(res) = result_json else {
+        return truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS);
+    };
+    if let Some(entries) = res
+        .get("members")
+        .or_else(|| res.get("roster"))
+        .and_then(Value::as_array)
+    {
+        let formatted = format_swarm_roster_entries(entries);
+        if !formatted.is_empty() {
+            return truncate_chars(&formatted, MAX_TOOL_OUTPUT_CHARS);
+        }
+    }
+    if let Some(models) = res.get("models").and_then(Value::as_array) {
+        let lines: Vec<String> = models
+            .iter()
+            .filter_map(|m| {
+                m.as_str()
+                    .or_else(|| {
+                        m.get("display_name")
+                            .or_else(|| m.get("label"))
+                            .or_else(|| m.get("name"))
+                            .or_else(|| m.get("id"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("• {}", friendly_model_display_name(s, &[])))
+            })
+            .collect();
+        if !lines.is_empty() {
+            return truncate_chars(&lines.join("\n"), MAX_TOOL_OUTPUT_CHARS);
+        }
+    }
+    let name = res
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = res
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = res
+        .get("model_display_name")
+        .or_else(|| res.get("modelDisplayName"))
+        .or_else(|| res.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| friendly_model_display_name(m, &[]));
+    match action {
+        "title" => {
+            if let Some(t) = title {
+                return format!("已将蜂群命名为：{t}");
+            }
+        }
+        "kill" => {
+            if let Some(n) = name {
+                return format!("已移除蜂群成员 @{n}");
+            }
+        }
+        "model" => match (name, model) {
+            (Some(n), Some(m)) => return format!("已将 @{n} 的模型切换为 {m}"),
+            (None, Some(m)) => return format!("已切换模型为 {m}"),
+            _ => {}
+        },
+        _ => {}
+    }
+    if let Some(err) = res
+        .get("error")
+        .or_else(|| res.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate_chars(err, MAX_TOOL_OUTPUT_CHARS);
+    }
+    truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS)
+}
+
 fn build_swarm_tool_item(
     args: Option<&Value>,
     result_json: Option<&Value>,
@@ -3541,63 +4334,64 @@ fn build_swarm_tool_item(
             })
         })
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|m| friendly_model_display_name(m, &[]));
 
     let label = match action {
         "title" => {
             if running {
-                "Naming swarm"
+                "正在命名蜂群"
             } else {
-                "Named swarm"
+                "已命名蜂群"
             }
         }
         "add" => {
             if running {
-                "Adding swarm worker"
+                "正在创建蜂群成员"
             } else {
-                "Added swarm worker"
+                "已创建蜂群成员"
             }
         }
         "kill" => {
             if running {
-                "Removing swarm worker"
+                "正在移除蜂群成员"
             } else {
-                "Removed swarm worker"
+                "已移除蜂群成员"
             }
         }
         "model" => {
             if running {
-                "Switching worker model"
+                "正在切换成员模型"
             } else {
-                "Switched worker model"
+                "已切换成员模型"
             }
         }
         "status" => {
             if running {
-                "Checking swarm status"
+                "正在查看蜂群状态"
             } else {
-                "Checked swarm status"
+                "已查看蜂群状态"
             }
         }
         "models" => {
             if running {
-                "Listing swarm models"
+                "正在获取蜂群模型"
             } else {
-                "Listed swarm models"
+                "已获取蜂群模型"
             }
         }
         "channel" => {
             if running {
-                "Updating swarm channel"
+                "正在更新蜂群频道"
             } else {
-                "Updated swarm channel"
+                "已更新蜂群频道"
             }
         }
         _ => {
             if running {
-                "Running swarm"
+                "正在执行蜂群操作"
             } else {
-                "Swarm"
+                "蜂群操作"
             }
         }
     };
@@ -3619,7 +4413,7 @@ fn build_swarm_tool_item(
             {
                 parts.push(format!("({})", tasks.len()));
             }
-            if let Some(m) = model {
+            if let Some(ref m) = model {
                 parts.push(format!("· {m}"));
             }
             parts.join(" ")
@@ -3630,7 +4424,7 @@ fn build_swarm_tool_item(
             if let Some(n) = name {
                 parts.push(format!("@{n}"));
             }
-            if let Some(m) = model {
+            if let Some(ref m) = model {
                 parts.push(format!("→ {m}"));
             }
             parts.join(" ")
@@ -3665,7 +4459,7 @@ fn build_swarm_tool_item(
         "status": status,
     });
     if let Some(raw) = result_str.filter(|s| !s.trim().is_empty()) {
-        obj["output"] = json!(truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS));
+        obj["output"] = json!(format_swarm_tool_output(action, result_json, raw));
     }
     obj
 }
@@ -3679,14 +4473,14 @@ fn build_swarm_board_tool_item(
     let running = status == "running";
     let label = if is_wait {
         if running {
-            "Waiting on swarm board"
+            "正在等待蜂群留言板"
         } else {
-            "Waited on swarm board"
+            "已等待蜂群留言板"
         }
     } else if running {
-        "Reading swarm board"
+        "正在查看蜂群留言板"
     } else {
-        "Read swarm board"
+        "已查看蜂群留言板"
     };
     let mut parts = Vec::new();
     if let Some(ch) = args
@@ -3712,7 +4506,7 @@ fn build_swarm_board_tool_item(
         "status": status,
     });
     if let Some(raw) = result_str.filter(|s| !s.trim().is_empty()) {
-        obj["output"] = json!(truncate_chars(raw, MAX_TOOL_OUTPUT_CHARS));
+        obj["output"] = json!(format_swarm_board_output(raw));
     }
     obj
 }
@@ -3723,6 +4517,12 @@ fn build_send_message_tool_item(
     summary: Option<&str>,
     status: &str,
 ) -> Value {
+    let running = status == "running";
+    let label = if running {
+        "正在发送蜂群消息"
+    } else {
+        "已发送蜂群消息"
+    };
     let body = args
         .and_then(|a| {
             a.get("text")
@@ -3744,7 +4544,7 @@ fn build_send_message_tool_item(
             (truncate_chars(&collapsed, 120), out)
         }
         None => (
-            truncate_chars(summary.unwrap_or("Post to swarm board"), 120),
+            truncate_chars(summary.unwrap_or("蜂群留言板"), 120),
             result_str,
         ),
     };
@@ -3753,6 +4553,7 @@ fn build_send_message_tool_item(
         "t": "tool",
         "kind": "message",
         "tool": "SendMessage",
+        "label": label,
         "target": target,
         "status": status,
     });
@@ -3768,6 +4569,7 @@ fn steps_to_mobile_items_inner(
     live: bool,
     swarm: Option<&SwarmProjection>,
     is_worker_child: bool,
+    user_images: Option<&HashMap<usize, Vec<Value>>>,
 ) -> Vec<Value> {
     let mut items = Vec::new();
     let total = steps.len();
@@ -3839,16 +4641,24 @@ fn steps_to_mobile_items_inner(
             continue;
         }
 
-        // 1. User message (restoring structured `/swarm` slash commands via chat::user_input_text)
+        // 1. User message (restoring structured `/swarm` slash commands and inline/file image attachments)
         if step.get("userInput").is_some() {
             let text = extract_user_text_from_step(step);
-            if !text.is_empty()
-                && !(is_worker_child && text.trim_start().starts_with("<SYSTEM_MESSAGE>"))
-            {
-                items.push(json!({
+            let imgs = match user_images {
+                Some(map) => map.get(&idx).cloned().unwrap_or_default(),
+                None => extract_inline_user_images_sync(step, &text),
+            };
+            let is_worker_system_msg =
+                is_worker_child && text.trim_start().starts_with("<SYSTEM_MESSAGE>");
+            if (!text.is_empty() || !imgs.is_empty()) && !is_worker_system_msg {
+                let mut obj = json!({
                     "t": "user",
                     "text": text,
-                }));
+                });
+                if !imgs.is_empty() {
+                    obj["images"] = json!(imgs);
+                }
+                items.push(obj);
             }
             continue;
         }
@@ -3924,7 +4734,7 @@ fn steps_to_mobile_items_inner(
                 items.push(t_obj);
             }
             if let Some(reply) = response_text {
-                let cleaned = strip_next_button_tags(reply, live && is_last);
+                let cleaned = sanitize_mobile_assistant_text(reply, live && is_last);
                 if !cleaned.trim().is_empty() {
                     items.push(json!({
                         "t": "text",
@@ -3944,7 +4754,7 @@ fn steps_to_mobile_items_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(text) = msg {
-                let cleaned = strip_next_button_tags(text, false);
+                let cleaned = sanitize_mobile_assistant_text(text, false);
                 if !cleaned.trim().is_empty() {
                     items.push(json!({
                         "t": "text",
@@ -4248,7 +5058,7 @@ where
                                         "succeeded"
                                     },
                                     is_running: status == "running",
-                                    model,
+                                    model: model.map(|m| friendly_model_display_name(&m, &[])),
                                     prompt,
                                     tool_uses: None,
                                     activity: None,
@@ -4427,6 +5237,160 @@ fn strip_next_button_tags(raw: &str, streaming: bool) -> String {
         return out_lines.join("\n");
     }
     raw.to_owned()
+}
+
+fn strip_sidecar_markdown_links_from_line(line: &str) -> (String, bool) {
+    if !line.contains("sidecar://") {
+        return (line.to_owned(), false);
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut removed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_bracket_rel) = line[i + 1..].find("](")
+        {
+            let paren_start = i + 1 + close_bracket_rel + 2;
+            if let Some(close_paren_rel) = line[paren_start..].find(')') {
+                let url = line[paren_start..paren_start + close_paren_rel].trim();
+                if url.starts_with("sidecar://") {
+                    i = paren_start + close_paren_rel + 1;
+                    removed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, removed)
+}
+
+fn strip_desktop_only_links(raw: &str) -> String {
+    if raw.is_empty() || !raw.contains("sidecar://") {
+        return raw.to_owned();
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let mut in_fence = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in normalized.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_fence {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let (cleaned, removed) = strip_sidecar_markdown_links_from_line(line);
+        if removed {
+            let residual = cleaned
+                .trim()
+                .trim_matches(|c: char| matches!(c, '-' | '•' | '·' | '>' | ':' | '：' | '|' | '—'));
+            if residual.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(cleaned.trim_end().to_owned());
+        } else {
+            out_lines.push(cleaned);
+        }
+    }
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+fn sanitize_mobile_assistant_text(raw: &str, streaming: bool) -> String {
+    let without_buttons = strip_next_button_tags(raw, streaming);
+    strip_desktop_only_links(&without_buttons)
+}
+
+fn extract_data_url_mime_and_b64(data_url: &str) -> Option<(String, String)> {
+    let trimmed = data_url.trim();
+    let rest = trimmed
+        .strip_prefix("data:")
+        .or_else(|| trimmed.strip_prefix("DATA:"))?;
+    let (meta, payload) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    let mime = meta_lower.strip_suffix(";base64")?.trim();
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    Some((mime.to_owned(), compact))
+}
+
+fn extract_image_ref_numbers(text: &str) -> Vec<usize> {
+    let mut nums = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("[Image #") {
+        let after = &rest[pos + "[Image #".len()..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        if let Ok(n) = after[..end].trim().parse::<usize>()
+            && n > 0
+            && !nums.contains(&n)
+        {
+            nums.push(n);
+        }
+        rest = &after[end + 1..];
+    }
+    nums
+}
+
+fn align_image_number(
+    parsed_index: usize,
+    pos: usize,
+    total_images: usize,
+    ref_numbers: &[usize],
+) -> usize {
+    if ref_numbers.len() == total_images
+        && let Some(&aligned) = ref_numbers.get(pos)
+    {
+        return aligned;
+    }
+    if parsed_index > 0 {
+        parsed_index
+    } else {
+        pos + 1
+    }
+}
+
+fn encode_mobile_user_image(mime: &str, b64: &str, name: &str, number: usize) -> Value {
+    let mut obj = json!({
+        "data": b64,
+        "type": mime,
+        "n": number,
+    });
+    if !name.trim().is_empty() {
+        obj["name"] = json!(name.trim());
+    }
+    obj
+}
+
+fn extract_inline_user_images_sync(step: &Value, text: &str) -> Vec<Value> {
+    let history_imgs = chat::user_input_images(step);
+    if history_imgs.is_empty() {
+        return Vec::new();
+    }
+    let ref_numbers = extract_image_ref_numbers(text);
+    let mut out = Vec::with_capacity(history_imgs.len());
+    for (pos, img) in history_imgs.iter().enumerate() {
+        if let Some((mime, b64)) = extract_data_url_mime_and_b64(&img.data_url) {
+            let num = align_image_number(img.index, pos, history_imgs.len(), &ref_numbers);
+            out.push(encode_mobile_user_image(&mime, &b64, &img.name, num));
+        }
+    }
+    out
 }
 
 fn extract_user_text_from_step(step: &Value) -> String {
@@ -5615,7 +6579,7 @@ mod tests {
         assert_eq!(items[0]["t"], "tool");
         assert_eq!(items[0]["kind"], "agent");
         assert_eq!(items[0]["tool"], "Swarm");
-        assert_eq!(items[0]["label"], "Named swarm");
+        assert_eq!(items[0]["label"], "已命名蜂群");
         assert_eq!(items[0]["target"], "Mobile Swarm");
 
         // 1: swarm(add impl-1) -> in-place AgentItem (not a plain tool row!)
@@ -5638,13 +6602,18 @@ mod tests {
         assert_eq!(items[3]["t"], "tool");
         assert_eq!(items[3]["kind"], "message");
         assert_eq!(items[3]["tool"], "SwarmBoard");
-        assert_eq!(items[3]["label"], "Read swarm board");
+        assert_eq!(items[3]["label"], "已查看蜂群留言板");
         assert_eq!(items[3]["target"], "#1+");
+        let board_out = items[3]["output"].as_str().unwrap();
+        assert!(board_out.contains("#2 @impl-1"));
+        assert!(board_out.contains("Progress update: remote.rs done."));
+        assert!(!board_out.contains("\"messages\""));
 
-        // 4: post_message -> ToolCallItem kind=message tool=SendMessage with body in output
+        // 4: post_message -> ToolCallItem kind=message tool=SendMessage with label & body in output
         assert_eq!(items[4]["t"], "tool");
         assert_eq!(items[4]["kind"], "message");
         assert_eq!(items[4]["tool"], "SendMessage");
+        assert_eq!(items[4]["label"], "已发送蜂群消息");
         assert_eq!(items[4]["output"], "@impl-1 Thanks!");
 
         // 5: helper worker not in coordinator steps is projected as AgentItem
@@ -5784,7 +6753,7 @@ mod tests {
         assert_eq!(items[0]["kind"], "read");
         assert_eq!(items[1]["t"], "tool");
         assert_eq!(items[1]["tool"], "SwarmBoard");
-        assert_eq!(items[1]["label"], "Waiting on swarm board");
+        assert_eq!(items[1]["label"], "正在等待蜂群留言板");
         assert_eq!(items[1]["target"], "#4+");
         assert_eq!(items[1]["status"], "running");
     }
@@ -5869,5 +6838,315 @@ mod tests {
             .unwrap();
         assert_eq!(card["agent"], "@WorkerOne");
         assert_eq!(card["at"], expected_utc_ms);
+    }
+
+    #[test]
+    fn encodes_mobile_extensions_for_skills_mcps_and_plugins() {
+        let records = vec![
+            MobileExtensionRecord {
+                kind: "skill".into(),
+                scope: "user".into(),
+                name: "find-skills".into(),
+                description: "Discover skills".into(),
+                project: None,
+                enabled: Some(true),
+            },
+            MobileExtensionRecord {
+                kind: "skill".into(),
+                scope: "project".into(),
+                name: "ui-standards".into(),
+                description: "AntiCode UI rules".into(),
+                project: Some("/repo/app".into()),
+                enabled: Some(true),
+            },
+            MobileExtensionRecord {
+                kind: "mcp".into(),
+                scope: "user".into(),
+                name: "github".into(),
+                description: "npx github-mcp".into(),
+                project: None,
+                enabled: Some(false),
+            },
+        ];
+        let encoded = encode_mobile_extensions(&records);
+        let items = encoded["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["kind"], "skill");
+        assert_eq!(items[0]["scope"], "user");
+        assert!(items[0].get("project").is_none());
+        assert_eq!(items[1]["scope"], "project");
+        assert_eq!(items[1]["project"], "/repo/app");
+        assert_eq!(items[2]["kind"], "mcp");
+        assert_eq!(items[2]["enabled"], false);
+    }
+
+    #[test]
+    fn groups_model_families_deduplicates_effort_and_maps_variants() {
+        let catalog = vec![
+            Model {
+                id: "MODEL_NEON_LOW".into(),
+                label: "Gemini Neon (Low)".into(),
+            },
+            Model {
+                id: "MODEL_NEON_MED".into(),
+                label: "Gemini Neon (Medium)".into(),
+            },
+            Model {
+                id: "MODEL_NEON_HIGH".into(),
+                label: "Gemini Neon (High)".into(),
+            },
+            Model {
+                id: "MODEL_NEON_XHIGH".into(),
+                label: "Gemini Neon (XHigh)".into(),
+            },
+            Model {
+                id: "MODEL_CLAUDE".into(),
+                label: "Claude Sonnet 4.6".into(),
+            },
+        ];
+
+        let defaults = HostDefaults {
+            default_model: "MODEL_NEON_XHIGH".into(),
+            default_effort: "medium".into(),
+            approval_policy: "default".into(),
+        };
+        let (choices, actual) = build_mobile_choices_from_catalog(&catalog, None, Some(&defaults));
+        assert_eq!(actual.as_deref(), Some("MODEL_NEON_XHIGH"));
+
+        let model_choice = choices.iter().find(|c| c["kind"] == "model").unwrap();
+        let opts = model_choice["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 2, "Neon variants should collapse into a single family");
+        assert_eq!(opts[0]["label"], "Gemini Neon");
+        assert_eq!(opts[1]["label"], "Claude Sonnet 4.6");
+        assert_eq!(model_choice["selected"], "MODEL_NEON_HIGH");
+
+        let effort_choice = choices.iter().find(|c| c["kind"] == "effort").unwrap();
+        assert_eq!(effort_choice["selected"], "xhigh");
+        assert_eq!(effort_choice["options"].as_array().unwrap().len(), 4);
+
+        // User chooses effort = low -> resolves to MODEL_NEON_LOW
+        let pref = SessionPreferences {
+            model: Some("MODEL_NEON_HIGH".into()),
+            effort: Some("low".into()),
+            permission: None,
+        };
+        let resolved = resolve_mobile_model_and_effort(
+            &catalog,
+            pref.model.as_deref(),
+            pref.effort.as_deref(),
+            Some(&defaults.default_model),
+            Some(&defaults.default_effort),
+        )
+        .unwrap();
+        assert_eq!(resolved.family_id, "MODEL_NEON_HIGH");
+        assert_eq!(resolved.actual_model_id, "MODEL_NEON_LOW");
+        assert_eq!(resolved.selected_effort, "low");
+
+        // Friendly model display name resolves raw LS slugs against catalog and via fallback
+        assert_eq!(
+            friendly_model_display_name("gemini-4-neon-xhigh", &catalog),
+            "Gemini Neon (XHigh)"
+        );
+        assert_eq!(
+            friendly_model_display_name("gemini-4-neon-xhigh", &[]),
+            "Gemini 4 Neon (XHigh)"
+        );
+        assert_eq!(
+            friendly_model_display_name("claude-opus-4-6", &[]),
+            "Claude Opus 4.6"
+        );
+    }
+
+    #[test]
+    fn formats_swarm_board_output_and_strips_sidecar_links() {
+        let raw_board = json!({
+            "head": 29,
+            "messages": [
+                {
+                    "seq": 28,
+                    "agent": "verifier",
+                    "time": "2026-12-25 19:15:22",
+                    "text": "首轮审查发现 1 个 P1 问题\n请先修复"
+                },
+                {
+                    "seq": 29,
+                    "agent": "coordinator",
+                    "time": "2026-12-25T19:18:00Z",
+                    "text": "收到，立即修复"
+                }
+            ]
+        })
+        .to_string();
+        let pretty = format_swarm_board_output(&raw_board);
+        assert!(pretty.contains("#28 @verifier (19:15)\n首轮审查发现 1 个 P1 问题\n请先修复"));
+        assert!(pretty.contains("#29 @coordinator (19:18)\n收到，立即修复"));
+        assert!(!pretty.contains("{\"head\""));
+
+        let empty_board = json!({"head": 33, "messages": []}).to_string();
+        assert_eq!(format_swarm_board_output(&empty_board), "暂无新消息（最新 #33）");
+
+        let reply = "已完成全部验证，可参考 [文档](https://example.com)。\n\n[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)\n\n[next-button:继续下一项]";
+        let cleaned = sanitize_mobile_assistant_text(reply, false);
+        assert_eq!(cleaned, "已完成全部验证，可参考 [文档](https://example.com)。");
+
+        // Sidecar link inside fenced code block must remain intact
+        let code_reply = "示例：\n```md\n[Open](sidecar://swarm/swarm_board/)\n```\n[Open the Swarm UI](sidecar://swarm/swarm_board/)";
+        let cleaned_code = sanitize_mobile_assistant_text(code_reply, false);
+        assert!(cleaned_code.contains("[Open](sidecar://swarm/swarm_board/)"));
+        assert!(!cleaned_code.contains("Open the Swarm UI"));
+    }
+
+    #[test]
+    fn preserves_worker_tool_steps_between_rounds_and_interleaves_earlier_posts() {
+        use crate::swarm::{MobileSwarmMember, MobileSwarmMessage, MobileSwarmStatus};
+
+        let member = MobileSwarmMember {
+            id: "worker-1".into(),
+            name: "verifier".into(),
+            is_coordinator: false,
+            status: MobileSwarmStatus::Killed,
+            model: Some("gemini-4-neon-xhigh".into()),
+            brief: Some("审核两轮改动".into()),
+            step_count: Some(80),
+            started_at: None,
+            updated_at: None,
+            last_post_seq: Some(32),
+            last_post_preview: None,
+        };
+        let post1 = MobileSwarmMessage {
+            seq: 23,
+            agent: "verifier".into(),
+            text: "@coordinator 第一轮审查报告：发现 1 个 P1".into(),
+            time: None,
+            is_brief: false,
+            mentions: vec!["coordinator".into()],
+            is_all: false,
+        };
+        let post2 = MobileSwarmMessage {
+            seq: 32,
+            agent: "verifier".into(),
+            text: "@coordinator [done] 第二轮复验通过".into(),
+            time: None,
+            is_brief: false,
+            mentions: vec!["coordinator".into()],
+            is_all: false,
+        };
+
+        // Round 1: 45 read_file steps -> post1 -> Round 2: 50 runCommand steps -> post2
+        let mut raw_steps = Vec::new();
+        for i in 0..45 {
+            raw_steps.push(json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "viewFile": { "absolutePathUri": format!("file:///repo/r1_{i}.rs") }
+            }));
+        }
+        raw_steps.push(json!({
+            "plannerResponse": {
+                "toolCalls": [{
+                    "name": "post_message",
+                    "argumentsJson": json!({"text": post1.text}).to_string()
+                }]
+            }
+        }));
+        raw_steps.push(json!({
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "generic": { "result": json!({"status": "posted", "seq": 23}).to_string() }
+        }));
+        for i in 0..50 {
+            raw_steps.push(json!({
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "runCommand": { "commandLine": format!("cargo test r2_{i}") }
+            }));
+        }
+        raw_steps.push(json!({
+            "plannerResponse": {
+                "toolCalls": [{
+                    "name": "post_message",
+                    "argumentsJson": json!({"text": post2.text}).to_string()
+                }]
+            }
+        }));
+        raw_steps.push(json!({
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "generic": { "result": json!({"status": "posted", "seq": 32}).to_string() }
+        }));
+
+        let all_msgs = vec![post1.clone(), post2.clone()];
+        let own_posts = vec![&all_msgs[0], &all_msgs[1]];
+        let canonical = HashMap::from([("verifier".into(), "verifier".into())]);
+        let (children, tool_uses, _, _) = build_worker_children_and_stats(
+            &member,
+            &raw_steps,
+            &all_msgs,
+            &own_posts,
+            "/repo",
+            0,
+            &canonical,
+        );
+
+        // 45 + 1 + 50 + 1 = 97 tools, all preserved even for Killed workers
+        assert_eq!(tool_uses, 97);
+        let first_report_idx = children
+            .iter()
+            .position(|c| c["t"] == "text" && c["text"] == post1.text)
+            .expect("earlier round report should be interleaved in-place");
+        let tools_before = children[..first_report_idx]
+            .iter()
+            .filter(|c| c["t"] == "tool")
+            .count();
+        let tools_after = children[first_report_idx + 1..]
+            .iter()
+            .filter(|c| c["t"] == "tool")
+            .count();
+        assert_eq!(tools_before, 46, "45 round-1 reads + round-1 SendMessage before report");
+        assert_eq!(tools_after, 51, "50 round-2 commands + round-2 SendMessage after report");
+    }
+
+    #[test]
+    fn encodes_inline_history_user_images_and_keeps_image_only_messages() {
+        let steps = vec![
+            json!({
+                "userInput": {
+                    "items": [{"text": "[Image #1] [Image #2] 问题多了。你自己找找吧"}],
+                    "media": [
+                        {
+                            "mimeType": "image/jpeg",
+                            "inlineData": "/9j/4AAQSkZJRg==",
+                            "description": "[Image #1] screen1.jpg"
+                        },
+                        {
+                            "mimeType": "image/png",
+                            "thumbnail": "iVBORw0KGgo=",
+                            "displayName": "screen2.png"
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "userInput": {
+                    "media": [
+                        {
+                            "mimeType": "image/png",
+                            "inlineData": "iVBORw0KGgo=",
+                            "displayName": "only-pic.png"
+                        }
+                    ]
+                }
+            }),
+        ];
+        let items = steps_to_mobile_items(&steps);
+        assert_eq!(items.len(), 2);
+        let imgs0 = items[0]["images"].as_array().unwrap();
+        assert_eq!(imgs0.len(), 2);
+        assert_eq!(imgs0[0]["n"], 1);
+        assert_eq!(imgs0[0]["type"], "image/jpeg");
+        assert_eq!(imgs0[0]["data"], "/9j/4AAQSkZJRg==");
+        assert_eq!(imgs0[1]["n"], 2);
+        assert_eq!(imgs0[1]["type"], "image/png");
+        assert_eq!(imgs0[1]["name"], "screen2.png");
+
+        assert_eq!(items[1]["t"], "user");
+        assert_eq!(items[1]["text"], "");
+        assert_eq!(items[1]["images"].as_array().unwrap().len(), 1);
     }
 }

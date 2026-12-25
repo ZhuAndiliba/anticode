@@ -100,7 +100,9 @@ pub enum HistorySegment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
     Task {
+        #[serde(alias = "task_id")]
         task_id: String,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,9 +110,9 @@ pub enum HistorySegment {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "exit_code")]
         exit_code: Option<i32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "log_path")]
         log_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
@@ -762,7 +764,7 @@ fn format_media_data_url(raw: &str, mime_type: &str) -> String {
     }
 }
 
-fn user_input_images(step: &Value) -> Vec<HistoryImage> {
+pub(crate) fn user_input_images(step: &Value) -> Vec<HistoryImage> {
     let media_items = step
         .pointer("/userInput/media")
         .and_then(Value::as_array)
@@ -8948,5 +8950,50 @@ mod tests {
             collect_effective_diff_roots(&[], &[], "/home/dev/solo"),
             vec!["/home/dev/solo"]
         );
+    }
+
+    #[test]
+    fn history_segment_task_serializes_camel_case_fields_and_accepts_legacy_aliases() {
+        let seg = HistorySegment::Task {
+            task_id: "conv/task-1496".into(),
+            title: "Run tests".into(),
+            command: Some("cargo test".into()),
+            status: "failed".into(),
+            duration: Some("20s".into()),
+            exit_code: Some(101),
+            log_path: Some("/tmp/task-1496.log".into()),
+            output: Some("boom".into()),
+        };
+        let encoded = serde_json::to_value(&seg).unwrap();
+        assert_eq!(encoded["kind"], "task");
+        assert_eq!(encoded["taskId"], "conv/task-1496");
+        assert_eq!(encoded["exitCode"], 101);
+        assert_eq!(encoded["logPath"], "/tmp/task-1496.log");
+        assert!(encoded.get("task_id").is_none());
+        assert!(encoded.get("exit_code").is_none());
+        assert!(encoded.get("log_path").is_none());
+
+        let legacy: HistorySegment = serde_json::from_value(json!({
+            "kind": "task",
+            "task_id": "conv/task-old",
+            "title": "Legacy",
+            "status": "done",
+            "exit_code": 0,
+            "log_path": "/tmp/old.log"
+        }))
+        .unwrap();
+        match legacy {
+            HistorySegment::Task {
+                task_id,
+                exit_code,
+                log_path,
+                ..
+            } => {
+                assert_eq!(task_id, "conv/task-old");
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(log_path.as_deref(), Some("/tmp/old.log"));
+            }
+            _ => panic!("expected HistorySegment::Task"),
+        }
     }
 }

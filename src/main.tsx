@@ -225,7 +225,6 @@ import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import {
   BackgroundTasksPill,
-  BackgroundTasksStatusBar,
 } from "./components/BackgroundTasksPopover";
 import {
   EnvironmentPickerModal,
@@ -9845,70 +9844,6 @@ function App() {
                             </SubagentLayer>
                           </div>
                           <div class="compose-wrap">
-                            <Show
-                              when={
-                                !chat()?.pending &&
-                                activeSwarmBadge() &&
-                                (activeSwarmBadge()!.state === "working" ||
-                                  activeSwarmBadge()!.state === "standby")
-                                  ? activeSwarmBadge()
-                                  : null
-                              }
-                            >
-                              {(sw) => (
-                                <button
-                                  type="button"
-                                  class="chat-swarm-status-bar"
-                                  classList={{
-                                    "is-working": sw().state === "working",
-                                    "is-standby": sw().state === "standby",
-                                  }}
-                                  title={
-                                    sw().title
-                                      ? `${sw().title}（点击打开蜂群面板）`
-                                      : "点击打开蜂群面板"
-                                  }
-                                  onClick={() => selectPanel("Swarm")}
-                                >
-                                  <LayoutGrid
-                                    size={ICON_SIZE.sm}
-                                    class="chat-swarm-status-icon"
-                                    aria-hidden="true"
-                                  />
-                                  <span class="chat-swarm-status-text">
-                                    {sw().state === "working"
-                                      ? sw().standbyCount > 0
-                                        ? `蜂群协作 · ${sw().workingCount} 名工作中 / ${sw().standbyCount} 名待机`
-                                        : `蜂群协作 · ${sw().workingCount} 名成员工作中`
-                                      : `蜂群待机 · ${sw().standbyCount} 名成员等待唤醒`}
-                                  </span>
-                                  <span class="chat-swarm-status-meta">
-                                    <span
-                                      class="chat-swarm-pill-dot"
-                                      classList={{
-                                        "is-working": sw().state === "working",
-                                        "is-standby": sw().state === "standby",
-                                      }}
-                                      aria-hidden="true"
-                                    />
-                                    <span>查看蜂群</span>
-                                    <ArrowUpRight
-                                      size={ICON_SIZE.xs}
-                                      class="chat-swarm-status-arrow"
-                                      aria-hidden="true"
-                                    />
-                                  </span>
-                                </button>
-                              )}
-                            </Show>
-                            <Show when={activeBackgroundTasks().runningCount > 0}>
-                              <BackgroundTasksStatusBar
-                                runningTasks={activeBackgroundTasks().runningTasks}
-                                stopping={stoppingBgTasks()}
-                                onOpen={(taskId) => openBackgroundTaskInTerminal(taskId)}
-                                onStopAll={() => void stopBackgroundTasks()}
-                              />
-                            </Show>
                             <SlotHost slotId="composer.status" />
                             <ChatComposer
                               value={drafts[chatKey()] ?? ""}

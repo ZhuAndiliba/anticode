@@ -6000,6 +6000,275 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             swarm::stop_mobile_member(&sess.remote, &cascade_id, &member_ref).await
         })
     }
+
+    fn list_extensions(
+        &self,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Vec<mobile_link::bridge::MobileExtensionRecord>>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let settings = state.ssh.get_settings().await.unwrap_or_default();
+            let mut out = Vec::new();
+            let mut seen_keys: std::collections::HashSet<(String, String, String, String)> =
+                std::collections::HashSet::new();
+
+            let mut push_unique = |rec: mobile_link::bridge::MobileExtensionRecord| {
+                let key = (
+                    rec.kind.clone(),
+                    rec.scope.clone(),
+                    rec.project.clone().unwrap_or_default(),
+                    rec.name.to_ascii_lowercase(),
+                );
+                if seen_keys.insert(key) {
+                    out.push(rec);
+                }
+            };
+
+            if let Ok(local_target) = state.ssh.resolve_target("local").await {
+                let data_dir_name = settings
+                    .effective_data_dir_mode("local")
+                    .app_data_dir_name();
+                if let Ok(inv) = diagnostics::list_customizations(&local_target, data_dir_name).await
+                {
+                    for s in inv.skills {
+                        push_unique(mobile_link::bridge::MobileExtensionRecord {
+                            kind: "skill".to_owned(),
+                            scope: "user".to_owned(),
+                            name: s.name,
+                            description: s.description,
+                            project: None,
+                            enabled: Some(s.enabled),
+                        });
+                    }
+                    for m in inv.mcp_servers {
+                        let desc = if !m.status_note.trim().is_empty() {
+                            m.status_note
+                        } else if m.args.is_empty() {
+                            m.command
+                        } else {
+                            format!("{} {}", m.command, m.args.join(" "))
+                        };
+                        push_unique(mobile_link::bridge::MobileExtensionRecord {
+                            kind: "mcp".to_owned(),
+                            scope: "user".to_owned(),
+                            name: m.name,
+                            description: desc,
+                            project: None,
+                            enabled: Some(m.enabled),
+                        });
+                    }
+                    for p in inv.plugins {
+                        push_unique(mobile_link::bridge::MobileExtensionRecord {
+                            kind: "plugin".to_owned(),
+                            scope: "user".to_owned(),
+                            name: p.name,
+                            description: p.description,
+                            project: None,
+                            enabled: Some(p.enabled),
+                        });
+                    }
+                }
+            }
+
+            if let Ok(installed) = state.plugins.list_plugins().await {
+                for p in installed {
+                    let name = if p.name.trim().is_empty() {
+                        p.id.clone()
+                    } else {
+                        p.name.clone()
+                    };
+                    let desc = p.description.unwrap_or_default();
+                    push_unique(mobile_link::bridge::MobileExtensionRecord {
+                        kind: "plugin".to_owned(),
+                        scope: "user".to_owned(),
+                        name,
+                        description: desc,
+                        project: None,
+                        enabled: Some(p.status == plugins::PluginStatus::Enabled),
+                    });
+                }
+            }
+
+            // Scan workspace-scoped skills (`.agents/skills/*/SKILL.md` & `.claude/skills/*/SKILL.md`)
+            let local_projects = {
+                let store = state.workspaces.lock().await;
+                store
+                    .legacy_visible_projects_map(&settings)
+                    .remove("local")
+                    .unwrap_or_default()
+            };
+            if !local_projects.is_empty() {
+                let project_skills = tokio::task::spawn_blocking(move || {
+                    scan_local_project_skills(&local_projects)
+                })
+                .await
+                .unwrap_or_default();
+                for rec in project_skills {
+                    push_unique(rec);
+                }
+            }
+
+            Ok(out)
+        })
+    }
+
+    fn read_media_image(
+        &self,
+        host: String,
+        path_or_uri: String,
+        max_bytes: usize,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Option<mobile_link::bridge::MediaImageBytes>>> {
+        Box::pin(async move {
+            let raw_path = path_or_uri.trim();
+            if raw_path.is_empty() || raw_path.chars().any(char::is_control) {
+                return Ok(None);
+            }
+            let normalized_path = if raw_path.starts_with("file://") {
+                chat::workspace_path_from_uri(raw_path)
+                    .unwrap_or_else(|| raw_path.trim_start_matches("file://").to_owned())
+            } else {
+                raw_path.to_owned()
+            };
+            if normalized_path.split(['/', '\\']).any(|seg| seg == "..") {
+                return Ok(None);
+            }
+            let Some(mime) = mobile_link::bridge::image_mime_for_path(&normalized_path) else {
+                return Ok(None);
+            };
+            if host == "local" || host.is_empty() {
+                let meta = match tokio::fs::metadata(&normalized_path).await {
+                    Ok(m) if m.is_file() && m.len() <= max_bytes as u64 => m,
+                    _ => return Ok(None),
+                };
+                if meta.len() == 0 {
+                    return Ok(None);
+                }
+                let bytes = match tokio::fs::read(&normalized_path).await {
+                    Ok(b) if !b.is_empty() && b.len() <= max_bytes => b,
+                    _ => return Ok(None),
+                };
+                return Ok(Some((mime.to_owned(), bytes)));
+            }
+
+            let state = self.app.state::<AppState>();
+            let Ok(sess) = ensure_mobile_host_session(&state, &host).await else {
+                return Ok(None);
+            };
+            let uri = if raw_path.starts_with("file://") {
+                raw_path.to_owned()
+            } else if let Ok(u) = chat::workspace_uri(&normalized_path) {
+                u
+            } else {
+                return Ok(None);
+            };
+            let Ok(stat) = sess.remote.unary("StatUri", json!({ "uri": uri })).await else {
+                return Ok(None);
+            };
+            let size = stat["size"]
+                .as_u64()
+                .or_else(|| stat["size"].as_str()?.parse().ok())
+                .unwrap_or_default();
+            if size == 0 || size > max_bytes as u64 {
+                return Ok(None);
+            }
+            let Ok(res) = sess.remote.unary("ReadFile", json!({ "uri": uri })).await else {
+                return Ok(None);
+            };
+            let content = res["content"].as_str().unwrap_or_default();
+            use base64::Engine as _;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(content) else {
+                return Ok(None);
+            };
+            if bytes.is_empty() || bytes.len() > max_bytes {
+                return Ok(None);
+            }
+            Ok(Some((mime.to_owned(), bytes)))
+        })
+    }
+}
+
+fn parse_skill_md_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
+    let mut name = fallback_name.to_owned();
+    let mut desc = String::new();
+    let normalized = raw.replace("\r\n", "\n");
+    if let Some(after_open) = normalized.strip_prefix("---\n")
+        && let Some(end_idx) = after_open.find("\n---")
+    {
+        let frontmatter = &after_open[..end_idx];
+        let mut reading_desc = false;
+        let mut desc_lines: Vec<String> = Vec::new();
+        for line in frontmatter.lines() {
+            let trimmed = line.trim();
+            if reading_desc {
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    if !trimmed.is_empty() {
+                        desc_lines.push(trimmed.to_owned());
+                    }
+                    continue;
+                } else {
+                    reading_desc = false;
+                }
+            }
+            if let Some(v) = trimmed.strip_prefix("name:") {
+                let clean = v.trim().trim_matches(['"', '\'']).trim();
+                if !clean.is_empty() {
+                    name = clean.to_owned();
+                }
+            } else if let Some(v) = trimmed.strip_prefix("description:") {
+                let clean = v.trim();
+                if clean == ">" || clean == "|" || clean == ">-" || clean == "|-" {
+                    reading_desc = true;
+                } else {
+                    desc = clean.trim_matches(['"', '\'']).trim().to_owned();
+                }
+            }
+        }
+        if desc.is_empty() && !desc_lines.is_empty() {
+            desc = desc_lines.join(" ");
+        }
+    }
+    if desc.chars().count() > 180 {
+        let mut truncated: String = desc.chars().take(180).collect();
+        truncated.push('…');
+        desc = truncated;
+    }
+    (name, desc)
+}
+
+fn scan_local_project_skills(
+    project_paths: &[String],
+) -> Vec<mobile_link::bridge::MobileExtensionRecord> {
+    let mut out = Vec::new();
+    for proj in project_paths {
+        let project_id = mobile_link::bridge::format_mobile_project_id("local", "local", proj);
+        for rel_dir in [".agents/skills", ".claude/skills"] {
+            let skills_root = std::path::Path::new(proj).join(rel_dir);
+            let Ok(entries) = std::fs::read_dir(&skills_root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let skill_md = path.join("SKILL.md");
+                let Ok(raw) = std::fs::read_to_string(&skill_md) else {
+                    continue;
+                };
+                let fallback = entry.file_name().to_string_lossy().into_owned();
+                let (name, description) = parse_skill_md_frontmatter(&raw, &fallback);
+                out.push(mobile_link::bridge::MobileExtensionRecord {
+                    kind: "skill".to_owned(),
+                    scope: "project".to_owned(),
+                    name,
+                    description,
+                    project: Some(project_id.clone()),
+                    enabled: Some(true),
+                });
+            }
+        }
+    }
+    out
 }
 
 #[tauri::command]
