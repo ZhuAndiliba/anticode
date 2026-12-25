@@ -3,6 +3,7 @@ import { createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js
 import "./ConfirmDialog.css";
 import { commonText, confirmDialogText as zh } from "../locales/zh-CN";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
+import { Button, ICON_SIZE, IconButton } from "./ui";
 
 export type ConfirmOptions = {
   title: string;
@@ -91,7 +92,7 @@ export function ConfirmDialogHost(): JSX.Element {
 
         return (
           <dialog
-            class="ag-confirm-dialog"
+            class="ag-modal ag-modal--sm ag-confirm-dialog"
             classList={{
               "is-danger": tone === "danger",
               "is-warn": tone === "warn",
@@ -112,14 +113,14 @@ export function ConfirmDialogHost(): JSX.Element {
               event.preventDefault();
               settle("cancel");
             }}
-            onClick={(event) => {
+            onMouseDown={(event) => {
               if (event.target === event.currentTarget) {
                 settle("cancel");
               }
             }}
           >
-            <div class="ag-confirm-surface">
-              <div class="ag-confirm-top">
+            <div class="ag-modal-header ag-confirm-header">
+              <div class="ag-confirm-head-main">
                 <div
                   class="ag-confirm-emblem"
                   classList={{
@@ -129,66 +130,79 @@ export function ConfirmDialogHost(): JSX.Element {
                   }}
                   aria-hidden="true"
                 >
-                  <Switch fallback={<Info size={20} />}>
+                  <Switch fallback={<Info size={ICON_SIZE.lg} />}>
                     <Match when={tone === "danger"}>
-                      <AlertTriangle size={20} />
+                      <AlertTriangle size={ICON_SIZE.lg} />
                     </Match>
                     <Match when={tone === "warn"}>
-                      <ShieldAlert size={20} />
+                      <ShieldAlert size={ICON_SIZE.lg} />
                     </Match>
                   </Switch>
                 </div>
 
-                <button
-                  type="button"
-                  class="ag-confirm-close"
-                  title={commonText.close}
-                  aria-label={commonText.close}
-                  onClick={() => settle("cancel")}
-                >
-                  <X size={16} />
-                </button>
+                <div class="ag-modal-heading">
+                  <h2 id={titleId} class="ag-modal-title">
+                    {item.options.title}
+                  </h2>
+                </div>
               </div>
 
-              <h2 id={titleId} class="ag-confirm-title">
-                {item.options.title}
-              </h2>
+              <IconButton
+                size="md"
+                variant="ghost"
+                label={commonText.close}
+                onClick={() => settle("cancel")}
+              >
+                <X size={ICON_SIZE.md} />
+              </IconButton>
+            </div>
+
+            <div class="ag-modal-body ag-confirm-body">
               <p id={descId} class="ag-confirm-message">
                 {item.options.message}
               </p>
+            </div>
 
-              <div class="ag-confirm-actions" classList={{ "has-alternative": !!item.options.alternativeLabel }}>
-                <Show when={item.options.alternativeLabel}>
-                  <button type="button" class="ag-confirm-btn ag-confirm-submit tone-danger" onClick={() => settle("alternative")}>
-                    {item.options.alternativeLabel}
-                  </button>
-                </Show>
-                <button
-                  ref={(el) => {
-                    cancelBtnRef = el;
-                  }}
-                  type="button"
-                  class="ag-confirm-btn ag-confirm-cancel"
-                  onClick={() => settle("cancel")}
+            <div
+              class="ag-modal-footer ag-confirm-actions"
+              classList={{ "has-alternative": !!item.options.alternativeLabel }}
+            >
+              <Show when={item.options.alternativeLabel}>
+                <Button
+                  size="lg"
+                  variant="danger"
+                  onClick={() => settle("alternative")}
                 >
-                  {cancelLabel}
-                </button>
-                <button
-                  ref={(el) => {
-                    confirmBtnRef = el;
-                  }}
-                  type="button"
-                  class="ag-confirm-btn ag-confirm-submit"
-                  classList={{
-                    "tone-default": tone === "default",
-                    "tone-warn": tone === "warn",
-                    "tone-danger": tone === "danger",
-                  }}
-                  onClick={() => settle("confirm")}
-                >
-                  {confirmLabel}
-                </button>
-              </div>
+                  {item.options.alternativeLabel}
+                </Button>
+              </Show>
+              <Button
+                ref={(el) => {
+                  cancelBtnRef = el;
+                }}
+                size="lg"
+                variant="secondary"
+                onClick={() => settle("cancel")}
+              >
+                {cancelLabel}
+              </Button>
+              <Button
+                ref={(el) => {
+                  confirmBtnRef = el;
+                }}
+                size="lg"
+                variant={tone === "danger" ? "danger" : "primary"}
+                class={
+                  tone === "danger"
+                    ? "ag-confirm-submit-danger"
+                    : tone === "warn"
+                      ? "ag-confirm-submit-warn"
+                      : undefined
+                }
+                onClick={() => settle("confirm")}
+              >
+                {confirmLabel}
+              </Button>
             </div>
           </dialog>
         );

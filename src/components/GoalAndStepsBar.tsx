@@ -291,6 +291,7 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                     classList={{
                       "is-complete": stepStats().done === stepStats().total && stepStats().failed === 0,
                       "has-failed": stepStats().failed > 0,
+                      "is-awaiting-approval": Boolean(props.awaitingApproval) && stepStats().failed === 0 && stepStats().done < stepStats().total,
                     }}
                     style={{ width: `${stepStats().pct}%` }}
                   />
@@ -311,14 +312,18 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                 <For each={steps()}>
                   {(step) => {
                     const st = () => normalizeStatus(step.status);
+                    const isAwaiting = () => st() === "in_progress" && Boolean(props.awaitingApproval);
                     return (
-                      <li class={`steps-item is-${st()}`}>
+                      <li
+                        class={`steps-item is-${st()}`}
+                        classList={{ "is-awaiting-approval": isAwaiting() }}
+                      >
                         <span class="steps-item-icon" aria-hidden="true">
                           <Switch fallback={<Circle size={13} />}>
                             <Match when={st() === "done"}>
                               <CheckCircle2 size={13} />
                             </Match>
-                            <Match when={st() === "in_progress" && props.awaitingApproval}>
+                            <Match when={isAwaiting()}>
                               <ShieldAlert size={13} class="steps-icon-warn" />
                             </Match>
                             <Match when={st() === "in_progress"}>
@@ -333,8 +338,11 @@ export function GoalAndStepsBar(props: GoalAndStepsBarProps): JSX.Element {
                           </Switch>
                         </span>
                         <span class="steps-item-title">{step.title}</span>
-                        <span class={`steps-item-status is-${st()}`}>
-                          {st() === "in_progress" && props.awaitingApproval ? zh.awaitingApproval : statusLabel(st())}
+                        <span
+                          class={`steps-item-status is-${st()}`}
+                          classList={{ "is-awaiting-approval": isAwaiting() }}
+                        >
+                          {isAwaiting() ? zh.awaitingApproval : statusLabel(st())}
                         </span>
                       </li>
                     );

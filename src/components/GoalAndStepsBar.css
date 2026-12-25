@@ -141,7 +141,7 @@
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   outline: none;
-  box-shadow: 0 0 0 2px var(--accent-glow);
+  box-shadow: var(--focus-ring);
 }
 
 .goal-actions {
@@ -246,6 +246,10 @@
   flex-shrink: 0;
 }
 
+.steps-strip.is-awaiting-approval {
+  border-color: var(--warn-border);
+}
+
 .steps-strip.is-awaiting-approval .steps-strip-summary {
   color: var(--warn);
 }
@@ -291,6 +295,10 @@
   background: var(--danger);
 }
 
+.steps-progress-fill.is-awaiting-approval {
+  background: var(--warn);
+}
+
 .steps-count-badge {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -332,6 +340,11 @@
   font-weight: 500;
 }
 
+.steps-item.is-in_progress.is-awaiting-approval {
+  background: var(--warn-soft);
+  color: var(--text-primary);
+}
+
 .steps-item.is-failed {
   background: var(--danger-soft);
   color: var(--danger);
@@ -359,6 +372,10 @@
 
 .steps-item.is-in_progress .steps-item-icon {
   color: var(--accent);
+}
+
+.steps-item.is-in_progress.is-awaiting-approval .steps-item-icon {
+  color: var(--warn);
 }
 
 .steps-item.is-failed .steps-item-icon {
@@ -393,6 +410,12 @@
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+.steps-item-status.is-in_progress.is-awaiting-approval {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
 }
 
 .steps-item-status.is-failed {

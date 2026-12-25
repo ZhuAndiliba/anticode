@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-solid";
 import { For, Show, createMemo, createSignal, onMount, type JSX } from "solid-js";
+import type { LightboxItem } from "./LightboxModal";
 import { MarkdownMessage, type FileLinkInfo } from "./MarkdownMessage";
 import "./BtwSideChat.css";
 import { commonText, btwSideChatText as zh } from "../locales/zh-CN";
@@ -45,6 +46,7 @@ export type BtwSideChatProps = {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenLightbox?: (item: LightboxItem) => void;
   placeholder?: string;
   class?: string;
 };
@@ -76,6 +78,7 @@ function BtwThreadCard(props: {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenLightbox?: (item: LightboxItem) => void;
   placeholder?: string;
 }): JSX.Element {
   const [collapsed, setCollapsed] = createSignal(Boolean(props.defaultCollapsed));
@@ -146,6 +149,7 @@ function BtwThreadCard(props: {
               class="btw-summary-btn"
               disabled={props.thread.turns.length === 0 || isStreaming()}
               title={zh.title}
+              aria-label={zh.title}
               onClick={handleSendSummary}
             >
               <CornerUpLeft size={12} />
@@ -237,6 +241,7 @@ function BtwThreadCard(props: {
                             onOpenFile={props.onOpenFile}
                             onOpenFileAtLine={props.onOpenFileAtLine}
                             onFileLinkContextMenu={props.onFileLinkContextMenu}
+                            onOpenLightbox={props.onOpenLightbox}
                           />
                         </Show>
                       </div>
@@ -338,6 +343,7 @@ export function BtwSideChat(props: BtwSideChatProps): JSX.Element {
               onOpenFile={props.onOpenFile}
               onOpenFileAtLine={props.onOpenFileAtLine}
               onFileLinkContextMenu={props.onFileLinkContextMenu}
+              onOpenLightbox={props.onOpenLightbox}
               placeholder={props.placeholder}
             />
           )}

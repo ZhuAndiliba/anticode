@@ -9059,6 +9059,7 @@ function App() {
                                     onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                     onOpenFileAtLine={(info) => openFileAtLine(info)}
                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                    onOpenLightbox={setLightboxItem}
                                   />
                                 </div>
                               </Show>
@@ -9930,6 +9931,7 @@ function App() {
             setArtifactPreviewPath(null);
             void openOrphanConversation(selectedHost(), cid);
           }}
+          onOpenLightbox={setLightboxItem}
         />
 
         {/* Global Shared Image & Diagram Lightbox */}

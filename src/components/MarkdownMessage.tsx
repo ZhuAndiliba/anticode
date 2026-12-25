@@ -1,24 +1,16 @@
 import { invoke } from "../lib/backend";
-import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles, X } from "lucide-solid";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 import { Portal } from "solid-js/web";
 import "./MarkdownMessage.css";
-import { commonText, markdownMessageText as zh } from "../locales/zh-CN";
+import { commonText, lightboxText, markdownMessageText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import { isCompositionKey } from "../lib/composerKeyboard";
 import {
   bindHoverPreviewDismiss,
   createHoverPreviewController,
   isHoverAnchorAlive,
 } from "../lib/hoverPreview";
-import {
-  captureOverlayTrigger,
-  isTopmostModal,
-  restoreOverlayFocus,
-  trapOverlayTab,
-  type FocusTarget,
-} from "../lib/overlayFocus";
 import { ChatComposer, type ChatComposerProps, type ComposerSendPayload } from "./ChatComposer";
 import { composerDraftFromMessageEdit, type ComposerDraft } from "../lib/composerDraft";
 import {
@@ -30,7 +22,7 @@ import {
 } from "../lib/slashCommand";
 import { completeStreamingMarkdown, isStreamingLinkHref } from "../lib/streamMarkdown";
 import { isBlockMathStart, matchBlockMath, matchInlineMath } from "../lib/math";
-import type { LightboxItem } from "./LightboxModal";
+import { LightboxModal, type LightboxItem } from "./LightboxModal";
 import {
   DEFAULT_MERMAID_BLOCK_LABELS,
   MermaidBlock,
@@ -1457,7 +1449,6 @@ type FileLinkHandlers = {
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
   images?: readonly MessageImage[];
-  onPreviewImage?: (img: MessageImage) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
   mermaidLabels?: MermaidBlockLabels;
 };
@@ -1644,27 +1635,17 @@ function InlineMarkdownImage(props: {
     });
   });
 
-  const canOpenLightbox = () =>
-    Boolean(props.handlers?.onOpenLightbox || props.handlers?.onPreviewImage);
+  const canOpenLightbox = () => Boolean(props.handlers?.onOpenLightbox);
 
   function openPreview() {
     const img = data();
     if (!img) return;
-    if (props.handlers?.onOpenLightbox) {
-      props.handlers.onOpenLightbox({
-        kind: "image",
-        src: img.dataUrl,
-        alt: props.alt.trim() || displayName(),
-        title: props.title?.trim() || displayName(),
-        filename: displayName(),
-      });
-      return;
-    }
-    props.handlers?.onPreviewImage?.({
-      index: 0,
-      name: displayName(),
-      mimeType: img.mimeType,
-      dataUrl: img.dataUrl,
+    props.handlers?.onOpenLightbox?.({
+      kind: "image",
+      src: img.dataUrl,
+      alt: props.alt.trim() || displayName(),
+      title: props.title?.trim() || displayName(),
+      filename: displayName(),
     });
   }
 
@@ -1878,17 +1859,13 @@ function InlineImageChip(props: {
           if (!img) return;
           void resolveImageDataUrl(img).then((src) => {
             if (!src) return;
-            if (props.handlers?.onOpenLightbox) {
-              props.handlers.onOpenLightbox({
-                kind: "image",
-                src,
-                alt: img.name,
-                title: img.index > 0 ? zh.span9(img.index, img.name) : img.name,
-                filename: img.name,
-              });
-              return;
-            }
-            props.handlers?.onPreviewImage?.({ ...img, dataUrl: src });
+            props.handlers?.onOpenLightbox?.({
+              kind: "image",
+              src,
+              alt: img.name,
+              title: img.index > 0 ? zh.span9(img.index, img.name) : img.name,
+              filename: img.name,
+            });
           });
         }}
       >
@@ -2662,42 +2639,16 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
   const [editing, setEditing] = createSignal(false);
   const emptyEdit = (): ComposerDraft => ({ rawText: "", images: [], quotes: [], pastedBlocks: [] });
   const [editDraft, setEditDraft] = createSignal<ComposerDraft>(emptyEdit());
-  const [lightboxImg, setLightboxImg] = createSignal<MessageImage | null>(null);
-  let lightboxDialogRef: HTMLDivElement | undefined;
-  let lightboxCloseRef: HTMLButtonElement | undefined;
-  let lightboxTrigger: FocusTarget | null = null;
+  const [fallbackLightboxItem, setFallbackLightboxItem] = createSignal<LightboxItem | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
-  const lightboxOpen = createMemo(() => Boolean(lightboxImg()));
 
-  createEffect(() => {
-    if (!lightboxOpen()) return;
-    lightboxTrigger = captureOverlayTrigger(lightboxTrigger, lightboxDialogRef);
-    queueMicrotask(() => {
-      if (!lightboxOpen() || !isTopmostModal(lightboxDialogRef)) return;
-      restoreOverlayFocus(lightboxCloseRef ?? lightboxDialogRef);
-    });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(lightboxDialogRef)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setLightboxImg(null);
-      } else if (lightboxDialogRef) {
-        trapOverlayTab(e, lightboxDialogRef);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    onCleanup(() => {
-      window.removeEventListener("keydown", onKey, true);
-      queueMicrotask(() => {
-        if (!lightboxOpen()) {
-          const trigger = lightboxTrigger;
-          lightboxTrigger = null;
-          restoreOverlayFocus(trigger);
-        }
-      });
-    });
-  });
+  const handleOpenLightbox = (item: LightboxItem) => {
+    if (props.onOpenLightbox) {
+      props.onOpenLightbox(item);
+    } else {
+      setFallbackLightboxItem(item);
+    }
+  };
 
   onCleanup(() => {
     if (copyTimer !== undefined) clearTimeout(copyTimer);
@@ -2759,9 +2710,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     get onOpenSwarm() { return props.onOpenSwarm; },
     get onOpenConversation() { return props.onOpenConversation; },
     get images() { return props.images; },
-    get onOpenLightbox() { return props.onOpenLightbox; },
+    get onOpenLightbox() { return handleOpenLightbox; },
     get mermaidLabels() { return props.mermaidLabels; },
-    onPreviewImage: (img) => setLightboxImg(img),
   };
 
   // Only show compact inline chips below text for attached images not already referenced inline as [Image #N].
@@ -2967,37 +2917,13 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
           </Show>
         </div>
 
-        <Show when={lightboxImg()}>
-          {(img) => (
-            <Portal>
-              <div
-                ref={lightboxDialogRef}
-                class="md-image-lightbox"
-                role="dialog"
-                aria-modal="true"
-                aria-label={img().name}
-                tabindex={-1}
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) setLightboxImg(null);
-                }}
-              >
-                <div class="md-image-lightbox-inner">
-                  <div class="md-image-lightbox-head">
-                    <span>{img().index > 0 ? zh.span9(img().index, img().name) : img().name}</span>
-                    <button
-                      ref={lightboxCloseRef}
-                      type="button"
-                      class="md-image-lightbox-close"
-                      aria-label={commonText.closePreview}
-                      onClick={() => setLightboxImg(null)}
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                  <img src={img().dataUrl} alt={img().name} />
-                </div>
-              </div>
-            </Portal>
+        <Show when={fallbackLightboxItem()}>
+          {(item) => (
+            <LightboxModal
+              item={item()}
+              onClose={() => setFallbackLightboxItem(null)}
+              labels={lightboxText}
+            />
           )}
         </Show>
 

@@ -77,6 +77,8 @@
 }
 
 .btw-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--text-primary);
@@ -108,24 +110,42 @@
   appearance: none;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out);
 }
 
 .btw-summary-btn:hover:not(:disabled) {
-  background: var(--accent);
-  color: var(--text-on-accent);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.btw-summary-btn:focus-visible,
+.btw-icon-btn:focus-visible,
+.btw-turn-delete:focus-visible,
+.btw-send-btn:focus-visible,
+.btw-stop-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.btw-header-toggle:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -2px;
+  border-radius: var(--radius-xs);
 }
 
 .btw-summary-btn:disabled {
@@ -335,7 +355,7 @@
 
 .btw-composer:focus-within {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 2px var(--accent-glow);
+  box-shadow: var(--focus-ring);
 }
 
 .btw-input {
@@ -374,8 +394,8 @@
   padding: 0;
   border: none;
   border-radius: var(--radius-sm);
-  background: var(--accent);
-  color: var(--text-on-accent);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -384,7 +404,7 @@
 }
 
 .btw-send-btn:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--btn-primary-hover);
 }
 
 .btw-send-btn:disabled {
@@ -412,4 +432,33 @@
 .btw-stop-btn:hover {
   background: var(--danger);
   color: var(--text-on-accent);
+}
+
+/* Narrow docked chat adaptation (e.g. .workspace.mode-ide 320px pane) */
+@container chat (max-width: 460px) {
+  .btw-subtree-stack {
+    padding-left: var(--space-2);
+  }
+
+  .btw-card-header {
+    gap: var(--space-1-5);
+    padding: var(--space-1-5) var(--space-2);
+  }
+
+  .btw-header-toggle {
+    gap: var(--space-1-5);
+  }
+
+  .btw-turn-count {
+    display: none;
+  }
+
+  .btw-summary-btn {
+    width: var(--control-h-sm);
+    padding: 0;
+  }
+
+  .btw-summary-btn span {
+    display: none;
+  }
 }

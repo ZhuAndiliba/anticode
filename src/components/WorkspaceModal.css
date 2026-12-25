@@ -2,24 +2,6 @@
    WorkspaceModal — Compact IDE Dialog & BaoCode-style Folder Checklist Box
    ========================================================================== */
 
-.ag-ws-modal {
-  border-radius: var(--radius-lg);
-}
-
-.ag-ws-modal .ag-modal-header {
-  padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4);
-  border-bottom: none;
-}
-
-.ag-ws-modal-body {
-  padding: var(--space-1) var(--space-4) var(--space-3);
-}
-
-.ag-ws-modal .ag-modal-footer {
-  padding: var(--space-2) var(--space-4) var(--space-3);
-  border-top: none;
-}
-
 /* Compact single-line header */
 .ag-ws-header {
   width: 100%;
@@ -270,6 +252,8 @@
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-md);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
 }
 
 .ag-ws-picker-empty {

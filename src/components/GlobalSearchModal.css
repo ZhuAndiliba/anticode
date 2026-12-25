@@ -8,6 +8,7 @@
   padding: min(12vh, 96px) var(--space-4) var(--space-6);
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
@@ -310,15 +311,21 @@
 }
 
 .ag-gsearch-action-btn.is-jump {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-color: transparent;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
 }
 
 .ag-gsearch-action-btn.is-jump:hover {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--text-on-accent);
+  background: var(--btn-primary-hover);
+  border-color: transparent;
+  color: var(--btn-primary-fg);
+}
+
+.ag-gsearch-action-btn:focus-visible,
+.ag-gsearch-clear:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .ag-gsearch-footer {

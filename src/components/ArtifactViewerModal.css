@@ -1,43 +1,35 @@
+/* ==========================================================================
+   ArtifactViewerModal — Read-only Artifact / Image / HTML Modal built on ModalShell
+   ========================================================================== */
+
 .artifact-modal-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: 1200;
-  background: var(--bg-overlay);
-  backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-6);
 }
 
 .artifact-modal-card {
-  width: min(920px, 94vw);
+  width: min(920px, calc(100vw - var(--space-6) * 2));
   max-height: 88vh;
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-xl);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-dialog);
-  overflow: hidden;
+}
+
+.artifact-modal-card.is-html-preview {
+  width: min(1160px, calc(100vw - var(--space-6) * 2));
+  height: min(88vh, 880px);
 }
 
 .artifact-modal-head {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  flex: none;
+  min-width: 0;
 }
 
 .artifact-modal-title-group {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   min-width: 0;
   flex: 1;
 }
@@ -65,34 +57,22 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  min-width: 0;
 }
 
-.artifact-modal-name-row strong {
-  font-size: var(--text-md);
-  font-weight: var(--weight-semibold);
-  color: var(--text-primary);
+.artifact-modal-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .artifact-ro-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 var(--space-1-5);
-  border-radius: var(--radius-pill);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-semibold);
-  background: var(--bg-hover);
-  color: var(--text-muted);
-  white-space: nowrap;
+  flex: none;
 }
 
 .artifact-modal-path {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -105,49 +85,14 @@
   flex: none;
 }
 
-.artifact-modal-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  height: var(--control-h-md);
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--text-sm);
-  cursor: pointer;
-}
-
-.artifact-modal-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.artifact-modal-close {
-  width: var(--control-h-md);
-  height: var(--control-h-md);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.artifact-modal-close:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
 .artifact-modal-body {
-  flex: 1;
-  min-height: 0;
   overflow: auto;
-  padding: var(--space-5);
+}
+
+.artifact-modal-body.is-html-stage {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
 }
 
 .artifact-modal-state {
@@ -168,27 +113,32 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px;
+  padding: var(--space-2);
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
 }
 
+.artifact-img-zoom-btn {
+  appearance: none;
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  cursor: zoom-in;
+}
+
+.artifact-img-zoom-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .artifact-img-stage img {
+  display: block;
   max-width: 100%;
   max-height: 70vh;
   border-radius: var(--radius-sm);
   object-fit: contain;
-}
-
-.artifact-modal-card.is-html-preview {
-  width: min(1160px, 94vw);
-  height: min(88vh, 880px);
-}
-
-.artifact-modal-body.is-html-stage {
-  padding: 0;
-  overflow: hidden;
-  display: flex;
 }
 
 .artifact-html-iframe {
@@ -230,14 +180,5 @@
 }
 
 .artifact-spin {
-  animation: artifact-spin 1s linear infinite;
-}
-
-@keyframes artifact-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
+  animation: ag-spin 1s linear infinite;
 }

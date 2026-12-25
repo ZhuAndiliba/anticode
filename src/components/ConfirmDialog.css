@@ -1,16 +1,15 @@
+/* ==========================================================================
+   ConfirmDialog — Native Top-Layer <dialog> aligned to .ag-modal* & .ag-btn* primitives
+   ========================================================================== */
+
 .ag-confirm-dialog {
   width: min(420px, calc(100vw - var(--space-4) * 2));
   padding: 0;
   margin: auto;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-xl);
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-dialog);
-  max-height: calc(100vh - 48px);
-  overflow-x: hidden;
-  overflow-y: auto;
-  animation: ag-dialog-in var(--dur-base) var(--ease-spring);
+}
+
+.ag-confirm-dialog:not([open]) {
+  display: none;
 }
 
 .ag-confirm-dialog.is-danger {
@@ -28,23 +27,20 @@
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
-.ag-confirm-surface {
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
+.ag-confirm-header {
+  align-items: center;
 }
 
-.ag-confirm-top {
+.ag-confirm-head-main {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  align-items: center;
   gap: var(--space-3);
-  margin-bottom: var(--space-3);
+  min-width: 0;
 }
 
 .ag-confirm-emblem {
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   border-radius: var(--radius-lg);
   display: grid;
   place-items: center;
@@ -70,42 +66,8 @@
   color: var(--danger);
 }
 
-.ag-confirm-close {
-  width: var(--control-h-md);
-  height: var(--control-h-md);
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  display: inline-grid;
-  place-items: center;
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
-}
-
-.ag-confirm-close:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.ag-confirm-close:active {
-  transform: scale(0.94);
-}
-
-.ag-confirm-title {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: var(--weight-semibold);
-  letter-spacing: -0.015em;
-  line-height: var(--line-control);
-  color: var(--text-primary);
-}
-
 .ag-confirm-message {
-  margin: var(--space-2) 0 0;
+  margin: 0;
   font-size: var(--text-base);
   line-height: 1.65;
   color: var(--text-secondary);
@@ -113,94 +75,40 @@
   overflow-wrap: anywhere;
 }
 
-.ag-confirm-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  margin-top: var(--space-5);
-}
-
 .ag-confirm-actions.has-alternative {
   flex-wrap: wrap;
 }
 
-.ag-confirm-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: var(--control-h-lg);
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-md);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out),
-    box-shadow var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
-}
-
-.ag-confirm-btn:active {
-  transform: scale(0.98);
-}
-
-.ag-confirm-cancel {
-  background: var(--bg-surface);
-  border-color: var(--border-default);
-  color: var(--text-secondary);
-}
-
-.ag-confirm-cancel:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.ag-confirm-submit.tone-default {
-  background: var(--btn-primary-bg);
-  color: var(--btn-primary-fg);
-  box-shadow: var(--shadow-xs);
-}
-
-.ag-confirm-submit.tone-default:hover {
-  background: var(--btn-primary-hover);
-}
-
-.ag-confirm-submit.tone-warn {
+.ag-confirm-submit-warn {
   background: var(--warn);
+  border-color: transparent;
   color: var(--text-primary);
-  box-shadow: var(--shadow-xs);
 }
 
-[data-theme="dark"] .ag-confirm-submit.tone-warn {
+[data-theme="dark"] .ag-confirm-submit-warn {
   color: var(--bg-canvas);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .ag-confirm-submit.tone-warn {
+  :root:not([data-theme]) .ag-confirm-submit-warn {
     color: var(--bg-canvas);
   }
 }
 
-.ag-confirm-submit.tone-warn:hover {
+.ag-confirm-submit-warn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--warn);
   filter: brightness(0.94);
 }
 
-.ag-confirm-submit.tone-danger {
+.ag-confirm-submit-danger {
   background: var(--danger);
+  border-color: var(--danger);
   color: var(--text-on-accent);
-  box-shadow: var(--shadow-xs);
 }
 
-.ag-confirm-submit.tone-danger:hover {
+.ag-confirm-submit-danger:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--text-on-accent);
   filter: brightness(0.94);
-}
-
-.ag-confirm-btn:focus-visible,
-.ag-confirm-close:focus-visible {
-  outline: var(--focus-outline);
-  outline-offset: var(--focus-offset);
 }
