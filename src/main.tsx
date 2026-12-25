@@ -1,3 +1,5 @@
+import "./styles/tokens.css";
+import "./styles/primitives.css";
 import {
   Channel,
   invoke,
@@ -309,8 +311,6 @@ const WorkspaceSearchPanel = lazy(() =>
 );
 const ProjectFiles = lazy(() => import("./project-files"));
 const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
-import "./styles/tokens.css";
-import "./styles/primitives.css";
 import "./style.css";
 import { mainViewText as zh } from "./locales/zh-CN";
 import { copyText } from "./lib/clipboard";

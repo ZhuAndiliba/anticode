@@ -2,17 +2,17 @@
    ArtifactViewerModal — Read-only Artifact / Image / HTML Modal built on ModalShell
    ========================================================================== */
 
-.artifact-modal-backdrop {
+.ag-modal-backdrop.artifact-modal-backdrop {
   z-index: 1200;
   -webkit-backdrop-filter: blur(4px);
 }
 
-.artifact-modal-card {
+.ag-modal.artifact-modal-card {
   width: min(920px, calc(100vw - var(--space-6) * 2));
   max-height: 88vh;
 }
 
-.artifact-modal-card.is-html-preview {
+.ag-modal.artifact-modal-card.is-html-preview {
   width: min(1160px, calc(100vw - var(--space-6) * 2));
   height: min(88vh, 880px);
 }
@@ -60,17 +60,17 @@
   min-width: 0;
 }
 
-.artifact-modal-name {
+.ag-modal-title.artifact-modal-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.artifact-ro-badge {
+.ag-pill.artifact-ro-badge {
   flex: none;
 }
 
-.artifact-modal-path {
+.ag-modal-subtitle.artifact-modal-path {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   overflow: hidden;
@@ -85,11 +85,11 @@
   flex: none;
 }
 
-.artifact-modal-body {
+.ag-modal-body.artifact-modal-body {
   overflow: auto;
 }
 
-.artifact-modal-body.is-html-stage {
+.ag-modal-body.artifact-modal-body.is-html-stage {
   padding: 0;
   overflow: hidden;
   display: flex;

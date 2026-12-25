@@ -2,32 +2,32 @@
    ConfirmDialog — Native Top-Layer <dialog> aligned to .ag-modal* & .ag-btn* primitives
    ========================================================================== */
 
-.ag-confirm-dialog {
+.ag-modal.ag-confirm-dialog {
   width: min(420px, calc(100vw - var(--space-4) * 2));
   padding: 0;
   margin: auto;
 }
 
-.ag-confirm-dialog:not([open]) {
+.ag-modal.ag-confirm-dialog:not([open]) {
   display: none;
 }
 
-.ag-confirm-dialog.is-danger {
+.ag-modal.ag-confirm-dialog.is-danger {
   border-color: var(--danger-border);
 }
 
-.ag-confirm-dialog.is-warn {
+.ag-modal.ag-confirm-dialog.is-warn {
   border-color: var(--warn-border);
 }
 
-.ag-confirm-dialog::backdrop {
+.ag-modal.ag-confirm-dialog::backdrop {
   background: var(--bg-overlay);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   animation: ag-fade-in var(--dur-fast) var(--ease-out);
 }
 
-.ag-confirm-header {
+.ag-modal-header.ag-confirm-header {
   align-items: center;
 }
 
@@ -75,38 +75,38 @@
   overflow-wrap: anywhere;
 }
 
-.ag-confirm-actions.has-alternative {
+.ag-modal-footer.ag-confirm-actions.has-alternative {
   flex-wrap: wrap;
 }
 
-.ag-confirm-submit-warn {
+.ag-btn.ag-confirm-submit-warn {
   background: var(--warn);
   border-color: transparent;
   color: var(--text-primary);
 }
 
-[data-theme="dark"] .ag-confirm-submit-warn {
+[data-theme="dark"] .ag-btn.ag-confirm-submit-warn {
   color: var(--bg-canvas);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .ag-confirm-submit-warn {
+  :root:not([data-theme]) .ag-btn.ag-confirm-submit-warn {
     color: var(--bg-canvas);
   }
 }
 
-.ag-confirm-submit-warn:hover:not(:disabled):not([aria-disabled="true"]) {
+.ag-btn.ag-confirm-submit-warn:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--warn);
   filter: brightness(0.94);
 }
 
-.ag-confirm-submit-danger {
+.ag-btn.ag-confirm-submit-danger {
   background: var(--danger);
   border-color: var(--danger);
   color: var(--text-on-accent);
 }
 
-.ag-confirm-submit-danger:hover:not(:disabled):not([aria-disabled="true"]) {
+.ag-btn.ag-confirm-submit-danger:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--danger);
   border-color: var(--danger);
   color: var(--text-on-accent);

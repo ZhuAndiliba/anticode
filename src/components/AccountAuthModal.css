@@ -2,7 +2,7 @@
    AccountAuthModal — Google Account OAuth Flow built on ModalShell & .ag-* primitives
    ========================================================================== */
 
-.acct-auth-backdrop {
+.ag-modal-backdrop.acct-auth-backdrop {
   z-index: 2550;
   -webkit-backdrop-filter: blur(4px);
 }
@@ -35,11 +35,11 @@
   flex-shrink: 0;
 }
 
-.acct-auth-sub {
+.ag-modal-subtitle.acct-auth-sub {
   word-break: break-all;
 }
 
-.acct-auth-body {
+.ag-modal-body.acct-auth-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -137,7 +137,7 @@
   gap: var(--space-2);
 }
 
-.acct-auth-code-input {
+.ag-input.acct-auth-code-input {
   font-family: var(--font-mono);
 }
 
