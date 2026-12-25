@@ -5490,7 +5490,7 @@ async fn resolve_slash_command_dispatch(
         }
     }
 
-    let base_config = chat_ops::build_cascade_config(model, None)?;
+    let base_config = chat_ops::build_cascade_config(model, None, None)?;
     let commands_resp = timeout(
         Duration::from_secs(6),
         remote.unary(
@@ -5576,23 +5576,10 @@ async fn send_user_message_with_slash_support(
     match resolved {
         ResolvedSlashDispatch::AlreadyCompacted => Ok(true),
         ResolvedSlashDispatch::PlainText(text) => {
-            let payload = chat_ops::build_send_user_message_payload(cascade, &text, config, opts)?;
-            if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
-                if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
-                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
-                    let fallback_payload = chat_ops::build_send_user_message_payload(
-                        cascade,
-                        &text,
-                        fallback_config,
-                        opts,
-                    )?;
-                    remote
-                        .unary("SendUserCascadeMessage", fallback_payload)
-                        .await?;
-                } else {
-                    return Err(err);
-                }
-            }
+            chat_ops::send_user_cascade_message_with_fallback(
+                remote, cascade, &text, model, config, opts, None, None,
+            )
+            .await?;
             Ok(false)
         }
         ResolvedSlashDispatch::StructuredSlash {
@@ -5600,47 +5587,38 @@ async fn send_user_message_with_slash_support(
             trailing,
             expanded_fallback,
         } => {
-            let payload = chat_ops::build_send_user_message_payload_with_slash(
+            if let Err(err) = chat_ops::send_user_cascade_message_with_fallback(
+                remote,
                 cascade,
                 &trailing,
+                model,
                 config,
                 opts,
                 Some(&info),
                 Some(&trailing),
-            )?;
-            if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
-                if opts.effort.is_some() && chat_ops::is_effort_field_rejected_error(&err) {
-                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
-                    let fallback_payload = chat_ops::build_send_user_message_payload_with_slash(
-                        cascade,
-                        &trailing,
-                        fallback_config,
-                        opts,
-                        Some(&info),
-                        Some(&trailing),
-                    )?;
-                    if remote
-                        .unary("SendUserCascadeMessage", fallback_payload)
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(false);
-                    }
-                }
+            )
+            .await
+            {
                 if let Some(fallback_text) = expanded_fallback {
                     crate::logging::info(&format!(
                         "Structured slashCommand rejected for {cascade} ({err:#}); falling back to expanded command text"
                     ));
-                    let fallback_config = chat_ops::build_cascade_config(model, None)?;
-                    let fallback_payload = chat_ops::build_send_user_message_payload(
+                    let fallback_config = chat_ops::build_cascade_config(
+                        model,
+                        None,
+                        opts.response_language.as_deref(),
+                    )?;
+                    chat_ops::send_user_cascade_message_with_fallback(
+                        remote,
                         cascade,
                         &fallback_text,
+                        model,
                         fallback_config,
                         opts,
-                    )?;
-                    remote
-                        .unary("SendUserCascadeMessage", fallback_payload)
-                        .await?;
+                        None,
+                        None,
+                    )
+                    .await?;
                 } else {
                     return Err(err);
                 }
@@ -5658,7 +5636,11 @@ pub async fn dispatch_message(
     opts: SendOptions,
 ) -> Result<()> {
     let cascade = validate_cascade_id(cascade)?;
-    let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
+    let config = chat_ops::build_cascade_config(
+        model,
+        opts.effort.as_deref(),
+        opts.response_language.as_deref(),
+    )?;
     let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
 
     if remote
@@ -6481,7 +6463,11 @@ pub async fn send_message_in_roots(
     stream: Channel<ChatEvent>,
 ) -> Result<()> {
     let cascade = validate_cascade_id(cascade)?;
-    let config = chat_ops::build_cascade_config(model, opts.effort.as_deref())?;
+    let config = chat_ops::build_cascade_config(
+        model,
+        opts.effort.as_deref(),
+        opts.response_language.as_deref(),
+    )?;
     // Validate input and image attachments before opening the stream.
     let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
 

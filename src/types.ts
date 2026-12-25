@@ -9,6 +9,7 @@ import {
   normalizeReplySuggestionSource,
   type ReplySuggestionSource,
 } from "./lib/replySuggestions";
+import { sanitizeResponseLanguage } from "./lib/responseLanguage";
 export type { ReplySuggestionSource, TerminalCursorStyle };
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
@@ -58,6 +59,7 @@ export type AppSettings = {
   sendShortcut?: SendShortcut | string;
   defaultModel?: string;
   defaultEffort?: string;
+  responseLanguage?: string;
   showReplySuggestions?: boolean;
   replySuggestionSource?: ReplySuggestionSource;
   approvalPolicy?: ApprovalPolicy | string;
@@ -98,6 +100,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sendShortcut: "enter",
   defaultModel: "",
   defaultEffort: "",
+  responseLanguage: "",
   showReplySuggestions: true,
   replySuggestionSource: "auto",
   approvalPolicy: "ask",
@@ -114,6 +117,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     ...DEFAULT_APP_SETTINGS,
     ...(raw ?? {}),
     ...normalizeEditorTerminalSettings(raw),
+    responseLanguage: sanitizeResponseLanguage(raw?.responseLanguage),
     replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),
     updateChannel: normalizeUpdateChannel(raw?.updateChannel),
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },

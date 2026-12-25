@@ -66,6 +66,8 @@ pub struct ImageAttachment {
 pub struct SendOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_language: Option<String>,
     #[serde(default)]
     pub images: Vec<ImageAttachment>,
 }
@@ -894,7 +896,7 @@ pub async fn get_slash_commands(
     )
     .await
         && let Some(first_model) = chat::models(&status).first()
-        && let Ok(cfg) = build_cascade_config(&first_model.id, None)
+        && let Ok(cfg) = build_cascade_config(&first_model.id, None, None)
     {
         body.insert("cascadeConfig".into(), cfg);
     }
@@ -933,7 +935,11 @@ pub fn normalize_effort(raw: &str) -> Result<(&'static str, &'static str, u32)> 
     }
 }
 
-pub fn build_cascade_config(model: &str, effort: Option<&str>) -> Result<Value> {
+pub fn build_cascade_config(
+    model: &str,
+    effort: Option<&str>,
+    response_language: Option<&str>,
+) -> Result<Value> {
     if !model.starts_with("MODEL_") || model.len() > 128 || model.chars().any(char::is_control) {
         bail!("Choose a model from this host's catalog.");
     }
@@ -958,6 +964,12 @@ pub fn build_cascade_config(model: &str, effort: Option<&str>) -> Result<Value> 
             "reasoningEffort": proto_enum,
             "thinkingBudget": thinking_budget,
         });
+    }
+    if let Some(clean_lang) = response_language
+        .map(crate::ssh::sanitize_response_language)
+        .filter(|s| !s.is_empty())
+    {
+        planner["responseLanguage"] = Value::String(clean_lang);
     }
     Ok(json!({ "plannerConfig": planner }))
 }
@@ -1131,6 +1143,73 @@ pub fn is_effort_field_rejected_error(err: &anyhow::Error) -> bool {
         && (lower.contains("reasoning") || lower.contains("effort") || lower.contains("thinking"))
 }
 
+pub fn is_response_language_field_rejected_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    (lower.contains("unknown field")
+        || lower.contains("invalid_argument")
+        || lower.contains("invalid argument")
+        || lower.contains("unmarshal"))
+        && (lower.contains("responselanguage") || lower.contains("response_language"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_user_cascade_message_with_fallback(
+    remote: &Remote,
+    cascade_id: &str,
+    input: &str,
+    model: &str,
+    initial_config: Value,
+    opts: &SendOptions,
+    slash_info: Option<&Value>,
+    trailing_text: Option<&str>,
+) -> Result<()> {
+    let mut current_effort = if initial_config
+        .pointer("/plannerConfig/reasoningConfig")
+        .is_some()
+    {
+        opts.effort.as_deref()
+    } else {
+        None
+    };
+    let mut current_lang = initial_config
+        .pointer("/plannerConfig/responseLanguage")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut current_config = initial_config;
+
+    for _ in 0..3 {
+        let payload = build_send_user_message_payload_with_slash(
+            cascade_id,
+            input,
+            current_config,
+            opts,
+            slash_info,
+            trailing_text,
+        )?;
+        match remote.unary("SendUserCascadeMessage", payload).await {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let drop_effort =
+                    current_effort.is_some() && is_effort_field_rejected_error(&err);
+                let drop_lang = current_lang.is_some()
+                    && is_response_language_field_rejected_error(&err);
+                if !drop_effort && !drop_lang {
+                    return Err(err);
+                }
+                if drop_effort {
+                    current_effort = None;
+                }
+                if drop_lang {
+                    current_lang = None;
+                }
+                current_config =
+                    build_cascade_config(model, current_effort, current_lang.as_deref())?;
+            }
+        }
+    }
+    unreachable!("at most two optional plannerConfig fields can be stripped")
+}
+
 // Edit & Resend
 
 pub fn build_revert_step_request(cascade_id: &str, step_index: usize) -> Result<Value> {
@@ -1207,24 +1286,26 @@ pub async fn edit_and_resend(
     opts: SendOptions,
 ) -> Result<EditResendResult> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
-    let config = build_cascade_config(model, opts.effort.as_deref())?;
+    let config = build_cascade_config(
+        model,
+        opts.effort.as_deref(),
+        opts.response_language.as_deref(),
+    )?;
     // Validate text + images upfront before mutating remote trajectory state!
     let _ = build_send_user_message_payload(cascade_id, text, config.clone(), &opts)?;
 
     let target = prepare_edit_target(remote, cascade_id, step_index).await?;
-    let payload = build_send_user_message_payload(&target.cascade_id, text, config, &opts)?;
-    if let Err(err) = remote.unary("SendUserCascadeMessage", payload).await {
-        if opts.effort.is_some() && is_effort_field_rejected_error(&err) {
-            let fallback_cfg = build_cascade_config(model, None)?;
-            let fallback_payload =
-                build_send_user_message_payload(&target.cascade_id, text, fallback_cfg, &opts)?;
-            remote
-                .unary("SendUserCascadeMessage", fallback_payload)
-                .await?;
-        } else {
-            return Err(err);
-        }
-    }
+    send_user_cascade_message_with_fallback(
+        remote,
+        &target.cascade_id,
+        text,
+        model,
+        config,
+        &opts,
+        None,
+        None,
+    )
+    .await?;
     Ok(target)
 }
 
@@ -1240,7 +1321,11 @@ pub async fn edit_and_resend_streaming(
     stream: Channel<chat::ChatEvent>,
 ) -> Result<EditResendResult> {
     let cascade_id = chat::validate_cascade_id(cascade_id)?;
-    let config = build_cascade_config(model, opts.effort.as_deref())?;
+    let config = build_cascade_config(
+        model,
+        opts.effort.as_deref(),
+        opts.response_language.as_deref(),
+    )?;
     let _ = build_send_user_message_payload(cascade_id, text, config, &opts)?;
 
     let target = prepare_edit_target(remote, cascade_id, step_index).await?;
@@ -2792,7 +2877,12 @@ mod tests {
 
     #[test]
     fn builds_multimodal_image_and_effort_send_payload() {
-        let cfg = build_cascade_config("MODEL_CLAUDE_SONNET", Some("high")).unwrap();
+        let cfg = build_cascade_config(
+            "MODEL_CLAUDE_SONNET",
+            Some("high"),
+            Some("Simplified Chinese (简体中文)"),
+        )
+        .unwrap();
         assert_eq!(
             cfg.pointer("/plannerConfig/requestedModel/model")
                 .and_then(Value::as_str),
@@ -2813,18 +2903,29 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(16384)
         );
+        assert_eq!(
+            cfg.pointer("/plannerConfig/responseLanguage")
+                .and_then(Value::as_str),
+            Some("Simplified Chinese (简体中文)")
+        );
 
-        let no_effort_cfg = build_cascade_config("MODEL_CLAUDE_SONNET", None).unwrap();
+        let no_effort_cfg = build_cascade_config("MODEL_CLAUDE_SONNET", None, Some("auto")).unwrap();
         assert!(
             no_effort_cfg
                 .pointer("/plannerConfig/reasoningConfig")
                 .is_none()
         );
+        assert!(
+            no_effort_cfg
+                .pointer("/plannerConfig/responseLanguage")
+                .is_none()
+        );
 
-        assert!(build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid")).is_err());
+        assert!(build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid"), None).is_err());
 
         let opts = SendOptions {
             effort: Some("xhigh".into()),
+            response_language: Some("Simplified Chinese (简体中文)".into()),
             images: vec![ImageAttachment {
                 name: "screenshot.png".into(),
                 mime_type: "image/png".into(),
@@ -2861,6 +2962,7 @@ mod tests {
         // Rejects invalid MIME and malformed base64
         let bad_mime = SendOptions {
             effort: None,
+            response_language: None,
             images: vec![ImageAttachment {
                 name: "script.js".into(),
                 mime_type: "application/javascript".into(),
@@ -2871,6 +2973,7 @@ mod tests {
 
         let bad_b64 = SendOptions {
             effort: None,
+            response_language: None,
             images: vec![ImageAttachment {
                 name: "broken.png".into(),
                 mime_type: "image/png".into(),
@@ -2878,6 +2981,139 @@ mod tests {
             }],
         };
         assert!(build_send_user_message_payload("conv-1", "hi", cfg, &bad_b64).is_err());
+    }
+
+    #[test]
+    fn detects_response_language_field_rejection_errors() {
+        let err_camel = anyhow::anyhow!(
+            "invalid_argument: proto: (line 1:42) unknown field \"responseLanguage\""
+        );
+        assert!(is_response_language_field_rejected_error(&err_camel));
+        assert!(!is_effort_field_rejected_error(&err_camel));
+
+        let err_snake = anyhow::anyhow!("unmarshal error: unknown field response_language");
+        assert!(is_response_language_field_rejected_error(&err_snake));
+
+        let unrelated = anyhow::anyhow!("permission_denied: unauthorized");
+        assert!(!is_response_language_field_rejected_error(&unrelated));
+    }
+
+    #[tokio::test]
+    async fn fallback_strips_only_rejected_planner_field_and_preserves_other() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        for (reject_effort, reject_lang, expected_attempts) in [
+            (false, true, 2usize),
+            (true, false, 2usize),
+            (true, true, 3usize),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+            let seen_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_clone = seen_payloads.clone();
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let (name, value) = line.split_once(':').unwrap();
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    seen_clone.lock().unwrap().push(payload.clone());
+
+                    let has_effort = payload
+                        .pointer("/cascadeConfig/plannerConfig/reasoningConfig")
+                        .is_some();
+                    let has_lang = payload
+                        .pointer("/cascadeConfig/plannerConfig/responseLanguage")
+                        .is_some();
+
+                    let (status, reply) = if reject_effort && has_effort {
+                        (
+                            "400 Bad Request",
+                            json!({"message": "invalid_argument: unknown field \"reasoningConfig\""}),
+                        )
+                    } else if reject_lang && has_lang {
+                        (
+                            "400 Bad Request",
+                            json!({"message": "invalid_argument: unknown field \"responseLanguage\""}),
+                        )
+                    } else {
+                        ("200 OK", json!({}))
+                    };
+                    let body = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+
+            let opts = SendOptions {
+                effort: Some("high".into()),
+                response_language: Some("Simplified Chinese (简体中文)".into()),
+                images: Vec::new(),
+            };
+            let initial_cfg = build_cascade_config(
+                "MODEL_TEST",
+                opts.effort.as_deref(),
+                opts.response_language.as_deref(),
+            )
+            .unwrap();
+            timeout(
+                Duration::from_secs(5),
+                send_user_cascade_message_with_fallback(
+                    &remote,
+                    "conv-fallback",
+                    "hello",
+                    "MODEL_TEST",
+                    initial_cfg,
+                    &opts,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.abort();
+
+            let payloads = seen_payloads.lock().unwrap().clone();
+            assert_eq!(payloads.len(), expected_attempts);
+            let last = payloads.last().unwrap();
+            assert_eq!(
+                last.pointer("/cascadeConfig/plannerConfig/reasoningConfig").is_some(),
+                !reject_effort
+            );
+            assert_eq!(
+                last.pointer("/cascadeConfig/plannerConfig/responseLanguage")
+                    .and_then(Value::as_str),
+                if reject_lang {
+                    None
+                } else {
+                    Some("Simplified Chinese (简体中文)")
+                }
+            );
+        }
     }
 
     #[test]
@@ -3541,7 +3777,7 @@ side_question_cascade_ids: "../evil"
         assert_eq!(parse_leading_slash_command("hello /compact"), None);
 
         let info = json!({"name": "compact", "type": 1, "icon": "collapse_all"});
-        let cfg = build_cascade_config("MODEL_TEST", None).unwrap();
+        let cfg = build_cascade_config("MODEL_TEST", None, None).unwrap();
         let payload = build_send_user_message_payload_with_slash(
             "11111111-1111-4111-8111-111111111111",
             "/compact",

@@ -917,7 +917,11 @@ impl MobileSessionBridge {
         let (model, effort) = self
             .resolve_send_model_and_effort(&host, &phone_session_id)
             .await?;
-        let opts = SendOptions { effort, images };
+        let opts = SendOptions {
+            effort,
+            response_language: None,
+            images,
+        };
         self.backend
             .dispatch_message(host.clone(), cascade_id.clone(), model, text, opts)
             .await

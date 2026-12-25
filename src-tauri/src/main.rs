@@ -536,6 +536,12 @@ fn normalize_optional_effort(effort: Option<String>) -> Option<String> {
     })
 }
 
+async fn configured_response_language(state: &AppState) -> Option<String> {
+    let raw = state.ssh.get_settings().await.ok()?.response_language;
+    let clean = ssh::sanitize_response_language(&raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
 fn fallback_title_from_input(text: &str) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = clean.chars().take(48).collect();
@@ -2895,6 +2901,7 @@ async fn dispatch_message(
             effort: effort
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            response_language: configured_response_language(&state).await,
         };
         chat::dispatch_message(&session.remote, &cascade_id, &model, text, opts).await?;
         Ok(cascade_id)
@@ -3197,6 +3204,7 @@ async fn send_message(
 
         let opts = chat::SendOptions {
             effort: normalize_optional_effort(effort),
+            response_language: configured_response_language(&state).await,
             images: images.unwrap_or_default(),
         };
         chat::send_message_in_roots(
@@ -3363,6 +3371,7 @@ async fn edit_and_resend(
 
         let opts = chat::SendOptions {
             effort: normalize_optional_effort(effort),
+            response_language: configured_response_language(&state).await,
             images: images.unwrap_or_default(),
         };
         let result = chat_ops::edit_and_resend_streaming(
@@ -5787,11 +5796,14 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
         cascade_id: String,
         model: String,
         text: String,
-        opts: chat_ops::SendOptions,
+        mut opts: chat_ops::SendOptions,
     ) -> mobile_link::bridge::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
             let sess = ensure_mobile_host_session(&state, &host).await?;
+            if opts.response_language.is_none() {
+                opts.response_language = configured_response_language(&state).await;
+            }
             let trimmed_text = text.trim();
             if trimmed_text == "/swarm"
                 || trimmed_text.starts_with("/swarm ")

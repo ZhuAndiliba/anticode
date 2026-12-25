@@ -88,12 +88,19 @@ import { remoteSession } from "../lib/backend";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { pluginHost } from "../plugins/host";
 import { ThemeToggle } from "./ThemeToggle";
-import { ICON_SIZE } from "./ui";
+import { ICON_SIZE, Input } from "./ui";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import {
+  CUSTOM_RESPONSE_LANGUAGE_VALUE,
+  MAX_RESPONSE_LANGUAGE_LENGTH,
+  isPresetResponseLanguage,
+  resolveResponseLanguageSelection,
+  sanitizeResponseLanguage,
+} from "../lib/responseLanguage";
 import {
   buildUnifiedLsVersions,
   formatInstalledDisplayName,
@@ -168,6 +175,34 @@ const DEFAULT_EFFORT_OPTIONS = [
   { value: "medium", label: zh.defaultEffortOptionsLabel3 },
   { value: "high", label: zh.defaultEffortOptionsLabel4 },
   { value: "xhigh", label: zh.defaultEffortOptionsLabel5 },
+] as const;
+
+const RESPONSE_LANGUAGE_OPTIONS = [
+  {
+    value: "",
+    label: zh.responseLanguageAutoLabel,
+    description: zh.responseLanguageAutoDesc,
+  },
+  {
+    value: "Simplified Chinese (简体中文)",
+    label: zh.responseLanguageZhCnLabel,
+    description: zh.responseLanguageZhCnDesc,
+  },
+  {
+    value: "Traditional Chinese - Taiwan (繁體中文 - 台灣)",
+    label: zh.responseLanguageZhTwLabel,
+    description: zh.responseLanguageZhTwDesc,
+  },
+  {
+    value: "English (United States)",
+    label: zh.responseLanguageEnUsLabel,
+    description: zh.responseLanguageEnUsDesc,
+  },
+  {
+    value: CUSTOM_RESPONSE_LANGUAGE_VALUE,
+    label: zh.responseLanguageCustomLabel,
+    description: zh.responseLanguageCustomDesc,
+  },
 ] as const;
 
 const APPROVAL_POLICY_OPTIONS = [
@@ -473,6 +508,30 @@ export function SettingsView(props: SettingsViewProps) {
   const [settingsError, setSettingsError] = createSignal("");
   const [compactDraftK, setCompactDraftK] = createSignal("");
   const [stallDraftMin, setStallDraftMin] = createSignal("");
+  const [customResponseLangOpen, setCustomResponseLangOpen] = createSignal(false);
+  const [customResponseLangDraft, setCustomResponseLangDraft] = createSignal("");
+  let customResponseLangInputRef: HTMLInputElement | undefined;
+
+  const responseLanguageSelection = createMemo(() =>
+    resolveResponseLanguageSelection(props.settings.responseLanguage),
+  );
+  const showCustomResponseLangInput = createMemo(
+    () => customResponseLangOpen() || responseLanguageSelection().isCustom,
+  );
+  const responseLanguageSelectValue = createMemo(() =>
+    showCustomResponseLangInput()
+      ? CUSTOM_RESPONSE_LANGUAGE_VALUE
+      : responseLanguageSelection().selectValue,
+  );
+
+  createEffect(() => {
+    const sel = responseLanguageSelection();
+    if (sel.isCustom) {
+      setCustomResponseLangDraft(sel.normalized);
+    } else if (!customResponseLangOpen()) {
+      setCustomResponseLangDraft("");
+    }
+  });
 
   createEffect(() => {
     const tokens = props.settings.autoCompactTokens ?? 0;
@@ -1180,6 +1239,32 @@ export function SettingsView(props: SettingsViewProps) {
       setSettingsError(zh.updateSettings2(String(err)));
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  function handleResponseLanguageSelect(value: string): void {
+    if (value === CUSTOM_RESPONSE_LANGUAGE_VALUE) {
+      const sel = responseLanguageSelection();
+      setCustomResponseLangDraft(sel.isCustom ? sel.normalized : "");
+      setCustomResponseLangOpen(true);
+      queueMicrotask(() => customResponseLangInputRef?.focus());
+      return;
+    }
+    setCustomResponseLangOpen(false);
+    setCustomResponseLangDraft("");
+    if (sanitizeResponseLanguage(props.settings.responseLanguage) !== value) {
+      void updateSettings({ responseLanguage: value });
+    }
+  }
+
+  function commitCustomResponseLanguage(): void {
+    const cleaned = sanitizeResponseLanguage(customResponseLangDraft());
+    setCustomResponseLangDraft(cleaned);
+    if (!cleaned || isPresetResponseLanguage(cleaned)) {
+      setCustomResponseLangOpen(false);
+    }
+    if (cleaned !== sanitizeResponseLanguage(props.settings.responseLanguage)) {
+      void updateSettings({ responseLanguage: cleaned });
     }
   }
 
@@ -3053,6 +3138,56 @@ export function SettingsView(props: SettingsViewProps) {
                     disabled={savingSettings()}
                     onChange={(value) => void updateSettings({ defaultEffort: value })}
                   />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-row">
+                    <div class="general-setting-info">
+                      <strong>{zh.responseLanguageLabel}</strong>
+                      <p>{zh.responseLanguageDesc}</p>
+                    </div>
+                    <CustomSelect
+                      class="settings-select"
+                      ariaLabel={zh.responseLanguageLabel}
+                      value={responseLanguageSelectValue()}
+                      options={RESPONSE_LANGUAGE_OPTIONS}
+                      disabled={savingSettings()}
+                      onChange={handleResponseLanguageSelect}
+                    />
+                  </div>
+                  <Show when={showCustomResponseLangInput()}>
+                    <div class="response-lang-custom-row">
+                      <Input
+                        ref={(el) => {
+                          customResponseLangInputRef = el;
+                        }}
+                        size="md"
+                        class="response-lang-custom-input"
+                        aria-label={zh.responseLanguageCustomLabel}
+                        placeholder={zh.responseLanguageCustomPlaceholder}
+                        maxLength={MAX_RESPONSE_LANGUAGE_LENGTH}
+                        value={customResponseLangDraft()}
+                        disabled={savingSettings()}
+                        onInput={(e) => setCustomResponseLangDraft(e.currentTarget.value)}
+                        onBlur={() => commitCustomResponseLanguage()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !isCompositionKey(e)) {
+                            e.preventDefault();
+                            commitCustomResponseLanguage();
+                            e.currentTarget.blur();
+                          } else if (e.key === "Escape") {
+                            const sel = responseLanguageSelection();
+                            setCustomResponseLangDraft(sel.isCustom ? sel.normalized : "");
+                            if (!sel.isCustom) setCustomResponseLangOpen(false);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                      />
+                      <p class="response-lang-custom-hint">{zh.responseLanguageCustomHint}</p>
+                    </div>
+                  </Show>
                 </div>
 
                 <div class="general-divider" />

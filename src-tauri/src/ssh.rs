@@ -122,6 +122,8 @@ pub struct AppSettings {
     pub send_shortcut: String,
     pub default_model: String,
     pub default_effort: String,
+    #[serde(default)]
+    pub response_language: String,
     pub show_reply_suggestions: bool,
     #[serde(default = "default_reply_suggestion_source")]
     pub reply_suggestion_source: String,
@@ -385,6 +387,49 @@ fn sanitize_terminal_cursor_style(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_response_language(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(128));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if matches!(ch, '<' | '>')
+            || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{2060}')
+            || (!ch.is_whitespace() && ch.is_control())
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if prev_space {
+                continue;
+            }
+            if count >= 100 {
+                break;
+            }
+            cleaned.push(' ');
+            prev_space = true;
+            count += 1;
+        } else {
+            if count >= 100 {
+                break;
+            }
+            cleaned.push(ch);
+            prev_space = false;
+            count += 1;
+        }
+    }
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|c| matches!(c, ' ' | '\u{200c}' | '\u{200d}'))
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
 impl AppSettings {
     pub fn effective_data_dir_mode(&self, host: &str) -> DataDirMode {
         self.host_data_dir_modes
@@ -479,6 +524,7 @@ impl AppSettings {
         } else {
             String::new()
         };
+        self.response_language = sanitize_response_language(&self.response_language);
         self.reply_suggestion_source =
             sanitize_reply_suggestion_source(&self.reply_suggestion_source);
         let policy = self.approval_policy.trim().to_ascii_lowercase();
@@ -533,6 +579,7 @@ impl Default for AppSettings {
             send_shortcut: "enter".to_owned(),
             default_model: String::new(),
             default_effort: String::new(),
+            response_language: String::new(),
             show_reply_suggestions: true,
             reply_suggestion_source: default_reply_suggestion_source(),
             approval_policy: "ask".to_owned(),
@@ -2601,6 +2648,7 @@ mod tests {
             send_shortcut: "ctrl_enter".into(),
             default_model: "gemini-4-neon".into(),
             default_effort: "high".into(),
+            response_language: "Simplified Chinese (简体中文)".into(),
             show_reply_suggestions: false,
             reply_suggestion_source: "native".into(),
             approval_policy: "auto_safe".into(),
@@ -3153,5 +3201,30 @@ mod tests {
         assert!(!nonstandard.exists());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sanitizes_response_language_consistently() {
+        assert_eq!(sanitize_response_language(""), "");
+        assert_eq!(sanitize_response_language("   \t\n "), "");
+        assert_eq!(sanitize_response_language("auto"), "");
+        assert_eq!(sanitize_response_language(" DEFAULT "), "");
+        assert_eq!(
+            sanitize_response_language("  Simplified\t\nChinese  (简体中文) "),
+            "Simplified Chinese (简体中文)"
+        );
+        assert_eq!(
+            sanitize_response_language("<tag>日本語</tag>\u{0007}"),
+            "tag日本語/tag"
+        );
+        let overlong = "中".repeat(120);
+        assert_eq!(sanitize_response_language(&overlong).chars().count(), 100);
+
+        let mut settings = AppSettings {
+            response_language: "  Français  ".to_owned(),
+            ..AppSettings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.response_language, "Français");
     }
 }

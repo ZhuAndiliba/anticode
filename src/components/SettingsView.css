@@ -1889,6 +1889,23 @@
   flex: none;
 }
 
+.response-lang-custom-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  margin-top: var(--space-2);
+}
+
+.response-lang-custom-input {
+  max-width: 360px;
+}
+
+.response-lang-custom-hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
 .saved-indicator {
   display: inline-flex;
   align-items: center;
