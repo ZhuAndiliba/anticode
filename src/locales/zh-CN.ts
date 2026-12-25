@@ -53,10 +53,22 @@ export const appUpdate = {
   recheck: "重新检查",
   checking: "正在检查更新…",
   available: (version: string) => `发现新版本 v${version.replace(/^v/i, "")}`,
+  availableInChannel: (version: string, channel: "stable" | "dev") => {
+    const clean = version.replace(/^v/i, "");
+    return channel === "dev" ? `发现测试版 v${clean}` : `发现新版本 v${clean}`;
+  },
   manualAvailable: (version: string) =>
     `发现新版本 v${version.replace(/^v/i, "")}（当前未签名发布，请前往 GitHub Releases 下载）`,
   current: "当前已是最新版本。",
   currentVersion: (version: string) => `当前已是最新版本 v${version.replace(/^v/i, "")}`,
+  currentVersionInChannel: (version: string, channel: "stable" | "dev") => {
+    const clean = version.replace(/^v/i, "");
+    return channel === "dev"
+      ? `当前已是最新版本 v${clean}（测试版通道）`
+      : `当前已是最新版本 v${clean}`;
+  },
+  channelBadgeDev: "测试版通道",
+  channelTagDev: "dev 测试版",
   checkError: "无法检查更新。请稍后重试，或前往 GitHub 发布页面查看。",
   install: "安装并重启",
   downloadRelease: "前往 GitHub Releases 下载",
@@ -1469,7 +1481,7 @@ export const settingsViewText = {
   settingsSearchIndexTitle7: "上下文与缓存保护",
   settingsSearchIndexKeywords7: "cache keepalive 自动压缩 compact 配额 预警 卡顿",
   settingsSearchIndexTitle8: "已隐藏项目与更新",
-  settingsSearchIndexKeywords8: "隐藏 项目 恢复 版本 更新",
+  settingsSearchIndexKeywords8: "隐藏 项目 恢复 版本 更新 通道 测试版 dev stable",
   settingsSearchIndexTitle9: "MCP 服务器启停与探测",
   settingsSearchIndexKeywords9: "mcp 服务器 连通 测试 mcp_config.json json",
   settingsSearchIndexKeywords10: "规则 rule skill workflow plugin gemini.md 扩展 自定义",
@@ -1753,7 +1765,13 @@ export const settingsViewText = {
   secondary27: "恢复该主机全部",
   secondary28: "恢复显示",
   h38: "应用版本与更新",
-  p40: "检查 AntiCode 的新版本发布。",
+  p40: "选择更新通道并检查 AntiCode 的新版本发布。",
+  updateChannelLabel: "更新通道",
+  updateChannelDesc: "正式版面向稳定使用；测试版（dev）可抢先接收开发构建并在客户端内直接更新，切回正式版后会在下个更高正式版自动回归。",
+  updateChannelStableLabel: "正式版（stable）",
+  updateChannelStableDesc: "仅接收正式发布的稳定版本",
+  updateChannelDevLabel: "测试版（dev）",
+  updateChannelDevDesc: "接收 dev 测试通道与更高正式版更新",
   hostDataDirModeOptionsLabel3: (value: unknown) => `跟随全局（当前：${value}）`,
 };
 

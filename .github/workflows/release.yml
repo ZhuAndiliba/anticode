@@ -5,21 +5,44 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
-      tag:
-        description: '发布标签（例如 v0.3.12）'
+      channel:
+        description: '发布通道（stable 正式版；dev 测试版，可直接在客户端 dev 通道自动更新）'
         required: true
-        type: string
-      keep_draft:
-        description: '保留为草稿发布（不对外推送自动更新）'
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - dev
+      targets:
+        description: '构建平台（仅 dev 通道支持单独系统；stable 强制全平台）'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos-arm64
+          - macos
+          - windows
+          - linux
+      tag:
+        description: '发布标签（stable 必填如 v0.4.1；dev 留空自动生成 v<下个补丁>-dev.<编号>）'
         required: false
-        default: true
-        type: boolean
+        type: string
+      publish_mode:
+        description: '发布方式（auto：dev 自动发布供客户端更新，stable 保留草稿）'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - publish
+          - draft
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref }}
+  group: release-${{ github.event.inputs.channel || 'tag' }}-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -29,59 +52,236 @@ jobs:
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
       tag: ${{ steps.draft.outputs.tag }}
+      version: ${{ steps.draft.outputs.version }}
+      channel: ${{ steps.draft.outputs.channel }}
+      targets: ${{ steps.draft.outputs.targets }}
       keep_draft: ${{ steps.draft.outputs.keep_draft }}
+      matrix: ${{ steps.draft.outputs.matrix }}
+      required_platforms: ${{ steps.draft.outputs.required_platforms }}
     steps:
-      - name: 准备草稿发布
+      - name: 检出代码以解析版本
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 解析发布参数并准备草稿发布
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_TARGETS: ${{ github.event.inputs.targets }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
-          INPUT_KEEP_DRAFT: ${{ github.event.inputs.keep_draft }}
+          INPUT_PUBLISH_MODE: ${{ github.event.inputs.publish_mode }}
           REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          export TAG="${INPUT_TAG:-$REF_NAME}"
-          KEEP_DRAFT="false"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${INPUT_KEEP_DRAFT:-true}" = "true" ]; then
-            KEEP_DRAFT="true"
-          fi
-          release="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG)')"
-          if [ -z "$release" ]; then
-            release="$(gh api --method POST "repos/$GH_REPO/releases" \
-              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$TAG" \
-              -F draft=true -f body='AntiCode 桌面安装包，支持应用内自动更新。')"
-          fi
-          id="$(jq -r 'select(.draft == true) | .id' <<< "$release")"
-          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
-            echo "::error::发布草稿不存在，或该标签已发布。"
-            exit 1
-          fi
-          echo "release_id=$id" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "keep_draft=$KEEP_DRAFT" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          repo = os.environ["GH_REPO"]
+          event_name = os.environ["EVENT_NAME"]
+          input_channel = (os.environ.get("INPUT_CHANNEL") or "").strip().lower()
+          input_targets = (os.environ.get("INPUT_TARGETS") or "all").strip().lower() or "all"
+          input_tag = (os.environ.get("INPUT_TAG") or "").strip()
+          input_publish_mode = (os.environ.get("INPUT_PUBLISH_MODE") or "auto").strip().lower() or "auto"
+          ref_name = (os.environ.get("REF_NAME") or "").strip()
+          run_number = (os.environ.get("RUN_NUMBER") or "1").strip()
+          commit_sha = os.environ["GITHUB_SHA"]
+
+          ALL_TARGETS = {
+              "macos-arm64": {
+                  "runner": "macos-latest",
+                  "target": "aarch64-apple-darwin",
+                  "bundles": "app,dmg",
+                  "platform_key": "darwin-aarch64",
+              },
+              "macos-x64": {
+                  "runner": "macos-latest",
+                  "target": "x86_64-apple-darwin",
+                  "bundles": "app,dmg",
+                  "platform_key": "darwin-x86_64",
+              },
+              "windows": {
+                  "runner": "windows-latest",
+                  "target": "x86_64-pc-windows-msvc",
+                  "bundles": "msi,nsis",
+                  "platform_key": "windows-x86_64",
+              },
+              "linux-x64": {
+                  "runner": "ubuntu-22.04",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "bundles": "deb,rpm,appimage",
+                  "platform_key": "linux-x86_64",
+              },
+              "linux-arm64": {
+                  "runner": "ubuntu-22.04-arm",
+                  "target": "aarch64-unknown-linux-gnu",
+                  "bundles": "deb,rpm,appimage",
+                  "platform_key": "linux-aarch64",
+              },
+          }
+
+          TARGET_GROUPS = {
+              "all": ["macos-arm64", "macos-x64", "windows", "linux-x64", "linux-arm64"],
+              "macos-arm64": ["macos-arm64"],
+              "macos": ["macos-arm64", "macos-x64"],
+              "windows": ["windows"],
+              "linux": ["linux-x64", "linux-arm64"],
+          }
+
+          STABLE_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+          PRERELEASE_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)$")
+
+          with open("package.json", "r", encoding="utf-8") as f:
+              pkg_version = str(json.load(f).get("version", "")).strip()
+
+          if event_name == "workflow_dispatch":
+              channel = input_channel or "stable"
+              if channel not in ("stable", "dev"):
+                  print(f"::error::不支持的发布通道：{channel}")
+                  sys.exit(1)
+              targets_key = input_targets
+              if targets_key not in TARGET_GROUPS:
+                  print(f"::error::不支持的平台组合：{targets_key}")
+                  sys.exit(1)
+              if channel == "stable" and targets_key != "all":
+                  print("::error::正式版（stable）必须构建全平台（targets=all）；仅 dev 通道支持单独系统。")
+                  sys.exit(1)
+
+              if channel == "stable":
+                  if not input_tag:
+                      print("::error::正式版（stable）必须填写发布标签（例如 v0.4.1）。")
+                      sys.exit(1)
+                  raw_ver = input_tag.lstrip("vV")
+                  if not STABLE_VER_RE.match(raw_ver):
+                      print(f"::error::正式版标签必须为标准语义化版本（如 v0.4.1），当前为：{input_tag}")
+                      sys.exit(1)
+                  version = raw_ver
+                  tag = f"v{version}"
+              else:
+                  if input_tag:
+                      raw_ver = input_tag.lstrip("vV")
+                      if not PRERELEASE_VER_RE.match(raw_ver):
+                          print(f"::error::dev 通道手动标签必须包含预发布后缀（如 v0.4.1-dev.1），当前为：{input_tag}")
+                          sys.exit(1)
+                      version = raw_ver
+                      tag = f"v{version}"
+                  else:
+                      m_stable = STABLE_VER_RE.match(pkg_version)
+                      m_pre = PRERELEASE_VER_RE.match(pkg_version)
+                      if m_stable:
+                          major, minor, patch = map(int, m_stable.groups())
+                          version = f"{major}.{minor}.{patch + 1}-dev.{run_number}"
+                      elif m_pre:
+                          major, minor, patch = map(int, m_pre.groups()[:3])
+                          version = f"{major}.{minor}.{patch}-dev.{run_number}"
+                      else:
+                          print(f"::error::无法从 package.json 解析基础版本号：{pkg_version}")
+                          sys.exit(1)
+                      tag = f"v{version}"
+
+              if input_publish_mode == "publish":
+                  keep_draft = False
+              elif input_publish_mode == "draft":
+                  keep_draft = True
+              else:
+                  keep_draft = (channel == "stable")
+          else:
+              # Tag push 触发：带预发布后缀的 tag 自动走 dev，否则走 stable
+              raw_ver = ref_name.lstrip("vV")
+              targets_key = "all"
+              keep_draft = False
+              if PRERELEASE_VER_RE.match(raw_ver):
+                  channel = "dev"
+                  version = raw_ver
+                  tag = ref_name if ref_name.startswith(("v", "V")) else f"v{version}"
+              elif STABLE_VER_RE.match(raw_ver):
+                  channel = "stable"
+                  version = raw_ver
+                  tag = ref_name if ref_name.startswith(("v", "V")) else f"v{version}"
+              else:
+                  print(f"::error::无法识别的发布标签格式：{ref_name}")
+                  sys.exit(1)
+
+          selected = [ALL_TARGETS[name] for name in TARGET_GROUPS[targets_key]]
+          matrix = {
+              "include": [
+                  {
+                      "runner": item["runner"],
+                      "target": item["target"],
+                      "bundles": item["bundles"],
+                  }
+                  for item in selected
+              ]
+          }
+          required_platforms = [item["platform_key"] for item in selected]
+
+          releases = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", "--paginate", f"repos/{repo}/releases"],
+                  text=True,
+              )
+          )
+          existing = next((r for r in releases if r.get("tag_name") == tag), None)
+          if existing is None:
+              body = (
+                  f"AntiCode 测试版（dev）桌面安装包（目标平台：{targets_key}），支持应用内测试通道自动更新。"
+                  if channel == "dev"
+                  else "AntiCode 桌面安装包，支持应用内自动更新。"
+              )
+              cmd = [
+                  "gh",
+                  "api",
+                  "--method",
+                  "POST",
+                  f"repos/{repo}/releases",
+                  "-f",
+                  f"tag_name={tag}",
+                  "-f",
+                  f"target_commitish={commit_sha}",
+                  "-f",
+                  f"name={tag}",
+                  "-F",
+                  "draft=true",
+                  "-F",
+                  f"prerelease={'true' if channel == 'dev' else 'false'}",
+                  "-f",
+                  f"body={body}",
+              ]
+              existing = json.loads(subprocess.check_output(cmd, text=True))
+
+          if not existing.get("draft"):
+              print(f"::error::发布标签 {tag} 已正式发布，不能重复写入草稿。")
+              sys.exit(1)
+
+          release_id = str(existing["id"])
+          print(
+              f"Prepared release: id={release_id}, tag={tag}, version={version}, "
+              f"channel={channel}, targets={targets_key}, keep_draft={keep_draft}, "
+              f"required_platforms={required_platforms}"
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release_id={release_id}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"channel={channel}\n")
+              out.write(f"targets={targets_key}\n")
+              out.write(f"keep_draft={'true' if keep_draft else 'false'}\n")
+              out.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              out.write(f"required_platforms={json.dumps(required_platforms, separators=(',', ':'))}\n")
+          PY
 
   build:
     name: ${{ matrix.target }}
     needs: release
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-          - runner: macos-latest
-            target: x86_64-apple-darwin
-            bundles: app,dmg
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            bundles: msi,nsis
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: deb,rpm,appimage
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            bundles: deb,rpm,appimage
+      matrix: ${{ fromJson(needs.release.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - name: 检出代码
@@ -99,6 +299,70 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: 同步或校验构建版本号
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ needs.release.outputs.channel }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          node - <<'JS'
+          const fs = require("node:fs");
+
+          const channel = process.env.RELEASE_CHANNEL;
+          const targetVersion = process.env.RELEASE_VERSION;
+
+          const pkgPath = "package.json";
+          const tauriConfPath = "src-tauri/tauri.conf.json";
+          const cargoTomlPath = "src-tauri/Cargo.toml";
+          const cargoLockPath = "src-tauri/Cargo.lock";
+
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+          const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
+          const cargoToml = fs.readFileSync(cargoTomlPath, "utf8");
+
+          const cargoVerMatch = cargoToml.match(/^(\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")/m);
+          if (!cargoVerMatch) {
+            throw new Error("无法在 src-tauri/Cargo.toml 中定位 [package] version");
+          }
+          const cargoVer = cargoVerMatch[2];
+
+          if (channel === "stable") {
+            const mismatches = [];
+            if (pkg.version !== targetVersion) mismatches.push(`package.json=${pkg.version}`);
+            if (tauriConf.version !== targetVersion) mismatches.push(`tauri.conf.json=${tauriConf.version}`);
+            if (cargoVer !== targetVersion) mismatches.push(`Cargo.toml=${cargoVer}`);
+            if (mismatches.length > 0) {
+              throw new Error(
+                `正式版构建版本号不一致（期望 ${targetVersion}）：${mismatches.join(", ")}`
+              );
+            }
+            console.log(`Verified stable build version: ${targetVersion}`);
+            process.exit(0);
+          }
+
+          pkg.version = targetVersion;
+          fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+
+          tauriConf.version = targetVersion;
+          fs.writeFileSync(tauriConfPath, `${JSON.stringify(tauriConf, null, 2)}\n`, "utf8");
+
+          const nextCargoToml = cargoToml.replace(
+            /^(\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")/m,
+            `$1${targetVersion}$3`
+          );
+          fs.writeFileSync(cargoTomlPath, nextCargoToml, "utf8");
+
+          if (fs.existsSync(cargoLockPath)) {
+            const cargoLock = fs.readFileSync(cargoLockPath, "utf8");
+            const nextCargoLock = cargoLock.replace(
+              /(\[\[package\]\]\r?\nname = "anticode"\r?\nversion = ")([^"]+)(")/,
+              `$1${targetVersion}$3`
+            );
+            fs.writeFileSync(cargoLockPath, nextCargoLock, "utf8");
+          }
+
+          console.log(`Synced dev build version across manifests: ${targetVersion}`);
+          JS
       - name: 安装前端依赖
         run: npm ci
       - name: 安装 Rust
@@ -131,13 +395,18 @@ jobs:
     needs: [release, build]
     runs-on: ubuntu-22.04
     steps:
-      - name: 汇总全平台签名生成 latest.json 并按模式发布或保留草稿
+      - name: 汇总所选平台签名生成更新清单并按通道发布
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
           TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+          CHANNEL: ${{ needs.release.outputs.channel }}
+          TARGETS: ${{ needs.release.outputs.targets }}
           KEEP_DRAFT: ${{ needs.release.outputs.keep_draft }}
+          REQUIRED_PLATFORMS: ${{ needs.release.outputs.required_platforms }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, subprocess, urllib.request
@@ -145,7 +414,13 @@ jobs:
           repo = os.environ["GH_REPO"]
           release_id = os.environ["RELEASE_ID"]
           tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          targets = os.environ["TARGETS"]
+          keep_draft = os.environ["KEEP_DRAFT"] == "true"
+          required = json.loads(os.environ["REQUIRED_PLATFORMS"])
           token = os.environ["GH_TOKEN"]
+          commit_sha = os.environ["GITHUB_SHA"]
 
           release = json.loads(
               subprocess.check_output(
@@ -215,48 +490,195 @@ jobs:
               elif low.endswith(".aarch64.rpm"):
                   put("linux-aarch64-rpm", bundle_name, sig)
 
-          required = [
-              "darwin-aarch64",
-              "darwin-x86_64",
-              "windows-x86_64",
-              "linux-x86_64",
-              "linux-aarch64",
-          ]
           missing = [k for k in required if k not in platforms]
           if missing:
               raise SystemExit(
-                  f"Missing updater signatures for platforms: {missing}. Available assets: {sorted(by_name.keys())}"
+                  f"Missing updater signatures for required platforms: {missing}. "
+                  f"Available assets: {sorted(by_name.keys())}"
               )
 
-          manifest = {
-              "version": tag.lstrip("vV"),
-              "notes": (release.get("body") or "").strip(),
-              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "platforms": platforms,
-          }
-          with open("latest.json", "w", encoding="utf-8") as f:
-              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          notes = (release.get("body") or "").strip()
+
+          def write_manifest(filename, subset_platforms):
+              manifest = {
+                  "version": version,
+                  "notes": notes,
+                  "pub_date": pub_date,
+                  "platforms": subset_platforms,
+              }
+              with open(filename, "w", encoding="utf-8") as f:
+                  json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+          write_manifest("latest.json", platforms)
           print("Generated latest.json with platforms:", sorted(platforms.keys()))
+
+          per_platform_files = []
+          for base in required:
+              subset = {
+                  k: v
+                  for k, v in platforms.items()
+                  if k == base or k.startswith(f"{base}-")
+              }
+              if subset:
+                  fname = f"latest-{base}.json"
+                  write_manifest(fname, subset)
+                  per_platform_files.append(fname)
+                  print(f"Generated {fname} with keys: {sorted(subset.keys())}")
+
+          def upload_asset(target_release_id, asset_name, file_path):
+              cur_assets = json.loads(
+                  subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/releases/{target_release_id}/assets"],
+                      text=True,
+                  )
+              )
+              for a in cur_assets:
+                  if a.get("name") == asset_name:
+                      subprocess.check_call(
+                          ["gh", "api", "--method", "DELETE", f"repos/{repo}/releases/assets/{a['id']}"],
+                          stdout=subprocess.DEVNULL,
+                      )
+              target_rel = json.loads(
+                  subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/releases/{target_release_id}"],
+                      text=True,
+                  )
+              )
+              upload_url = target_rel["upload_url"].split("{")[0]
+              subprocess.check_call(
+                  [
+                      "curl",
+                      "-fsSL",
+                      "-X",
+                      "POST",
+                      "-H",
+                      f"Authorization: Bearer {token}",
+                      "-H",
+                      "Content-Type: application/json",
+                      "--data-binary",
+                      f"@{file_path}",
+                      f"{upload_url}?name={asset_name}",
+                  ],
+                  stdout=subprocess.DEVNULL,
+              )
+
+          upload_asset(release_id, "latest.json", "latest.json")
+          for fname in per_platform_files:
+              upload_asset(release_id, fname, fname)
+
+          if keep_draft:
+              print(
+                  f"已上传安装包与更新清单（通道：{channel}，平台：{targets}），"
+                  f"按要求保留为草稿发布（Release ID: {release_id}）。"
+              )
+              raise SystemExit(0)
+
+          if channel == "stable":
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "--method",
+                      "PATCH",
+                      f"repos/{repo}/releases/{release_id}",
+                      "-F",
+                      "draft=false",
+                      "-F",
+                      "prerelease=false",
+                      "-f",
+                      "make_latest=true",
+                  ],
+                  stdout=subprocess.DEVNULL,
+              )
+              print(f"已发布正式版 {tag}（make_latest=true）。")
+          else:
+              # 1) 先公开本次 dev 版本 Release（确保安装包下载 URL 立即可访问，且不抢占 formal latest）
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "--method",
+                      "PATCH",
+                      f"repos/{repo}/releases/{release_id}",
+                      "-F",
+                      "draft=false",
+                      "-F",
+                      "prerelease=true",
+                      "-f",
+                      "make_latest=false",
+                  ],
+                  stdout=subprocess.DEVNULL,
+              )
+              print(f"已发布测试版 {tag}（prerelease=true, make_latest=false）。")
+
+              # 2) 查找或创建 dev-latest 通道清单 Release，只覆盖本次构建的平台清单
+              all_releases = json.loads(
+                  subprocess.check_output(
+                      ["gh", "api", "--paginate", f"repos/{repo}/releases"],
+                      text=True,
+                  )
+              )
+              dev_latest = next((r for r in all_releases if r.get("tag_name") == "dev-latest"), None)
+              dev_body = (
+                  f"AntiCode 测试版（dev）滚动更新通道清单。\n\n"
+                  f"- 最近同步版本：`{tag}`\n"
+                  f"- 本次更新平台：{', '.join(required)}\n"
+                  f"- 说明：各平台独立维护 `latest-<target>-<arch>.json`，单平台发版不会覆盖其他平台的已有测试版清单。"
+              )
+              if dev_latest is None:
+                  dev_latest = json.loads(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--method",
+                              "POST",
+                              f"repos/{repo}/releases",
+                              "-f",
+                              "tag_name=dev-latest",
+                              "-f",
+                              f"target_commitish={commit_sha}",
+                              "-f",
+                              "name=dev-latest",
+                              "-F",
+                              "draft=false",
+                              "-F",
+                              "prerelease=true",
+                              "-f",
+                              "make_latest=false",
+                              "-f",
+                              f"body={dev_body}",
+                          ],
+                          text=True,
+                      )
+                  )
+              else:
+                  subprocess.check_call(
+                      [
+                          "gh",
+                          "api",
+                          "--method",
+                          "PATCH",
+                          f"repos/{repo}/releases/{dev_latest['id']}",
+                          "-F",
+                          "draft=false",
+                          "-F",
+                          "prerelease=true",
+                          "-f",
+                          "make_latest=false",
+                          "-f",
+                          f"body={dev_body}",
+                      ],
+                      stdout=subprocess.DEVNULL,
+                  )
+
+              dev_latest_id = str(dev_latest["id"])
+              for fname in per_platform_files:
+                  upload_asset(dev_latest_id, fname, fname)
+              upload_asset(dev_latest_id, "latest.json", "latest.json")
+              print(
+                  f"已同步 dev-latest 清单（Release ID: {dev_latest_id}），"
+                  f"更新文件：{per_platform_files + ['latest.json']}"
+              )
           PY
-
-          existing_latest_id="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name == "latest.json") | .id')"
-          if [ -n "$existing_latest_id" ]; then
-            gh api --method DELETE "repos/$GH_REPO/releases/assets/$existing_latest_id"
-          fi
-
-          upload_url="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.upload_url' | sed 's/{?name,label}$//')"
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/json" \
-            --data-binary @latest.json \
-            "${upload_url}?name=latest.json" > /dev/null
-
-          if [ "$KEEP_DRAFT" = "true" ]; then
-            echo "已上传全平台安装包与 latest.json，按要求保留为草稿发布（Release ID: $RELEASE_ID）。"
-          else
-            gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
-              -F draft=false \
-              -f make_latest=true
-          fi
-
-

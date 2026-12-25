@@ -115,3 +115,22 @@ test("shouldSurfaceUpdaterStatus stays silent on background auto-check", () => {
   assert.equal(shouldSurfaceUpdaterStatus({ manual: false, isPanel: true, dialogOpen: false }), true);
   assert.equal(shouldSurfaceUpdaterStatus({ manual: false, isPanel: false, dialogOpen: true }), true);
 });
+
+test("resolveUpdateCheck preserves dev channel metadata on signed update", async () => {
+  const candidate = {
+    updateId: 7,
+    currentVersion: "0.4.0",
+    version: "0.4.1-dev.12",
+    body: "dev macos-arm64 build",
+    channel: "dev",
+  };
+  const outcome = await resolveUpdateCheck({
+    checkSigned: async () => candidate,
+    checkFallback: async () => {
+      throw new Error("should not call fallback");
+    },
+    currentVersion: "0.4.0",
+  });
+
+  assert.deepEqual(outcome, { kind: "signed", update: candidate });
+});

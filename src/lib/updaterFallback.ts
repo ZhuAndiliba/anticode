@@ -1,3 +1,19 @@
+import type { UpdateChannel } from "../types";
+
+export type SignedUpdateInfo = {
+  updateId: number;
+  currentVersion: string;
+  version: string;
+  date?: string | null;
+  body?: string | null;
+  channel: UpdateChannel;
+};
+
+export type UpdateDownloadEvent =
+  | { event: "Started"; data: { contentLength?: number | null } }
+  | { event: "Progress"; data: { chunkLength: number } }
+  | { event: "Finished" };
+
 export type FallbackUpdateCheck = {
   status: "upToDate" | "updateAvailable";
   currentVersion: string;

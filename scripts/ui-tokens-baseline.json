@@ -8,9 +8,6 @@
     "nonstandard-icon-size"
   ],
   "files": {
-    "src/components/AppUpdater.tsx": {
-      "nonstandard-icon-size": 8
-    },
     "src/components/BtwSideChat.tsx": {
       "nonstandard-icon-size": 6
     },

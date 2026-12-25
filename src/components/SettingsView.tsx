@@ -53,6 +53,7 @@ import {
   formatBytes,
   hostEndpointSummary,
   hostKindLabel,
+  normalizeUpdateChannel,
   type AppSettings,
   type DataDirMode,
   type Host,
@@ -66,7 +67,7 @@ import {
   type TargetKind,
   type UserQuotaSummary,
 } from "../types";
-import { AppUpdater } from "./AppUpdater";
+import { AppUpdater, isAppUpdaterInstalling, recheckUpdatesForChannel } from "./AppUpdater";
 import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
@@ -169,6 +170,19 @@ const REPLY_SUGGESTION_SOURCE_OPTIONS = [
     value: "native",
     label: zh.replySuggestionSourceNativeLabel,
     description: zh.replySuggestionSourceNativeDesc,
+  },
+] as const;
+
+const UPDATE_CHANNEL_OPTIONS = [
+  {
+    value: "stable",
+    label: zh.updateChannelStableLabel,
+    description: zh.updateChannelStableDesc,
+  },
+  {
+    value: "dev",
+    label: zh.updateChannelDevLabel,
+    description: zh.updateChannelDevDesc,
   },
 ] as const;
 
@@ -943,7 +957,7 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
-  async function updateSettings(patch: Partial<ExtendedAppSettings>) {
+  async function saveSettingsPatch(patch: Partial<ExtendedAppSettings>): Promise<boolean> {
     const next: ExtendedAppSettings = { ...props.settings, ...patch };
     setSavingSettings(true);
     setSettingsError("");
@@ -953,11 +967,17 @@ export function SettingsView(props: SettingsViewProps) {
       props.onSettingsSaved(saved);
       setSettingsSavedHint(zh.updateSettings);
       setTimeout(() => setSettingsSavedHint(""), 1800);
+      return true;
     } catch (err) {
       setSettingsError(zh.updateSettings2(String(err)));
+      return false;
     } finally {
       setSavingSettings(false);
     }
+  }
+
+  async function updateSettings(patch: Partial<ExtendedAppSettings>): Promise<void> {
+    await saveSettingsPatch(patch);
   }
 
   async function restoreHiddenProject(hostAlias: string, projectPath: string) {
@@ -3021,7 +3041,35 @@ export function SettingsView(props: SettingsViewProps) {
                     </div>
                   </div>
                 </div>
-                <AppUpdater variant="panel" autoCheck={false} />
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.updateChannelLabel}</strong>
+                    <p>{zh.updateChannelDesc}</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel={zh.updateChannelLabel}
+                    value={normalizeUpdateChannel(props.settings.updateChannel)}
+                    options={UPDATE_CHANNEL_OPTIONS}
+                    disabled={savingSettings() || isAppUpdaterInstalling()}
+                    onChange={(value) => {
+                      const next = normalizeUpdateChannel(value);
+                      if (next === normalizeUpdateChannel(props.settings.updateChannel)) return;
+                      void (async () => {
+                        const ok = await saveSettingsPatch({ updateChannel: next });
+                        if (ok) {
+                          void recheckUpdatesForChannel(next);
+                        }
+                      })();
+                    }}
+                  />
+                </div>
+                <div class="general-divider" />
+                <AppUpdater
+                  variant="panel"
+                  autoCheck={false}
+                  channel={normalizeUpdateChannel(props.settings.updateChannel)}
+                />
               </div>
             </section>
           </Show>

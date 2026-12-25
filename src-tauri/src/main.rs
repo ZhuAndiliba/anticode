@@ -234,6 +234,7 @@ struct AppState {
     minimize_to_tray: AtomicBool,
     tray_ready: AtomicBool,
     close_request: CloseRequest,
+    pending_update: updater::PendingUpdateStore,
 }
 
 #[derive(Serialize)]
@@ -320,9 +321,53 @@ async fn log_frontend_error(message: String) -> CommandResult<()> {
     Ok(())
 }
 
+async fn resolve_update_channel(
+    state: &AppState,
+    channel: Option<String>,
+) -> updater::UpdateChannel {
+    if let Some(raw) = channel {
+        return updater::UpdateChannel::parse(Some(&raw));
+    }
+    let saved = state
+        .ssh
+        .get_settings()
+        .await
+        .map(|s| s.update_channel)
+        .unwrap_or_default();
+    updater::UpdateChannel::parse(Some(&saved))
+}
+
 #[tauri::command]
-async fn check_github_release_fallback() -> CommandResult<updater::FallbackUpdateCheck> {
-    updater::check_github_latest_release()
+async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel: Option<String>,
+    timeout_ms: Option<u64>,
+) -> CommandResult<Option<updater::SignedUpdateInfo>> {
+    let effective_channel = resolve_update_channel(&state, channel).await;
+    updater::check_signed_update(&app, &state.pending_update, effective_channel, timeout_ms)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn install_app_update(
+    state: State<'_, AppState>,
+    update_id: u64,
+    on_event: Channel<updater::UpdateDownloadEvent>,
+) -> CommandResult<()> {
+    updater::install_signed_update(&state.pending_update, update_id, on_event)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn check_github_release_fallback(
+    state: State<'_, AppState>,
+    channel: Option<String>,
+) -> CommandResult<updater::FallbackUpdateCheck> {
+    let effective_channel = resolve_update_channel(&state, channel).await;
+    updater::check_github_latest_release_for_channel(effective_channel)
         .await
         .map_err(error)
 }
@@ -6152,6 +6197,7 @@ fn main() {
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
                 tray_ready: AtomicBool::new(tray_ready),
                 close_request: CloseRequest::default(),
+                pending_update: updater::PendingUpdateStore::default(),
             });
             let mobile_backend = Arc::new(TauriMobileBackend {
                 app: app.handle().clone(),
@@ -6237,6 +6283,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_app_log_path,
             log_frontend_error,
+            check_app_update,
+            install_app_update,
             check_github_release_fallback,
             open_release_url,
             sidebar,

@@ -32,6 +32,11 @@ export type ExternalEditor = "auto" | "cursor" | "vscode" | "zed" | "windsurf";
 
 export type SendShortcut = "enter" | "ctrl_enter";
 export type ApprovalPolicy = "ask" | "auto_safe" | "auto_all";
+export type UpdateChannel = "stable" | "dev";
+
+export function normalizeUpdateChannel(raw?: string | null): UpdateChannel {
+  return raw?.trim().toLowerCase() === "dev" ? "dev" : "stable";
+}
 
 export type AppSettings = {
   autoConnect: boolean;
@@ -70,6 +75,7 @@ export type AppSettings = {
   terminalCursorStyle?: TerminalCursorStyle | string;
   terminalCursorBlink?: boolean;
   terminalScrollback?: number;
+  updateChannel?: UpdateChannel | string;
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -98,6 +104,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   pasteCollapseThreshold: 600,
   customKeybindings: {},
   keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
+  updateChannel: "stable",
   ...DEFAULT_EDITOR_TERMINAL_SETTINGS,
 };
 
@@ -108,6 +115,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     ...(raw ?? {}),
     ...normalizeEditorTerminalSettings(raw),
     replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),
+    updateChannel: normalizeUpdateChannel(raw?.updateChannel),
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
     hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },

@@ -22,6 +22,8 @@ export const LOCAL_ONLY_COMMANDS = new Set<string>([
   "claim_close_request",
   "finish_close_request",
   "confirm_force_close",
+  "check_app_update",
+  "install_app_update",
   "check_github_release_fallback",
   "open_release_url",
   "read_local_dropped_file",

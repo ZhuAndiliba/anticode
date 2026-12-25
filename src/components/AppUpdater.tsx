@@ -1,40 +1,118 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import { CircleArrowUp, Download, ExternalLink, RefreshCw } from "lucide-solid";
 import { Show, createSignal, onMount } from "solid-js";
 import { appUpdate as t, appUpdaterText as zh, messages } from "../locales/zh-CN";
 import { isBackdropClick } from "../lib/dialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
+import type { UpdateChannel } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ICON_SIZE } from "./ui";
 import {
   resolveUpdateCheck,
   shouldSurfaceUpdaterStatus,
   type FallbackUpdateCheck,
   type ManualUpdateInfo,
+  type SignedUpdateInfo,
+  type UpdateDownloadEvent,
 } from "../lib/updaterFallback";
 
-const [sharedUpdate, setSharedUpdate] = createSignal<Update>();
+const [sharedUpdate, setSharedUpdate] = createSignal<SignedUpdateInfo>();
 const [sharedManualUpdate, setSharedManualUpdate] = createSignal<ManualUpdateInfo>();
 const [sharedStage, setSharedStage] = createSignal<"checking" | "downloading" | "installing">();
 const [sharedMessage, setSharedMessage] = createSignal("");
 const [sharedCheckFailed, setSharedCheckFailed] = createSignal(false);
 const [sharedPercent, setSharedPercent] = createSignal<number>();
 let autoCheckStarted = false;
+let latestCheckSeq = 0;
 
-export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: boolean } = {}) {
+export function isAppUpdaterInstalling(): boolean {
+  const s = sharedStage();
+  return s === "downloading" || s === "installing";
+}
+
+async function runSharedUpdateCheck(opts: {
+  channel?: UpdateChannel;
+  force: boolean;
+  surface: boolean;
+  onSignedFound?: () => void;
+}) {
+  if (isAppUpdaterInstalling()) return;
+  if (!opts.force && sharedStage() === "checking") return;
+  if (!opts.force && (sharedUpdate() || sharedManualUpdate())) return;
+
+  const seq = ++latestCheckSeq;
+  setSharedMessage("");
+  setSharedCheckFailed(false);
+  if (opts.force) {
+    setSharedUpdate(undefined);
+    setSharedManualUpdate(undefined);
+  }
+  setSharedStage("checking");
+
+  const channelArg = opts.channel ?? null;
+  try {
+    const outcome = await resolveUpdateCheck<SignedUpdateInfo>({
+      checkSigned: () =>
+        invoke<SignedUpdateInfo | null>("check_app_update", {
+          channel: channelArg,
+          timeoutMs: 10_000,
+        }),
+      checkFallback: () =>
+        invoke<FallbackUpdateCheck>("check_github_release_fallback", {
+          channel: channelArg,
+        }),
+      currentVersion: messages.brand.version,
+    });
+    if (seq !== latestCheckSeq) return;
+
+    if (outcome.kind === "signed") {
+      setSharedManualUpdate(undefined);
+      setSharedUpdate(outcome.update);
+      opts.onSignedFound?.();
+    } else if (outcome.kind === "manual") {
+      setSharedManualUpdate(outcome.update);
+    } else if (outcome.kind === "upToDate") {
+      setSharedManualUpdate(undefined);
+      if (opts.surface) {
+        setSharedMessage(
+          opts.channel
+            ? t.currentVersionInChannel(outcome.version, opts.channel)
+            : t.currentVersion(outcome.version),
+        );
+      }
+    } else if (opts.surface) {
+      setSharedCheckFailed(true);
+      setSharedMessage(outcome.detail || t.checkError);
+    }
+  } finally {
+    if (seq === latestCheckSeq && sharedStage() === "checking") {
+      setSharedStage(undefined);
+    }
+  }
+}
+
+export async function recheckUpdatesForChannel(channel: UpdateChannel): Promise<void> {
+  if (isAppUpdaterInstalling()) return;
+  await runSharedUpdateCheck({
+    channel,
+    force: true,
+    surface: true,
+  });
+}
+
+export function AppUpdater(
+  props: { variant?: "icon" | "panel"; autoCheck?: boolean; channel?: UpdateChannel } = {},
+) {
   let dialog!: HTMLDialogElement;
   let dialogTrigger: HTMLElement | null = null;
   const update = sharedUpdate;
-  const setUpdate = setSharedUpdate;
   const manualUpdate = sharedManualUpdate;
-  const setManualUpdate = setSharedManualUpdate;
   const stage = sharedStage;
   const setStage = setSharedStage;
   const message = sharedMessage;
   const setMessage = setSharedMessage;
   const checkFailed = sharedCheckFailed;
-  const setCheckFailed = setSharedCheckFailed;
   const percent = sharedPercent;
   const setPercent = setSharedPercent;
 
@@ -57,45 +135,20 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
 
   async function checkForUpdate(manual: boolean, force = false) {
     if (manual) open();
-    if (stage()) return;
-    if (!force && (update() || manualUpdate())) return;
-    setMessage("");
-    setCheckFailed(false);
-    if (force) {
-      setUpdate(undefined);
-      setManualUpdate(undefined);
-    }
-    setStage("checking");
-    try {
-      const outcome = await resolveUpdateCheck({
-        checkSigned: () => check({ timeout: 8_000 }),
-        checkFallback: () => invoke<FallbackUpdateCheck>("check_github_release_fallback"),
-        currentVersion: messages.brand.version,
-      });
-      const surface = shouldSurfaceUpdaterStatus({
-        manual,
-        isPanel: isPanel(),
-        dialogOpen: Boolean(dialog?.open),
-      });
-      if (outcome.kind === "signed") {
-        setManualUpdate(undefined);
-        setUpdate(outcome.update);
-        open();
-      } else if (outcome.kind === "manual") {
-        setManualUpdate(outcome.update);
-      } else if (outcome.kind === "upToDate") {
-        setManualUpdate(undefined);
-        if (surface) setMessage(t.currentVersion(outcome.version));
-      } else if (surface) {
-        setCheckFailed(true);
-        setMessage(outcome.detail || t.checkError);
-      }
-    } finally {
-      setStage(undefined);
-    }
+    const surface = shouldSurfaceUpdaterStatus({
+      manual,
+      isPanel: isPanel(),
+      dialogOpen: Boolean(dialog?.open),
+    });
+    await runSharedUpdateCheck({
+      channel: props.channel,
+      force,
+      surface,
+      onSignedFound: open,
+    });
   }
 
-  async function install(candidate: Update) {
+  async function install(candidate: SignedUpdateInfo) {
     if (stage()) return;
     setMessage("");
     setPercent(undefined);
@@ -103,15 +156,20 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
     let downloaded = 0;
     let total = 0;
     try {
-      await candidate.downloadAndInstall((event) => {
+      const onEvent = new Channel<UpdateDownloadEvent>();
+      onEvent.onmessage = (event) => {
         if (event.event === "Started") {
           total = event.data.contentLength ?? 0;
         } else if (event.event === "Progress") {
           downloaded += event.data.chunkLength;
-          if (total) setPercent(Math.min(100, Math.round(100 * downloaded / total)));
+          if (total) setPercent(Math.min(100, Math.round((100 * downloaded) / total)));
         } else {
           setStage("installing");
         }
+      };
+      await invoke("install_app_update", {
+        updateId: candidate.updateId,
+        onEvent,
       });
       await relaunch();
     } catch {
@@ -123,9 +181,12 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
   const installing = () => stage() === "downloading" || stage() === "installing";
   const hasAnyUpdate = () => Boolean(update() || manualUpdate());
 
+  const signedLabel = (candidate: SignedUpdateInfo) =>
+    t.availableInChannel(candidate.version, candidate.channel);
+
   const iconTitle = () => {
     const signed = update();
-    if (signed) return t.available(signed.version);
+    if (signed) return signedLabel(signed);
     const manual = manualUpdate();
     if (manual) return t.manualAvailable(manual.version);
     return t.check;
@@ -169,10 +230,18 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
         <div class="updater-panel">
           <div class="updater-panel-row">
             <div class="updater-panel-info">
-              <strong>{zh.strong}{messages.brand.version}</strong>
+              <div class="updater-panel-title-row">
+                <strong>
+                  {zh.strong}
+                  {messages.brand.version}
+                </strong>
+                <Show when={props.channel === "dev"}>
+                  <span class="ag-badge ag-badge--accent">{t.channelBadgeDev}</span>
+                </Show>
+              </div>
               <span class="updater-panel-sub">
                 {update()
-                  ? t.available(update()!.version)
+                  ? signedLabel(update()!)
                   : manualUpdate()
                     ? t.manualAvailable(manualUpdate()!.version)
                     : stage()
@@ -194,7 +263,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                             class="secondary"
                             onClick={() => void openReleasePage()}
                           >
-                            <ExternalLink size={13} />
+                            <ExternalLink size={ICON_SIZE.sm} />
                             {t.openReleases}
                           </button>
                         </Show>
@@ -204,7 +273,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                           disabled={!!stage()}
                           onClick={() => void checkForUpdate(true, true)}
                         >
-                          <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                          <RefreshCw size={ICON_SIZE.sm} classList={{ spin: stage() === "checking" }} />
                           {stage() === "checking"
                             ? t.checking
                             : checkFailed()
@@ -221,7 +290,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                           class="primary"
                           onClick={() => void openReleasePage(manual().releaseUrl)}
                         >
-                          <ExternalLink size={13} />
+                          <ExternalLink size={ICON_SIZE.sm} />
                           {t.downloadRelease}
                         </button>
                         <button
@@ -232,7 +301,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                           disabled={!!stage()}
                           onClick={() => void checkForUpdate(true, true)}
                         >
-                          <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                          <RefreshCw size={ICON_SIZE.sm} classList={{ spin: stage() === "checking" }} />
                         </button>
                       </>
                     )}
@@ -240,15 +309,27 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                 }
               >
                 {(candidate) => (
-                  <button
-                    type="button"
-                    class="primary"
-                    disabled={installing()}
-                    onClick={() => void install(candidate())}
-                  >
-                    <Download size={13} />
-                    {installing() ? t[stage()!] : t.install}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      class="primary"
+                      disabled={installing()}
+                      onClick={() => void install(candidate())}
+                    >
+                      <Download size={ICON_SIZE.sm} />
+                      {installing() ? t[stage()!] : t.install}
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary"
+                      title={t.recheck}
+                      aria-label={t.recheck}
+                      disabled={!!stage()}
+                      onClick={() => void checkForUpdate(true, true)}
+                    >
+                      <RefreshCw size={ICON_SIZE.sm} classList={{ spin: stage() === "checking" }} />
+                    </button>
+                  </>
                 )}
               </Show>
             </div>
@@ -257,7 +338,9 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
             <ProgressBar />
           </Show>
           <Show when={manualUpdate() && message()}>
-            <p class="updater-panel-sub" aria-live="polite">{message()}</p>
+            <p class="updater-panel-sub" aria-live="polite">
+              {message()}
+            </p>
           </Show>
           <Show when={update()?.body || manualUpdate()?.notes}>
             {(notes) => (
@@ -278,7 +361,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
           aria-label={iconTitle()}
           onClick={() => void checkForUpdate(true)}
         >
-          <CircleArrowUp size={13} />
+          <CircleArrowUp size={ICON_SIZE.sm} />
         </button>
         <dialog
           class="dialog"
@@ -297,7 +380,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
         >
           <h2>
             {update()
-              ? t.available(update()!.version)
+              ? signedLabel(update()!)
               : manualUpdate()
                 ? t.available(manualUpdate()!.version)
                 : t.check}
@@ -318,7 +401,12 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
           </Show>
           <Show when={message()}>{(text) => <p aria-live="polite">{text()}</p>}</Show>
           <div class="dialog-buttons">
-            <button type="button" class="secondary" disabled={installing()} onClick={() => dialog.close()}>
+            <button
+              type="button"
+              class="secondary"
+              disabled={installing()}
+              onClick={() => dialog.close()}
+            >
               {t.close}
             </button>
             <Show when={!installing()}>
@@ -328,7 +416,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                 disabled={stage() === "checking"}
                 onClick={() => void checkForUpdate(true, true)}
               >
-                <RefreshCw size={13} classList={{ spin: stage() === "checking" }} />
+                <RefreshCw size={ICON_SIZE.sm} classList={{ spin: stage() === "checking" }} />
                 {stage() === "checking" ? t.checking : t.recheck}
               </button>
             </Show>
@@ -338,13 +426,18 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                 class="primary"
                 onClick={() => void openReleasePage()}
               >
-                <ExternalLink size={13} />
+                <ExternalLink size={ICON_SIZE.sm} />
                 {t.openReleases}
               </button>
             </Show>
             <Show when={update()}>
               {(candidate) => (
-                <button type="button" class="primary" disabled={installing()} onClick={() => void install(candidate())}>
+                <button
+                  type="button"
+                  class="primary"
+                  disabled={installing()}
+                  onClick={() => void install(candidate())}
+                >
                   {t.install}
                 </button>
               )}
@@ -355,7 +448,7 @@ export function AppUpdater(props: { variant?: "icon" | "panel"; autoCheck?: bool
                 class="primary"
                 onClick={() => void openReleasePage(manualUpdate()?.releaseUrl)}
               >
-                <ExternalLink size={13} />
+                <ExternalLink size={ICON_SIZE.sm} />
                 {t.downloadRelease}
               </button>
             </Show>

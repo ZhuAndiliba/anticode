@@ -87,6 +87,18 @@ fn sanitize_reply_suggestion_source(raw: &str) -> String {
     }
 }
 
+fn default_update_channel() -> String {
+    "stable".to_owned()
+}
+
+fn sanitize_update_channel(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("dev") {
+        "dev".to_owned()
+    } else {
+        default_update_channel()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -130,6 +142,8 @@ pub struct AppSettings {
     pub terminal_cursor_style: String,
     pub terminal_cursor_blink: bool,
     pub terminal_scrollback: u32,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -493,6 +507,7 @@ impl AppSettings {
             sanitize_clamped_f64(self.terminal_line_height, 1.38, 1.0, 2.2, 2);
         self.terminal_cursor_style = sanitize_terminal_cursor_style(&self.terminal_cursor_style);
         self.terminal_scrollback = self.terminal_scrollback.clamp(500, 50_000);
+        self.update_channel = sanitize_update_channel(&self.update_channel);
     }
 }
 
@@ -535,6 +550,7 @@ impl Default for AppSettings {
             terminal_cursor_style: "block".to_owned(),
             terminal_cursor_blink: true,
             terminal_scrollback: 5000,
+            update_channel: default_update_channel(),
         }
     }
 }
@@ -2602,8 +2618,10 @@ mod tests {
             terminal_cursor_style: "bar".into(),
             terminal_cursor_blink: false,
             terminal_scrollback: 12_000,
+            update_channel: "dev".into(),
         };
         let value = serde_json::to_value(&full).unwrap();
+        assert_eq!(value["updateChannel"], "dev");
         assert_eq!(value["sendShortcut"], "ctrl_enter");
         assert_eq!(value["defaultEffort"], "high");
         assert_eq!(value["showReplySuggestions"], false);
@@ -2690,8 +2708,14 @@ mod tests {
         assert_eq!(s.reply_suggestion_source, "builtin");
 
         s.reply_suggestion_source = "unknown-mode".into();
+        s.update_channel = "  DEV ".into();
         s.sanitize();
         assert_eq!(s.reply_suggestion_source, "auto");
+        assert_eq!(s.update_channel, "dev");
+
+        s.update_channel = "nightly".into();
+        s.sanitize();
+        assert_eq!(s.update_channel, "stable");
     }
 
     #[test]
