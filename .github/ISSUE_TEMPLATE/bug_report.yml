@@ -1,0 +1,133 @@
+name: 缺陷报告
+description: 反馈程序崩溃、连接异常、LS 兼容、界面错位或功能行为不符合预期的问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索是否已有相同 Issue。
+        **安全提醒：切勿在正文、日志或截图中泄露 SSH 私钥、密码、账号令牌、Google 授权码或完整登录回调链接。**
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      description: 请选择最贴近该问题的功能区域。
+      options:
+        - 对话 / Agent / 工具审批
+        - 客户端连接（本机 / WSL2 / 独立 SSH）
+        - 语言服务器（LS 下载、导入、版本切换、RPC 兼容）
+        - 代码工作台（多目录工作区 / Monaco 编辑器 / 搜索 / Diff / Git）
+        - 独立交互式终端
+        - 3D Swarm 蜂群协作
+        - 用量概览与实时配额守护
+        - 移动端互联（Mobile Link）
+        - 桌面插件与外观主题（Plugin Host / Optics 等）
+        - 自动更新与安装包
+        - 界面交互 / 样式 / 布局（Agent 或 IDE 模式）
+        - 官网 / 文档 / 其他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop-os
+    attributes:
+      label: 桌面系统与架构
+      options:
+        - macOS（Apple Silicon / arm64）
+        - macOS（Intel / x64）
+        - Windows（x64）
+        - Linux（x86-64：.deb / .rpm / .AppImage）
+        - Linux（ARM64：.deb / .rpm / .AppImage）
+        - 本地源码编译 / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: app-version
+    attributes:
+      label: AntiCode 版本与更新通道
+      description: 可在客户端「设置」中查看当前版本；如使用测试通道请注明 `dev`。
+      placeholder: 例如：v0.4.0（stable）或 v0.4.1-dev.12（dev）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target-env
+    attributes:
+      label: 目标运行环境
+      description: 出现问题时当前连接的客户端环境类型。
+      options:
+        - 本机直连（Local）
+        - Windows WSL2 直连（零 SSH）
+        - 独立 SSH 远程 Linux（x86-64 / ARM64）
+        - 不涉及具体连接环境（如启动崩溃、纯界面问题）
+    validations:
+      required: true
+
+  - type: input
+    id: ls-version
+    attributes:
+      label: 语言服务器（LS）版本与来源（可选）
+      description: 涉及对话、登录、配额或连接问题时建议填写，可在「设置 → 客户端与语言服务器」或「诊断」面板查看。
+      placeholder: 例如：v2.43.0（在线提取 / 免下载导入 / 自定义路径）
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与期望行为
+      description: 简明描述实际发生了什么，以及你期望的正常表现。
+      placeholder: |
+        实际现象：
+
+        期望行为：
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请按顺序列出复现该问题的操作步骤（并注明必现还是偶发）。
+      placeholder: |
+        1. 打开工作区并切换到……
+        2. 点击……
+        3. 观察到报错 / 界面异常
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 诊断报告或错误日志（可选，请先脱敏）
+      description: |
+        推荐在右侧工作台「诊断」面板点击「一键复制诊断报告」后粘贴（包含主机信息、LS 版本、内存占用与最近日志）。
+        若应用无法启动或发生崩溃，可提供以下目录中的 `app.log` / `crash.log`：
+        - macOS：`~/Library/Application Support/com.zhuandiliba.anticode/`
+        - Windows：`%APPDATA%\com.zhuandiliba.anticode\`（崩溃时也可检查程序同目录 `anticode-crash.log`）
+        - Linux：`~/.config/com.zhuandiliba.anticode/`
+      placeholder: 粘贴脱敏后的诊断报告、错误信息或崩溃堆栈……
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图、录屏或补充上下文（可选）
+      description: 可将截图直接拖入此处；如为界面问题，建议补充浅色/深色模式、Agent/IDE 模式以及已启用的主题或桌面插件。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 Issue，确认这不是重复提交的问题。
+          required: true
+        - label: 我已核对并脱敏，确认正文、日志和截图中不包含 SSH 私钥、密码、账号令牌、授权码或完整回调链接。
+          required: true

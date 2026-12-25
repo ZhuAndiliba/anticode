@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 项目官网与快速上手
+    url: https://zhuandiliba.github.io/anticode/
+    about: 浏览 AntiCode 功能介绍、多环境连接说明与各平台下载指引。
+  - name: 使用文档与当前边界（README）
+    url: https://github.com/ZhuAndiliba/anticode#readme
+    about: 提问前可先查阅本机 / WSL2 / SSH 接入要求、LS 版本管理及已知边界。
+  - name: 获取最新版本（GitHub Releases）
+    url: https://github.com/ZhuAndiliba/anticode/releases
+    about: 反馈问题前建议确认最新版本或 dev 测试版是否已修复。
+  - name: 私有安全漏洞报告
+    url: https://github.com/ZhuAndiliba/anticode/security/advisories/new
+    about: 若发现涉及凭据安全、SSH 认证、权限绕过或本地安全漏洞，请通过私有通道报告，切勿公开提交 Issue。

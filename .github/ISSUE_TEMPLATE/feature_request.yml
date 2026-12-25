@@ -1,0 +1,62 @@
+name: 功能建议
+description: 提出新功能想法、交互优化或桌面插件扩展能力建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进想法！提交前请先搜索是否已有类似建议。
+        AntiCode 遵循插件优先架构，若你的需求属于可选外观、专项工具或个性化工作流，也欢迎在方案中一并讨论是否适合通过 **Plugin API 4** 桌面插件实现。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属方向
+      options:
+        - 对话 / Agent / 工作流
+        - 多环境连接（本机 / WSL2 / SSH）与 LS 管理
+        - 代码工作台（多目录工作区 / 编辑器 / Diff / Git / 终端）
+        - 3D Swarm 蜂群协作
+        - 用量概览与配额守护
+        - 移动端互联（Mobile Link）
+        - 桌面插件生态（Plugin API 4 / 主题与壁纸 / 皮肤）
+        - 界面交互 / 性能 / 文档 / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你当前遇到的不便或缺少的能力，以及它出现的具体场景。
+      placeholder: 例如：在同时维护本机和远程 SSH 多个工作区时，目前需要……
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望方案
+      description: 描述你期望的交互方式、功能行为或开放的插件接口能力。
+      placeholder: 希望能够……
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案与参考信息（可选）
+      description: 是否考虑过用现有设置、插件或其他方式替代？如有草图、截图或同类产品参考可直接贴入此处。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 Issue，确认尚未提出相同的建议。
+          required: true
+        - label: 如果该方案获得认可，我愿意参与提交 PR 实现（可选）。
+          required: false
