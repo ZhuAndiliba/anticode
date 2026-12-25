@@ -1270,6 +1270,15 @@ export const backgroundTasksText = {
   stopErrorPrefix: "停止后台任务失败：",
 };
 
+export const gitWorkbenchText = {
+  repoSubTab: "仓库",
+  changesSubTab: "变更",
+  backToRepo: "返回仓库",
+  backToRepoTitle: "退出当前文件 Diff 预览并返回 Git 仓库",
+  changesOfflineTitle: "连接客户端后可查看会话变更",
+  changesOfflineDesc: "当前客户端未在线，仍可切换到「仓库」查看本地或远程 Git 状态。",
+};
+
 export const btwSideChatText = {
   heading: (title: unknown) => `### 旁路讨论总结：${title}`,
   heading2: "### 旁路讨论总结 (/btw)",

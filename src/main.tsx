@@ -14,6 +14,12 @@ import {
   formatRunningBackgroundTasksTooltip,
   summarizeSessionBackgroundTasks,
 } from "./lib/backgroundTasks";
+import {
+  resolveDefaultGitSubTab,
+  resolveGitWorkbenchBadgeCount,
+  shouldAutoCollapseGitPanel,
+  type GitSubTab,
+} from "./lib/gitWorkbench";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { initPlatform, macDragRegion } from "./lib/platform";
@@ -251,6 +257,7 @@ import {
   closeGuard,
   diffReviewText,
   editorText,
+  gitWorkbenchText,
   lightboxText,
   mermaidBlockText,
   messages as t,
@@ -504,7 +511,7 @@ type ConversationStreamEvent =
       reason: string;
     };
 
-type WorkbenchTab = "Preview" | "Files" | "Git" | "Changes" | "Terminal" | "Usage" | "Swarm";
+type WorkbenchTab = "Preview" | "Files" | "Git" | "Terminal" | "Usage" | "Swarm";
 
 type HostKeyQueueItem = {
   parsed: ParsedHostKeyError;
@@ -555,7 +562,6 @@ const WORKBENCH_TABS: readonly {
   { name: "Preview", label: zh.workbenchTabsLabelPreview, icon: Eye },
   { name: "Files", label: zh.workbenchTabsLabel, icon: Folder },
   { name: "Git", label: "Git", icon: GitBranch },
-  { name: "Changes", label: zh.workbenchTabsLabel3, icon: GitCompareArrows },
   { name: "Terminal", label: zh.workbenchTabsLabel4, icon: Terminal },
   { name: "Usage", label: zh.workbenchTabsLabel5, icon: Sparkles },
   { name: "Swarm", label: "Swarm", icon: LayoutGrid },
@@ -567,8 +573,9 @@ function normalizeWorkbenchTab(raw: unknown, mode: "agent" | "ide" = readStoredM
   if (typeof raw === "string") {
     if (VALID_WORKBENCH_TABS.has(raw as WorkbenchTab)) return raw as WorkbenchTab;
     if (raw === "Search") return "Files";
+    if (raw === "Changes") return "Git";
   }
-  return mode === "ide" ? "Files" : "Changes";
+  return mode === "ide" ? "Files" : "Git";
 }
 
 function hasRunningThinkingOrFocus(items?: readonly LiveActivityEvent[] | null): boolean {
@@ -1201,8 +1208,10 @@ function App() {
   );
   const [query, setQuery] = createSignal("");
   const [tab, setTab] = createSignal<WorkbenchTab>(
-    normalizeWorkbenchTab(readStoredMode() === "ide" ? "Files" : "Changes"),
+    normalizeWorkbenchTab(readStoredMode() === "ide" ? "Files" : "Git"),
   );
+  const [gitSubTab, setGitSubTab] = createSignal<GitSubTab>("repo");
+  let gitSubTabManuallyChosen = false;
   const [inspector, setInspector] = createSignal(window.innerWidth >= 1050);
   const [terminalCount, setTerminalCount] = createSignal(0);
   const [messageListEl, setMessageListEl] = createSignal<HTMLDivElement | undefined>();
@@ -2059,6 +2068,23 @@ function App() {
   function selectPanel(name: WorkbenchTab) {
     setTab(normalizeWorkbenchTab(name, workspaceMode()));
     setInspector(true);
+  }
+
+  function openGitPanel(sub?: GitSubTab, manual = false) {
+    if (sub) {
+      setGitSubTab(sub);
+      if (manual) gitSubTabManuallyChosen = true;
+    } else if (!gitSubTabManuallyChosen) {
+      setGitSubTab(resolveDefaultGitSubTab(effectiveDiffItems().length, activeGitDirtyCount()));
+    }
+    selectPanel("Git");
+  }
+
+  function returnToGitRepoFromPreview() {
+    setGitDiffPreview(null);
+    setSelectedDiffPath(undefined);
+    setGitSubTab("repo");
+    gitSubTabManuallyChosen = true;
   }
 
   function openFilesSearch() {
@@ -3851,7 +3877,7 @@ function App() {
         });
       }
     }
-    if (selectedHost() === host && tab() === "Changes") setInspector(false);
+    if (selectedHost() === host && tab() === "Git" && gitSubTab() === "changes") setInspector(false);
   }
 
   function finishDisconnect(host: string) {
@@ -5237,7 +5263,7 @@ function App() {
       },
     });
     setSelectedDiffPath(fullPath);
-    selectPanel("Changes");
+    openGitPanel("changes");
   }
 
   function draftCommitMessageInComposer(diffSummary: string): string {
@@ -8006,23 +8032,37 @@ function App() {
     return [preview, ...agentDiffs];
   });
 
-  // An empty new conversation has nothing to review: fold the Changes panel away
-  // and bring it back once the agent produces changes.
+  const activeGitTabBadgeCount = createMemo(() =>
+    resolveGitWorkbenchBadgeCount(activeGitDirtyCount(), effectiveDiffItems().length),
+  );
+
+  // An empty new conversation has nothing to review: fold the Changes view away
+  // and bring it back once the agent produces changes (never disturb active Git repo work).
   let panelAutoCollapsed = false;
   createEffect(() => {
-    if (workspaceMode() !== "agent" || tab() !== "Changes") return;
     const c = chat();
-    const hasDiffs = effectiveDiffItems().length > 0;
+    const diffCount = effectiveDiffItems().length;
+    const dirtyCount = activeGitDirtyCount();
     const emptyNewChat = c
       ? !c.loading && c.messages.length === 0 && !c.pending
       : (isConfiguredProject() || Boolean(selectedCascade())) && !activePersistedCascade();
-    if (!hasDiffs && emptyNewChat) {
+    if (
+      shouldAutoCollapseGitPanel({
+        workspaceMode: workspaceMode(),
+        activeTab: tab(),
+        gitSubTab: gitSubTab(),
+        sessionDiffCount: diffCount,
+        gitDirtyCount: dirtyCount,
+        isEmptyNewChat: emptyNewChat,
+      })
+    ) {
       if (untrack(inspector)) {
         setInspector(false);
         panelAutoCollapsed = true;
       }
-    } else if (hasDiffs && panelAutoCollapsed) {
+    } else if (diffCount > 0 && panelAutoCollapsed) {
       panelAutoCollapsed = false;
+      setGitSubTab("changes");
       setInspector(true);
     }
   });
@@ -9922,7 +9962,7 @@ function App() {
                               }
                               onClearQueue={() => setQueues(chatKey(), [])}
                               gitStatus={composerGitStatus()}
-                              onOpenGitDiff={() => selectPanel("Git")}
+                              onOpenGitDiff={() => openGitPanel("repo", true)}
                               quotaStatus={composerQuotaStatus()}
                               onOpenQuota={() => selectPanel("Usage")}
                               contextStatus={composerContextStatus()}
@@ -10034,15 +10074,14 @@ function App() {
                         aria-current={tab() === item.name ? "page" : undefined}
                         title={item.label}
                         aria-label={item.label}
-                        onClick={() => selectPanel(item.name)}
+                        onClick={() => (item.name === "Git" ? openGitPanel() : selectPanel(item.name))}
                       >
                         <item.icon size={ICON_SIZE.sm} />
                         <span class="panel-tab-label">{item.label}</span>
-                        <Show when={item.name === "Git" && activeGitDirtyCount() > 0}>
-                          <span class="count">{activeGitDirtyCount() > 99 ? "99+" : activeGitDirtyCount()}</span>
-                        </Show>
-                        <Show when={item.name === "Changes" && effectiveDiffItems().length > 0}>
-                          <span class="count">{effectiveDiffItems().length > 99 ? "99+" : effectiveDiffItems().length}</span>
+                        <Show when={item.name === "Git" && activeGitTabBadgeCount() > 0}>
+                          <span class="count">
+                            {activeGitTabBadgeCount() > 99 ? "99+" : activeGitTabBadgeCount()}
+                          </span>
                         </Show>
                         <Show
                           when={item.name === "Terminal" && activeBackgroundTasks().runningCount > 0}
@@ -10135,65 +10174,128 @@ function App() {
                   )}
                 </For>
 
-                {/* Git Panel */}
+                {/* Unified Git + Session Changes Panel */}
                 <Show when={panelOpen() && tab() === "Git" && isConfiguredProject()}>
-                  <GitPanel
-                    host={selectedHost()}
-                    project={selectedPath()}
-                    roots={activeWorkspacePaths()}
-                    visible={panelOpen() && tab() === "Git"}
-                    connected={canBrowse()}
-                    onOpenFile={(path, rootPath) => openFileAtLine({ path, rootPath })}
-                    onOpenGitDiff={(diff) => openGitDiffInReview(diff)}
-                    onDraftCommitMessage={(diffSummary) => draftCommitMessageInComposer(diffSummary)}
-                  />
-                </Show>
+                  <section class="git-hub-panel" aria-label="Git">
+                    <div class="git-hub-bar">
+                      <div class="git-hub-segmented" role="tablist" aria-label="Git">
+                        <button
+                          type="button"
+                          role="tab"
+                          class="git-hub-seg-btn"
+                          classList={{ "is-active": gitSubTab() === "repo" }}
+                          aria-selected={gitSubTab() === "repo"}
+                          onClick={() => {
+                            gitSubTabManuallyChosen = true;
+                            setGitSubTab("repo");
+                          }}
+                        >
+                          <GitBranch size={ICON_SIZE.xs} aria-hidden="true" />
+                          <span>{gitWorkbenchText.repoSubTab}</span>
+                          <Show when={activeGitDirtyCount() > 0}>
+                            <span class="git-hub-seg-count">
+                              {activeGitDirtyCount() > 99 ? "99+" : activeGitDirtyCount()}
+                            </span>
+                          </Show>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          class="git-hub-seg-btn"
+                          classList={{ "is-active": gitSubTab() === "changes" }}
+                          aria-selected={gitSubTab() === "changes"}
+                          onClick={() => {
+                            gitSubTabManuallyChosen = true;
+                            setGitSubTab("changes");
+                          }}
+                        >
+                          <GitCompareArrows size={ICON_SIZE.xs} aria-hidden="true" />
+                          <span>{gitWorkbenchText.changesSubTab}</span>
+                          <Show when={effectiveDiffItems().length > 0}>
+                            <span class="git-hub-seg-count">
+                              {effectiveDiffItems().length > 99 ? "99+" : effectiveDiffItems().length}
+                            </span>
+                          </Show>
+                        </button>
+                      </div>
 
-                {/* Diff Review (Changes) */}
-                <Show
-                  when={
-                    panelOpen() &&
-                    tab() === "Changes" &&
-                    isConfiguredProject() &&
-                    (session().phase === "online" || Boolean(matchingGitDiffPreview())) &&
-                    chatKey()
-                  }
-                  keyed
-                >
-                  {(key) => {
-                    const [host, project] = JSON.parse(key) as [string, string, string];
-                    const epoch = epochs.get(host);
-                    return (
-                      <DiffReview
-                        host={host}
-                        project={project}
-                        roots={workspaceRootsFor(host, project)}
-                        items={effectiveDiffItems()}
-                        selectedPath={selectedDiffPath()}
-                        embedded={true}
-                        onOpenInEditor={(path) => openFileAtLine({ path })}
-                        onAskAboutChange={(text) => {
-                          if (chatKey() !== key || !isConfiguredProject()) return;
-                          quoteTextToComposer(`${diffReviewText.askAboutChangePrompt}\n${text}`, true);
-                        }}
-                        onItems={(items) => {
-                          if (epochs.get(host) === epoch) {
-                            const agentOnly = items.filter((it) => !it.uri.startsWith("git://"));
-                            setChats(key, (previous) => ({
-                              ...previous,
-                              messages: previous?.messages ?? [],
-                              diffs: agentOnly,
-                            }));
-                            if (!items.some((it) => it.uri.startsWith("git://"))) {
-                              setGitDiffPreview(null);
-                            }
+                      <Show when={gitSubTab() === "changes" && Boolean(matchingGitDiffPreview())}>
+                        <button
+                          type="button"
+                          class="git-hub-back-btn"
+                          title={gitWorkbenchText.backToRepoTitle}
+                          onClick={returnToGitRepoFromPreview}
+                        >
+                          <ArrowLeft size={ICON_SIZE.xs} aria-hidden="true" />
+                          <span>{gitWorkbenchText.backToRepo}</span>
+                        </button>
+                      </Show>
+                    </div>
+
+                    <div class="git-hub-body">
+                      <div class="git-hub-pane" hidden={gitSubTab() !== "repo"}>
+                        <GitPanel
+                          host={selectedHost()}
+                          project={selectedPath()}
+                          roots={activeWorkspacePaths()}
+                          visible={panelOpen() && tab() === "Git" && gitSubTab() === "repo"}
+                          connected={canBrowse()}
+                          onOpenFile={(path, rootPath) => openFileAtLine({ path, rootPath })}
+                          onOpenGitDiff={(diff) => openGitDiffInReview(diff)}
+                          onDraftCommitMessage={(diffSummary) => draftCommitMessageInComposer(diffSummary)}
+                        />
+                      </div>
+
+                      <Show when={gitSubTab() === "changes"}>
+                        <Show
+                          when={(session().phase === "online" || Boolean(matchingGitDiffPreview())) && chatKey()}
+                          keyed
+                          fallback={
+                            <div class="git-hub-offline">
+                              <GitCompareArrows size={ICON_SIZE.lg} aria-hidden="true" />
+                              <h3 class="git-hub-offline-title">{gitWorkbenchText.changesOfflineTitle}</h3>
+                              <p class="git-hub-offline-desc">{gitWorkbenchText.changesOfflineDesc}</p>
+                            </div>
                           }
-                        }}
-                        onClose={() => setInspector(false)}
-                        codeFont={codeFontSettings()}
-                      />
-                    );
-                  }}
+                        >
+                          {(key) => {
+                            const [host, project] = JSON.parse(key) as [string, string, string];
+                            const epoch = epochs.get(host);
+                            return (
+                              <DiffReview
+                                host={host}
+                                project={project}
+                                roots={workspaceRootsFor(host, project)}
+                                items={effectiveDiffItems()}
+                                selectedPath={selectedDiffPath()}
+                                embedded={true}
+                                onOpenInEditor={(path) => openFileAtLine({ path })}
+                                onAskAboutChange={(text) => {
+                                  if (chatKey() !== key || !isConfiguredProject()) return;
+                                  quoteTextToComposer(`${diffReviewText.askAboutChangePrompt}\n${text}`, true);
+                                }}
+                                onItems={(items) => {
+                                  if (epochs.get(host) === epoch) {
+                                    const agentOnly = items.filter((it) => !it.uri.startsWith("git://"));
+                                    setChats(key, (previous) => ({
+                                      ...previous,
+                                      messages: previous?.messages ?? [],
+                                      diffs: agentOnly,
+                                    }));
+                                    if (!items.some((it) => it.uri.startsWith("git://"))) {
+                                      setGitDiffPreview(null);
+                                    }
+                                  }
+                                }}
+                                onClose={() => setInspector(false)}
+                                codeFont={codeFontSettings()}
+                              />
+                            );
+                          }}
+                        </Show>
+                      </Show>
+                    </div>
+                  </section>
                 </Show>
 
                 {/* Terminal */}
@@ -10270,9 +10372,7 @@ function App() {
                 <Show
                   when={
                     ((tab() === "Files" || tab() === "Git") && !isConfiguredProject()) ||
-                    (tab() === "Swarm" && (!isConfiguredProject() || session().phase !== "online")) ||
-                    (tab() === "Changes" &&
-                      (!isConfiguredProject() || (session().phase !== "online" && !matchingGitDiffPreview())))
+                    (tab() === "Swarm" && (!isConfiguredProject() || session().phase !== "online"))
                   }
                 >
                   <div class="feature-placeholder">
@@ -10281,10 +10381,8 @@ function App() {
                         <Folder size={25} />
                       ) : tab() === "Git" ? (
                         <GitBranch size={25} />
-                      ) : tab() === "Swarm" ? (
-                        <LayoutGrid size={25} />
                       ) : (
-                        <GitCompareArrows size={25} />
+                        <LayoutGrid size={25} />
                       )}
                     </div>
                     <h1>
@@ -10292,9 +10390,7 @@ function App() {
                         ? ui("filesTitle")
                         : tab() === "Git"
                           ? zh.h12
-                          : tab() === "Swarm"
-                            ? ui("swarmTitle")
-                            : ui("changesTitle")}
+                          : ui("swarmTitle")}
                     </h1>
                     <p>
                       {tab() !== "Swarm" || !isConfiguredProject()
