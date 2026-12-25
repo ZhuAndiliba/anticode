@@ -564,6 +564,26 @@ async fn configured_response_language(state: &AppState) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+async fn resolve_effective_approval_policy(
+    state: &AppState,
+    approval_policy: Option<String>,
+) -> String {
+    if let Some(raw) = approval_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return chat::normalize_approval_policy(raw).to_owned();
+    }
+    let configured = state
+        .ssh
+        .get_settings()
+        .await
+        .map(|s| s.approval_policy)
+        .unwrap_or_default();
+    chat::normalize_approval_policy(&configured).to_owned()
+}
+
 fn fallback_title_from_input(text: &str) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = clean.chars().take(48).collect();
@@ -2810,6 +2830,21 @@ fn resolve_dispatch_workspace_paths(
 }
 
 #[tauri::command]
+async fn set_conversation_approval_policy(
+    state: State<'_, AppState>,
+    host: String,
+    cascade_id: String,
+    effective_policy: String,
+) -> CommandResult<bool> {
+    Box::pin(async {
+        let sess = session(&state, &host).await?;
+        chat::sync_conversation_approval_policy(&sess.remote, &cascade_id, &effective_policy).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_message(
     app: AppHandle,
@@ -2823,6 +2858,7 @@ async fn dispatch_message(
     effort: Option<String>,
     workspace_id: Option<String>,
     workspace_paths: Option<Vec<String>>,
+    approval_policy: Option<String>,
 ) -> CommandResult<String> {
     Box::pin(async {
         let existing_cascade = cascade_id
@@ -2918,12 +2954,21 @@ async fn dispatch_message(
             }
         }
 
+        let effective_policy = resolve_effective_approval_policy(&state, approval_policy).await;
+        let _ = chat::sync_conversation_approval_policy(
+            &session.remote,
+            &cascade_id,
+            &effective_policy,
+        )
+        .await;
+
         let opts = chat::SendOptions {
             images: images.unwrap_or_default(),
             effort: effort
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             response_language: configured_response_language(&state).await,
+            approval_policy: Some(effective_policy),
         };
         chat::dispatch_message(&session.remote, &cascade_id, &model, text, opts).await?;
         Ok(cascade_id)
@@ -3228,6 +3273,7 @@ async fn send_message(
             effort: normalize_optional_effort(effort),
             response_language: configured_response_language(&state).await,
             images: images.unwrap_or_default(),
+            approval_policy: None,
         };
         chat::send_message_in_roots(
             &session.remote,
@@ -3361,6 +3407,7 @@ async fn edit_and_resend(
     project: Option<String>,
     images: Option<Vec<chat::ImageAttachment>>,
     effort: Option<String>,
+    approval_policy: Option<String>,
     channel: Channel<chat::ChatEvent>,
 ) -> CommandResult<chat::EditResendResult> {
     Box::pin(async {
@@ -3391,10 +3438,12 @@ async fn edit_and_resend(
                 .unwrap_or_default(),
         };
 
+        let effective_policy = resolve_effective_approval_policy(&state, approval_policy).await;
         let opts = chat::SendOptions {
             effort: normalize_optional_effort(effort),
             response_language: configured_response_language(&state).await,
             images: images.unwrap_or_default(),
+            approval_policy: Some(effective_policy),
         };
         let result = chat_ops::edit_and_resend_streaming(
             &session.remote,
@@ -6796,6 +6845,7 @@ fn main() {
             list_conversations,
             load_conversation,
             update_conversation,
+            set_conversation_approval_policy,
             search_conversations,
             search_conversation_bodies,
             delete_conversation,

@@ -3161,6 +3161,51 @@ pub async fn update_conversation(
     }
 }
 
+pub fn normalize_approval_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto_all" => "auto_all",
+        "auto_safe" => "auto_safe",
+        _ => "ask",
+    }
+}
+
+pub fn approval_policy_to_permission_preset(effective_policy: &str) -> &'static str {
+    match normalize_approval_policy(effective_policy) {
+        "auto_all" => "AGENT_PERMISSION_PRESET_TURBO",
+        _ => "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+    }
+}
+
+pub async fn sync_conversation_approval_policy(
+    remote: &Remote,
+    cascade_id: &str,
+    effective_policy: &str,
+) -> Result<bool> {
+    let cascade_id = validate_cascade_id(cascade_id)?;
+    let preset = approval_policy_to_permission_preset(effective_policy);
+    match remote
+        .unary(
+            "UpdateConversationAnnotations",
+            json!({
+                "cascadeId": cascade_id,
+                "annotations": {
+                    "permissionPreset": preset,
+                },
+                "mergeAnnotations": true,
+            }),
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            crate::logging::info(&format!(
+                "UpdateConversationAnnotations permissionPreset={preset} skipped for {cascade_id}: {err:#}"
+            ));
+            Ok(false)
+        }
+    }
+}
+
 pub fn parse_search_conversations(response: &Value) -> Vec<ConversationSummary> {
     let from_traj = parse_conversations(response, None);
     let from_product = parse_product_conversations(response);
@@ -4870,6 +4915,10 @@ pub struct PendingApproval {
     pub supports_scope: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<AskQuestionEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_name: Option<String>,
 }
 
 fn parse_ask_questions(spec: &Value, step: &Value) -> Option<Vec<AskQuestionEntry>> {
@@ -4951,6 +5000,8 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
     let mut path_uri = None;
     let mut supports_scope = false;
     let mut questions = None;
+    let mut permission_action = None;
+    let mut shell_name = None;
     let detail = match variant.as_str() {
         "runCommand" => {
             let command = &step["runCommand"];
@@ -4965,6 +5016,14 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
         }
         "permission" => {
             supports_scope = true;
+            permission_action = spec
+                .pointer("/resource/action")
+                .and_then(string)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            shell_name = string(&spec["shellName"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             string(&spec["resource"]["target"])
                 .or_else(|| string(&spec["actionDescription"]))
                 .or_else(|| string(&spec["reason"]))
@@ -4990,6 +5049,8 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
         path_uri: path_uri.map(str::to_owned),
         supports_scope,
         questions,
+        permission_action: permission_action.map(str::to_owned),
+        shell_name: shell_name.map(str::to_owned),
     })
 }
 
@@ -5495,7 +5556,7 @@ async fn resolve_slash_command_dispatch(
         }
     }
 
-    let base_config = chat_ops::build_cascade_config(model, None, None)?;
+    let base_config = chat_ops::build_cascade_config(model, None, None, None)?;
     let commands_resp = timeout(
         Duration::from_secs(6),
         remote.unary(
@@ -5612,6 +5673,7 @@ async fn send_user_message_with_slash_support(
                         model,
                         None,
                         opts.response_language.as_deref(),
+                        opts.approval_policy.as_deref(),
                     )?;
                     chat_ops::send_user_cascade_message_with_fallback(
                         remote,
@@ -5645,6 +5707,7 @@ pub async fn dispatch_message(
         model,
         opts.effort.as_deref(),
         opts.response_language.as_deref(),
+        opts.approval_policy.as_deref(),
     )?;
     let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
 
@@ -6472,6 +6535,7 @@ pub async fn send_message_in_roots(
         model,
         opts.effort.as_deref(),
         opts.response_language.as_deref(),
+        opts.approval_policy.as_deref(),
     )?;
     // Validate input and image attachments before opening the stream.
     let _ = chat_ops::build_send_user_message_payload(cascade, &input, config.clone(), &opts)?;
@@ -6931,6 +6995,8 @@ mod tests {
                     path_uri: path_uri.map(str::to_owned),
                     supports_scope,
                     questions: None,
+                    permission_action: None,
+                    shell_name: None,
                 })
             );
             let from_snapshot = approvals.clone();
@@ -9040,5 +9106,211 @@ mod tests {
             }
             _ => panic!("expected HistorySegment::Task"),
         }
+    }
+
+    #[test]
+    fn parses_v2_permission_action_and_shell_name_with_camel_case_json() {
+        let step = json!({
+            "requestedInteraction": {
+                "permission": {
+                    "resource": {
+                        "target": "rm -rf /tmp/demo",
+                        "action": "command"
+                    },
+                    "shellName": "zsh"
+                }
+            }
+        });
+        let approval = pending_approval("traj-v2", 9, &step).expect("permission approval");
+        assert_eq!(approval.variant, "permission");
+        assert!(approval.supports_scope);
+        assert_eq!(approval.detail.as_deref(), Some("rm -rf /tmp/demo"));
+        assert_eq!(approval.permission_action.as_deref(), Some("command"));
+        assert_eq!(approval.shell_name.as_deref(), Some("zsh"));
+
+        let encoded = serde_json::to_value(&approval).unwrap();
+        assert_eq!(encoded["permissionAction"], "command");
+        assert_eq!(encoded["shellName"], "zsh");
+
+        // Omitted when absent or whitespace-only
+        let empty_meta_step = json!({
+            "requestedInteraction": {
+                "permission": {
+                    "resource": {
+                        "target": "/repo/src/lib.rs",
+                        "action": "   "
+                    },
+                    "shellName": ""
+                }
+            }
+        });
+        let minimal = pending_approval("traj-v2", 10, &empty_meta_step).unwrap();
+        assert_eq!(minimal.permission_action, None);
+        assert_eq!(minimal.shell_name, None);
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("permissionAction").is_none());
+        assert!(minimal_json.get("shellName").is_none());
+    }
+
+    #[test]
+    fn maps_approval_policy_to_permission_preset_case_insensitively() {
+        assert_eq!(
+            approval_policy_to_permission_preset("auto_all"),
+            "AGENT_PERMISSION_PRESET_TURBO"
+        );
+        assert_eq!(
+            approval_policy_to_permission_preset("  AUTO_ALL "),
+            "AGENT_PERMISSION_PRESET_TURBO"
+        );
+        assert_eq!(
+            approval_policy_to_permission_preset("ask"),
+            "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+        );
+        assert_eq!(
+            approval_policy_to_permission_preset("auto_safe"),
+            "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+        );
+        assert_eq!(
+            approval_policy_to_permission_preset("unknown_policy"),
+            "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+        );
+        assert_eq!(
+            approval_policy_to_permission_preset(""),
+            "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_conversation_approval_policy_sends_merged_annotations_and_degrades_gracefully() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+        let seen: Arc<StdMutex<Vec<(String, Value)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let method = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                seen_clone.lock().unwrap().push((method, payload.clone()));
+
+                let (status, reply) = if payload["cascadeId"] == "conv-legacy" {
+                    (
+                        "400 Bad Request",
+                        json!({"message": "invalid_argument: unknown field \"permissionPreset\""}),
+                    )
+                } else {
+                    ("200 OK", json!({}))
+                };
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let synced_turbo = timeout(
+            Duration::from_secs(5),
+            sync_conversation_approval_policy(&remote, "conv-turbo", "AUTO_ALL"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(synced_turbo);
+
+        let synced_review = timeout(
+            Duration::from_secs(5),
+            sync_conversation_approval_policy(&remote, "conv-safe", "auto_safe"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(synced_review);
+
+        // Legacy LS error degrades cleanly to Ok(false) without failing caller
+        let synced_legacy = timeout(
+            Duration::from_secs(5),
+            sync_conversation_approval_policy(&remote, "conv-legacy", "auto_all"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!synced_legacy);
+
+        // Invalid cascade ID still returns Err without invoking RPC
+        assert!(
+            sync_conversation_approval_policy(&remote, "   ", "ask")
+                .await
+                .is_err()
+        );
+        assert!(
+            sync_conversation_approval_policy(&remote, "bad\nid", "ask")
+                .await
+                .is_err()
+        );
+
+        server.abort();
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "UpdateConversationAnnotations");
+        assert_eq!(
+            recorded[0].1,
+            json!({
+                "cascadeId": "conv-turbo",
+                "annotations": { "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO" },
+                "mergeAnnotations": true
+            })
+        );
+        assert_eq!(recorded[1].0, "UpdateConversationAnnotations");
+        assert_eq!(
+            recorded[1].1,
+            json!({
+                "cascadeId": "conv-safe",
+                "annotations": { "permissionPreset": "AGENT_PERMISSION_PRESET_REQUEST_REVIEW" },
+                "mergeAnnotations": true
+            })
+        );
+        assert_eq!(recorded[2].0, "UpdateConversationAnnotations");
+        assert_eq!(
+            recorded[2].1,
+            json!({
+                "cascadeId": "conv-legacy",
+                "annotations": { "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO" },
+                "mergeAnnotations": true
+            })
+        );
     }
 }

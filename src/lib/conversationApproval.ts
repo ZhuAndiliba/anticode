@@ -21,6 +21,8 @@ export type ApprovalDecisionItem = {
   variant: string;
   commandLine?: string | null;
   pathUri?: string | null;
+  permissionAction?: string | null;
+  shellName?: string | null;
 };
 
 export type ApprovalStorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -36,6 +38,34 @@ export const NON_AUTO_APPROVABLE_VARIANTS: ReadonlySet<string> = new Set([
   "askQuestion",
   "deploy",
   "elicitation",
+]);
+
+/**
+ * High-risk legacy approval variants that require manual confirmation under `auto_safe`.
+ */
+export const HIGH_RISK_APPROVAL_VARIANTS: ReadonlySet<string> = new Set([
+  "runCommand",
+  "sendCommandInput",
+  "runExtensionCode",
+  "executeBrowserJavascript",
+]);
+
+/**
+ * Permissions V2 (`variant === "permission"`) resource actions explicitly allowed
+ * under `auto_safe` when no shell execution is involved. Missing or unknown actions
+ * fail closed to manual confirmation.
+ */
+export const AUTO_SAFE_PERMISSION_ACTIONS: ReadonlySet<string> = new Set([
+  "read_file",
+  "write_file",
+  "edit_file",
+  "list_dir",
+  "view_file",
+  "search",
+  "grep",
+  "find",
+  "mcp",
+  "read_url",
 ]);
 
 const NEW_CHAT_KEY = "__new__";
@@ -375,7 +405,15 @@ export function shouldAutoApproveItem(item: ApprovalDecisionItem, policy: Approv
   if (isNonAutoApprovableVariant(item.variant)) return false;
   if (policy === "ask") return false;
   if (policy === "auto_safe") {
-    return item.variant !== "runCommand";
+    if (HIGH_RISK_APPROVAL_VARIANTS.has(item.variant)) return false;
+    if (item.variant === "permission") {
+      if (typeof item.shellName === "string" && item.shellName.trim().length > 0) {
+        return false;
+      }
+      const action = (item.permissionAction ?? "").trim().toLowerCase();
+      return AUTO_SAFE_PERMISSION_ACTIONS.has(action);
+    }
+    return true;
   }
   return policy === "auto_all";
 }
@@ -429,4 +467,162 @@ export function hasNewManualApproval<T>(
   if (prevApprovals.length === 0) return true;
   const prevKeys = new Set(prevApprovals.map(keyOf));
   return requireManual.some((item) => !prevKeys.has(keyOf(item)));
+}
+
+const ACTIVE_HISTORY_APPROVAL_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "background",
+  "waiting",
+]);
+
+export type ChatApprovalCacheEntry = {
+  host: string;
+  project: string;
+  cascadeId: string;
+  pending?: boolean;
+  approvalCount?: number;
+};
+
+export type HistoryApprovalEntry = {
+  host: string;
+  cascadeId: string;
+  status?: string | null;
+};
+
+export type GlobalApprovalSyncTarget = {
+  host: string;
+  cascadeId: string;
+  reevaluateProjects: string[];
+};
+
+/**
+ * Collects all persisted conversations that inherit the global default approval policy
+ * (not overridden) and need LS resyncing and/or pending-approval re-evaluation when the
+ * global default changes:
+ * - the currently selected conversation (if persisted and inheriting default);
+ * - any cached conversation across projects/hosts that is pending or has pending approvals;
+ * - any active (`running` / `background` / `waiting`) conversation from online host history.
+ */
+export function collectGlobalApprovalSyncTargets(params: {
+  overrides: ConversationApprovalOverrides;
+  globalDefault?: ApprovalPolicy | string | null;
+  active?: { host: string; project: string; cascadeId: string } | null;
+  cachedChats?: readonly ChatApprovalCacheEntry[];
+  historyItems?: readonly HistoryApprovalEntry[];
+}): GlobalApprovalSyncTarget[] {
+  const targetMap = new Map<
+    string,
+    { host: string; cascadeId: string; reevaluateProjects: Set<string> }
+  >();
+
+  const addTarget = (host: string, cascadeId: string, reevaluateProject?: string) => {
+    if (!host || !isPersistedApprovalCascadeId(cascadeId)) return;
+    const resolved = resolveConversationApprovalPolicy(
+      params.overrides,
+      host,
+      cascadeId,
+      params.globalDefault,
+    );
+    if (resolved.isOverridden) return;
+    const key = conversationApprovalKey(host, cascadeId);
+    if (!key) return;
+    let entry = targetMap.get(key);
+    if (!entry) {
+      entry = { host, cascadeId, reevaluateProjects: new Set<string>() };
+      targetMap.set(key, entry);
+    }
+    if (reevaluateProject !== undefined) {
+      entry.reevaluateProjects.add(reevaluateProject);
+    }
+  };
+
+  if (params.active) {
+    addTarget(params.active.host, params.active.cascadeId);
+  }
+
+  for (const chat of params.cachedChats ?? []) {
+    const hasApprovals = (chat.approvalCount ?? 0) > 0;
+    if (chat.pending || hasApprovals) {
+      addTarget(chat.host, chat.cascadeId, hasApprovals ? chat.project : undefined);
+    }
+  }
+
+  for (const item of params.historyItems ?? []) {
+    const status = (item.status ?? "").trim().toLowerCase();
+    if (ACTIVE_HISTORY_APPROVAL_STATUSES.has(status)) {
+      addTarget(item.host, item.cascadeId);
+    }
+  }
+
+  const results: GlobalApprovalSyncTarget[] = [];
+  for (const entry of targetMap.values()) {
+    results.push({
+      host: entry.host,
+      cascadeId: entry.cascadeId,
+      reevaluateProjects: [...entry.reevaluateProjects],
+    });
+  }
+  return results;
+}
+
+/**
+ * Serializes LS conversation approval policy sync calls per `(host, cascadeId)` and
+ * coalesces rapid bursts so only the latest target policy is sent once the in-flight
+ * RPC finishes, preventing out-of-order overwrites on high-latency hosts.
+ */
+export function createConversationApprovalSyncQueue(
+  send: (host: string, cascadeId: string, effectivePolicy: ApprovalPolicy) => Promise<unknown>,
+): {
+  enqueue: (host: string, cascadeId: string, effectivePolicy: ApprovalPolicy) => void;
+  clearConversation: (host: string, cascadeId: string) => void;
+  clearHost: (host: string) => void;
+} {
+  const inflight = new Set<string>();
+  const pending = new Map<string, { host: string; cascadeId: string; policy: ApprovalPolicy }>();
+
+  async function drain(key: string): Promise<void> {
+    inflight.add(key);
+    try {
+      while (true) {
+        const next = pending.get(key);
+        if (!next) break;
+        pending.delete(key);
+        try {
+          await send(next.host, next.cascadeId, next.policy);
+        } catch {
+          // Best-effort sync: errors must not stall later updates for the same conversation
+        }
+      }
+    } finally {
+      inflight.delete(key);
+      if (pending.has(key)) {
+        void drain(key);
+      }
+    }
+  }
+
+  return {
+    enqueue(host: string, cascadeId: string, effectivePolicy: ApprovalPolicy) {
+      if (!host || !isPersistedApprovalCascadeId(cascadeId)) return;
+      const key = conversationApprovalKey(host, cascadeId);
+      if (!key) return;
+      pending.set(key, { host, cascadeId, policy: effectivePolicy });
+      if (!inflight.has(key)) {
+        void drain(key);
+      }
+    },
+    clearConversation(host: string, cascadeId: string) {
+      const key = conversationApprovalKey(host, cascadeId);
+      if (key) pending.delete(key);
+    },
+    clearHost(host: string) {
+      if (!host) return;
+      for (const key of [...pending.keys()]) {
+        const parsed = parseConversationApprovalKey(key);
+        if (parsed && parsed[0] === host) {
+          pending.delete(key);
+        }
+      }
+    },
+  };
 }

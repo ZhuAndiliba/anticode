@@ -74,11 +74,14 @@ import { allowExitAfterDraftSave, createDraftRestoreGate, createDraftSaveReporte
 import { findConversationBodyHit, type ConversationBodyHit } from "./lib/conversationSearch";
 import {
   clearHostConversationApprovalOverrides,
+  collectGlobalApprovalSyncTargets,
   conversationApprovalKey,
   copyConversationApprovalOverride,
+  createConversationApprovalSyncQueue,
   deleteConversationApprovalOverrides,
   evaluateConversationApprovals,
   hasNewManualApproval,
+  isPersistedApprovalCascadeId,
   loadConversationApprovalOverrides,
   migrateConversationApprovalOverride,
   normalizeApprovalPolicy,
@@ -86,8 +89,11 @@ import {
   resolveConversationApprovalPolicy,
   saveConversationApprovalOverrides,
   setConversationApprovalOverride,
+  type ApprovalPolicy,
+  type ChatApprovalCacheEntry,
   type ConversationApprovalOverride,
   type ConversationApprovalOverrides,
+  type HistoryApprovalEntry,
 } from "./lib/conversationApproval";
 import { captureVirtualReadingAnchor, createTemporaryCascadeId, isTemporaryCascadeId, messageReadingIds, migrateConversationNavigation, NEW_CHAT_KEY, persistedCascadeId, pruneConversationNavigation, readingScrollIntent, readingScrollPlan, readingTailStamp, sameConversation, shouldUnanchorOnUserInput, stableVirtualMessageKeys, virtualReadingOffsetOf, visitConversation, type ConversationLocation, type ReadingFolds, type ReadingPosition, type ReadingViewport } from "./lib/readingPosition";
 import {
@@ -736,6 +742,25 @@ function makeUid(prefix: string): string {
 const makeChatKey = (host: string, path: string, cascadeId: string) =>
   JSON.stringify([host, path, cascadeId || NEW_CHAT_KEY]);
 
+function parseChatKey(key: string): [host: string, path: string, cascadeId: string] | null {
+  if (!key) return null;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string"
+    ) {
+      return [parsed[0], parsed[1], parsed[2]];
+    }
+  } catch {
+    // Ignore malformed key
+  }
+  return null;
+}
+
 const makeProjectScopeKey = (host: string, project: string) => JSON.stringify([host, normalizePath(project)]);
 
 const makeUnreadKey = (host: string, cascadeId: string) => `${host}::${cascadeId}`;
@@ -1350,6 +1375,22 @@ function App() {
   const slashFetchInflight = new Set<string>();
   const historySyncInflight = new Set<string>();
   const autoApprovedByConversation = new Map<string, Set<string>>();
+  const conversationApprovalSyncQueue = createConversationApprovalSyncQueue(
+    async (host, cascadeId, effectivePolicy) => {
+      if (
+        !host ||
+        !isPersistedApprovalCascadeId(cascadeId) ||
+        sessions[hostKey(host)]?.phase !== "online"
+      ) {
+        return;
+      }
+      await invoke<boolean>("set_conversation_approval_policy", {
+        host,
+        cascadeId,
+        effectivePolicy,
+      });
+    },
+  );
 
   function updateConversationApprovalOverrides(
     updater: (prev: ConversationApprovalOverrides) => ConversationApprovalOverrides,
@@ -1385,6 +1426,7 @@ function App() {
     for (const cascadeId of deleted) {
       const convKey = conversationApprovalKey(host, cascadeId);
       if (convKey) autoApprovedByConversation.delete(convKey);
+      conversationApprovalSyncQueue.clearConversation(host, cascadeId);
     }
     updateConversationApprovalOverrides((prev) =>
       deleteConversationApprovalOverrides(prev, host, deleted),
@@ -1393,6 +1435,7 @@ function App() {
 
   function clearHostConversationApprovals(host: string) {
     if (!host) return;
+    conversationApprovalSyncQueue.clearHost(host);
     for (const convKey of [...autoApprovedByConversation.keys()]) {
       const parsed = parseConversationApprovalKey(convKey);
       if (parsed && parsed[0] === host) {
@@ -1596,17 +1639,126 @@ function App() {
     ),
   );
 
+  function syncConversationApprovalToLs(
+    host: string,
+    cascadeId: string,
+    effectivePolicy: ApprovalPolicy,
+  ) {
+    if (
+      !host ||
+      !isPersistedApprovalCascadeId(cascadeId) ||
+      sessions[hostKey(host)]?.phase !== "online"
+    ) {
+      return;
+    }
+    conversationApprovalSyncQueue.enqueue(host, cascadeId, effectivePolicy);
+  }
+
+  function reevaluateActiveConversationApprovals(
+    host: string,
+    project: string,
+    cascadeId: string,
+  ) {
+    if (
+      !host ||
+      !isPersistedApprovalCascadeId(cascadeId) ||
+      sessions[hostKey(host)]?.phase !== "online"
+    ) {
+      return;
+    }
+    const key = makeChatKey(host, project, cascadeId);
+    const currentApprovals = chats[key]?.approvals ?? [];
+    if (currentApprovals.length > 0) {
+      enforceConversationApprovalPolicy(
+        host,
+        project,
+        cascadeId,
+        currentApprovals,
+        currentApprovals,
+      );
+    }
+  }
+
   function setActiveConversationApprovalPolicy(nextOverride: ConversationApprovalOverride) {
     const host = selectedHost();
     if (!host) return;
+    const project = selectedPath();
     const currentCascade = selectedCascade();
-    const cascadeId = currentCascade || ensureTempCascade(host, selectedPath(), false);
+    const cascadeId = currentCascade || ensureTempCascade(host, project, false);
     if (!cascadeId) return;
     if (!currentCascade) selectCascade(cascadeId);
     updateConversationApprovalOverrides((prev) =>
       setConversationApprovalOverride(prev, host, cascadeId, nextOverride),
     );
+    if (isPersistedApprovalCascadeId(cascadeId)) {
+      const { effectivePolicy } = resolveConversationApprovalPolicy(
+        conversationApprovalOverrides(),
+        host,
+        cascadeId,
+        settings().approvalPolicy,
+      );
+      syncConversationApprovalToLs(host, cascadeId, effectivePolicy);
+      reevaluateActiveConversationApprovals(host, project, cascadeId);
+    }
   }
+
+  createEffect(
+    on(
+      globalApprovalPolicy,
+      (nextGlobalPolicy) => {
+        const overrides = conversationApprovalOverrides();
+        const activeHost = selectedHost();
+        const activeProject = selectedPath();
+        const activeCascade = selectedCascade();
+
+        const cachedChats: ChatApprovalCacheEntry[] = [];
+        for (const [key, entry] of Object.entries(chats)) {
+          if (!entry) continue;
+          const parsed = parseChatKey(key);
+          if (!parsed) continue;
+          const [host, project, cascadeId] = parsed;
+          cachedChats.push({
+            host,
+            project,
+            cascadeId,
+            pending: Boolean(entry.pending),
+            approvalCount: entry.approvals?.length ?? 0,
+          });
+        }
+
+        const historyItems: HistoryApprovalEntry[] = [];
+        for (const host of hosts()) {
+          if (sessions[hostKey(host.alias)]?.phase !== "online") continue;
+          const items = history[hostKey(host.alias)]?.items ?? [];
+          for (const item of items) {
+            historyItems.push({
+              host: host.alias,
+              cascadeId: item.cascadeId,
+              status: item.status,
+            });
+          }
+        }
+
+        const targets = collectGlobalApprovalSyncTargets({
+          overrides,
+          globalDefault: nextGlobalPolicy,
+          active: activeHost
+            ? { host: activeHost, project: activeProject, cascadeId: activeCascade }
+            : null,
+          cachedChats,
+          historyItems,
+        });
+
+        for (const target of targets) {
+          syncConversationApprovalToLs(target.host, target.cascadeId, nextGlobalPolicy);
+          for (const project of target.reevaluateProjects) {
+            reevaluateActiveConversationApprovals(target.host, project, target.cascadeId);
+          }
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   const activeTempByProject = new Map<string, string>();
   const activePersistedCascade = () => persistedCascadeId(selectedCascade());
@@ -7255,6 +7407,12 @@ function App() {
         host === selectedHost() && activeWorkspace() && normalizePath(activeWorkspace()!.primaryPath) === normalizePath(project)
           ? activeWorkspace()
           : hostWorkspaces(host).find((w) => normalizePath(w.primaryPath) === normalizePath(project));
+      const { effectivePolicy: sentApprovalPolicy } = resolveConversationApprovalPolicy(
+        conversationApprovalOverrides(),
+        host,
+        initialCascade,
+        settings().approvalPolicy,
+      );
       const returnedCascadeId = await invoke<string>("dispatch_message", {
         host,
         project,
@@ -7265,6 +7423,7 @@ function App() {
         effort: params.effort ?? (selectedEffort() || null),
         workspaceId: ws?.id ?? null,
         workspacePaths: ws?.paths.length ? ws.paths : project ? [project] : null,
+        approvalPolicy: sentApprovalPolicy,
       });
       if (epochs.get(host) !== epoch) return false;
       if (returnedCascadeId && returnedCascadeId !== backendCascadeId) {
@@ -7310,6 +7469,18 @@ function App() {
             selectCascade(returnedCascadeId);
           }
         });
+      }
+      const targetCascadeId = returnedCascadeId || backendCascadeId;
+      if (targetCascadeId && isPersistedApprovalCascadeId(targetCascadeId)) {
+        const { effectivePolicy: latestApprovalPolicy } = resolveConversationApprovalPolicy(
+          conversationApprovalOverrides(),
+          host,
+          targetCascadeId,
+          settings().approvalPolicy,
+        );
+        if (latestApprovalPolicy !== sentApprovalPolicy) {
+          syncConversationApprovalToLs(host, targetCascadeId, latestApprovalPolicy);
+        }
       }
       void loadHistory(host, epoch);
       return true;
@@ -7377,6 +7548,12 @@ function App() {
     let lastReplyText = "";
     let succeeded = false;
     let refreshAfterResend = false;
+    const { effectivePolicy: sentApprovalPolicy } = resolveConversationApprovalPolicy(
+      conversationApprovalOverrides(),
+      host,
+      cascadeId,
+      settings().approvalPolicy,
+    );
 
     function startEditTarget(id: string) {
       if (targetStarted) return;
@@ -7384,6 +7561,17 @@ function App() {
       finalCascadeId = id;
       if (id && id !== cascadeId) {
         copyConversationApproval(host, cascadeId, id);
+      }
+      if (id && isPersistedApprovalCascadeId(id)) {
+        const { effectivePolicy: latestApprovalPolicy } = resolveConversationApprovalPolicy(
+          conversationApprovalOverrides(),
+          host,
+          id,
+          settings().approvalPolicy,
+        );
+        if (latestApprovalPolicy !== sentApprovalPolicy) {
+          syncConversationApprovalToLs(host, id, latestApprovalPolicy);
+        }
       }
       const nextKey = makeChatKey(host, project, id);
       const showTarget = chatKey() === sourceKey;
@@ -7484,6 +7672,7 @@ function App() {
         project: project || null,
         images: imagePayload.length > 0 ? imagePayload : null,
         effort: selectedEffort() || null,
+        approvalPolicy: sentApprovalPolicy,
         channel,
       });
       if (epochs.get(host) === epoch && result.cascadeId) {

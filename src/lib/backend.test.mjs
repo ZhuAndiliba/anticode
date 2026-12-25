@@ -27,6 +27,7 @@ test("LOCAL_ONLY_COMMANDS keeps remote control and window shell commands local",
   assert.equal(LOCAL_ONLY_COMMANDS.has("plugin_invoke_capability"), true);
   assert.equal(LOCAL_ONLY_COMMANDS.has("sidebar"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("send_message"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("set_conversation_approval_policy"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("terminal_open"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("git_status"), false);
 });

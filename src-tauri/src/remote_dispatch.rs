@@ -280,6 +280,15 @@ async fn dispatch_inner(
             )
             .await,
         ),
+        "set_conversation_approval_policy" => to_json(
+            set_conversation_approval_policy(
+                state,
+                arg(args, "host")?,
+                arg(args, "cascadeId")?,
+                arg(args, "effectivePolicy")?,
+            )
+            .await,
+        ),
         "search_conversations" => {
             to_json(search_conversations(state, arg(args, "host")?, arg(args, "query")?).await)
         }
@@ -316,6 +325,7 @@ async fn dispatch_inner(
                 opt_arg(args, "effort")?,
                 opt_arg(args, "workspaceId")?,
                 opt_arg(args, "workspacePaths")?,
+                opt_arg(args, "approvalPolicy")?,
             )
             .await,
         ),
@@ -349,6 +359,7 @@ async fn dispatch_inner(
                 opt_arg(args, "project")?,
                 opt_arg(args, "images")?,
                 opt_arg(args, "effort")?,
+                opt_arg(args, "approvalPolicy")?,
                 stream_channel(stream_tx),
             )
             .await,
@@ -833,6 +844,7 @@ mod tests {
             "ls_status",
             "ls_fetch_official_releases",
             "read_project_file_binary",
+            "set_conversation_approval_policy",
         ] {
             assert!(
                 seen.contains(required),

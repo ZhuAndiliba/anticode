@@ -1105,6 +1105,7 @@ impl MobileSessionBridge {
             effort,
             response_language: None,
             images,
+            approval_policy: None,
         };
         self.backend
             .dispatch_message(host.clone(), cascade_id.clone(), model, text, opts)
@@ -6474,6 +6475,8 @@ mod tests {
             path_uri: None,
             supports_scope: false,
             questions: None,
+            permission_action: None,
+            shell_name: None,
         };
         let entry = PendingInteractionEntry {
             request_id: "traj-1:4:runCommand".into(),
@@ -6523,6 +6526,8 @@ mod tests {
                 ],
                 is_multi_select: false,
             }]),
+            permission_action: None,
+            shell_name: None,
         };
         let q_entry = PendingInteractionEntry {
             request_id: "traj-2:5:askQuestion".into(),

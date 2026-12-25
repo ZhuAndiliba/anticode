@@ -25,6 +25,8 @@ export type PendingApproval = {
   pathUri: string | null;
   supportsScope: boolean;
   questions?: AskQuestionEntry[];
+  permissionAction?: string | null;
+  shellName?: string | null;
 };
 
 type Scope = keyof typeof t.approval.scopes;

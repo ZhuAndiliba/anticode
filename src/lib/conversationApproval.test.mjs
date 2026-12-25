@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AUTO_SAFE_PERMISSION_ACTIONS,
   CONVERSATION_APPROVAL_STORAGE_KEY,
+  HIGH_RISK_APPROVAL_VARIANTS,
   clearHostConversationApprovalOverrides,
+  collectGlobalApprovalSyncTargets,
   conversationApprovalKey,
   copyConversationApprovalOverride,
+  createConversationApprovalSyncQueue,
   deleteConversationApprovalOverrides,
   evaluateConversationApprovals,
   hasNewManualApproval,
@@ -237,13 +241,114 @@ test("enforces Host safety boundary: NEVER auto-approves askQuestion, deploy, or
   // Policy matrix for other tool variants
   assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "ask"), false);
   assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "ls" }, "ask"), false);
+  assert.equal(
+    shouldAutoApproveItem({ variant: "permission", permissionAction: "read_file" }, "ask"),
+    false,
+  );
 
   assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_safe"), true);
   assert.equal(shouldAutoApproveItem({ variant: "mcp" }, "auto_safe"), true);
-  assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "rm -rf /tmp/x" }, "auto_safe"), false);
+  assert.equal(shouldAutoApproveItem({ variant: "readUrlContent" }, "auto_safe"), true);
+  for (const variant of [
+    "runCommand",
+    "sendCommandInput",
+    "runExtensionCode",
+    "executeBrowserJavascript",
+  ]) {
+    assert.equal(HIGH_RISK_APPROVAL_VARIANTS.has(variant), true);
+    assert.equal(
+      shouldAutoApproveItem({ variant, commandLine: "rm -rf /tmp/x" }, "auto_safe"),
+      false,
+      `${variant} must require manual confirmation under auto_safe`,
+    );
+    assert.equal(
+      shouldAutoApproveItem({ variant, commandLine: "npm test" }, "auto_all"),
+      true,
+      `${variant} must auto-approve under auto_all`,
+    );
+  }
 
   assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_all"), true);
-  assert.equal(shouldAutoApproveItem({ variant: "runCommand", commandLine: "npm test" }, "auto_all"), true);
+  assert.equal(
+    shouldAutoApproveItem(
+      { variant: "permission", permissionAction: "command", shellName: "zsh" },
+      "auto_all",
+    ),
+    true,
+  );
+  assert.equal(shouldAutoApproveItem({ variant: "permission" }, "auto_all"), true);
+});
+
+test("auto_safe enforces fail-closed Permissions V2 filtering on permissionAction and shellName", () => {
+  // Routine safe actions without shell execution are auto-approved
+  const safeActions = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "view_file",
+    "search",
+    "grep",
+    "find",
+    "mcp",
+    "read_url",
+  ];
+  for (const action of safeActions) {
+    assert.equal(AUTO_SAFE_PERMISSION_ACTIONS.has(action), true);
+    assert.equal(
+      shouldAutoApproveItem({ variant: "permission", permissionAction: action }, "auto_safe"),
+      true,
+      `permissionAction=${action} should auto-approve under auto_safe`,
+    );
+    assert.equal(
+      shouldAutoApproveItem(
+        { variant: "permission", permissionAction: `  ${action.toUpperCase()}  `, shellName: "   " },
+        "auto_safe",
+      ),
+      true,
+      `normalized permissionAction=${action} with blank shellName should auto-approve under auto_safe`,
+    );
+    assert.equal(
+      shouldAutoApproveItem(
+        { variant: "permission", permissionAction: action, shellName: "bash" },
+        "auto_safe",
+      ),
+      false,
+      `permissionAction=${action} with non-empty shellName must be blocked under auto_safe`,
+    );
+  }
+
+  // High-risk, unknown, or missing actions fail closed under auto_safe
+  const blockedActions = [
+    "command",
+    "COMMAND",
+    "unsandboxed",
+    "execute_url",
+    "run_command",
+    "shell",
+    "unknown_future_action",
+    "",
+    "   ",
+    null,
+    undefined,
+  ];
+  for (const action of blockedActions) {
+    assert.equal(
+      shouldAutoApproveItem({ variant: "permission", permissionAction: action }, "auto_safe"),
+      false,
+      `permissionAction=${String(action)} must fail closed under auto_safe`,
+    );
+    assert.equal(
+      shouldAutoApproveItem({ variant: "permission", permissionAction: action }, "auto_all"),
+      true,
+      `permissionAction=${String(action)} should auto-approve under auto_all`,
+    );
+    assert.equal(
+      shouldAutoApproveItem({ variant: "permission", permissionAction: action }, "ask"),
+      false,
+      `permissionAction=${String(action)} must require manual confirmation under ask`,
+    );
+  }
 });
 
 test("strictly isolates parallel conversations across same host and across different hosts", () => {
@@ -260,9 +365,12 @@ test("strictly isolates parallel conversations across same host and across diffe
     { id: "3", variant: "askQuestion" },
     { id: "4", variant: "deploy" },
     { id: "5", variant: "elicitation" },
+    { id: "6", variant: "permission", permissionAction: "read_file" },
+    { id: "7", variant: "permission", permissionAction: "command", shellName: "zsh" },
+    { id: "8", variant: "sendCommandInput" },
   ];
 
-  // Conversation A (local -> auto_all): auto-approves filePermission & runCommand, NEVER structured prompts
+  // Conversation A (local -> auto_all): auto-approves filePermission, runCommand, permission & sendCommandInput, NEVER structured prompts
   const resA = evaluateConversationApprovals({
     overrides,
     host: "local",
@@ -272,7 +380,7 @@ test("strictly isolates parallel conversations across same host and across diffe
   });
   assert.equal(resA.effectivePolicy, "auto_all");
   assert.equal(resA.isOverridden, true);
-  assert.deepEqual(resA.autoApprove.map((x) => x.id), ["1", "2"]);
+  assert.deepEqual(resA.autoApprove.map((x) => x.id), ["1", "2", "6", "7", "8"]);
   assert.deepEqual(resA.requireManual.map((x) => x.id), ["3", "4", "5"]);
 
   // Conversation B (local -> inherits global "ask"): NOTHING auto-approved, unaffected by conv-A!
@@ -286,9 +394,9 @@ test("strictly isolates parallel conversations across same host and across diffe
   assert.equal(resB.effectivePolicy, "ask");
   assert.equal(resB.isOverridden, false);
   assert.deepEqual(resB.autoApprove.map((x) => x.id), []);
-  assert.deepEqual(resB.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(resB.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5", "6", "7", "8"]);
 
-  // Conversation C (local -> auto_safe): auto-approves filePermission only, blocks runCommand & structured
+  // Conversation C (local -> auto_safe): auto-approves filePermission & safe permission only, blocks runCommand/sendCommandInput/shell permission & structured
   const resC = evaluateConversationApprovals({
     overrides,
     host: "local",
@@ -298,8 +406,8 @@ test("strictly isolates parallel conversations across same host and across diffe
   });
   assert.equal(resC.effectivePolicy, "auto_safe");
   assert.equal(resC.isOverridden, true);
-  assert.deepEqual(resC.autoApprove.map((x) => x.id), ["1"]);
-  assert.deepEqual(resC.requireManual.map((x) => x.id), ["2", "3", "4", "5"]);
+  assert.deepEqual(resC.autoApprove.map((x) => x.id), ["1", "6"]);
+  assert.deepEqual(resC.requireManual.map((x) => x.id), ["2", "3", "4", "5", "7", "8"]);
 
   // Same cascadeId "conv-A" on a different host ("ssh-prod" -> explicit "ask") stays completely isolated!
   const resRemoteA = evaluateConversationApprovals({
@@ -312,7 +420,7 @@ test("strictly isolates parallel conversations across same host and across diffe
   assert.equal(resRemoteA.effectivePolicy, "ask");
   assert.equal(resRemoteA.isOverridden, true);
   assert.deepEqual(resRemoteA.autoApprove.map((x) => x.id), []);
-  assert.deepEqual(resRemoteA.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(resRemoteA.requireManual.map((x) => x.id), ["1", "2", "3", "4", "5", "6", "7", "8"]);
 });
 
 test("detects newly arrived manual approvals even when an auto-approved item was already present", () => {
@@ -353,4 +461,120 @@ test("detects newly arrived manual approvals even when an auto-approved item was
     approvals: [autoFile, manualQuestion],
   });
   assert.equal(hasNewManualApproval([autoFile], tick4.requireManual, keyOf), true);
+});
+
+test("collectGlobalApprovalSyncTargets includes background, multi-host, and approval-pending inheriting conversations", () => {
+  let overrides = {};
+  overrides = setConversationApprovalOverride(overrides, "local", "conv-overridden", "auto_all", 10);
+  overrides = setConversationApprovalOverride(overrides, "ssh-prod", "conv-remote-pinned", "ask", 11);
+
+  const targets = collectGlobalApprovalSyncTargets({
+    overrides,
+    globalDefault: "ask",
+    // Current view is an overridden conversation (or temp draft), so background conversations must still be synced
+    active: { host: "local", project: "/repo-a", cascadeId: "conv-overridden" },
+    cachedChats: [
+      // Background running conversation inheriting default -> must sync LS
+      { host: "local", project: "/repo-b", cascadeId: "conv-bg-running", pending: true, approvalCount: 0 },
+      // Background conversation with pending approval cards (even if pending=false) -> must sync LS & re-evaluate
+      { host: "ssh-prod", project: "/srv/app", cascadeId: "conv-remote-approval", pending: false, approvalCount: 2 },
+      // Standalone project-less conversation with pending approval -> empty project string must be preserved
+      { host: "local", project: "", cascadeId: "conv-standalone", pending: true, approvalCount: 1 },
+      // Idle cached conversation with no approvals -> no redundant sync
+      { host: "local", project: "/repo-a", cascadeId: "conv-idle-cached", pending: false, approvalCount: 0 },
+      // Overridden conversation with approvals -> excluded (does not follow global default)
+      { host: "local", project: "/repo-a", cascadeId: "conv-overridden", pending: true, approvalCount: 1 },
+      // Temp draft -> excluded
+      { host: "local", project: "/repo-a", cascadeId: "__new__:draft-1", pending: true, approvalCount: 1 },
+    ],
+    historyItems: [
+      // Duplicate of conv-bg-running -> deduplicated into a single LS sync
+      { host: "local", cascadeId: "conv-bg-running", status: "running" },
+      // Uncached background & waiting conversations on another online host -> must sync LS
+      { host: "ssh-prod", cascadeId: "conv-remote-bg", status: "background" },
+      { host: "ssh-prod", cascadeId: "conv-remote-waiting", status: "WAITING" },
+      // Overridden running conversation on remote host -> excluded
+      { host: "ssh-prod", cascadeId: "conv-remote-pinned", status: "running" },
+      // Idle history item -> excluded
+      { host: "ssh-prod", cascadeId: "conv-remote-idle", status: "idle" },
+    ],
+  });
+
+  assert.deepEqual(targets, [
+    { host: "local", cascadeId: "conv-bg-running", reevaluateProjects: [] },
+    { host: "ssh-prod", cascadeId: "conv-remote-approval", reevaluateProjects: ["/srv/app"] },
+    { host: "local", cascadeId: "conv-standalone", reevaluateProjects: [""] },
+    { host: "ssh-prod", cascadeId: "conv-remote-bg", reevaluateProjects: [] },
+    { host: "ssh-prod", cascadeId: "conv-remote-waiting", reevaluateProjects: [] },
+  ]);
+
+  // When active conversation inherits default and is idle, it is still synced once
+  const activeOnly = collectGlobalApprovalSyncTargets({
+    overrides,
+    globalDefault: "auto_safe",
+    active: { host: "local", project: "/repo-a", cascadeId: "conv-active-idle" },
+    cachedChats: [],
+    historyItems: [],
+  });
+  assert.deepEqual(activeOnly, [
+    { host: "local", cascadeId: "conv-active-idle", reevaluateProjects: [] },
+  ]);
+
+  // Temp active conversation is ignored
+  const tempActive = collectGlobalApprovalSyncTargets({
+    overrides,
+    globalDefault: "auto_safe",
+    active: { host: "local", project: "/repo-a", cascadeId: "__new__:temp-1" },
+  });
+  assert.deepEqual(tempActive, []);
+});
+
+test("createConversationApprovalSyncQueue serializes per conversation, coalesces latest policy, and isolates failures/hosts", async () => {
+  const started = [];
+  const gates = [];
+
+  const queue = createConversationApprovalSyncQueue((host, cascadeId, policy) => {
+    started.push([host, cascadeId, policy]);
+    return new Promise((resolve, reject) => {
+      gates.push({ host, cascadeId, policy, resolve, reject });
+    });
+  });
+
+  // Rapid burst on conv-1: auto_all starts immediately; auto_safe is coalesced/replaced by ask
+  queue.enqueue("ssh-prod", "conv-1", "auto_all");
+  queue.enqueue("ssh-prod", "conv-1", "auto_safe");
+  queue.enqueue("ssh-prod", "conv-1", "ask");
+  // Temp IDs are ignored
+  queue.enqueue("ssh-prod", "__new__:draft", "auto_all");
+  // Different conversation proceeds in parallel without waiting for conv-1
+  queue.enqueue("local", "conv-2", "auto_safe");
+
+  assert.deepEqual(started, [
+    ["ssh-prod", "conv-1", "auto_all"],
+    ["local", "conv-2", "auto_safe"],
+  ]);
+
+  // Even if the first RPC for conv-1 fails, the coalesced latest policy ("ask") still runs next
+  gates[0].reject(new Error("transient network error"));
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(started, [
+    ["ssh-prod", "conv-1", "auto_all"],
+    ["local", "conv-2", "auto_safe"],
+    ["ssh-prod", "conv-1", "ask"],
+  ]);
+
+  // Queue another pending update for conv-2, then clearHost before conv-2 finishes -> pending update is dropped
+  queue.enqueue("local", "conv-2", "auto_all");
+  queue.clearHost("local");
+
+  gates[1].resolve(true);
+  gates[2].resolve(true);
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(started, [
+    ["ssh-prod", "conv-1", "auto_all"],
+    ["local", "conv-2", "auto_safe"],
+    ["ssh-prod", "conv-1", "ask"],
+  ]);
 });

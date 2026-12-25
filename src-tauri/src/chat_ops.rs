@@ -70,6 +70,8 @@ pub struct SendOptions {
     pub response_language: Option<String>,
     #[serde(default)]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,7 +898,7 @@ pub async fn get_slash_commands(
     )
     .await
         && let Some(first_model) = chat::models(&status).first()
-        && let Ok(cfg) = build_cascade_config(&first_model.id, None, None)
+        && let Ok(cfg) = build_cascade_config(&first_model.id, None, None, None)
     {
         body.insert("cascadeConfig".into(), cfg);
     }
@@ -935,14 +937,23 @@ pub fn normalize_effort(raw: &str) -> Result<(&'static str, &'static str, u32)> 
     }
 }
 
+pub fn approval_policy_to_v1_auto_execution(approval_policy: Option<&str>) -> &'static str {
+    match approval_policy.map(chat::normalize_approval_policy) {
+        Some("auto_all") => "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+        _ => "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+    }
+}
+
 pub fn build_cascade_config(
     model: &str,
     effort: Option<&str>,
     response_language: Option<&str>,
+    approval_policy: Option<&str>,
 ) -> Result<Value> {
     if !model.starts_with("MODEL_") || model.len() > 128 || model.chars().any(char::is_control) {
         bail!("Choose a model from this host's catalog.");
     }
+    let auto_execution_policy = approval_policy_to_v1_auto_execution(approval_policy);
     let mut planner = json!({
         "requestedModel": {"model": model},
         "conversational": {
@@ -952,7 +963,7 @@ pub fn build_cascade_config(
         "toolConfig": {
             "runCommand": {
                 "autoCommandConfig": {
-                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
+                    "autoExecutionPolicy": auto_execution_policy
                 }
             }
         }
@@ -1202,8 +1213,12 @@ pub async fn send_user_cascade_message_with_fallback(
                 if drop_lang {
                     current_lang = None;
                 }
-                current_config =
-                    build_cascade_config(model, current_effort, current_lang.as_deref())?;
+                current_config = build_cascade_config(
+                    model,
+                    current_effort,
+                    current_lang.as_deref(),
+                    opts.approval_policy.as_deref(),
+                )?;
             }
         }
     }
@@ -1290,11 +1305,20 @@ pub async fn edit_and_resend(
         model,
         opts.effort.as_deref(),
         opts.response_language.as_deref(),
+        opts.approval_policy.as_deref(),
     )?;
     // Validate text + images upfront before mutating remote trajectory state!
     let _ = build_send_user_message_payload(cascade_id, text, config.clone(), &opts)?;
 
     let target = prepare_edit_target(remote, cascade_id, step_index).await?;
+    if let Some(policy) = opts
+        .approval_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = chat::sync_conversation_approval_policy(remote, &target.cascade_id, policy).await;
+    }
     send_user_cascade_message_with_fallback(
         remote,
         &target.cascade_id,
@@ -1325,10 +1349,19 @@ pub async fn edit_and_resend_streaming(
         model,
         opts.effort.as_deref(),
         opts.response_language.as_deref(),
+        opts.approval_policy.as_deref(),
     )?;
     let _ = build_send_user_message_payload(cascade_id, text, config, &opts)?;
 
     let target = prepare_edit_target(remote, cascade_id, step_index).await?;
+    if let Some(policy) = opts
+        .approval_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = chat::sync_conversation_approval_policy(remote, &target.cascade_id, policy).await;
+    }
     stream.send(chat::ChatEvent::Started {
         cascade_id: target.cascade_id.clone(),
     })?;
@@ -2881,6 +2914,7 @@ mod tests {
             "MODEL_CLAUDE_SONNET",
             Some("high"),
             Some("Simplified Chinese (简体中文)"),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2908,8 +2942,34 @@ mod tests {
                 .and_then(Value::as_str),
             Some("Simplified Chinese (简体中文)")
         );
+        assert_eq!(
+            cfg.pointer("/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy")
+                .and_then(Value::as_str),
+            Some("CASCADE_COMMANDS_AUTO_EXECUTION_OFF")
+        );
 
-        let no_effort_cfg = build_cascade_config("MODEL_CLAUDE_SONNET", None, Some("auto")).unwrap();
+        let eager_cfg =
+            build_cascade_config("MODEL_CLAUDE_SONNET", None, None, Some("AUTO_ALL")).unwrap();
+        assert_eq!(
+            eager_cfg
+                .pointer("/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy")
+                .and_then(Value::as_str),
+            Some("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
+        );
+        for non_eager in [Some("ask"), Some("auto_safe"), Some("invalid"), None] {
+            let off_cfg =
+                build_cascade_config("MODEL_CLAUDE_SONNET", None, None, non_eager).unwrap();
+            assert_eq!(
+                off_cfg
+                    .pointer("/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy")
+                    .and_then(Value::as_str),
+                Some("CASCADE_COMMANDS_AUTO_EXECUTION_OFF"),
+                "policy={non_eager:?}"
+            );
+        }
+
+        let no_effort_cfg =
+            build_cascade_config("MODEL_CLAUDE_SONNET", None, Some("auto"), None).unwrap();
         assert!(
             no_effort_cfg
                 .pointer("/plannerConfig/reasoningConfig")
@@ -2921,7 +2981,9 @@ mod tests {
                 .is_none()
         );
 
-        assert!(build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid"), None).is_err());
+        assert!(
+            build_cascade_config("MODEL_CLAUDE_SONNET", Some("turbo-invalid"), None, None).is_err()
+        );
 
         let opts = SendOptions {
             effort: Some("xhigh".into()),
@@ -2931,6 +2993,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 base64: format!("data:image/png;base64,{TINY_PNG_BASE64}"),
             }],
+            approval_policy: None,
         };
         let payload =
             build_send_user_message_payload("conv-1", "请看这张截图", cfg.clone(), &opts).unwrap();
@@ -2968,6 +3031,7 @@ mod tests {
                 mime_type: "application/javascript".into(),
                 base64: TINY_PNG_BASE64.into(),
             }],
+            approval_policy: None,
         };
         assert!(build_send_user_message_payload("conv-1", "hi", cfg.clone(), &bad_mime).is_err());
 
@@ -2979,6 +3043,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 base64: "%%%not-base64%%%".into(),
             }],
+            approval_policy: None,
         };
         assert!(build_send_user_message_payload("conv-1", "hi", cfg, &bad_b64).is_err());
     }
@@ -3072,11 +3137,13 @@ mod tests {
                 effort: Some("high".into()),
                 response_language: Some("Simplified Chinese (简体中文)".into()),
                 images: Vec::new(),
+                approval_policy: Some("auto_all".into()),
             };
             let initial_cfg = build_cascade_config(
                 "MODEL_TEST",
                 opts.effort.as_deref(),
                 opts.response_language.as_deref(),
+                opts.approval_policy.as_deref(),
             )
             .unwrap();
             timeout(
@@ -3112,6 +3179,13 @@ mod tests {
                 } else {
                     Some("Simplified Chinese (简体中文)")
                 }
+            );
+            assert_eq!(
+                last.pointer(
+                    "/cascadeConfig/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy"
+                )
+                .and_then(Value::as_str),
+                Some("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
             );
         }
     }
@@ -3307,6 +3381,114 @@ mod tests {
         assert_eq!(result.cascade_id, "fresh-standalone");
         assert_eq!(result.strategy, "recreate");
         assert_eq!(result.reverted_to_step, Some(0));
+    }
+
+    #[tokio::test]
+    async fn edit_and_resend_syncs_target_conversation_approval_policy_before_sending() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let method = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), payload.clone()));
+
+                let (status, reply) = match method.as_str() {
+                    "CancelCascadeInvocation" => ("200 OK", json!({})),
+                    "RevertToCascadeStep" => ("400 Bad Request", json!({"message": "rejected"})),
+                    "ForkConversation" => ("200 OK", json!({"newCascadeId": "forked-target"})),
+                    "UpdateConversationAnnotations" => ("200 OK", json!({})),
+                    "SendUserCascadeMessage" => ("200 OK", json!({})),
+                    unexpected => panic!("unexpected RPC: {unexpected}"),
+                };
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let opts = SendOptions {
+            approval_policy: Some("auto_all".into()),
+            ..SendOptions::default()
+        };
+        let result = timeout(
+            Duration::from_secs(5),
+            edit_and_resend(&remote, "source-conv", 2, "edited prompt", "MODEL_TEST", opts),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!server.is_finished(), "unexpected RPC or malformed payload");
+        server.abort();
+
+        assert_eq!(result.cascade_id, "forked-target");
+        assert_eq!(result.strategy, "fork");
+
+        let recorded = seen.lock().unwrap().clone();
+        let sync_pos = recorded
+            .iter()
+            .position(|(m, _)| m == "UpdateConversationAnnotations")
+            .expect("should sync approval policy");
+        let send_pos = recorded
+            .iter()
+            .position(|(m, _)| m == "SendUserCascadeMessage")
+            .expect("should send message");
+        assert!(sync_pos < send_pos);
+        assert_eq!(
+            recorded[sync_pos].1,
+            json!({
+                "cascadeId": "forked-target",
+                "annotations": { "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO" },
+                "mergeAnnotations": true
+            })
+        );
+        assert_eq!(
+            recorded[send_pos].1.pointer(
+                "/cascadeConfig/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy"
+            )
+            .and_then(Value::as_str),
+            Some("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
+        );
     }
 
     #[test]
@@ -3777,7 +3959,7 @@ side_question_cascade_ids: "../evil"
         assert_eq!(parse_leading_slash_command("hello /compact"), None);
 
         let info = json!({"name": "compact", "type": 1, "icon": "collapse_all"});
-        let cfg = build_cascade_config("MODEL_TEST", None, None).unwrap();
+        let cfg = build_cascade_config("MODEL_TEST", None, None, None).unwrap();
         let payload = build_send_user_message_payload_with_slash(
             "11111111-1111-4111-8111-111111111111",
             "/compact",
