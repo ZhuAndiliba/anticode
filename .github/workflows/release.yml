@@ -218,20 +218,45 @@ jobs:
                   print(f"::error::无法识别的发布标签格式：{ref_name}")
                   sys.exit(1)
 
-          selected = [ALL_TARGETS[name] for name in TARGET_GROUPS[targets_key]]
-          matrix = {
-              "include": [
+          selected_names = TARGET_GROUPS[targets_key]
+          selected = [ALL_TARGETS[name] for name in selected_names]
+          merge_macos = "macos-arm64" in selected_names and "macos-x64" in selected_names
+          matrix_include = []
+          macos_merged_added = False
+          for name in selected_names:
+              item = ALL_TARGETS[name]
+              if merge_macos and name in ("macos-arm64", "macos-x64"):
+                  if not macos_merged_added:
+                      arm64 = ALL_TARGETS["macos-arm64"]
+                      x64 = ALL_TARGETS["macos-x64"]
+                      matrix_include.append(
+                          {
+                              "name": "macos-arm64+x64",
+                              "runner": arm64["runner"],
+                              "rust_targets": f"{arm64['target']},{x64['target']}",
+                              "primary_target": arm64["target"],
+                              "secondary_target": x64["target"],
+                              "bundles": arm64["bundles"],
+                              "cache_key": "macos-arm64-x64",
+                          }
+                      )
+                      macos_merged_added = True
+                  continue
+              matrix_include.append(
                   {
+                      "name": item["target"],
                       "runner": item["runner"],
-                      "target": item["target"],
+                      "rust_targets": item["target"],
+                      "primary_target": item["target"],
+                      "secondary_target": "",
                       # Windows MSI 要求预发布标识为纯数字且 <= 65535，dev 通道仅打 NSIS（支持完整 SemVer 且为自动更新首选格式）
                       "bundles": "nsis"
                       if (channel == "dev" and item["platform_key"] == "windows-x86_64")
                       else item["bundles"],
+                      "cache_key": item["target"],
                   }
-                  for item in selected
-              ]
-          }
+              )
+          matrix = {"include": matrix_include}
           required_platforms = [item["platform_key"] for item in selected]
 
           releases = json.loads(
@@ -308,6 +333,7 @@ jobs:
           print(
               f"Prepared release: id={release_id}, tag={tag}, version={version}, "
               f"channel={channel}, targets={targets_key}, keep_draft={keep_draft}, "
+              f"matrix_jobs={[m['name'] for m in matrix['include']]}, "
               f"required_platforms={required_platforms}"
           )
 
@@ -323,12 +349,13 @@ jobs:
           PY
 
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.name }}
     needs: release
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.release.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -414,12 +441,12 @@ jobs:
       - name: 安装 Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
       - name: 缓存 Rust 构建
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
       - name: 构建并上传安装包
         uses: tauri-apps/tauri-action@v0
         env:
@@ -433,7 +460,23 @@ jobs:
           includeUpdaterJson: false
           uploadUpdaterSignatures: true
           args: >-
-            --target ${{ matrix.target }}
+            --target ${{ matrix.primary_target }}
+            --bundles ${{ matrix.bundles }}
+      - name: 构建并上传安装包（次目标）
+        if: ${{ matrix.secondary_target != '' }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=4096
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.release.outputs.release_id }}
+          tagName: ${{ needs.release.outputs.tag }}
+          includeUpdaterJson: false
+          uploadUpdaterSignatures: true
+          args: >-
+            --target ${{ matrix.secondary_target }}
             --bundles ${{ matrix.bundles }}
 
   publish:

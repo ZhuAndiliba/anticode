@@ -1,0 +1,316 @@
+name: 自动重试失败的发布构建
+
+on:
+  workflow_run:
+    workflows: ["构建桌面发布包"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-release-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-failed-jobs:
+    name: 诊断并自动重试失败作业
+    if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 判定失败原因并在可恢复时重试失败作业
+        env:
+          # 优先使用可选 PAT（允许连锁触发至多 MAX_ATTEMPTS 次）；未配置时自动降级为默认 github.token
+          GH_TOKEN: ${{ secrets.RETRY_WORKFLOW_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          MAX_ATTEMPTS = 3
+          RETRY_DELAY_SECONDS = 45
+          LOG_TAIL_BYTES = 64 * 1024
+          API_BASE = "https://api.github.com"
+
+          TRANSIENT_LOG_PATTERNS = [
+              ("Lost communication with the server", re.compile(r"lost communication with the server", re.IGNORECASE)),
+              ("runner shutdown signal", re.compile(r"runner has received a shutdown signal", re.IGNORECASE)),
+              ("ECONNRESET", re.compile(r"\bECONNRESET\b", re.IGNORECASE)),
+              ("ETIMEDOUT", re.compile(r"\bETIMEDOUT\b", re.IGNORECASE)),
+              (
+                  "HTTP 5xx gateway error",
+                  re.compile(
+                      r"\b(?:HTTP(?:/\d(?:\.\d)?)?\s*|status(?:\s+code)?[:\s]+|returned error:\s*)(?:502|503|504|522)\b"
+                      r"|\b(?:502 Bad Gateway|503 Service (?:Temporarily )?Unavailable|504 Gateway Time-?out)\b",
+                      re.IGNORECASE,
+                  ),
+              ),
+              ("connection reset", re.compile(r"connection reset", re.IGNORECASE)),
+              ("connection timed out", re.compile(r"connection timed out", re.IGNORECASE)),
+              ("TLS handshake timeout", re.compile(r"tls handshake timeout", re.IGNORECASE)),
+              ("Could not resolve host", re.compile(r"could not resolve host", re.IGNORECASE)),
+          ]
+
+
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          def api_request(method, path, token):
+              url = f"{API_BASE}{path}"
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "anticode-release-retry",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read()
+                  return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+
+
+          def read_tail_bytes(resp, max_bytes=LOG_TAIL_BYTES):
+              chunks = []
+              total = 0
+              while True:
+                  chunk = resp.read(16384)
+                  if not chunk:
+                      break
+                  chunks.append(chunk)
+                  total += len(chunk)
+                  while total > max_bytes and len(chunks) > 1:
+                      removed = chunks.pop(0)
+                      total -= len(removed)
+              data = b"".join(chunks)
+              return data[-max_bytes:] if len(data) > max_bytes else data
+
+
+          def fetch_job_log_tail(repo, job_id, token, max_bytes=LOG_TAIL_BYTES):
+              url = f"{API_BASE}/repos/{repo}/actions/jobs/{job_id}/logs"
+              opener = urllib.request.build_opener(NoRedirectHandler())
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "anticode-release-retry",
+                  },
+              )
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      return read_tail_bytes(resp, max_bytes).decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (301, 302, 303, 307, 308):
+                      location = exc.headers.get("Location")
+                      if not location:
+                          return ""
+                      try:
+                          log_req = urllib.request.Request(
+                              location,
+                              headers={"User-Agent": "anticode-release-retry"},
+                          )
+                          with urllib.request.urlopen(log_req, timeout=30) as log_resp:
+                              return read_tail_bytes(log_resp, max_bytes).decode("utf-8", errors="replace")
+                      except Exception as log_exc:
+                          print(f"[warn] 读取 job {job_id} 重定向日志失败，已跳过：{log_exc}")
+                          return ""
+                  print(f"[warn] 拉取 job {job_id} 日志返回 HTTP {exc.code}，已跳过")
+                  return ""
+              except Exception as exc:
+                  print(f"[warn] 拉取 job {job_id} 日志异常，已跳过：{exc}")
+                  return ""
+
+
+          def has_failed_step(job):
+              steps = job.get("steps") or []
+              return any(step.get("conclusion") == "failure" for step in steps)
+
+
+          def match_transient_log(log_text):
+              if not log_text:
+                  return None
+              for label, pattern in TRANSIENT_LOG_PATTERNS:
+                  if pattern.search(log_text):
+                      return label
+              return None
+
+
+          def evaluate_retry(run_attempt, jobs, fetch_log_fn):
+              if run_attempt >= MAX_ATTEMPTS:
+                  return (
+                      False,
+                      f"当前尝试次数已达上限（run_attempt={run_attempt} >= {MAX_ATTEMPTS}），不再自动重试。",
+                      [],
+                  )
+
+              for job in jobs:
+                  if job.get("name") == "release":
+                      runner_name = (job.get("runner_name") or "").strip()
+                      if job.get("conclusion") == "failure" and runner_name and has_failed_step(job):
+                          return (
+                              False,
+                              f"release job（id={job.get('id')}, runner={runner_name}）已分配 runner 且执行步骤失败，判定为参数/版本号校验或草稿发布错误，跳过自动重试。",
+                              [job],
+                          )
+
+              abnormal_jobs = [
+                  job
+                  for job in jobs
+                  if job.get("conclusion") not in ("success", "skipped")
+              ]
+              if not abnormal_jobs:
+                  return False, "未发现异常（非 success/skipped）作业，跳过自动重试。", []
+
+              unassigned = [
+                  job for job in abnormal_jobs if not (job.get("runner_name") or "").strip()
+              ]
+              if unassigned:
+                  names = ", ".join(
+                      f"{j.get('name')}(id={j.get('id')}, conclusion={j.get('conclusion')})"
+                      for j in unassigned
+                  )
+                  return (
+                      True,
+                      f"存在未分配到 runner（runner_name 为空）的异常作业：{names}",
+                      abnormal_jobs,
+                  )
+
+              interrupted = [
+                  job
+                  for job in abnormal_jobs
+                  if job.get("conclusion") in ("timed_out", "cancelled")
+              ]
+              if interrupted:
+                  names = ", ".join(
+                      f"{j.get('name')}(id={j.get('id')}, conclusion={j.get('conclusion')}, runner={j.get('runner_name')})"
+                      for j in interrupted
+                  )
+                  return (
+                      True,
+                      f"存在超时或被系统取消的作业：{names}",
+                      abnormal_jobs,
+                  )
+
+              matched_logs = []
+              for job in abnormal_jobs:
+                  if job.get("conclusion") != "failure":
+                      continue
+                  log_tail = fetch_log_fn(job)
+                  hit = match_transient_log(log_tail)
+                  if hit:
+                      matched_logs.append(f"{job.get('name')}(id={job.get('id')}): {hit}")
+
+              if matched_logs:
+                  return (
+                      True,
+                      f"失败作业日志命中基础设施/网络瞬断特征：{'; '.join(matched_logs)}",
+                      abnormal_jobs,
+                  )
+
+              summary = ", ".join(
+                  f"{j.get('name')}(id={j.get('id')}, conclusion={j.get('conclusion')}, runner={j.get('runner_name')})"
+                  for j in abnormal_jobs
+              )
+              return (
+                  False,
+                  f"全部失败作业均已分配 runner 且未命中基础设施/网络瞬断特征，判定为构建/代码错误，跳过自动重试：{summary}",
+                  abnormal_jobs,
+              )
+
+
+          def write_summary(lines):
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not summary_path:
+                  return
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+
+
+          def main():
+              repo = os.environ["GH_REPO"]
+              token = os.environ["GH_TOKEN"]
+              run_id = os.environ["RUN_ID"]
+              run_conclusion = os.environ.get("RUN_CONCLUSION", "")
+              run_url = os.environ.get("RUN_URL", "")
+              try:
+                  run_attempt = int((os.environ.get("RUN_ATTEMPT") or "1").strip())
+              except ValueError:
+                  run_attempt = 1
+
+              print(
+                  f"检查失败的发布构建：run_id={run_id}, attempt={run_attempt}/{MAX_ATTEMPTS}, "
+                  f"conclusion={run_conclusion}, url={run_url}"
+              )
+
+              if run_attempt >= MAX_ATTEMPTS:
+                  reason = f"当前尝试次数已达上限（run_attempt={run_attempt} >= {MAX_ATTEMPTS}），不再自动重试。"
+                  print(reason)
+                  write_summary([f"### 自动重试诊断（Run #{run_id}）", f"- 结果：跳过重试", f"- 原因：{reason}"])
+                  return
+
+              _, data = api_request(
+                  "GET",
+                  f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+                  token,
+              )
+              jobs = data.get("jobs") or []
+              print(f"拉取到 {len(jobs)} 个作业：")
+              for job in jobs:
+                  print(
+                      f"  - {job.get('name')} | id={job.get('id')} | status={job.get('status')} | "
+                      f"conclusion={job.get('conclusion')} | runner={job.get('runner_name')!r}"
+                  )
+
+              should_retry, reason, abnormal_jobs = evaluate_retry(
+                  run_attempt,
+                  jobs,
+                  lambda job: fetch_job_log_tail(repo, job["id"], token),
+              )
+
+              print(f"诊断结论：should_retry={should_retry} | {reason}")
+              if not should_retry:
+                  write_summary([
+                      f"### 自动重试诊断（Run #{run_id}，第 {run_attempt} 次尝试）",
+                      "- 结果：跳过重试",
+                      f"- 原因：{reason}",
+                  ])
+                  return
+
+              print(f"等待 {RETRY_DELAY_SECONDS} 秒以错峰避开 runner 排队拥堵...")
+              time.sleep(RETRY_DELAY_SECONDS)
+
+              status, _ = api_request(
+                  "POST",
+                  f"/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs",
+                  token,
+              )
+              print(f"已触发 rerun-failed-jobs（HTTP {status}），仅重跑失败作业。")
+              write_summary([
+                  f"### 自动重试诊断（Run #{run_id}，第 {run_attempt} 次尝试）",
+                  f"- 结果：已触发 `rerun-failed-jobs`（等待 {RETRY_DELAY_SECONDS}s，HTTP {status}）",
+                  f"- 原因：{reason}",
+                  f"- 异常作业数：{len(abnormal_jobs)}",
+              ])
+
+
+          if __name__ == "__main__":
+              main()
+          PY
