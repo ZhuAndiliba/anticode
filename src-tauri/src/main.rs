@@ -5257,6 +5257,8 @@ fn log_legacy_migration(kind: &str, migration: &ssh::ConfigMigrationReport) {
     }
 }
 
+const MAX_MOBILE_CASCADE_PROJECTS: usize = 256;
+
 struct TauriMobileBackend {
     app: AppHandle,
     cascade_projects: Mutex<HashMap<(String, String), String>>,
@@ -5661,10 +5663,11 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             };
             let cascade_id = chat::start(&sess.remote, effective).await?;
             if !effective.trim().is_empty() {
-                self.cascade_projects
-                    .lock()
-                    .await
-                    .insert((host, cascade_id.clone()), effective.trim().to_owned());
+                let mut map = self.cascade_projects.lock().await;
+                if map.len() >= MAX_MOBILE_CASCADE_PROJECTS {
+                    map.clear();
+                }
+                map.insert((host, cascade_id.clone()), effective.trim().to_owned());
             }
             Ok(cascade_id)
         })
@@ -5682,7 +5685,11 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             let state = self.app.state::<AppState>();
             let sess = ensure_mobile_host_session(&state, &host).await?;
             let trimmed_text = text.trim();
-            if trimmed_text.starts_with("/swarm ") || trimmed_text.starts_with("/swarm\n") {
+            if trimmed_text == "/swarm"
+                || trimmed_text.starts_with("/swarm ")
+                || trimmed_text.starts_with("/swarm\n")
+                || trimmed_text.starts_with("/swarm\r\n")
+            {
                 let mut uris: Vec<String> = Vec::new();
                 if let Some(path) = self
                     .cascade_projects

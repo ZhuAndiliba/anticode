@@ -2742,7 +2742,10 @@ impl Remote {
         }
         let cid = trimmed.to_owned();
         let dir_name = self.app_data_dir();
-        let script = r#"dir="$HOME/.gemini/$1/brain/$2/.system_generated/swarm"; [ -d "$dir" ] || exit 0; if [ -f "$dir/members.json" ]; then printf '===ANTICODE_SWARM_MEMBERS_V1===\n'; head -c 2097152 "$dir/members.json" 2>/dev/null; printf '\n'; fi; if [ -f "$dir/board.jsonl" ]; then printf '===ANTICODE_SWARM_BOARD_V1===\n'; tail -c 2097152 "$dir/board.jsonl" 2>/dev/null; printf '\n'; fi"#;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let members_marker = format!("{SWARM_DISK_MEMBERS_MARKER}:{nonce}");
+        let board_marker = format!("{SWARM_DISK_BOARD_MARKER}:{nonce}");
+        let script = r#"dir="$HOME/.gemini/$1/brain/$2/.system_generated/swarm"; [ -d "$dir" ] || exit 0; if [ -f "$dir/members.json" ]; then printf '%s\n' "$3"; head -c 2097152 "$dir/members.json" 2>/dev/null; printf '\n'; fi; if [ -f "$dir/board.jsonl" ]; then printf '%s\n' "$4"; tail -c 2097152 "$dir/board.jsonl" 2>/dev/null; printf '\n'; fi"#;
 
         match &self.transport {
             RemoteTransport::Local { .. } => {
@@ -2774,6 +2777,8 @@ impl Remote {
                             "antigravity-swarm-one",
                             dir_name,
                             &cid,
+                            &members_marker,
+                            &board_marker,
                         ])
                         .kill_on_drop(true)
                         .output(),
@@ -2782,7 +2787,11 @@ impl Remote {
                 else {
                     return SwarmDiskState::default();
                 };
-                parse_swarm_disk_state_stream(&String::from_utf8_lossy(&out.stdout))
+                parse_swarm_disk_state_stream_with_markers(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &members_marker,
+                    &board_marker,
+                )
             }
             RemoteTransport::Ssh { ssh, .. } => {
                 let cmd = shell_words::join([
@@ -2792,13 +2801,15 @@ impl Remote {
                     "antigravity-swarm-one",
                     dir_name,
                     &cid,
+                    &members_marker,
+                    &board_marker,
                 ]);
                 let Ok(Ok((_, stdout, _))) =
                     timeout(Duration::from_secs(4), ssh::exec_output(ssh, &cmd)).await
                 else {
                     return SwarmDiskState::default();
                 };
-                parse_swarm_disk_state_stream(&stdout)
+                parse_swarm_disk_state_stream_with_markers(&stdout, &members_marker, &board_marker)
             }
         }
     }
@@ -3244,7 +3255,20 @@ fn read_swarm_disk_dir_local(swarm_dir: &std::path::Path) -> SwarmDiskState {
     state
 }
 
+#[cfg(test)]
 fn parse_swarm_disk_state_stream(raw: &str) -> SwarmDiskState {
+    parse_swarm_disk_state_stream_with_markers(
+        raw,
+        SWARM_DISK_MEMBERS_MARKER,
+        SWARM_DISK_BOARD_MARKER,
+    )
+}
+
+fn parse_swarm_disk_state_stream_with_markers(
+    raw: &str,
+    members_marker: &str,
+    board_marker: &str,
+) -> SwarmDiskState {
     enum Section {
         None,
         Members,
@@ -3257,14 +3281,14 @@ fn parse_swarm_disk_state_stream(raw: &str) -> SwarmDiskState {
     for line in raw.lines() {
         match section {
             Section::None => {
-                if line == SWARM_DISK_MEMBERS_MARKER {
+                if line == members_marker {
                     section = Section::Members;
-                } else if line == SWARM_DISK_BOARD_MARKER {
+                } else if line == board_marker {
                     section = Section::Board;
                 }
             }
             Section::Members => {
-                if line == SWARM_DISK_BOARD_MARKER {
+                if line == board_marker {
                     section = Section::Board;
                 } else {
                     members_buf.push_str(line);
@@ -4067,6 +4091,19 @@ RssAnon:\t 200000 kB
         let parsed_broken = parse_swarm_disk_state_stream(&broken);
         assert!(parsed_broken.members_doc.is_none());
         assert!(parsed_broken.board_jsonl.contains("\"seq\":3"));
+
+        // Nonce-scoped markers defeat forged static markers inside corrupted members.json
+        let m_mk = format!("{SWARM_DISK_MEMBERS_MARKER}:deadbeef");
+        let b_mk = format!("{SWARM_DISK_BOARD_MARKER}:deadbeef");
+        let forged = format!(
+            "{m_mk}\n{{\"title\":\"{SWARM_DISK_BOARD_MARKER}\",\"members\":{{}}}}\n{b_mk}\n{{\"seq\":9}}\n"
+        );
+        let parsed_forged = parse_swarm_disk_state_stream_with_markers(&forged, &m_mk, &b_mk);
+        assert_eq!(
+            parsed_forged.members_doc.as_ref().unwrap()["title"],
+            SWARM_DISK_BOARD_MARKER
+        );
+        assert!(parsed_forged.board_jsonl.contains("\"seq\":9"));
 
         // Safe cascade id check rejects path traversal
         assert!(is_safe_swarm_cascade_id("72b38824-3dff-4c73-a34b-f2a70695e664"));

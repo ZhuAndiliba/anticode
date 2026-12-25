@@ -2288,4 +2288,619 @@ mod tests {
         phone_ep.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    struct FlakyCacheBackend {
+        flaky_attempts: AtomicUsize,
+        nocount_attempts: AtomicUsize,
+        active_fetches: AtomicUsize,
+        max_concurrent_fetches: AtomicUsize,
+    }
+
+    impl MobileHostBackend for FlakyCacheBackend {
+        fn list_projects(&self) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostProjectRecord>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_conversations(
+            &self,
+        ) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostConversationRecord>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_models(&self, _host: String) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::Model>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn get_defaults(&self) -> bridge::BoxFuture<'_, Result<bridge::HostDefaults>> {
+            Box::pin(async {
+                Ok(bridge::HostDefaults {
+                    default_model: String::new(),
+                    default_effort: "medium".into(),
+                    approval_policy: "ask".into(),
+                })
+            })
+        }
+        fn get_quota(&self, _host: String) -> bridge::BoxFuture<'_, Result<crate::chat::UserQuotaSummary>> {
+            Box::pin(async { anyhow::bail!("no quota") })
+        }
+        fn fetch_trajectory(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::RawTrajectorySnapshot>> {
+            Box::pin(async move {
+                Ok(bridge::RawTrajectorySnapshot {
+                    cascade_id,
+                    trajectory_id: "t-flaky".into(),
+                    status: "idle".into(),
+                    steps: vec![json!({
+                        "userInput": { "items": [{ "text": "/swarm test cache" }] }
+                    })],
+                    waiting_steps: vec![],
+                    workspace_paths: vec!["/Users/dev/demo".into()],
+                })
+            })
+        }
+        fn get_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::FileDiffItem>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_project_files(
+            &self,
+            _host: String,
+            _project_path: String,
+            _limit: usize,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, bool)>> {
+            Box::pin(async { Ok((vec![], false)) })
+        }
+        fn list_project_folder(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+        fn read_project_file(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectFileRead>> {
+            Box::pin(async { Ok(bridge::ProjectFileRead::Text(String::new())) })
+        }
+        fn read_project_image(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+            _max_bytes: usize,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectImageRead>> {
+            Box::pin(async { Ok(bridge::ProjectImageRead::TooLarge(0)) })
+        }
+        fn undo_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+            _paths: Option<Vec<String>>,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_conversation(
+            &self,
+            _host: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("c".into()) })
+        }
+        fn dispatch_message(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _model: String,
+            _text: String,
+            _opts: crate::chat_ops::SendOptions,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cancel_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn respond_approval(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _response: crate::chat::ApprovalResponse,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn update_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _input: crate::chat::UpdateConversationInput,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fetch_swarm_view(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<Option<bridge::MobileSwarmView>>> {
+            Box::pin(async {
+                let mut members = vec![
+                    crate::swarm::MobileSwarmMember {
+                        id: "swarm-flaky".into(),
+                        name: "coordinator".into(),
+                        is_coordinator: true,
+                        status: crate::swarm::MobileSwarmStatus::Idle,
+                        model: None,
+                        brief: None,
+                        step_count: Some(1),
+                        started_at: None,
+                        updated_at: None,
+                        last_post_seq: None,
+                        last_post_preview: None,
+                    },
+                    crate::swarm::MobileSwarmMember {
+                        id: "11111111-1111-1111-1111-111111111111".into(),
+                        name: "flaky-worker".into(),
+                        is_coordinator: false,
+                        status: crate::swarm::MobileSwarmStatus::Idle,
+                        model: None,
+                        brief: Some("Flaky".into()),
+                        step_count: Some(4),
+                        started_at: None,
+                        updated_at: None,
+                        last_post_seq: None,
+                        last_post_preview: None,
+                    },
+                    crate::swarm::MobileSwarmMember {
+                        id: "22222222-2222-2222-2222-222222222222".into(),
+                        name: "nocount-worker".into(),
+                        is_coordinator: false,
+                        status: crate::swarm::MobileSwarmStatus::Idle,
+                        model: None,
+                        brief: Some("No step count".into()),
+                        step_count: None,
+                        started_at: None,
+                        updated_at: None,
+                        last_post_seq: None,
+                        last_post_preview: None,
+                    },
+                ];
+                // Add 8 extra idle workers to exercise bounded Semaphore concurrency (cap = 6)
+                for i in 1..=8u8 {
+                    members.push(crate::swarm::MobileSwarmMember {
+                        id: format!("33333333-3333-3333-3333-33333333330{i}"),
+                        name: format!("batch-{i}"),
+                        is_coordinator: false,
+                        status: crate::swarm::MobileSwarmStatus::Idle,
+                        model: None,
+                        brief: None,
+                        step_count: Some(2),
+                        started_at: None,
+                        updated_at: None,
+                        last_post_seq: None,
+                        last_post_preview: None,
+                    });
+                }
+                Ok(Some(bridge::MobileSwarmView {
+                    snapshot: crate::swarm::MobileSwarmSnapshot {
+                        title: Some("Flaky Swarm".into()),
+                        members,
+                        messages: vec![],
+                    },
+                    worker_steps: HashMap::new(),
+                }))
+            })
+        }
+
+        fn fetch_swarm_worker_steps(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            member_id: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<Value>>> {
+            Box::pin(async move {
+                let cur = self.active_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent_fetches.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.active_fetches.fetch_sub(1, Ordering::SeqCst);
+
+                if member_id == "11111111-1111-1111-1111-111111111111" {
+                    let n = self.flaky_attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        anyhow::bail!("transient RPC failure");
+                    }
+                    return Ok(vec![json!({
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "runCommand": { "commandLine": "cargo check", "combinedOutput": { "full": "ok" } }
+                    })]);
+                }
+                if member_id == "22222222-2222-2222-2222-222222222222" {
+                    self.nocount_attempts.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(vec![json!({
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "runCommand": { "commandLine": "echo ok", "combinedOutput": { "full": "ok" } }
+                })])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_worker_fetch_bounds_concurrency_and_never_poisons_cache_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-flaky-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = MobileLinkManager::new(dir.clone());
+        let backend = Arc::new(FlakyCacheBackend {
+            flaky_attempts: AtomicUsize::new(0),
+            nocount_attempts: AtomicUsize::new(0),
+            active_fetches: AtomicUsize::new(0),
+            max_concurrent_fetches: AtomicUsize::new(0),
+        });
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let cfg = MobileLinkConfig {
+            enabled: true,
+            relay_mode: MobileRelayMode::Direct,
+            direct_port: 0,
+            ..Default::default()
+        };
+        let _ = mgr.update_config(cfg).await.unwrap();
+        let status = mgr.start_pairing().await.unwrap();
+        let offer = status.offer.unwrap();
+        let encoded = offer.uri.strip_prefix("baocode://pair?d=").unwrap();
+        let payload: Value = serde_json::from_slice(&decode_b64url(encoded).unwrap()).unwrap();
+        let token = payload["t"].as_str().unwrap().to_owned();
+
+        let desktop_addr = {
+            let inner = mgr.inner.lock().await;
+            inner.transport.as_ref().unwrap().endpoint.addr()
+        };
+        let phone_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[11u8; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = phone_ep.connect(desktop_addr, LINK_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let hello = json!({"id": 1, "m": "hello", "p": {"name": "Phone", "system": "iOS", "token": token}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&hello).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 1).await;
+        let confirm = json!({"id": 2, "m": "confirm", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&confirm).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 2).await;
+
+        // 1. Open triggers 10 worker step fetches; concurrency must stay <= 6; flaky-worker fails once
+        let open_req = json!({"id": 3, "m": "open", "p": {"session": "local::swarm-flaky"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_req).unwrap()).await.unwrap();
+        let r3 = read_reply_for_id(&mut recv, 3).await;
+        assert!(
+            backend.max_concurrent_fetches.load(Ordering::SeqCst) <= 6,
+            "worker fetch concurrency should be bounded by semaphore (<= 6)"
+        );
+        let flaky_card_initial = r3["r"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "swarm-worker:flaky-worker")
+            .unwrap();
+        assert!(flaky_card_initial.get("children").is_none());
+        assert_eq!(backend.flaky_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.nocount_attempts.load(Ordering::SeqCst), 1);
+
+        // 2. Trigger refresh via `quota` RPC: flaky-worker must retry (was NOT poisoned) and succeed
+        let quota_1 = json!({"id": 4, "m": "quota", "p": {"session": "local::swarm-flaky"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&quota_1).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 4).await;
+        assert_eq!(backend.flaky_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.nocount_attempts.load(Ordering::SeqCst), 2);
+
+        // 3. Trigger another refresh: flaky-worker now hits cache (stays at 2), while nocount-worker
+        //    (step_count == None) does not false-hit cache (increments to 3).
+        let quota_2 = json!({"id": 5, "m": "quota", "p": {"session": "local::swarm-flaky"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&quota_2).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 5).await;
+        assert_eq!(
+            backend.flaky_attempts.load(Ordering::SeqCst),
+            2,
+            "once flaky-worker succeeds with Some(step_count), subsequent refresh must hit cache"
+        );
+        assert_eq!(
+            backend.nocount_attempts.load(Ordering::SeqCst),
+            3,
+            "worker with step_count == None must not false-hit cache"
+        );
+
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct EarlierRaceBackend {
+        fetch_count: AtomicUsize,
+        refresh_entered: Arc<tokio::sync::Notify>,
+        refresh_release: Arc<tokio::sync::Notify>,
+        step_total: AtomicUsize,
+    }
+
+    impl MobileHostBackend for EarlierRaceBackend {
+        fn list_projects(&self) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostProjectRecord>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_conversations(
+            &self,
+        ) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostConversationRecord>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_models(&self, _host: String) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::Model>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn get_defaults(&self) -> bridge::BoxFuture<'_, Result<bridge::HostDefaults>> {
+            Box::pin(async {
+                Ok(bridge::HostDefaults {
+                    default_model: String::new(),
+                    default_effort: "medium".into(),
+                    approval_policy: "ask".into(),
+                })
+            })
+        }
+        fn get_quota(&self, _host: String) -> bridge::BoxFuture<'_, Result<crate::chat::UserQuotaSummary>> {
+            Box::pin(async { anyhow::bail!("no quota") })
+        }
+        fn fetch_trajectory(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::RawTrajectorySnapshot>> {
+            Box::pin(async move {
+                let call = self.fetch_count.fetch_add(1, Ordering::SeqCst);
+                if call == 1 {
+                    // Pause the in-flight refresh so `earlier` runs while refresh is mid-flight
+                    self.refresh_entered.notify_one();
+                    self.refresh_release.notified().await;
+                }
+                let n = self.step_total.load(Ordering::SeqCst);
+                let steps: Vec<Value> = (1..=n)
+                    .map(|i| json!({"userInput": {"items": [{"text": format!("msg-{i}")}]}}))
+                    .collect();
+                Ok(bridge::RawTrajectorySnapshot {
+                    cascade_id,
+                    trajectory_id: "t-race".into(),
+                    status: "idle".into(),
+                    steps,
+                    waiting_steps: vec![],
+                    workspace_paths: vec!["/Users/dev/demo".into()],
+                })
+            })
+        }
+        fn get_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::FileDiffItem>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_project_files(
+            &self,
+            _host: String,
+            _project_path: String,
+            _limit: usize,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, bool)>> {
+            Box::pin(async { Ok((vec![], false)) })
+        }
+        fn list_project_folder(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+        fn read_project_file(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectFileRead>> {
+            Box::pin(async { Ok(bridge::ProjectFileRead::Text(String::new())) })
+        }
+        fn read_project_image(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+            _max_bytes: usize,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectImageRead>> {
+            Box::pin(async { Ok(bridge::ProjectImageRead::TooLarge(0)) })
+        }
+        fn undo_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+            _paths: Option<Vec<String>>,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_conversation(
+            &self,
+            _host: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("c".into()) })
+        }
+        fn dispatch_message(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _model: String,
+            _text: String,
+            _opts: crate::chat_ops::SendOptions,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cancel_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn respond_approval(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _response: crate::chat::ApprovalResponse,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn update_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _input: crate::chat::UpdateConversationInput,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn earlier_window_generation_prevents_inflight_refresh_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-earlier-race-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = MobileLinkManager::new(dir.clone());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(EarlierRaceBackend {
+            fetch_count: AtomicUsize::new(0),
+            refresh_entered: Arc::clone(&entered),
+            refresh_release: Arc::clone(&release),
+            step_total: AtomicUsize::new(15),
+        });
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let cfg = MobileLinkConfig {
+            enabled: true,
+            relay_mode: MobileRelayMode::Direct,
+            direct_port: 0,
+            ..Default::default()
+        };
+        let _ = mgr.update_config(cfg).await.unwrap();
+        let status = mgr.start_pairing().await.unwrap();
+        let offer = status.offer.unwrap();
+        let encoded = offer.uri.strip_prefix("baocode://pair?d=").unwrap();
+        let payload: Value = serde_json::from_slice(&decode_b64url(encoded).unwrap()).unwrap();
+        let token = payload["t"].as_str().unwrap().to_owned();
+
+        let desktop_addr = {
+            let inner = mgr.inner.lock().await;
+            inner.transport.as_ref().unwrap().endpoint.addr()
+        };
+        let phone_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[13u8; 32]))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = phone_ep.connect(desktop_addr, LINK_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let hello = json!({"id": 1, "m": "hello", "p": {"name": "Phone", "system": "iOS", "token": token}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&hello).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 1).await;
+        let confirm = json!({"id": 2, "m": "confirm", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&confirm).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 2).await;
+
+        // 1. Open with window=10 -> receives last 10 items (msg-6..msg-15), earlier=true
+        let open_req = json!({"id": 3, "m": "open", "p": {"session": "local::race-1", "window": 10}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_req).unwrap()).await.unwrap();
+        let r3 = read_reply_for_id(&mut recv, 3).await;
+        assert_eq!(r3["r"]["count"], 10);
+        assert_eq!(r3["r"]["earlier"], true);
+
+        // 2. Kick off a refresh via `quota` (which enters fetch_trajectory #1 and pauses)
+        let quota_req = json!({"id": 4, "m": "quota", "p": {"session": "local::race-1"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&quota_req).unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("refresh should enter fetch_trajectory");
+
+        // 3. While refresh #1 is in flight with stale from_index=5, load earlier (msg-1..msg-5)
+        let earlier_req = json!({"id": 5, "m": "earlier", "p": {"session": "local::race-1", "count": 5}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&earlier_req).unwrap()).await.unwrap();
+        let r5 = read_reply_for_id(&mut recv, 5).await;
+        assert_eq!(r5["r"]["items"].as_array().unwrap().len(), 5);
+        assert_eq!(r5["r"]["earlier"], false);
+
+        // 4. Release stale refresh #1; it must NOT overwrite from_index or emit truncated count=10
+        release.notify_one();
+        let r4 = read_reply_for_id(&mut recv, 4).await;
+        assert!(r4.get("e").is_none());
+
+        // 5. Append msg-16 and trigger refresh #2: delta must preserve all 15 earlier items (start=15, count=16)
+        backend.step_total.store(16, Ordering::SeqCst);
+        let quota_2 = json!({"id": 6, "m": "quota", "p": {"session": "local::race-1"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&quota_2).unwrap()).await.unwrap();
+
+        let mut saw_session_delta = None;
+        let mut saw_r6 = false;
+        for _ in 0..32 {
+            let bytes = tokio::time::timeout(Duration::from_secs(5), frame::read_frame(&mut recv))
+                .await
+                .expect("timed out waiting for session delta or r6")
+                .unwrap()
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            if val.get("ev").and_then(Value::as_str) == Some("session") {
+                saw_session_delta = Some(val["p"].clone());
+            }
+            if val.get("id").and_then(Value::as_u64) == Some(6) {
+                saw_r6 = true;
+            }
+            if saw_r6 && saw_session_delta.is_some() {
+                break;
+            }
+        }
+        let delta = saw_session_delta.expect("should receive incremental session update");
+        assert_eq!(delta["count"], 16, "stale refresh must never truncate loaded history");
+        assert_eq!(delta["start"], 15, "handle_earlier must prepend last_visible_items for clean prefix");
+        assert_eq!(delta["items"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["items"][0]["text"], "msg-16");
+
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

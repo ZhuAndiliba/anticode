@@ -990,18 +990,28 @@ fn infer_disk_member_status(entry: &Value) -> MobileSwarmStatus {
     if killed {
         return MobileSwarmStatus::Killed;
     }
-    let wake_working = entry["wake_mode"]
+    // `wake_mode` takes precedence: sleeping workers in `swarm_wait` keep `phase: "RUNNING"`
+    // while `wake_mode` is `"mentions"` or `"any"` (aligned with chat.rs & BaoCode swarm_model.ts).
+    if let Some(wake) = entry["wake_mode"]
         .as_str()
-        .is_some_and(|m| m.eq_ignore_ascii_case("working"));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return if wake.eq_ignore_ascii_case("working") {
+            MobileSwarmStatus::Running
+        } else {
+            MobileSwarmStatus::Idle
+        };
+    }
     let phase_running = entry["phase"]
         .as_str()
         .is_some_and(|p| p.eq_ignore_ascii_case("RUNNING"));
     let state_working = entry["state"]
         .as_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("working") || s.eq_ignore_ascii_case("running"));
-    if wake_working || phase_running || state_working {
+    if phase_running || state_working {
         MobileSwarmStatus::Running
-    } else if entry["wake_mode"].is_string() || entry["phase"].is_string() {
+    } else if entry["phase"].is_string() || entry["state"].is_string() {
         MobileSwarmStatus::Idle
     } else {
         MobileSwarmStatus::Unknown
@@ -1168,24 +1178,46 @@ pub fn build_mobile_snapshot(
                 continue;
             }
 
-            let existing = members.iter_mut().find(|m| {
-                !m.is_coordinator
-                    && ((!conv_id.is_empty() && m.id == conv_id)
-                        || m.name.eq_ignore_ascii_case(name))
+            // Prefer matching by conversation_id first, then by case-insensitive name.
+            // Disk `members.json` is authoritative: if a killed worker name was recreated with
+            // a new conversation_id / active state, overwrite the stale trajectory record.
+            let existing_pos = if !conv_id.is_empty() {
+                members
+                    .iter()
+                    .position(|m| !m.is_coordinator && m.id == conv_id)
+            } else {
+                None
+            }
+            .or_else(|| {
+                members
+                    .iter()
+                    .position(|m| !m.is_coordinator && m.name.eq_ignore_ascii_case(name))
             });
-            if let Some(m) = existing {
-                if m.id.is_empty() && !conv_id.is_empty() {
+            if let Some(pos) = existing_pos {
+                let m = &mut members[pos];
+                let replaced_conv = !conv_id.is_empty() && !m.id.is_empty() && m.id != conv_id;
+                m.name = name.to_owned();
+                if !conv_id.is_empty() {
                     m.id = conv_id;
                 }
-                if let Some(model) = disk_model {
-                    m.model = Some(model);
-                }
-                if disk_status == MobileSwarmStatus::Killed {
-                    m.status = MobileSwarmStatus::Killed;
-                } else if m.status == MobileSwarmStatus::Unknown
-                    && disk_status != MobileSwarmStatus::Unknown
-                {
+                if replaced_conv {
+                    m.model = disk_model.or(m.model.take());
+                    m.brief = full_briefs.get(name).cloned().or(m.brief.take());
+                    m.last_post_seq = None;
+                    m.last_post_preview = None;
                     m.status = disk_status;
+                } else {
+                    if let Some(model) = disk_model {
+                        m.model = Some(model);
+                    }
+                    if disk_status == MobileSwarmStatus::Killed {
+                        m.status = MobileSwarmStatus::Killed;
+                    } else if (m.status == MobileSwarmStatus::Unknown
+                        || m.status == MobileSwarmStatus::Killed)
+                        && disk_status != MobileSwarmStatus::Unknown
+                    {
+                        m.status = disk_status;
+                    }
                 }
             } else {
                 let brief = full_briefs.get(name).cloned();
@@ -1307,15 +1339,23 @@ pub fn build_mobile_snapshot(
         }
     }
 
-    // Compute mentions & enrich member briefs / latest post previews / fallback started_at
+    // Compute mentions, normalize sender casing to canonical roster names, and enrich briefs
     let roster_names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+    let lower_to_canonical: HashMap<String, String> = members
+        .iter()
+        .map(|m| (m.name.to_ascii_lowercase(), m.name.clone()))
+        .collect();
     let messages: Vec<MobileSwarmMessage> = msg_map
         .into_values()
         .map(|raw| {
             let (mentions, is_all) = parse_board_mentions(&raw.text, &roster_names);
+            let canonical_agent = lower_to_canonical
+                .get(&raw.agent.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(raw.agent);
             MobileSwarmMessage {
                 seq: raw.seq,
-                agent: raw.agent,
+                agent: canonical_agent,
                 text: raw.text,
                 time: raw.time,
                 is_brief: raw.is_brief,
@@ -1953,5 +1993,70 @@ mod tests {
             parse_board_mentions("email@worker.com @worker @verifier @all", &roster);
         assert!(is_all);
         assert_eq!(mentions, vec!["worker-1", "worker-2", "verifier"]);
+    }
+
+    #[test]
+    fn disk_status_respects_wake_mode_and_recreated_worker_overrides_stale_killed() {
+        // Sleeping workers in swarm_wait keep phase="RUNNING" with wake_mode="mentions"/"any"
+        assert_eq!(
+            infer_disk_member_status(&json!({"phase": "RUNNING", "wake_mode": "mentions"})),
+            MobileSwarmStatus::Idle
+        );
+        assert_eq!(
+            infer_disk_member_status(&json!({"phase": "RUNNING", "wake_mode": "any"})),
+            MobileSwarmStatus::Idle
+        );
+        assert_eq!(
+            infer_disk_member_status(&json!({"phase": "RUNNING", "wake_mode": "working"})),
+            MobileSwarmStatus::Running
+        );
+        assert_eq!(
+            infer_disk_member_status(&json!({"phase": "RUNNING"})),
+            MobileSwarmStatus::Running
+        );
+        assert_eq!(
+            infer_disk_member_status(&json!({"killed": true, "wake_mode": "working"})),
+            MobileSwarmStatus::Killed
+        );
+
+        // Trajectory had old killed worker "auditor" (WORKER), then disk recreated "auditor" (WORKER_2)
+        let traj = json!({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "trajectory": {"steps": [
+                {"generic": {"result": json!({
+                    "status": "added",
+                    "name": "auditor",
+                    "conversation_id": WORKER,
+                    "open_board": "[Open](sidecar://swarm/swarm_board/?auto_open=false)"
+                }).to_string()}},
+                {"generic": {"result": json!({"status": "killed", "name": "auditor"}).to_string()}}
+            ]}
+        });
+        let disk = SwarmDiskState {
+            members_doc: Some(json!({
+                "members": {
+                    "auditor": {
+                        "conversation_id": WORKER_2,
+                        "wake_mode": "working",
+                        "phase": "RUNNING",
+                        "model": "Claude Sonnet 4.6"
+                    }
+                }
+            })),
+            board_jsonl: json!({
+                "seq": 1,
+                "agent": "AUDITOR",
+                "text": "@coordinator recreated and running"
+            })
+            .to_string(),
+        };
+
+        let snap = build_mobile_snapshot("root", Some(&traj), &disk, None).unwrap();
+        let auditor = snap.members.iter().find(|m| m.name == "auditor").unwrap();
+        assert_eq!(auditor.id, WORKER_2, "recreated worker must take new conversation_id");
+        assert_eq!(auditor.status, MobileSwarmStatus::Running);
+        assert_eq!(auditor.model.as_deref(), Some("Claude Sonnet 4.6"));
+        // Sender casing in board.jsonl is normalized to roster canonical name
+        assert_eq!(snap.messages[0].agent, "auditor");
     }
 }
