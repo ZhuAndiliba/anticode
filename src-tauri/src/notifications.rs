@@ -21,6 +21,8 @@ const MAX_BODY_CHARS: usize = 500;
 const MAX_ID_CHARS: usize = 128;
 const MAX_SOUND_NAME_LEN: usize = 128;
 const NOTIFICATION_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+#[allow(dead_code)]
+const MACOS_AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[allow(dead_code)]
 const OSASCRIPT_NOTIFY_SCRIPT: &str =
@@ -61,15 +63,17 @@ pub struct NotificationClickPayload {
 }
 
 /// Initializes platform-native notification hooks (e.g. macOS delegate in bundled `.app` builds).
+/// When `request_auth_if_enabled` is true on a bundled macOS app, proactively requests notification
+/// authorization if status is `NotDetermined` so AntiCode registers in System Settings → Notifications.
 /// Safe no-op in unbundled `cargo tauri dev` runs and on platforms without a startup hook.
-pub fn init_native_notifications(app: &AppHandle) {
+pub fn init_native_notifications(app: &AppHandle, request_auth_if_enabled: bool) {
     #[cfg(target_os = "macos")]
     {
-        macos_native::init_if_bundled(app);
+        macos_native::init_if_bundled(app, request_auth_if_enabled);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app, request_auth_if_enabled);
     }
 }
 
@@ -432,9 +436,9 @@ async fn send_linux_notify_send(title: &str, body: &str) -> bool {
 #[cfg(target_os = "macos")]
 mod macos_native {
     use super::{
-        CLICK_EVENT_NAME, DEFAULT_APP_NAME, MAX_BODY_CHARS, MAX_TITLE_CHARS,
-        NOTIFICATION_COMMAND_TIMEOUT, NotificationClickPayload, sanitize_notification_id,
-        sanitize_notification_text,
+        CLICK_EVENT_NAME, DEFAULT_APP_NAME, MACOS_AUTH_PROMPT_TIMEOUT, MAX_BODY_CHARS,
+        MAX_TITLE_CHARS, NOTIFICATION_COMMAND_TIMEOUT, NotificationClickPayload,
+        sanitize_notification_id, sanitize_notification_text,
     };
     use anticode::logging;
     use block2::{Block, RcBlock};
@@ -459,11 +463,45 @@ mod macos_native {
     const UN_AUTH_OPTION_SOUND: usize = 1 << 1;
     const UN_AUTH_OPTION_ALERT: usize = 1 << 2;
 
+    const UN_AUTH_STATUS_NOT_DETERMINED: isize = 0;
+    const UN_AUTH_STATUS_DENIED: isize = 1;
+    const UN_AUTH_STATUS_AUTHORIZED: isize = 2;
+    const UN_AUTH_STATUS_PROVISIONAL: isize = 3;
+    const UN_AUTH_STATUS_EPHEMERAL: isize = 4;
+
     const UN_PRESENTATION_ALERT: usize = 1 << 2;
     const UN_PRESENTATION_LIST: usize = 1 << 3;
     const UN_PRESENTATION_BANNER: usize = 1 << 4;
 
     const UN_DISMISS_ACTION_ID: &str = "com.apple.UNNotificationDismissActionIdentifier";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AuthStatus {
+        NotDetermined,
+        Denied,
+        Authorized,
+    }
+
+    pub(super) fn classify_un_auth_status(raw: isize) -> AuthStatus {
+        match raw {
+            UN_AUTH_STATUS_AUTHORIZED
+            | UN_AUTH_STATUS_PROVISIONAL
+            | UN_AUTH_STATUS_EPHEMERAL => AuthStatus::Authorized,
+            UN_AUTH_STATUS_DENIED => AuthStatus::Denied,
+            UN_AUTH_STATUS_NOT_DETERMINED => AuthStatus::NotDetermined,
+            _ => AuthStatus::NotDetermined,
+        }
+    }
+
+    pub(super) fn format_un_error(desc: &str) -> String {
+        if desc.contains("UNErrorDomain error 1") || desc.contains("not allowed") {
+            format!(
+                "{desc} (macOS usernoted rejected this .app bundle; ensure it has a bundle-level codesign with bound Info.plist, e.g. `codesign --force --deep --sign -`)"
+            )
+        } else {
+            desc.to_owned()
+        }
+    }
 
     struct DelegateHolder(Retained<NotificationCenterDelegate>);
 
@@ -603,7 +641,7 @@ mod macos_native {
         })
     }
 
-    pub fn init_if_bundled(app: &AppHandle) {
+    pub fn init_if_bundled(app: &AppHandle, request_auth_if_enabled: bool) {
         if !is_bundled_macos_app() {
             return;
         }
@@ -611,7 +649,59 @@ mod macos_native {
             logging::error(&format!(
                 "failed to initialize macOS UNUserNotificationCenter delegate: {err}"
             ));
+            return;
         }
+        if !request_auth_if_enabled {
+            return;
+        }
+        // Delay slightly so the main window finishes initial launch before showing
+        // macOS's first-time notification permission prompt (only when NotDetermined).
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let status_rx = match get_authorization_status_async() {
+                Ok(rx) => rx,
+                Err(err) => {
+                    logging::info(&format!(
+                        "macOS notification status probe unavailable at startup: {err}"
+                    ));
+                    return;
+                }
+            };
+            let Ok(Ok(status)) =
+                tokio::time::timeout(NOTIFICATION_COMMAND_TIMEOUT, status_rx).await
+            else {
+                return;
+            };
+            if status != AuthStatus::NotDetermined {
+                return;
+            }
+            let auth_rx = match request_authorization_async() {
+                Ok(rx) => rx,
+                Err(err) => {
+                    logging::info(&format!(
+                        "macOS notification startup authorization unavailable: {err}"
+                    ));
+                    return;
+                }
+            };
+            match tokio::time::timeout(MACOS_AUTH_PROMPT_TIMEOUT, auth_rx).await {
+                Ok(Ok(Ok(true))) => {
+                    logging::info("macOS notification authorization granted");
+                }
+                Ok(Ok(Ok(false))) => {
+                    logging::info(
+                        "macOS notification authorization not granted; enable AntiCode in System Settings -> Notifications",
+                    );
+                }
+                Ok(Ok(Err(err))) => {
+                    logging::info(&format!(
+                        "macOS notification startup authorization failed: {}",
+                        format_un_error(&err)
+                    ));
+                }
+                _ => {}
+            }
+        });
     }
 
     fn extract_string(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<String> {
@@ -694,6 +784,43 @@ mod macos_native {
                 logging::error(&format!("failed to emit {CLICK_EVENT_NAME}: {err}"));
             }
         });
+    }
+
+    fn get_authorization_status_async() -> Result<oneshot::Receiver<AuthStatus>, String> {
+        autoreleasepool(|_| {
+            let center = current_notification_center()?;
+            let (tx, rx) = oneshot::channel::<AuthStatus>();
+            let tx_slot = Mutex::new(Some(tx));
+            let block = RcBlock::new(move |settings: *mut AnyObject| {
+                let status = if settings.is_null() {
+                    AuthStatus::NotDetermined
+                } else {
+                    // SAFETY: UNUserNotificationCenter passes a valid UNNotificationSettings*.
+                    let raw: isize = unsafe { msg_send![&*settings, authorizationStatus] };
+                    classify_un_auth_status(raw)
+                };
+                if let Ok(mut guard) = tx_slot.lock()
+                    && let Some(sender) = guard.take()
+                {
+                    let _ = sender.send(status);
+                }
+            });
+            exception::catch(AssertUnwindSafe(|| {
+                // SAFETY: Objective-C copies escaping completion handler blocks as needed.
+                unsafe {
+                    let _: () = msg_send![
+                        &*center,
+                        getNotificationSettingsWithCompletionHandler: &*block
+                    ];
+                }
+            }))
+            .map_err(|exc| match exc {
+                Some(e) => format!("getNotificationSettingsWithCompletionHandler threw: {e}"),
+                None => "getNotificationSettingsWithCompletionHandler threw unknown exception"
+                    .to_owned(),
+            })?;
+            Ok(rx)
+        })
     }
 
     fn request_authorization_async() -> Result<oneshot::Receiver<Result<bool, String>>, String> {
@@ -841,26 +968,49 @@ mod macos_native {
             return NativeSendOutcome::Unavailable(err);
         }
 
-        let auth_rx = match request_authorization_async() {
-            Ok(rx) => rx,
+        let current_status = match get_authorization_status_async() {
+            Ok(rx) => match tokio::time::timeout(NOTIFICATION_COMMAND_TIMEOUT, rx).await {
+                Ok(Ok(status)) => status,
+                _ => AuthStatus::NotDetermined,
+            },
             Err(err) => return NativeSendOutcome::Unavailable(err),
         };
-        match tokio::time::timeout(NOTIFICATION_COMMAND_TIMEOUT, auth_rx).await {
-            Ok(Ok(Ok(true))) => {}
-            Ok(Ok(Ok(false))) => {
-                logging::info("macOS notification authorization not granted by user");
+
+        match current_status {
+            AuthStatus::Authorized => {}
+            AuthStatus::Denied => {
+                logging::info(
+                    "macOS notification authorization is denied; enable AntiCode in System Settings -> Notifications",
+                );
                 return NativeSendOutcome::Denied;
             }
-            Ok(Ok(Err(err))) => return NativeSendOutcome::Unavailable(err),
-            Ok(Err(_)) => {
-                return NativeSendOutcome::Unavailable(
-                    "macOS authorization callback channel closed".to_owned(),
-                );
-            }
-            Err(_) => {
-                return NativeSendOutcome::Unavailable(
-                    "macOS authorization request timed out".to_owned(),
-                );
+            AuthStatus::NotDetermined => {
+                let auth_rx = match request_authorization_async() {
+                    Ok(rx) => rx,
+                    Err(err) => return NativeSendOutcome::Unavailable(err),
+                };
+                match tokio::time::timeout(MACOS_AUTH_PROMPT_TIMEOUT, auth_rx).await {
+                    Ok(Ok(Ok(true))) => {}
+                    Ok(Ok(Ok(false))) => {
+                        logging::info(
+                            "macOS notification authorization not granted by user; enable AntiCode in System Settings -> Notifications",
+                        );
+                        return NativeSendOutcome::Denied;
+                    }
+                    Ok(Ok(Err(err))) => {
+                        return NativeSendOutcome::Unavailable(format_un_error(&err));
+                    }
+                    Ok(Err(_)) => {
+                        return NativeSendOutcome::Unavailable(
+                            "macOS authorization callback channel closed".to_owned(),
+                        );
+                    }
+                    Err(_) => {
+                        return NativeSendOutcome::Unavailable(
+                            "macOS authorization request timed out".to_owned(),
+                        );
+                    }
+                }
             }
         }
 
@@ -877,7 +1027,7 @@ mod macos_native {
         };
         match tokio::time::timeout(NOTIFICATION_COMMAND_TIMEOUT, add_rx).await {
             Ok(Ok(Ok(()))) => NativeSendOutcome::Sent,
-            Ok(Ok(Err(err))) => NativeSendOutcome::Unavailable(err),
+            Ok(Ok(Err(err))) => NativeSendOutcome::Unavailable(format_un_error(&err)),
             Ok(Err(_)) => {
                 NativeSendOutcome::Unavailable("macOS addNotificationRequest channel closed".to_owned())
             }
@@ -1306,6 +1456,36 @@ mod tests {
         assert_ne!(opts, 0);
         // Must omit UNNotificationPresentationOptionSound (1 << 1)
         assert_eq!(opts & (1 << 1), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_auth_status_classification_and_error_hints_work() {
+        assert_eq!(
+            macos_native::classify_un_auth_status(0),
+            macos_native::AuthStatus::NotDetermined
+        );
+        assert_eq!(
+            macos_native::classify_un_auth_status(1),
+            macos_native::AuthStatus::Denied
+        );
+        assert_eq!(
+            macos_native::classify_un_auth_status(2),
+            macos_native::AuthStatus::Authorized
+        );
+        assert_eq!(
+            macos_native::classify_un_auth_status(3),
+            macos_native::AuthStatus::Authorized
+        );
+        assert_eq!(
+            macos_native::classify_un_auth_status(4),
+            macos_native::AuthStatus::Authorized
+        );
+        let hint = macos_native::format_un_error(
+            "The operation couldn’t be completed. (UNErrorDomain error 1.)",
+        );
+        assert!(hint.contains("codesign --force --deep --sign -"));
+        assert_eq!(macos_native::format_un_error("other error"), "other error");
     }
 
     #[tokio::test]

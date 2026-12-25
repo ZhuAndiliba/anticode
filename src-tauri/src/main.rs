@@ -6590,9 +6590,10 @@ fn main() {
             })
             .inspect_err(|err| logging::error(&format!("setup failed: {err:#}")))?;
             let ssh_store = ssh::SshStore::new(config_dir.clone());
-            let initial_minimize_to_tray = tauri::async_runtime::block_on(ssh_store.get_settings())
-                .map(|s| s.minimize_to_tray)
-                .unwrap_or(false);
+            let initial_settings = tauri::async_runtime::block_on(ssh_store.get_settings())
+                .unwrap_or_default();
+            let initial_minimize_to_tray = initial_settings.minimize_to_tray;
+            let initial_notifications_enabled = initial_settings.notifications_enabled;
             let tray_ready = match setup_system_tray(app) {
                 Ok(ready) => ready,
                 Err(err) => {
@@ -6704,7 +6705,10 @@ fn main() {
                     .attach(remote_dispatcher, Some(rw_status_cb), Some(rw_event_cb))
                     .await;
             });
-            notifications::init_native_notifications(app.handle());
+            notifications::init_native_notifications(
+                app.handle(),
+                initial_notifications_enabled,
+            );
             logging::info("setup completed");
             Ok(())
         })
