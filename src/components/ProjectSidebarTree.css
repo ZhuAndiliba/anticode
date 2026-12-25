@@ -290,7 +290,7 @@
 }
 
 .ag-tree-icon-btn:hover:not(:disabled) {
-  background: var(--bg-surface);
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
@@ -394,7 +394,9 @@
 
 .ag-tree-status-dot.is-running {
   background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow:
+    0 0 0 2px var(--accent-soft),
+    0 0 0 3px var(--accent-border);
   animation: ag-pulse 1.35s ease-in-out infinite;
 }
 
@@ -411,21 +413,21 @@
 .ag-tree-status-dot.is-standby {
   width: 7px;
   height: 7px;
-  background: color-mix(in srgb, #10b981 24%, transparent);
-  border: 1.5px solid #10b981;
+  background: color-mix(in srgb, var(--success) 24%, transparent);
+  border: 1.5px solid var(--success);
   box-sizing: border-box;
-  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
+  box-shadow: 0 0 0 2px var(--success-soft);
   animation: ag-standby-breathe 2.6s ease-in-out infinite;
 }
 
 @keyframes ag-standby-breathe {
   0%, 100% {
     opacity: 0.95;
-    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.16);
+    box-shadow: 0 0 0 2px var(--success-soft);
   }
   50% {
     opacity: 0.55;
-    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.06);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 6%, transparent);
   }
 }
 

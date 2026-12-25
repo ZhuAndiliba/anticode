@@ -26,8 +26,8 @@
 }
 
 .ag-theme-icon-btn:focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .ag-theme-segmented {
@@ -84,8 +84,8 @@
 }
 
 .ag-theme-seg-btn:focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .ag-theme-menu-root {

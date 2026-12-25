@@ -499,8 +499,9 @@ code {
 }
 
 .danger-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger) 88%, #000);
-  border-color: color-mix(in srgb, var(--danger) 88%, #000);
+  background: color-mix(in srgb, var(--danger) 90%, var(--text-primary));
+  border-color: color-mix(in srgb, var(--danger) 90%, var(--text-primary));
+  box-shadow: var(--shadow-sm);
 }
 
 .emblem {
@@ -601,7 +602,7 @@ code {
   height: 100%;
   width: 100%;
   overflow: hidden;
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 .shell {
@@ -619,6 +620,8 @@ code {
   width: clamp(196px, var(--rail-width, 252px), 360px);
   height: 100%;
   background: var(--bg-rail);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
   min-width: 0;
   min-height: 0;
   overflow: clip;
@@ -640,7 +643,7 @@ code {
   min-height: 0;
   user-select: none;
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: none;
   transition:
     opacity 190ms var(--ease-out),
     transform var(--dur-slow) var(--ease-pane);
@@ -799,7 +802,7 @@ code {
 
 .search-box:focus-within {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-glow);
+  box-shadow: var(--focus-ring);
   color: var(--text-secondary);
 }
 
@@ -1341,11 +1344,13 @@ code {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--bg-canvas);
+  background: transparent;
   overflow: hidden;
 }
 
 .topbar {
+  position: relative;
+  z-index: 12;
   height: var(--topbar-h);
   padding: 0 var(--space-3);
   display: grid;
@@ -1354,6 +1359,8 @@ code {
   gap: var(--space-3);
   flex: none;
   background: var(--bg-surface);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
   border-bottom: 1px solid var(--border-subtle);
   transition: padding-left var(--dur-slow) var(--ease-pane);
 }
@@ -1642,14 +1649,27 @@ code {
 }
 
 main.chat-pane {
+  position: relative;
+  z-index: 0;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-canvas);
+  background: transparent;
   overflow: hidden;
   container-type: inline-size;
   container-name: chat;
+}
+
+main.chat-pane::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--bg-canvas);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
 }
 
 main.chat-pane > .project-workspace {
@@ -1666,7 +1686,7 @@ main.chat-pane > .project-workspace {
 }
 
 .inspector {
-  background: var(--bg-surface);
+  background: transparent;
   min-width: 0;
   min-height: 0;
   height: 100%;
@@ -1680,6 +1700,11 @@ main.chat-pane > .project-workspace {
   display: flex;
   flex-direction: column;
   container: inspector / inline-size;
+}
+
+.inspector-inner > :not(.panel-tabs):not(.panel-back-chat) {
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
 }
 
 /* Agent Mode: Chat primary on left, curtain Inspector on right */
@@ -1709,7 +1734,7 @@ main.chat-pane > .project-workspace {
 .workspace.mode-agent .inspector-inner {
   width: clamp(300px, var(--inspector-width, 470px), 64cqi);
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: none;
   transition:
     opacity 190ms var(--ease-out),
     transform var(--dur-slow) var(--ease-pane);
@@ -1726,7 +1751,7 @@ main.chat-pane > .project-workspace {
   flex: 1 1 0;
   min-width: 360px;
   width: auto;
-  background: var(--bg-canvas);
+  background: transparent;
 }
 
 .workspace.mode-ide .inspector-inner {
@@ -1742,6 +1767,10 @@ main.chat-pane > .project-workspace {
   flex: none;
   width: clamp(320px, var(--ide-chat-width, 480px), 54cqi);
   min-width: 0;
+  background: transparent;
+}
+
+.workspace.mode-ide main.chat-pane::before {
   background: var(--bg-surface);
 }
 
@@ -1906,7 +1935,7 @@ body.is-resizing .topbar {
   color: var(--text-muted);
   flex: none;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
 }
 
 .chat-header h1 {
@@ -2022,18 +2051,14 @@ body.is-resizing .topbar {
 }
 
 .chat-swarm-pill.is-standby {
-  background: rgba(16, 185, 129, 0.1);
-  border-color: rgba(16, 185, 129, 0.32);
-  color: #059669;
-}
-
-:root[data-theme="dark"] .chat-swarm-pill.is-standby {
-  color: #34d399;
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
 }
 
 .chat-swarm-pill.is-standby:hover {
-  background: rgba(16, 185, 129, 0.16);
-  border-color: rgba(16, 185, 129, 0.5);
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+  border-color: color-mix(in srgb, var(--success) 48%, transparent);
 }
 
 .chat-swarm-pill.is-finished {
@@ -2063,9 +2088,9 @@ body.is-resizing .topbar {
 }
 
 .chat-swarm-pill-dot.is-standby {
-  background: rgba(16, 185, 129, 0.24);
-  border: 1.5px solid #10b981;
-  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
+  background: color-mix(in srgb, var(--success) 24%, transparent);
+  border: 1.5px solid var(--success);
+  box-shadow: 0 0 0 2px var(--success-soft);
   animation: swarm-dot-standby 2.6s ease-in-out infinite;
 }
 
@@ -2090,11 +2115,11 @@ body.is-resizing .topbar {
 @keyframes swarm-dot-standby {
   0%, 100% {
     opacity: 0.95;
-    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
+    box-shadow: 0 0 0 2px var(--success-soft);
   }
   50% {
     opacity: 0.52;
-    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.05);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 6%, transparent);
   }
 }
 
@@ -2119,8 +2144,8 @@ body.is-resizing .topbar {
 }
 
 .chat-swarm-status-bar.is-standby {
-  background: rgba(16, 185, 129, 0.08);
-  border-color: rgba(16, 185, 129, 0.28);
+  background: var(--success-soft);
+  border-color: var(--success-border);
   color: var(--text-primary);
 }
 
@@ -2837,6 +2862,8 @@ body.is-resizing .topbar {
   padding: 0 var(--space-2);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+  backdrop-filter: blur(var(--backdrop-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 0px));
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -2977,10 +3004,18 @@ body.is-resizing .topbar {
 }
 
 .inspector .feature-placeholder {
+  flex: 1 1 0;
+  min-height: 0;
   width: 100%;
+  margin: 0;
   padding: 32px 24px;
-  margin: auto;
-  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  justify-content: safe center;
+  background: var(--bg-canvas);
+  overflow: auto;
 }
 
 .inspector .feature-placeholder .emblem {
@@ -3300,7 +3335,7 @@ body.is-resizing .topbar {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
+  background: var(--bg-canvas);
   overflow: hidden;
 }
 
@@ -3337,7 +3372,7 @@ body.is-resizing .topbar {
 
 .diff-toolbar {
   padding: 8px 12px;
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
@@ -3436,7 +3471,7 @@ body.is-resizing .topbar {
   gap: 6px;
   padding: 8px 12px;
   border-top: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
 }
 
 .diff-actions strong {
@@ -3459,7 +3494,7 @@ body.is-resizing .topbar {
 }
 
 .diff-preview-title {
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
   border-top: 1px solid var(--border-subtle);
   padding: 8px 12px;
 }
@@ -3475,7 +3510,7 @@ body.is-resizing .topbar {
 }
 
 .diff-lines {
-  background: var(--bg-code);
+  background: color-mix(in srgb, var(--bg-hover) 38%, transparent);
   flex: 1 1 0;
   min-height: 0;
   overflow: auto;

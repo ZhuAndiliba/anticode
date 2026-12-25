@@ -115,6 +115,29 @@
   border-color: #6c4d8d;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .host-avatar-trigger[data-plan="pro"],
+  :root:not([data-theme]) .host-quota-head-avatar[data-plan="pro"] {
+    background: linear-gradient(135deg, #1c3b54, #204539);
+    color: #d6f1ff;
+    border-color: #426b79;
+  }
+
+  :root:not([data-theme]) .host-avatar-trigger[data-plan="plus"],
+  :root:not([data-theme]) .host-quota-head-avatar[data-plan="plus"] {
+    background: linear-gradient(135deg, #3c2b14, #2b2113);
+    color: #f6cf8a;
+    border-color: #7c5c2d;
+  }
+
+  :root:not([data-theme]) .host-avatar-trigger[data-plan="team"],
+  :root:not([data-theme]) .host-quota-head-avatar[data-plan="team"] {
+    background: linear-gradient(135deg, #352348, #3d243b);
+    color: #e4c9ff;
+    border-color: #6c4d8d;
+  }
+}
+
 /* Hover popover card */
 .host-quota-popover {
   position: fixed;
@@ -236,6 +259,26 @@
   background: linear-gradient(110deg, #352348, #3d243b);
   color: #e4c9ff;
   border-color: #6c4d8d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .host-quota-plan-badge[data-plan="pro"] {
+    background: linear-gradient(110deg, #1c3b54, #204539);
+    color: #d6f1ff;
+    border-color: #426b79;
+  }
+
+  :root:not([data-theme]) .host-quota-plan-badge[data-plan="plus"] {
+    background: linear-gradient(110deg, #3c2b14, #2b2113);
+    color: #f6cf8a;
+    border-color: #7c5c2d;
+  }
+
+  :root:not([data-theme]) .host-quota-plan-badge[data-plan="team"] {
+    background: linear-gradient(110deg, #352348, #3d243b);
+    color: #e4c9ff;
+    border-color: #6c4d8d;
+  }
 }
 
 .host-quota-email {

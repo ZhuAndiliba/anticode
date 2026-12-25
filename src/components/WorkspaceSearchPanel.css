@@ -21,7 +21,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -51,7 +51,7 @@
   padding: 6px 10px;
   overflow-x: auto;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
 }
 
 .ws-root-chip {
@@ -119,7 +119,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 10px 10px 8px;
-  background: var(--bg-rail);
+  background: color-mix(in srgb, var(--bg-hover) 40%, transparent);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -164,7 +164,7 @@
 
 .ws-input-box:focus-within {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: var(--focus-ring);
 }
 
 .ws-input {
@@ -272,7 +272,7 @@
   padding: 6px 12px;
   font-size: var(--text-xs);
   color: var(--text-muted);
-  background: var(--bg-canvas);
+  background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   font-variant-numeric: tabular-nums;
 }
