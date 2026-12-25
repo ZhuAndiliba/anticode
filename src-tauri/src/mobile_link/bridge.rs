@@ -47,9 +47,55 @@ const MAX_SESSION_HISTORY_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MEDIA_IMAGE_CACHE_ENTRIES: usize = 128;
 const FOLLOW_POLL_ACTIVE_MS: u64 = 550;
 const FOLLOW_POLL_IDLE_MS: u64 = 2_400;
-const STATE_POLL_MS: u64 = 3_500;
+const STATE_POLL_ACTIVE_MS: u64 = 1_000;
+const STATE_POLL_IDLE_MS: u64 = 2_500;
 const QUOTA_CACHE_TTL_MS: u64 = 30_000;
 const WAITING_STATUS: &str = "CORTEX_STEP_STATUS_WAITING";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryStatusKind {
+    Running,
+    NeedsInput,
+    Idle,
+    Canceled,
+    Error,
+}
+
+pub(crate) fn classify_summary_status(status: &str) -> SummaryStatusKind {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("cancel") {
+        SummaryStatusKind::Canceled
+    } else if lower.contains("error") {
+        SummaryStatusKind::Error
+    } else if lower.contains("waiting") {
+        SummaryStatusKind::NeedsInput
+    } else if lower.contains("running")
+        || lower.contains("active")
+        || lower.contains("streaming")
+        || lower.contains("background")
+    {
+        SummaryStatusKind::Running
+    } else {
+        SummaryStatusKind::Idle
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionActivityEvent {
+    /// A turn was just dispatched (send / approval answer); LS may take a moment to flip to running.
+    Dispatched { real_session_id: String },
+    /// A followed session was observed actively running (not waiting/canceled/error).
+    ObservedRunning { real_session_id: String },
+    /// A session was manually stopped or observed canceled.
+    Canceled { real_session_id: String },
+    /// A draft session materialized into a real conversation id for this connected phone.
+    DraftMapped {
+        real_session_id: String,
+        draft_session_id: String,
+    },
+}
+
+pub type SessionActivityCallback = Arc<dyn Fn(SessionActivityEvent) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct HostProjectRecord {
@@ -352,11 +398,20 @@ struct FollowedSession {
     cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
+#[derive(Default)]
+struct UnreadTracker {
+    seeded: bool,
+    prev_status: HashMap<String, SummaryStatusKind>,
+    unread: HashSet<String>,
+    has_active: bool,
+}
+
 /// Per-connected-phone session bridge handling BaoCode Link v2 RPCs and live updates.
 pub struct MobileSessionBridge {
     backend: Arc<dyn MobileHostBackend>,
     device_info_fn: Arc<dyn Fn() -> Value + Send + Sync>,
     peer: LinkPeerHandle,
+    on_activity: Option<SessionActivityCallback>,
     follows: Mutex<HashMap<String, FollowedSession>>,
     prefs: RwLock<HashMap<String, SessionPreferences>>,
     project_routes: RwLock<HashMap<String, (String, String)>>,
@@ -370,6 +425,7 @@ pub struct MobileSessionBridge {
     media_image_cache: Mutex<MediaImageCacheMap>,
     taken_sends: Mutex<HashMap<String, Value>>,
     auto_approved_keys: Mutex<HashSet<String>>,
+    unread_tracker: Mutex<UnreadTracker>,
     last_state_json: Mutex<Option<Value>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
 }
@@ -380,11 +436,21 @@ impl MobileSessionBridge {
         device_info_fn: Arc<dyn Fn() -> Value + Send + Sync>,
         peer: LinkPeerHandle,
     ) -> Arc<Self> {
+        Self::new_with_activity(backend, device_info_fn, peer, None)
+    }
+
+    pub fn new_with_activity(
+        backend: Arc<dyn MobileHostBackend>,
+        device_info_fn: Arc<dyn Fn() -> Value + Send + Sync>,
+        peer: LinkPeerHandle,
+        on_activity: Option<SessionActivityCallback>,
+    ) -> Arc<Self> {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let bridge = Arc::new(Self {
             backend,
             device_info_fn,
             peer,
+            on_activity,
             follows: Mutex::new(HashMap::new()),
             prefs: RwLock::new(HashMap::new()),
             project_routes: RwLock::new(HashMap::new()),
@@ -398,11 +464,18 @@ impl MobileSessionBridge {
             media_image_cache: Mutex::new(HashMap::new()),
             taken_sends: Mutex::new(HashMap::new()),
             auto_approved_keys: Mutex::new(HashSet::new()),
+            unread_tracker: Mutex::new(UnreadTracker::default()),
             last_state_json: Mutex::new(None),
             stop_tx,
         });
         Self::spawn_state_watcher(Arc::clone(&bridge), stop_rx);
         bridge
+    }
+
+    fn emit_activity(&self, event: SessionActivityEvent) {
+        if let Some(ref cb) = self.on_activity {
+            cb(event);
+        }
     }
 
     pub async fn dispose(&self) {
@@ -416,13 +489,34 @@ impl MobileSessionBridge {
     fn spawn_state_watcher(bridge: Arc<Self>, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
         tokio::spawn(async move {
             loop {
+                let active = {
+                    let has_active_conv = bridge.unread_tracker.lock().await.has_active;
+                    if has_active_conv {
+                        true
+                    } else {
+                        let now = now_epoch_ms();
+                        bridge.follows.lock().await.values().any(|f| {
+                            f.force_fast_until_ms > now
+                                || f.last_sent_update
+                                    .as_ref()
+                                    .and_then(|u| u.get("live"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                        })
+                    }
+                };
+                let poll_ms = if active {
+                    STATE_POLL_ACTIVE_MS
+                } else {
+                    STATE_POLL_IDLE_MS
+                };
                 tokio::select! {
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(STATE_POLL_MS)) => {
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {
                         if *stop_rx.borrow() {
                             break;
                         }
@@ -570,82 +664,127 @@ impl MobileSessionBridge {
             project_items.push(obj);
         }
 
+        let open_real_sids: HashSet<String> = {
+            let follows = self.follows.lock().await;
+            follows
+                .values()
+                .filter_map(|f| {
+                    f.cascade_id
+                        .as_deref()
+                        .map(|cid| encode_session_id(&f.host, cid))
+                })
+                .collect()
+        };
+
         let mut sessions = Vec::new();
         let mut next_swarm_sessions = HashSet::new();
-        for c in conversations {
-            if c.summary.archived {
-                continue;
-            }
-            let real_sid_for_swarm = encode_session_id(&c.host, &c.summary.cascade_id);
-            if c.summary.swarm.is_some()
-                || c.summary.status.eq_ignore_ascii_case("background")
-                || c.summary.status.eq_ignore_ascii_case("standby")
-            {
-                next_swarm_sessions.insert(real_sid_for_swarm);
-            }
-            let eff_path = if c.project_path.is_empty() {
-                "standalone".to_owned()
-            } else {
-                c.project_path.clone()
-            };
-            let pid = format_mobile_project_id(&c.host, &c.host_label, &eff_path);
-            next_routes
-                .entry(pid.clone())
-                .or_insert_with(|| (c.host.clone(), eff_path.clone()));
-            if !known_projects.contains(&pid) {
-                known_projects.insert(pid.clone());
-                let base_name = if eff_path == "standalone" {
-                    "常规对话".to_owned()
+        let mut next_statuses: HashMap<String, SummaryStatusKind> = HashMap::new();
+        let mut any_active = false;
+        {
+            let mut tracker = self.unread_tracker.lock().await;
+            for c in conversations {
+                if c.summary.archived {
+                    continue;
+                }
+                let real_sid = encode_session_id(&c.host, &c.summary.cascade_id);
+                if c.summary.swarm.is_some()
+                    || c.summary.status.eq_ignore_ascii_case("background")
+                    || c.summary.status.eq_ignore_ascii_case("standby")
+                {
+                    next_swarm_sessions.insert(real_sid.clone());
+                }
+                let eff_path = if c.project_path.is_empty() {
+                    "standalone".to_owned()
                 } else {
-                    path_basename(&eff_path)
+                    c.project_path.clone()
                 };
-                project_items.push(json!({
-                    "id": pid,
-                    "name": base_name,
-                    "path": eff_path,
-                }));
+                let pid = format_mobile_project_id(&c.host, &c.host_label, &eff_path);
+                next_routes
+                    .entry(pid.clone())
+                    .or_insert_with(|| (c.host.clone(), eff_path.clone()));
+                if !known_projects.contains(&pid) {
+                    known_projects.insert(pid.clone());
+                    let base_name = if eff_path == "standalone" {
+                        "常规对话".to_owned()
+                    } else {
+                        path_basename(&eff_path)
+                    };
+                    project_items.push(json!({
+                        "id": pid,
+                        "name": base_name,
+                        "path": eff_path,
+                    }));
+                }
+                let phone_sid = real_to_draft
+                    .get(&real_sid)
+                    .cloned()
+                    .unwrap_or_else(|| real_sid.clone());
+                let updated_ms = c
+                    .summary
+                    .updated_at
+                    .as_deref()
+                    .or(c.summary.created_at.as_deref())
+                    .and_then(parse_timestamp_ms)
+                    .unwrap_or(0);
+                let kind = classify_summary_status(&c.summary.status);
+                if matches!(kind, SummaryStatusKind::Running | SummaryStatusKind::NeedsInput) {
+                    any_active = true;
+                }
+                if open_real_sids.contains(&real_sid) {
+                    tracker.unread.remove(&real_sid);
+                } else if tracker.seeded {
+                    let prev = tracker.prev_status.get(&real_sid).copied();
+                    if kind == SummaryStatusKind::Idle
+                        && matches!(
+                            prev,
+                            Some(SummaryStatusKind::Running | SummaryStatusKind::NeedsInput)
+                        )
+                    {
+                        tracker.unread.insert(real_sid.clone());
+                    } else if kind != SummaryStatusKind::Idle {
+                        tracker.unread.remove(&real_sid);
+                    }
+                }
+                next_statuses.insert(real_sid.clone(), kind);
+                let is_unread = tracker.unread.contains(&real_sid);
+                let status = map_summary_status(&c.summary.status);
+                let pref = prefs.get(&phone_sid).or_else(|| prefs.get(&real_sid));
+                let model = pref
+                    .and_then(|p| p.model.clone())
+                    .or_else(|| defaults.as_ref().map(|d| d.default_model.clone()))
+                    .filter(|m| !m.is_empty());
+                let permission = pref
+                    .and_then(|p| p.permission.clone())
+                    .or_else(|| {
+                        defaults
+                            .as_ref()
+                            .map(|d| to_baocode_permission(&d.approval_policy).to_owned())
+                    })
+                    .filter(|p| !p.is_empty());
+                let mut item = json!({
+                    "id": phone_sid,
+                    "project": pid,
+                    "title": if c.summary.title.trim().is_empty() { "新对话" } else { c.summary.title.trim() },
+                    "updated": updated_ms,
+                    "status": status,
+                    "unread": is_unread,
+                    "pinned": c.summary.pinned,
+                });
+                if phone_sid != real_sid {
+                    item["alias"] = json!(real_sid);
+                }
+                if let Some(m) = model {
+                    item["model"] = json!(m);
+                }
+                if let Some(perm) = permission {
+                    item["permission"] = json!(perm);
+                }
+                sessions.push((updated_ms, item));
             }
-            let real_sid = encode_session_id(&c.host, &c.summary.cascade_id);
-            let phone_sid = real_to_draft
-                .get(&real_sid)
-                .cloned()
-                .unwrap_or_else(|| real_sid.clone());
-            let updated_ms = c
-                .summary
-                .updated_at
-                .as_deref()
-                .or(c.summary.created_at.as_deref())
-                .and_then(parse_timestamp_ms)
-                .unwrap_or(0);
-            let status = map_summary_status(&c.summary.status);
-            let pref = prefs.get(&phone_sid).or_else(|| prefs.get(&real_sid));
-            let model = pref
-                .and_then(|p| p.model.clone())
-                .or_else(|| defaults.as_ref().map(|d| d.default_model.clone()))
-                .filter(|m| !m.is_empty());
-            let permission = pref
-                .and_then(|p| p.permission.clone())
-                .or_else(|| defaults.as_ref().map(|d| to_baocode_permission(&d.approval_policy).to_owned()))
-                .filter(|p| !p.is_empty());
-            let mut item = json!({
-                "id": phone_sid,
-                "project": pid,
-                "title": if c.summary.title.trim().is_empty() { "新对话" } else { c.summary.title.trim() },
-                "updated": updated_ms,
-                "status": status,
-                "unread": false,
-                "pinned": c.summary.pinned,
-            });
-            if phone_sid != real_sid {
-                item["alias"] = json!(real_sid);
-            }
-            if let Some(m) = model {
-                item["model"] = json!(m);
-            }
-            if let Some(perm) = permission {
-                item["permission"] = json!(perm);
-            }
-            sessions.push((updated_ms, item));
+            tracker.unread.retain(|sid| next_statuses.contains_key(sid));
+            tracker.prev_status = next_statuses;
+            tracker.seeded = true;
+            tracker.has_active = any_active;
         }
 
         {
@@ -758,6 +897,9 @@ impl MobileSessionBridge {
             return Ok(update);
         };
 
+        let real_sid = encode_session_id(&host, &cascade_id);
+        let was_unread = self.unread_tracker.lock().await.unread.remove(&real_sid);
+
         let snapshot = self
             .backend
             .fetch_trajectory(host.clone(), cascade_id.clone())
@@ -813,6 +955,13 @@ impl MobileSessionBridge {
             cascade_id,
             cancel_rx,
         );
+
+        if was_unread {
+            let bridge = Arc::clone(self);
+            tokio::spawn(async move {
+                bridge.emit_state_now().await;
+            });
+        }
 
         Ok(built.update)
     }
@@ -918,7 +1067,11 @@ impl MobileSessionBridge {
                     self.real_to_draft
                         .write()
                         .await
-                        .insert(real_sid, sid.to_owned());
+                        .insert(real_sid.clone(), sid.to_owned());
+                    self.emit_activity(SessionActivityEvent::DraftMapped {
+                        real_session_id: real_sid,
+                        draft_session_id: sid.to_owned(),
+                    });
                     (h, cid, sid.to_owned(), true, project_path)
                 }
             } else if let Some(pid) = raw_project {
@@ -957,6 +1110,16 @@ impl MobileSessionBridge {
             .dispatch_message(host.clone(), cascade_id.clone(), model, text, opts)
             .await
             .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+
+        let real_sid = encode_session_id(&host, &cascade_id);
+        {
+            let mut tracker = self.unread_tracker.lock().await;
+            tracker.unread.remove(&real_sid);
+            tracker.has_active = true;
+        }
+        self.emit_activity(SessionActivityEvent::Dispatched {
+            real_session_id: real_sid,
+        });
 
         // Attach / wake follow loop so materialized draft or idle session streams immediately
         let fast_until = now_epoch_ms() + 8_000;
@@ -1031,6 +1194,17 @@ impl MobileSessionBridge {
             .cancel_conversation(host.clone(), cascade_id.clone())
             .await
             .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+        let real_sid = encode_session_id(&host, &cascade_id);
+        {
+            let mut tracker = self.unread_tracker.lock().await;
+            tracker.unread.remove(&real_sid);
+            tracker
+                .prev_status
+                .insert(real_sid.clone(), SummaryStatusKind::Canceled);
+        }
+        self.emit_activity(SessionActivityEvent::Canceled {
+            real_session_id: real_sid,
+        });
         self.refresh_followed_session(session_id, &host, &cascade_id)
             .await;
         self.emit_state_now().await;
@@ -1140,6 +1314,16 @@ impl MobileSessionBridge {
             .respond_approval(host.clone(), cascade_id.clone(), response)
             .await
             .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+
+        let real_sid = encode_session_id(&host, &cascade_id);
+        {
+            let mut tracker = self.unread_tracker.lock().await;
+            tracker.unread.remove(&real_sid);
+            tracker.has_active = true;
+        }
+        self.emit_activity(SessionActivityEvent::Dispatched {
+            real_session_id: real_sid,
+        });
 
         if let Some(f) = self.follows.lock().await.get_mut(session_id) {
             f.force_fast_until_ms = now_epoch_ms() + 8_000;
@@ -1336,6 +1520,7 @@ impl MobileSessionBridge {
             .ok_or_else(|| LinkRpcError::new(link_errors::NOT_FOUND, "Missing session"))?;
         let (host, maybe_cascade, _) = self.resolve_session_target(session_id).await?;
         if let Some(cascade_id) = maybe_cascade {
+            let real_sid = encode_session_id(&host, &cascade_id);
             self.backend
                 .update_conversation(
                     host,
@@ -1347,6 +1532,9 @@ impl MobileSessionBridge {
                 )
                 .await
                 .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+            let mut tracker = self.unread_tracker.lock().await;
+            tracker.unread.remove(&real_sid);
+            tracker.prev_status.remove(&real_sid);
         } else {
             self.drafts.write().await.remove(session_id);
         }
@@ -1367,10 +1555,14 @@ impl MobileSessionBridge {
             .ok_or_else(|| LinkRpcError::new(link_errors::NOT_FOUND, "Missing session"))?;
         let (host, maybe_cascade, _) = self.resolve_session_target(session_id).await?;
         if let Some(cascade_id) = maybe_cascade {
+            let real_sid = encode_session_id(&host, &cascade_id);
             self.backend
                 .delete_conversation(host, cascade_id)
                 .await
                 .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+            let mut tracker = self.unread_tracker.lock().await;
+            tracker.unread.remove(&real_sid);
+            tracker.prev_status.remove(&real_sid);
         } else {
             self.drafts.write().await.remove(session_id);
         }
@@ -2514,7 +2706,29 @@ impl MobileSessionBridge {
             return;
         }
 
-        let outbound = {
+        let real_sid = encode_session_id(host, cascade_id);
+        let raw_kind = classify_summary_status(&snapshot.status);
+        let next_live = built
+            .update
+            .get("live")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match raw_kind {
+            SummaryStatusKind::Canceled => {
+                self.emit_activity(SessionActivityEvent::Canceled {
+                    real_session_id: real_sid,
+                });
+            }
+            SummaryStatusKind::Error | SummaryStatusKind::NeedsInput => {}
+            _ if next_live && built.pending.is_none() => {
+                self.emit_activity(SessionActivityEvent::ObservedRunning {
+                    real_session_id: real_sid,
+                });
+            }
+            _ => {}
+        }
+
+        let (outbound, state_changed) = {
             let mut follows = self.follows.lock().await;
             let Some(f) = follows.get_mut(session_id) else {
                 return;
@@ -2524,6 +2738,16 @@ impl MobileSessionBridge {
             if f.window_generation != start_gen {
                 return;
             }
+            let prev_live = f
+                .last_sent_update
+                .as_ref()
+                .and_then(|u| u.get("live"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prev_pending_id = f.pending.as_ref().map(|p| p.request_id.clone());
+            let next_pending_id = built.pending.as_ref().map(|p| p.request_id.clone());
+            let state_changed = prev_live != next_live || prev_pending_id != next_pending_id;
+
             f.all_items = built.all_items;
             f.from_index = built.from_index;
             f.pending = built.pending;
@@ -2533,7 +2757,7 @@ impl MobileSessionBridge {
             if !eff_project.is_empty() {
                 f.project_path = eff_project;
             }
-            if f.last_sent_update.as_ref() == Some(&built.update) {
+            let outbound = if f.last_sent_update.as_ref() == Some(&built.update) {
                 None
             } else {
                 // Compute incremental tail update compatible with BaoCode LinkSessionMirror
@@ -2551,10 +2775,14 @@ impl MobileSessionBridge {
                 f.last_visible_items = built.visible_items;
                 f.last_sent_update = Some(built.update);
                 Some(wire_update)
-            }
+            };
+            (outbound, state_changed)
         };
         if let Some(update) = outbound {
             self.peer.emit("session", Some(update));
+        }
+        if state_changed {
+            self.emit_state_now().await;
         }
     }
 
@@ -7148,5 +7376,24 @@ mod tests {
         assert_eq!(items[1]["t"], "user");
         assert_eq!(items[1]["text"], "");
         assert_eq!(items[1]["images"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn classifies_summary_statuses_preserving_canceled_and_error() {
+        assert_eq!(classify_summary_status("running"), SummaryStatusKind::Running);
+        assert_eq!(classify_summary_status("background"), SummaryStatusKind::Running);
+        assert_eq!(classify_summary_status("waiting"), SummaryStatusKind::NeedsInput);
+        assert_eq!(
+            classify_summary_status("CASCADE_RUN_STATUS_WAITING_FOR_USER"),
+            SummaryStatusKind::NeedsInput
+        );
+        assert_eq!(classify_summary_status("canceled"), SummaryStatusKind::Canceled);
+        assert_eq!(
+            classify_summary_status("CASCADE_RUN_STATUS_CANCELING"),
+            SummaryStatusKind::Canceled
+        );
+        assert_eq!(classify_summary_status("error"), SummaryStatusKind::Error);
+        assert_eq!(classify_summary_status("idle"), SummaryStatusKind::Idle);
+        assert_eq!(classify_summary_status("standby"), SummaryStatusKind::Idle);
     }
 }

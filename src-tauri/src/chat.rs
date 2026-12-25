@@ -398,7 +398,7 @@ fn normalize_uri_key(uri: &str) -> String {
 fn normalize_status(raw: Option<&str>) -> String {
     match raw.unwrap_or_default() {
         "CASCADE_RUN_STATUS_RUNNING" | "CASCADE_RUN_STATUS_BUSY" => "running".into(),
-        "CASCADE_RUN_STATUS_WAITING_FOR_USER" => "waiting".into(),
+        "CASCADE_RUN_STATUS_WAITING_FOR_USER" | "CASCADE_RUN_STATUS_WAITING" => "waiting".into(),
         "CASCADE_RUN_STATUS_ERROR" => "error".into(),
         "CASCADE_RUN_STATUS_CANCELED" | "CASCADE_RUN_STATUS_CANCELLED" => "canceled".into(),
         _ => "idle".into(),
@@ -406,7 +406,7 @@ fn normalize_status(raw: Option<&str>) -> String {
 }
 
 fn enrich_summary_status(base: String, entry: &Value) -> String {
-    if matches!(base.as_str(), "running" | "error" | "canceled") {
+    if matches!(base.as_str(), "error" | "canceled") {
         return base;
     }
     let has_waiting = entry["waitingSteps"]
@@ -418,6 +418,9 @@ fn enrich_summary_status(base: String, entry: &Value) -> String {
             .is_some_and(|arr| !arr.is_empty());
     if has_waiting || base == "waiting" {
         return "waiting".into();
+    }
+    if base == "running" {
+        return base;
     }
     let has_bg = entry["notFullyIdle"].as_bool() == Some(true)
         || entry
@@ -8607,6 +8610,48 @@ mod tests {
         assert_eq!(active.status, "background");
         let approval = parsed.iter().find(|c| c.cascade_id == "parent-approval").unwrap();
         assert_eq!(approval.status, "waiting");
+
+        // Waiting steps on a running conversation must surface as "waiting", while canceled/error stay terminal.
+        let waiting_traj = json!({
+            "trajectorySummaries": {
+                "run-with-waiting": {
+                    "summary": "Running approval",
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "waitingSteps": [{"stepIndex": 1}]
+                },
+                "direct-waiting": {
+                    "summary": "Direct waiting",
+                    "status": "CASCADE_RUN_STATUS_WAITING"
+                },
+                "canceled-with-waiting": {
+                    "summary": "Canceled approval",
+                    "status": "CASCADE_RUN_STATUS_CANCELED",
+                    "waitingSteps": [{"stepIndex": 1}]
+                },
+                "run-without-waiting": {
+                    "summary": "Pure running",
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "notFullyIdle": true
+                }
+            }
+        });
+        let waiting_parsed = parse_conversations(&waiting_traj, None);
+        assert_eq!(
+            waiting_parsed.iter().find(|c| c.cascade_id == "run-with-waiting").unwrap().status,
+            "waiting"
+        );
+        assert_eq!(
+            waiting_parsed.iter().find(|c| c.cascade_id == "direct-waiting").unwrap().status,
+            "waiting"
+        );
+        assert_eq!(
+            waiting_parsed.iter().find(|c| c.cascade_id == "canceled-with-waiting").unwrap().status,
+            "canceled"
+        );
+        assert_eq!(
+            waiting_parsed.iter().find(|c| c.cascade_id == "run-without-waiting").unwrap().status,
+            "running"
+        );
 
         let mut live = std::collections::HashMap::new();
         live.insert("w-run".to_owned(), "running".to_owned());

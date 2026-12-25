@@ -13,7 +13,10 @@ pub mod pairing;
 pub mod peer;
 
 use anyhow::{Context, Result};
-use bridge::{MobileHostBackend, MobileSessionBridge, map_summary_status};
+use bridge::{
+    MobileHostBackend, MobileSessionBridge, SessionActivityCallback, SessionActivityEvent,
+    SummaryStatusKind, classify_summary_status,
+};
 use iroh::{
     Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{BindOpts, IdleTimeout, NetReportConfig, QuicTransportConfig, presets},
@@ -27,15 +30,18 @@ use pairing::{
 use peer::{AcceptedPeer, ConnectionPathInfo, LinkPeerHandle, LinkRpcError, link_errors};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::{Mutex, RwLock, oneshot};
+
+const DEFAULT_PUSH_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PHONE_DRAFT_ALIASES: usize = 64;
+const STALE_RAN_TTL_MS: u64 = 10_000;
 
 pub type StatusChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -134,11 +140,37 @@ struct InnerState {
     push_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
+#[derive(Default)]
+struct PushActivityState {
+    /// `real_sid -> ready_after_ms`: sessions observed running or recently dispatched.
+    /// `ready_after_ms == 0` means running was directly observed; a non-zero timestamp
+    /// adds a short grace window after dispatch before treating an `idle` poll as done.
+    ran_sessions: HashMap<String, u64>,
+    /// `real_sid` manually stopped or observed canceled since the previous watcher tick.
+    canceled_sessions: HashSet<String>,
+    /// `phone_id -> (real_sid -> draft_sid)` so away push keys match the id held by that phone.
+    phone_draft_aliases: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Default)]
+struct PushWatcherState {
+    prev_status: HashMap<String, SummaryStatusKind>,
+    seeded: bool,
+}
+
+struct PushTarget {
+    phone_id: String,
+    push: PhonePushConfig,
+}
+
 pub struct MobileLinkManager {
     config_dir: PathBuf,
     backend: RwLock<Option<Arc<dyn MobileHostBackend>>>,
     on_status_change: RwLock<Option<StatusChangeCallback>>,
     http: reqwest::Client,
+    push_endpoint: RwLock<String>,
+    push_watch_interval: RwLock<Duration>,
+    push_activity: std::sync::Mutex<PushActivityState>,
     inner: Mutex<InnerState>,
 }
 
@@ -154,6 +186,9 @@ impl MobileLinkManager {
             backend: RwLock::new(None),
             on_status_change: RwLock::new(None),
             http,
+            push_endpoint: RwLock::new(DEFAULT_PUSH_ENDPOINT.to_owned()),
+            push_watch_interval: RwLock::new(DEFAULT_PUSH_WATCH_INTERVAL),
+            push_activity: std::sync::Mutex::new(PushActivityState::default()),
             inner: Mutex::new(InnerState {
                 loaded: false,
                 identity: placeholder_identity,
@@ -171,6 +206,92 @@ impl MobileLinkManager {
                 push_stop_tx: None,
             }),
         })
+    }
+
+    pub async fn set_push_endpoint(&self, endpoint: impl Into<String>) {
+        let endpoint = endpoint.into();
+        let trimmed = endpoint.trim();
+        *self.push_endpoint.write().await = if trimmed.is_empty() {
+            DEFAULT_PUSH_ENDPOINT.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+
+    #[cfg(test)]
+    async fn set_push_watch_interval(&self, interval: Duration) {
+        *self.push_watch_interval.write().await = interval.max(Duration::from_millis(10));
+    }
+
+    fn dispatch_grace_ms(&self) -> u64 {
+        let interval = self
+            .push_watch_interval
+            .try_read()
+            .map(|d| *d)
+            .unwrap_or(DEFAULT_PUSH_WATCH_INTERVAL);
+        (interval.as_millis() as u64 / 2).min(500)
+    }
+
+    fn make_activity_callback(self: &Arc<Self>, phone_id: String) -> SessionActivityCallback {
+        let mgr = Arc::clone(self);
+        Arc::new(move |event| {
+            let mut act = mgr
+                .push_activity
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            match event {
+                SessionActivityEvent::Dispatched { real_session_id } => {
+                    act.canceled_sessions.remove(&real_session_id);
+                    let ready_after = now_epoch_ms().saturating_add(mgr.dispatch_grace_ms());
+                    act.ran_sessions
+                        .entry(real_session_id)
+                        .and_modify(|ts| {
+                            if *ts > ready_after {
+                                *ts = ready_after;
+                            }
+                        })
+                        .or_insert(ready_after);
+                }
+                SessionActivityEvent::ObservedRunning { real_session_id } => {
+                    act.canceled_sessions.remove(&real_session_id);
+                    act.ran_sessions.insert(real_session_id, 0);
+                }
+                SessionActivityEvent::Canceled { real_session_id } => {
+                    act.ran_sessions.remove(&real_session_id);
+                    act.canceled_sessions.insert(real_session_id);
+                }
+                SessionActivityEvent::DraftMapped {
+                    real_session_id,
+                    draft_session_id,
+                } => {
+                    let map = act.phone_draft_aliases.entry(phone_id.clone()).or_default();
+                    if map.len() >= MAX_PHONE_DRAFT_ALIASES {
+                        map.clear();
+                    }
+                    map.insert(real_session_id, draft_session_id);
+                }
+            }
+        })
+    }
+
+    fn clear_phone_draft_aliases(&self, phone_id: &str) {
+        let mut act = self
+            .push_activity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        act.phone_draft_aliases.remove(phone_id);
+    }
+
+    fn resolve_push_session_id(&self, phone_id: &str, real_session_id: &str) -> String {
+        let act = self
+            .push_activity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        act.phone_draft_aliases
+            .get(phone_id)
+            .and_then(|m| m.get(real_session_id))
+            .cloned()
+            .unwrap_or_else(|| real_session_id.to_owned())
     }
 
     pub async fn attach_backend(
@@ -306,6 +427,8 @@ impl MobileLinkManager {
                     inner.transport_status = "error".to_owned();
                     inner.last_error = Some(format!("{err:#}"));
                 }
+            } else {
+                self.sync_push_watcher().await;
             }
         } else if was_enabled {
             self.stop_transport().await;
@@ -410,6 +533,7 @@ impl MobileLinkManager {
             }
             conn.peer.close();
         }
+        self.clear_phone_draft_aliases(phone_id);
         self.sync_push_watcher().await;
         self.notify_ui().await;
         self.status().await
@@ -780,11 +904,15 @@ impl MobileLinkManager {
             let _ = self.persist_locked(&inner).await;
             let peer = inner.connections[phone_id].peer.clone();
             let device_fn = self.make_device_info_fn();
-            let bridge = MobileSessionBridge::new(backend, device_fn, peer);
+            self.clear_phone_draft_aliases(phone_id);
+            let activity_cb = self.make_activity_callback(phone_id.to_owned());
+            let bridge =
+                MobileSessionBridge::new_with_activity(backend, device_fn, peer, Some(activity_cb));
             if let Some(conn) = inner.connections.get_mut(phone_id) {
                 conn.bridge = Some(bridge);
             }
             drop(inner);
+            self.sync_push_watcher().await;
             self.notify_ui().await;
             return Ok(json!({ "device": device_info }));
         }
@@ -933,7 +1061,14 @@ impl MobileLinkManager {
 
             if let Some(conn) = inner.connections.get_mut(phone_id) {
                 let peer = conn.peer.clone();
-                let bridge = MobileSessionBridge::new(backend, self.make_device_info_fn(), peer);
+                self.clear_phone_draft_aliases(phone_id);
+                let activity_cb = self.make_activity_callback(phone_id.to_owned());
+                let bridge = MobileSessionBridge::new_with_activity(
+                    backend,
+                    self.make_device_info_fn(),
+                    peer,
+                    Some(activity_cb),
+                );
                 conn.bridge = Some(bridge);
             }
             Self::build_device_info_locked(&inner)
@@ -976,11 +1111,24 @@ impl MobileLinkManager {
             }
         });
 
+        let log_summary = match &next_push {
+            Some(cfg) => format!(
+                "mobile_link push registered: phone={} token={} sandbox={} needsInput={} done={}",
+                mask_push_token(phone_id),
+                mask_push_token(&cfg.token),
+                cfg.sandbox,
+                cfg.needs_input.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                cfg.done.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            ),
+            None => format!("mobile_link push cleared: phone={}", mask_push_token(phone_id)),
+        };
+
         {
             let mut inner = self.inner.lock().await;
             if let Some(phone) = inner.phones.iter_mut().find(|p| p.id == phone_id) {
                 phone.push = next_push;
                 let _ = self.persist_locked(&inner).await;
+                crate::logging::info(&log_summary);
             }
         }
         self.sync_push_watcher().await;
@@ -1005,14 +1153,11 @@ impl MobileLinkManager {
     }
 
     async fn sync_push_watcher(self: &Arc<Self>) {
-        let should_run = {
-            let inner = self.inner.lock().await;
-            inner.config.enabled
-                && inner.transport.is_some()
-                && inner.phones.iter().any(|p| p.push.is_some())
-        };
-
         let mut inner = self.inner.lock().await;
+        let should_run = inner.config.enabled
+            && inner.transport.is_some()
+            && inner.phones.iter().any(|p| p.push.is_some());
+
         if should_run && inner.push_stop_tx.is_none() {
             let (tx, rx) = tokio::sync::watch::channel(false);
             inner.push_stop_tx = Some(tx);
@@ -1027,57 +1172,142 @@ impl MobileLinkManager {
 
     fn spawn_push_watcher(mgr: Arc<Self>, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
         tokio::spawn(async move {
-            let mut prev_status: HashMap<String, &'static str> = HashMap::new();
-            let mut seeded = false;
+            let mut state = PushWatcherState::default();
+            // Seed baseline immediately so short turns right after startup are not missed.
+            mgr.poll_push_watcher_once(&mut state).await;
             loop {
+                let interval = *mgr.push_watch_interval.read().await;
                 tokio::select! {
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() { break; }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    _ = tokio::time::sleep(interval) => {
                         if *stop_rx.borrow() { break; }
-                        let Some(backend) = mgr.backend.read().await.clone() else { continue };
-                        let Ok(convos) = backend.list_conversations().await else { continue };
-                        let mut current: HashMap<String, (&'static str, String)> = HashMap::new();
-                        for c in convos {
-                            let sid = bridge::encode_session_id(&c.host, &c.summary.cascade_id);
-                            let st = map_summary_status(&c.summary.status);
-                            let title = if c.summary.title.trim().is_empty() {
-                                "对话".to_owned()
-                            } else {
-                                c.summary.title.trim().to_owned()
-                            };
-                            current.insert(sid, (st, title));
-                        }
-                        if !seeded {
-                            prev_status = current.into_iter().map(|(k, (st, _))| (k, st)).collect();
-                            seeded = true;
-                            continue;
-                        }
-                        let mut notifications: Vec<(String, &'static str, String)> = Vec::new();
-                        for (sid, (st, title)) in &current {
-                            let prev = prev_status.get(sid).copied();
-                            if *st == "needsInput" && prev != Some("needsInput") {
-                                notifications.push((sid.clone(), "needsInput", title.clone()));
-                            } else if *st == "idle" && prev == Some("running") {
-                                notifications.push((sid.clone(), "done", title.clone()));
-                            }
-                        }
-                        prev_status = current.into_iter().map(|(k, (st, _))| (k, st)).collect();
-
-                        for (sid, kind, title) in notifications {
-                            mgr.send_push_to_away_phones(&sid, kind, &title).await;
-                        }
+                        mgr.poll_push_watcher_once(&mut state).await;
                     }
                 }
             }
         });
     }
 
-    async fn send_push_to_away_phones(&self, session_id: &str, kind: &str, title: &str) {
+    async fn poll_push_watcher_once(self: &Arc<Self>, state: &mut PushWatcherState) {
+        let Some(backend) = self.backend.read().await.clone() else {
+            return;
+        };
+        let seed_started_ms = (!state.seeded).then(now_epoch_ms);
+        let Ok(convos) = backend.list_conversations().await else {
+            return;
+        };
+        let mut current: HashMap<String, (SummaryStatusKind, String)> = HashMap::new();
+        for c in convos {
+            if c.summary.archived {
+                continue;
+            }
+            let sid = bridge::encode_session_id(&c.host, &c.summary.cascade_id);
+            let kind = classify_summary_status(&c.summary.status);
+            let title = if c.summary.title.trim().is_empty() {
+                "对话".to_owned()
+            } else {
+                c.summary.title.trim().to_owned()
+            };
+            current.insert(sid, (kind, title));
+        }
+
+        if let Some(started_ms) = seed_started_ms {
+            {
+                let mut act = self
+                    .push_activity
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                // Drop stale activity predating startup while preserving any fresh dispatch
+                // recorded while the initial list_conversations call was in flight.
+                act.ran_sessions
+                    .retain(|_, ready_after| *ready_after > started_ms);
+                act.canceled_sessions.clear();
+            }
+            state.prev_status = current
+                .into_iter()
+                .map(|(k, (st, _))| (k, st))
+                .collect();
+            state.seeded = true;
+            return;
+        }
+
+        let now_ms = now_epoch_ms();
+        let (ready_ran, canceled_now) = {
+            let mut act = self
+                .push_activity
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let canceled_now = std::mem::take(&mut act.canceled_sessions);
+            let mut ready_ran = HashSet::new();
+            act.ran_sessions.retain(|sid, ready_after_ms| {
+                match current.get(sid).map(|(st, _)| *st) {
+                    Some(SummaryStatusKind::Idle) => {
+                        if now_ms >= *ready_after_ms {
+                            ready_ran.insert(sid.clone());
+                            false
+                        } else {
+                            // Keep waiting through the short post-dispatch grace window.
+                            true
+                        }
+                    }
+                    Some(
+                        SummaryStatusKind::Running
+                        | SummaryStatusKind::NeedsInput
+                        | SummaryStatusKind::Canceled
+                        | SummaryStatusKind::Error,
+                    ) => false,
+                    None => now_ms < ready_after_ms.saturating_add(STALE_RAN_TTL_MS),
+                }
+            });
+            (ready_ran, canceled_now)
+        };
+
+        let mut notifications: Vec<(String, &'static str, String)> = Vec::new();
+        for (sid, (st, title)) in &current {
+            let prev = state.prev_status.get(sid).copied();
+            let was_canceled = canceled_now.contains(sid);
+            let was_ran = ready_ran.contains(sid);
+            if *st == SummaryStatusKind::NeedsInput && prev != Some(SummaryStatusKind::NeedsInput) {
+                notifications.push((sid.clone(), "needsInput", title.clone()));
+            } else if *st == SummaryStatusKind::Idle
+                && !was_canceled
+                && (matches!(
+                    prev,
+                    Some(SummaryStatusKind::Running | SummaryStatusKind::NeedsInput)
+                ) || was_ran)
+            {
+                notifications.push((sid.clone(), "done", title.clone()));
+            }
+        }
+
+        state.prev_status = current
+            .into_iter()
+            .map(|(sid, (st, _))| {
+                let recorded = if canceled_now.contains(&sid) && st == SummaryStatusKind::Idle {
+                    SummaryStatusKind::Canceled
+                } else {
+                    st
+                };
+                (sid, recorded)
+            })
+            .collect();
+
+        for (sid, kind, title) in notifications {
+            self.send_push_to_away_phones(&sid, kind, &title).await;
+        }
+    }
+
+    async fn send_push_to_away_phones(
+        self: &Arc<Self>,
+        real_session_id: &str,
+        kind: &str,
+        title: &str,
+    ) {
         let (device_id, device_name, targets) = {
             let inner = self.inner.lock().await;
-            let targets: Vec<PhonePushConfig> = inner
+            let targets: Vec<PushTarget> = inner
                 .phones
                 .iter()
                 .filter_map(|p| {
@@ -1086,7 +1316,10 @@ impl MobileLinkManager {
                         .connections
                         .get(&p.id)
                         .is_some_and(|c| c.bridge.is_some() && !c.away);
-                    (!foreground).then_some(push)
+                    (!foreground).then(|| PushTarget {
+                        phone_id: p.id.clone(),
+                        push,
+                    })
                 })
                 .collect();
             (
@@ -1096,50 +1329,82 @@ impl MobileLinkManager {
             )
         };
 
-        let key = format!("{device_id}:{session_id}:{kind}");
-        let notif_id = push_notification_id_of(&key);
+        if targets.is_empty() {
+            return;
+        }
+        let endpoint = self.push_endpoint.read().await.clone();
 
-        for push in targets {
+        for target in targets {
             let template = match kind {
-                "needsInput" => push.needs_input.as_deref(),
-                "done" => push.done.as_deref(),
+                "needsInput" => target.push.needs_input.as_deref(),
+                "done" => target.push.done.as_deref(),
                 _ => None,
             };
             let Some(tpl) = template.filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
+            let phone_session_id = self.resolve_push_session_id(&target.phone_id, real_session_id);
+            let key = format!("{device_id}/{phone_session_id}");
+            let notif_id = push_notification_id_of(&key);
             let body = tpl.replace("{device}", &device_name);
             let mut payload = json!({
-                "token": push.token,
+                "token": target.push.token,
                 "id": notif_id,
                 "key": key,
                 "title": title,
                 "body": body,
             });
-            if push.sandbox {
+            if target.push.sandbox {
                 payload["sandbox"] = json!(true);
             }
-            match self
-                .http
-                .post(DEFAULT_PUSH_ENDPOINT)
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().as_u16() == 410 => {
-                    let mut inner = self.inner.lock().await;
-                    for phone in &mut inner.phones {
-                        if phone
-                            .push
-                            .as_ref()
-                            .is_some_and(|p| p.token == push.token)
-                        {
-                            phone.push = None;
+            let masked = mask_push_token(&target.push.token);
+            match self.http.post(&endpoint).json(&payload).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        crate::logging::info(&format!(
+                            "mobile_link push sent: kind={kind} key={key} id={notif_id} token={masked} status={}",
+                            status.as_u16()
+                        ));
+                    } else if status.as_u16() == 410 {
+                        crate::logging::error(&format!(
+                            "mobile_link push token expired (410), clearing token={masked} key={key}"
+                        ));
+                        let cleared = {
+                            let mut inner = self.inner.lock().await;
+                            let mut any = false;
+                            for phone in &mut inner.phones {
+                                if phone
+                                    .push
+                                    .as_ref()
+                                    .is_some_and(|p| p.token == target.push.token)
+                                {
+                                    phone.push = None;
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                let _ = self.persist_locked(&inner).await;
+                            }
+                            any
+                        };
+                        if cleared {
+                            self.sync_push_watcher().await;
                         }
+                    } else {
+                        let body_text = resp.text().await.unwrap_or_default();
+                        let summary = summarize_response_body(&body_text, 200);
+                        crate::logging::error(&format!(
+                            "mobile_link push rejected: status={} kind={kind} key={key} id={notif_id} token={masked} body={summary}",
+                            status.as_u16()
+                        ));
                     }
-                    let _ = self.persist_locked(&inner).await;
                 }
-                _ => {}
+                Err(err) => {
+                    crate::logging::error(&format!(
+                        "mobile_link push request error: kind={kind} key={key} id={notif_id} token={masked} err={err:#}"
+                    ));
+                }
             }
         }
     }
@@ -1165,12 +1430,32 @@ fn build_effective_relays_locked(inner: &InnerState) -> Vec<String> {
     list
 }
 
-fn push_notification_id_of(key: &str) -> String {
-    let digest = Sha256::digest(key.as_bytes());
-    let mut out = String::with_capacity(32);
-    for &b in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+/// FNV-1a 32-bit of UTF-8 bytes masked to 31 bits (`& 0x7fffffff`), matching BaoCode Mobile.
+pub(crate) fn push_notification_id_of(key: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in key.as_bytes() {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    hash & 0x7fff_ffff
+}
+
+fn mask_push_token(token: &str) -> String {
+    let prefix: String = token.chars().take(8).collect();
+    if token.chars().count() > 8 {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn summarize_response_body(body: &str, max_chars: usize) -> String {
+    let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return "<empty>".to_owned();
+    }
+    let mut out: String = compact.chars().take(max_chars).collect();
+    if compact.chars().count() > max_chars {
+        out.push_str("...");
     }
     out
 }
@@ -2561,7 +2846,7 @@ mod tests {
         let cfg = MobileLinkConfig {
             enabled: true,
             relay_mode: MobileRelayMode::Direct,
-            direct_port: 0,
+            direct_port: 47_297,
             ..Default::default()
         };
         let _ = mgr.update_config(cfg).await.unwrap();
@@ -2813,7 +3098,7 @@ mod tests {
         let cfg = MobileLinkConfig {
             enabled: true,
             relay_mode: MobileRelayMode::Direct,
-            direct_port: 0,
+            direct_port: 47_299,
             ..Default::default()
         };
         let _ = mgr.update_config(cfg).await.unwrap();
@@ -2898,6 +3183,888 @@ mod tests {
         assert_eq!(delta["start"], 15, "handle_earlier must prepend last_visible_items for clean prefix");
         assert_eq!(delta["items"].as_array().unwrap().len(), 1);
         assert_eq!(delta["items"][0]["text"], "msg-16");
+
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn push_notification_id_matches_baocode_fnv1a_31bit_vectors() {
+        assert_eq!(push_notification_id_of(""), 0x811c_9dc5 & 0x7fff_ffff);
+        assert_eq!(push_notification_id_of("a"), 0xe40c_292c & 0x7fff_ffff);
+        let utf8_id = push_notification_id_of("bot:桌面/1");
+        assert_eq!(utf8_id, push_notification_id_of("bot:桌面/1"));
+        assert!(utf8_id <= 0x7fff_ffff);
+        let payload_id = json!(push_notification_id_of("dev123/local::c-1"));
+        assert!(payload_id.is_u64(), "push notification id must serialize as JSON integer");
+    }
+
+    struct MockPushServer {
+        url: String,
+        received: Arc<Mutex<Vec<Value>>>,
+        status_code: Arc<std::sync::atomic::AtomicU16>,
+        stop_tx: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl MockPushServer {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let status_code = Arc::new(std::sync::atomic::AtomicU16::new(200));
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+            let rec_clone = Arc::clone(&received);
+            let code_clone = Arc::clone(&status_code);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        accept = listener.accept() => {
+                            let Ok((mut stream, _)) = accept else { break };
+                            let rec = Arc::clone(&rec_clone);
+                            let code_ref = Arc::clone(&code_clone);
+                            tokio::spawn(async move {
+                                let mut buf = Vec::new();
+                                let mut tmp = [0u8; 1024];
+                                let header_end = loop {
+                                    let Ok(n) = stream.read(&mut tmp).await else { return };
+                                    if n == 0 { return; }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break pos + 4;
+                                    }
+                                };
+                                let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                                let content_len: usize = headers_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                while buf.len() < header_end + content_len {
+                                    let Ok(n) = stream.read(&mut tmp).await else { return };
+                                    if n == 0 { break; }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                }
+                                let body_slice = &buf[header_end..(header_end + content_len).min(buf.len())];
+                                if let Ok(val) = serde_json::from_slice::<Value>(body_slice) {
+                                    rec.lock().await.push(val);
+                                }
+                                let code = code_ref.load(Ordering::SeqCst);
+                                let (reason, resp_body) = match code {
+                                    200 => ("OK", r#"{"ok":true}"#),
+                                    410 => ("Gone", r#"{"gone":true}"#),
+                                    _ => ("Internal Server Error", r#"{"error":"upstream"}"#),
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                    resp_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}/v1/push"),
+                received,
+                status_code,
+                stop_tx,
+            }
+        }
+
+        async fn wait_for_count(&self, expected: usize, timeout_ms: u64) -> Vec<Value> {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                let snap = self.received.lock().await.clone();
+                if snap.len() >= expected {
+                    return snap;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!(
+                        "Timed out waiting for {expected} push requests; got {} ({:?})",
+                        snap.len(),
+                        snap
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn stop(&self) {
+            let _ = self.stop_tx.send(true);
+        }
+    }
+
+    #[derive(Clone)]
+    struct DynamicConvo {
+        cascade_id: String,
+        title: String,
+        status: String,
+        waiting_steps: Vec<(u32, Value)>,
+    }
+
+    struct DynamicPushBackend {
+        convos: Mutex<Vec<DynamicConvo>>,
+        next_new_id: Mutex<Option<String>>,
+        set_idle_on_cancel: std::sync::atomic::AtomicBool,
+    }
+
+    impl DynamicPushBackend {
+        fn new(initial: Vec<DynamicConvo>) -> Self {
+            Self {
+                convos: Mutex::new(initial),
+                next_new_id: Mutex::new(Some("c-draft-1".into())),
+                set_idle_on_cancel: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        async fn set_status(&self, cascade_id: &str, status: &str) {
+            let mut list = self.convos.lock().await;
+            if let Some(c) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
+                c.status = status.to_owned();
+            }
+        }
+
+        async fn set_waiting(&self, cascade_id: &str, status: &str, waiting: Vec<(u32, Value)>) {
+            let mut list = self.convos.lock().await;
+            if let Some(c) = list.iter_mut().find(|c| c.cascade_id == cascade_id) {
+                c.status = status.to_owned();
+                c.waiting_steps = waiting;
+            }
+        }
+
+        async fn add_convo(&self, convo: DynamicConvo) {
+            self.convos.lock().await.push(convo);
+        }
+    }
+
+    impl MobileHostBackend for DynamicPushBackend {
+        fn list_projects(&self) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostProjectRecord>>> {
+            Box::pin(async {
+                Ok(vec![bridge::HostProjectRecord {
+                    host: "local".into(),
+                    host_label: "本机".into(),
+                    path: "/Users/dev/demo".into(),
+                    name: "demo".into(),
+                    pinned: false,
+                }])
+            })
+        }
+
+        fn list_conversations(
+            &self,
+        ) -> bridge::BoxFuture<'_, Result<Vec<bridge::HostConversationRecord>>> {
+            Box::pin(async {
+                let list = self.convos.lock().await.clone();
+                Ok(list
+                    .into_iter()
+                    .map(|c| bridge::HostConversationRecord {
+                        host: "local".into(),
+                        host_label: "本机".into(),
+                        project_path: "/Users/dev/demo".into(),
+                        summary: crate::chat::ConversationSummary {
+                            cascade_id: c.cascade_id,
+                            title: c.title,
+                            step_count: 2,
+                            status: c.status,
+                            created_at: Some("2026-12-25T00:00:00Z".into()),
+                            updated_at: Some("2026-12-25T00:01:00Z".into()),
+                            workspace_uris: vec![],
+                            workspace_paths: vec!["/Users/dev/demo".into()],
+                            project_id: None,
+                            archived: false,
+                            pinned: false,
+                            swarm: None,
+                        },
+                    })
+                    .collect())
+            })
+        }
+
+        fn list_models(&self, _host: String) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::Model>>> {
+            Box::pin(async {
+                Ok(vec![crate::chat::Model {
+                    id: "MODEL_CLAUDE_4_5_SONNET".into(),
+                    label: "Claude Sonnet 4.5".into(),
+                }])
+            })
+        }
+
+        fn get_defaults(&self) -> bridge::BoxFuture<'_, Result<bridge::HostDefaults>> {
+            Box::pin(async {
+                Ok(bridge::HostDefaults {
+                    default_model: "MODEL_CLAUDE_4_5_SONNET".into(),
+                    default_effort: "medium".into(),
+                    approval_policy: "ask".into(),
+                })
+            })
+        }
+
+        fn get_quota(&self, _host: String) -> bridge::BoxFuture<'_, Result<crate::chat::UserQuotaSummary>> {
+            Box::pin(async { anyhow::bail!("no quota") })
+        }
+
+        fn fetch_trajectory(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::RawTrajectorySnapshot>> {
+            Box::pin(async move {
+                let list = self.convos.lock().await;
+                let convo = list.iter().find(|c| c.cascade_id == cascade_id);
+                let (status, waiting_steps) = match convo {
+                    Some(c) => (c.status.clone(), c.waiting_steps.clone()),
+                    None => ("idle".to_owned(), vec![]),
+                };
+                Ok(bridge::RawTrajectorySnapshot {
+                    cascade_id,
+                    trajectory_id: "traj-dyn".into(),
+                    status,
+                    steps: vec![json!({
+                        "userInput": { "items": [{ "text": "hello" }] }
+                    })],
+                    waiting_steps,
+                    workspace_paths: vec!["/Users/dev/demo".into()],
+                })
+            })
+        }
+
+        fn get_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<Vec<crate::chat::FileDiffItem>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn list_project_files(
+            &self,
+            _host: String,
+            _project_path: String,
+            _limit: usize,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, bool)>> {
+            Box::pin(async { Ok((vec![], false)) })
+        }
+
+        fn list_project_folder(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<(Vec<String>, Vec<String>)>> {
+            Box::pin(async { Ok((vec![], vec![])) })
+        }
+
+        fn read_project_file(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectFileRead>> {
+            Box::pin(async { Ok(bridge::ProjectFileRead::Text(String::new())) })
+        }
+
+        fn read_project_image(
+            &self,
+            _host: String,
+            _project_path: String,
+            _rel_path: String,
+            _max_bytes: usize,
+        ) -> bridge::BoxFuture<'_, Result<bridge::ProjectImageRead>> {
+            Box::pin(async { Ok(bridge::ProjectImageRead::TooLarge(0)) })
+        }
+
+        fn undo_diffs(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _project_path: String,
+            _paths: Option<Vec<String>>,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_conversation(
+            &self,
+            _host: String,
+            _project_path: String,
+        ) -> bridge::BoxFuture<'_, Result<String>> {
+            Box::pin(async {
+                let cid = self
+                    .next_new_id
+                    .lock()
+                    .await
+                    .take()
+                    .unwrap_or_else(|| "c-draft-extra".to_owned());
+                self.convos.lock().await.push(DynamicConvo {
+                    cascade_id: cid.clone(),
+                    title: "草稿新建会话".into(),
+                    status: "running".into(),
+                    waiting_steps: vec![],
+                });
+                Ok(cid)
+            })
+        }
+
+        fn dispatch_message(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _model: String,
+            _text: String,
+            _opts: crate::chat_ops::SendOptions,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel_conversation(
+            &self,
+            _host: String,
+            cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                let next_status = if self.set_idle_on_cancel.load(Ordering::SeqCst) {
+                    "idle"
+                } else {
+                    "canceled"
+                };
+                self.set_status(&cascade_id, next_status).await;
+                Ok(())
+            })
+        }
+
+        fn respond_approval(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _response: crate::chat::ApprovalResponse,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+            _input: crate::chat::UpdateConversationInput,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_conversation(
+            &self,
+            _host: String,
+            _cascade_id: String,
+        ) -> bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn read_event_named(
+        recv: &mut iroh::endpoint::RecvStream,
+        expected_ev: &str,
+        timeout_ms: u64,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("Timed out waiting for event '{expected_ev}'");
+            }
+            let bytes = tokio::time::timeout(remaining, frame::read_frame(recv))
+                .await
+                .unwrap_or_else(|_| panic!("Timed out waiting for event '{expected_ev}'"))
+                .unwrap()
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            if val.get("ev").and_then(Value::as_str) == Some(expected_ev) {
+                return val["p"].clone();
+            }
+        }
+    }
+
+    async fn pair_test_phone(
+        mgr: &Arc<MobileLinkManager>,
+        direct_port: u16,
+        device_name: &str,
+        phone_seed: [u8; 32],
+    ) -> (Endpoint, iroh::endpoint::Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream, String) {
+        let cfg = MobileLinkConfig {
+            enabled: true,
+            relay_mode: MobileRelayMode::Direct,
+            direct_port,
+            device_name: device_name.to_owned(),
+            ..Default::default()
+        };
+        let _ = mgr.update_config(cfg).await.unwrap();
+        let status = mgr.start_pairing().await.unwrap();
+        let device_id = status.device_id.clone();
+        let offer = status.offer.unwrap();
+        let encoded = offer.uri.strip_prefix("baocode://pair?d=").unwrap();
+        let payload: Value = serde_json::from_slice(&decode_b64url(encoded).unwrap()).unwrap();
+        let token = payload["t"].as_str().unwrap().to_owned();
+
+        let desktop_addr = {
+            let inner = mgr.inner.lock().await;
+            inner.transport.as_ref().unwrap().endpoint.addr()
+        };
+        let phone_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&phone_seed))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = phone_ep.connect(desktop_addr, LINK_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let hello = json!({"id": 1, "m": "hello", "p": {"name": "iPhone", "system": "iOS 18", "token": token}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&hello).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 1).await;
+        let confirm = json!({"id": 2, "m": "confirm", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&confirm).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 2).await;
+
+        (phone_ep, conn, send, recv, device_id)
+    }
+
+    #[tokio::test]
+    async fn mock_http_push_protocol_draft_key_and_410_token_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-push-http-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let server = MockPushServer::start().await;
+        let mgr = MobileLinkManager::new(dir.clone());
+        mgr.set_push_endpoint(server.url.clone()).await;
+        mgr.set_push_watch_interval(Duration::from_millis(60)).await;
+
+        let backend = Arc::new(DynamicPushBackend::new(vec![DynamicConvo {
+            cascade_id: "c-1".into(),
+            title: "测试推送会话".into(),
+            status: "idle".into(),
+            waiting_steps: vec![],
+        }]));
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let phone_seed = [21u8; 32];
+        let (phone_ep, conn, mut send, mut recv, device_id) =
+            pair_test_phone(&mgr, 47_301, "PushMac", phone_seed).await;
+
+        let apns_token = "ab".repeat(32);
+        let push_req = json!({
+            "id": 3,
+            "m": "push",
+            "p": {
+                "token": apns_token,
+                "needsInput": "在 {device} 上等你处理",
+                "done": "在 {device} 上完成了"
+            }
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&push_req).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 3).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Foreground phone (away=false) should NOT receive remote APNs push.
+        backend.set_status("c-1", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-1", "idle").await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(server.received.lock().await.is_empty());
+
+        // 2. Away phone receives exact BaoCode JSON payload (u32 FNV-1a id, `{device}/{session}` key, no sandbox).
+        let away_req = json!({"id": 4, "m": "away", "p": {"away": true}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&away_req).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 4).await;
+
+        backend.set_status("c-1", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-1", "idle").await;
+        let received = server.wait_for_count(1, 2_000).await;
+        let expected_key = format!("{device_id}/local::c-1");
+        assert_eq!(
+            received[0],
+            json!({
+                "token": apns_token,
+                "id": push_notification_id_of(&expected_key),
+                "key": expected_key,
+                "title": "测试推送会话",
+                "body": "在 PushMac 上完成了",
+            })
+        );
+        assert!(received[0].get("sandbox").is_none());
+        assert!(received[0]["id"].is_u64());
+
+        // 3. Sandbox=true + active draft mapping uses the phone's draft session id even after background disconnect.
+        let push_sandbox = json!({
+            "id": 5,
+            "m": "push",
+            "p": {
+                "token": apns_token,
+                "sandbox": true,
+                "needsInput": "在 {device} 上等你处理",
+                "done": "在 {device} 上完成了"
+            }
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&push_sandbox).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 5).await;
+
+        let draft_req = json!({"id": 6, "m": "draft", "p": {"project": "/Users/dev/demo"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&draft_req).unwrap()).await.unwrap();
+        let r6 = read_reply_for_id(&mut recv, 6).await;
+        let draft_sid = r6["r"]["session"].as_str().unwrap().to_owned();
+
+        let send_draft = json!({"id": 7, "m": "send", "p": {"session": draft_sid, "text": "hello draft"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&send_draft).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 7).await;
+
+        // Simulate iOS background disconnect before turn finishes.
+        conn.close(iroh::endpoint::VarInt::from_u32(0), b"bg");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        backend.set_status("c-draft-1", "idle").await;
+        let received = server.wait_for_count(2, 2_000).await;
+        let expected_draft_key = format!("{device_id}/{draft_sid}");
+        assert_eq!(received[1]["key"], expected_draft_key);
+        assert_eq!(received[1]["id"], push_notification_id_of(&expected_draft_key));
+        assert_eq!(received[1]["sandbox"], true);
+
+        // 4. Reconnect via rpc_hello keeps push watcher running and clears stale draft aliases.
+        let desktop_addr = {
+            let inner = mgr.inner.lock().await;
+            inner.transport.as_ref().unwrap().endpoint.addr()
+        };
+        let conn2 = phone_ep.connect(desktop_addr, LINK_ALPN).await.unwrap();
+        let (mut send2, mut recv2) = conn2.open_bi().await.unwrap();
+        let hello2 = json!({"id": 10, "m": "hello", "p": {"name": "iPhone", "system": "iOS 18"}});
+        frame::write_frame(&mut send2, &serde_json::to_vec(&hello2).unwrap()).await.unwrap();
+        let r10 = read_reply_for_id(&mut recv2, 10).await;
+        assert!(r10.get("e").is_none());
+        assert!(
+            mgr.inner.lock().await.push_stop_tx.is_some(),
+            "push watcher must remain active after paired phone reconnect"
+        );
+        let away2 = json!({"id": 11, "m": "away", "p": {"away": true}});
+        frame::write_frame(&mut send2, &serde_json::to_vec(&away2).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv2, 11).await;
+
+        // 5. Non-410 server error (500) must NOT clear stored token.
+        server.status_code.store(500, Ordering::SeqCst);
+        backend.set_status("c-draft-1", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-draft-1", "idle").await;
+        let received = server.wait_for_count(3, 2_000).await;
+        assert_eq!(
+            received[2]["key"],
+            format!("{device_id}/local::c-draft-1"),
+            "reconnect should switch key back to real session id"
+        );
+        assert!(
+            mgr.status().await.unwrap().paired_phones[0].push.is_some(),
+            "HTTP 500 must not erase push token"
+        );
+
+        // 6. HTTP 410 Gone clears token, persists removal, stops watcher, and suppresses future pushes.
+        server.status_code.store(410, Ordering::SeqCst);
+        backend.set_status("c-1", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-1", "idle").await;
+        let _ = server.wait_for_count(4, 2_000).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = mgr.status().await.unwrap();
+            let watcher_stopped = mgr.inner.lock().await.push_stop_tx.is_none();
+            if st.paired_phones[0].push.is_none() && watcher_stopped {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("410 response did not clear push token and stop watcher");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Subsequent transitions must send zero additional HTTP requests.
+        backend.set_status("c-1", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-1", "idle").await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(server.received.lock().await.len(), 4);
+
+        server.stop();
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn push_watcher_handles_short_turns_needs_input_transitions_and_ignores_canceled() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-push-transitions-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let server = MockPushServer::start().await;
+        let mgr = MobileLinkManager::new(dir.clone());
+        mgr.set_push_endpoint(server.url.clone()).await;
+        mgr.set_push_watch_interval(Duration::from_millis(60)).await;
+
+        let backend = Arc::new(DynamicPushBackend::new(vec![
+            DynamicConvo {
+                cascade_id: "c-short".into(),
+                title: "短轮次会话".into(),
+                status: "idle".into(),
+                waiting_steps: vec![],
+            },
+            DynamicConvo {
+                cascade_id: "c-cancel".into(),
+                title: "取消会话".into(),
+                status: "idle".into(),
+                waiting_steps: vec![],
+            },
+        ]));
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let (phone_ep, _conn, mut send, mut recv, device_id) =
+            pair_test_phone(&mgr, 47_303, "WatchMac", [23u8; 32]).await;
+
+        let push_req = json!({
+            "id": 3,
+            "m": "push",
+            "p": {
+                "token": "cd".repeat(32),
+                "needsInput": "需要确认@{device}",
+                "done": "已完成@{device}"
+            }
+        });
+        frame::write_frame(&mut send, &serde_json::to_vec(&push_req).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 3).await;
+        let away_req = json!({"id": 4, "m": "away", "p": {"away": true}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&away_req).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 4).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Short turn (<1 poll): send returns immediately while backend stays "idle" (already finished).
+        let send_short = json!({"id": 5, "m": "send", "p": {"session": "local::c-short", "text": "quick"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&send_short).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 5).await;
+        let received = server.wait_for_count(1, 2_000).await;
+        assert_eq!(received[0]["key"], format!("{device_id}/local::c-short"));
+        assert_eq!(received[0]["body"], "已完成@WatchMac");
+
+        // 2. Direct needsInput -> idle (skipping running poll) pushes both needsInput and done.
+        backend.set_status("c-short", "waiting").await;
+        let received = server.wait_for_count(2, 2_000).await;
+        assert_eq!(received[1]["body"], "需要确认@WatchMac");
+
+        backend.set_status("c-short", "idle").await;
+        let received = server.wait_for_count(3, 2_000).await;
+        assert_eq!(received[2]["body"], "已完成@WatchMac");
+
+        // 3. Newly appearing conversation after seed directly in "waiting" pushes needsInput.
+        backend
+            .add_convo(DynamicConvo {
+                cascade_id: "c-new-wait".into(),
+                title: "新建审批会话".into(),
+                status: "waiting".into(),
+                waiting_steps: vec![],
+            })
+            .await;
+        let received = server.wait_for_count(4, 2_000).await;
+        assert_eq!(received[3]["key"], format!("{device_id}/local::c-new-wait"));
+        assert_eq!(received[3]["body"], "需要确认@WatchMac");
+
+        // 4. Canceled and error transitions must NEVER push "done".
+        backend.set_status("c-cancel", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-cancel", "canceled").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        backend.set_status("c-cancel", "idle").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        backend.set_status("c-cancel", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        backend.set_status("c-cancel", "error").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        backend.set_status("c-cancel", "idle").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Manual stop via mobile RPC where backend immediately reports "idle" must also suppress "done".
+        backend.set_idle_on_cancel.store(true, Ordering::SeqCst);
+        backend.set_status("c-cancel", "running").await;
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        let stop_req = json!({"id": 6, "m": "stop", "p": {"session": "local::c-cancel"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&stop_req).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 6).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            server.received.lock().await.len(),
+            4,
+            "canceled/error/stopped conversations must not trigger done pushes"
+        );
+
+        server.stop();
+        mgr.stop_transport().await;
+        phone_ep.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn online_phone_receives_immediate_state_on_follow_transitions_and_tracks_unread() {
+        let dir = std::env::temp_dir().join(format!(
+            "anticode-mlink-state-unread-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = MobileLinkManager::new(dir.clone());
+        let backend = Arc::new(DynamicPushBackend::new(vec![
+            DynamicConvo {
+                cascade_id: "c-open".into(),
+                title: "打开中的对话".into(),
+                status: "running".into(),
+                waiting_steps: vec![],
+            },
+            DynamicConvo {
+                cascade_id: "c-bg".into(),
+                title: "后台对话".into(),
+                status: "running".into(),
+                waiting_steps: vec![],
+            },
+            DynamicConvo {
+                cascade_id: "c-canceled".into(),
+                title: "取消的后台对话".into(),
+                status: "running".into(),
+                waiting_steps: vec![],
+            },
+        ]));
+        mgr.attach_backend(backend.clone(), None).await;
+
+        let (phone_ep, _conn, mut send, mut recv, _device_id) =
+            pair_test_phone(&mgr, 47_305, "StateMac", [25u8; 32]).await;
+
+        // 1. Seed initial state: all unread=false.
+        let st_req = json!({"id": 3, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_req).unwrap()).await.unwrap();
+        let r3 = read_reply_for_id(&mut recv, 3).await;
+        for s in r3["r"]["sessions"].as_array().unwrap() {
+            assert_eq!(s["unread"], false);
+        }
+
+        // 2. Open c-open (currently running -> live=true).
+        let open_req = json!({"id": 4, "m": "open", "p": {"session": "local::c-open"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_req).unwrap()).await.unwrap();
+        let r4 = read_reply_for_id(&mut recv, 4).await;
+        assert_eq!(r4["r"]["live"], true);
+
+        // 3. Pending approval appears on followed session -> immediate state event on follow poll (~550ms).
+        let waiting_step = json!({
+            "requestedInteraction": {
+                "runCommand": { "proposedCommandLine": "cargo test" }
+            }
+        });
+        backend
+            .set_waiting("c-open", "waiting", vec![(1, waiting_step)])
+            .await;
+        let state_waiting = read_event_named(&mut recv, "state", 1_600).await;
+        let open_entry = state_waiting["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "local::c-open")
+            .unwrap();
+        assert_eq!(open_entry["status"], "needsInput");
+        assert_eq!(open_entry["unread"], false);
+
+        // 4. Followed c-open finishes (live: true -> false) -> immediate state event; remains unread=false because open.
+        let started = tokio::time::Instant::now();
+        backend.set_waiting("c-open", "idle", vec![]).await;
+        let state_done = read_event_named(&mut recv, "state", 1_600).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "follow completion should trigger immediate state emission"
+        );
+        let open_done = state_done["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "local::c-open")
+            .unwrap();
+        assert_eq!(open_done["status"], "idle");
+        assert_eq!(open_done["unread"], false);
+
+        // 5. Unfollowed c-bg completes (running -> idle) -> unread=true; c-canceled -> unread=false.
+        backend.set_status("c-bg", "idle").await;
+        backend.set_status("c-canceled", "canceled").await;
+        let st_req2 = json!({"id": 5, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_req2).unwrap()).await.unwrap();
+        let r5 = read_reply_for_id(&mut recv, 5).await;
+        let sessions5 = r5["r"]["sessions"].as_array().unwrap();
+        let bg_s5 = sessions5.iter().find(|s| s["id"] == "local::c-bg").unwrap();
+        let cancel_s5 = sessions5.iter().find(|s| s["id"] == "local::c-canceled").unwrap();
+        assert_eq!(bg_s5["unread"], true, "completed unfollowed session must be unread");
+        assert_eq!(cancel_s5["unread"], false, "canceled session must not be marked unread");
+
+        // 6. Opening c-bg clears unread and emits updated state.
+        let open_bg = json!({"id": 6, "m": "open", "p": {"session": "local::c-bg"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&open_bg).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 6).await;
+        let st_req3 = json!({"id": 7, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_req3).unwrap()).await.unwrap();
+        let r7 = read_reply_for_id(&mut recv, 7).await;
+        let bg_s7 = r7["r"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "local::c-bg")
+            .unwrap();
+        assert_eq!(bg_s7["unread"], false, "opening session must clear unread");
+
+        // 7. Close c-bg, let it run & finish to become unread again, then send clears unread.
+        let close_bg = json!({"id": 8, "m": "close", "p": {"session": "local::c-bg"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&close_bg).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 8).await;
+
+        backend.set_status("c-bg", "running").await;
+        let st_run = json!({"id": 9, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_run).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 9).await;
+
+        backend.set_status("c-bg", "idle").await;
+        let st_idle = json!({"id": 10, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_idle).unwrap()).await.unwrap();
+        let r10 = read_reply_for_id(&mut recv, 10).await;
+        let bg_s10 = r10["r"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "local::c-bg")
+            .unwrap();
+        assert_eq!(bg_s10["unread"], true);
+
+        let send_bg = json!({"id": 11, "m": "send", "p": {"session": "local::c-bg", "text": "next"}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&send_bg).unwrap()).await.unwrap();
+        let _ = read_reply_for_id(&mut recv, 11).await;
+        let st_after_send = json!({"id": 12, "m": "state", "p": {}});
+        frame::write_frame(&mut send, &serde_json::to_vec(&st_after_send).unwrap()).await.unwrap();
+        let r12 = read_reply_for_id(&mut recv, 12).await;
+        let bg_s12 = r12["r"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "local::c-bg")
+            .unwrap();
+        assert_eq!(bg_s12["unread"], false, "sending to an unread session must clear unread");
 
         mgr.stop_transport().await;
         phone_ep.close().await;
