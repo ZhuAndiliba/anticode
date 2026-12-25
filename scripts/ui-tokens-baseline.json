@@ -8,13 +8,7 @@
     "nonstandard-icon-size"
   ],
   "files": {
-    "src/components/AccountAuthModal.tsx": {
-      "nonstandard-icon-size": 2
-    },
     "src/components/AppUpdater.tsx": {
-      "nonstandard-icon-size": 8
-    },
-    "src/components/ArtifactViewerModal.tsx": {
       "nonstandard-icon-size": 8
     },
     "src/components/BtwSideChat.tsx": {
@@ -51,7 +45,7 @@
       "nonstandard-icon-size": 4
     },
     "src/components/MarkdownMessage.tsx": {
-      "nonstandard-icon-size": 19
+      "nonstandard-icon-size": 18
     },
     "src/components/PriorityBell.tsx": {
       "nonstandard-icon-size": 4
@@ -61,24 +55,6 @@
     },
     "src/components/QuickOpenModal.tsx": {
       "nonstandard-icon-size": 1
-    },
-    "src/components/SettingsExtensionsTab.tsx": {
-      "nonstandard-icon-size": 17
-    },
-    "src/components/SettingsMobileLinkTab.tsx": {
-      "nonstandard-icon-size": 10
-    },
-    "src/components/SettingsPluginsTab.tsx": {
-      "nonstandard-icon-size": 16
-    },
-    "src/components/SettingsRemoteWorkspaceTab.tsx": {
-      "nonstandard-icon-size": 12
-    },
-    "src/components/SettingsShortcutsDataTab.tsx": {
-      "nonstandard-icon-size": 2
-    },
-    "src/components/SettingsView.tsx": {
-      "nonstandard-icon-size": 30
     },
     "src/components/SshHostModal.tsx": {
       "nonstandard-icon-size": 5
