@@ -178,12 +178,10 @@ export async function activate(ctx) {
     const preset = getPresetById(presetId);
     const patch = {
       preset: preset.id,
+      wallpaper: preset.id === "custom" && rt.customWallpaper?.dataUrl ? "custom" : "none",
       surfaceOpacity: preset.recommended.surfaceOpacity,
       backdropBlur: preset.recommended.backdropBlur,
     };
-    if (preset.id === "custom" && rt.customWallpaper?.dataUrl) {
-      patch.wallpaper = "custom";
-    }
     return updateSettings(patch);
   };
 

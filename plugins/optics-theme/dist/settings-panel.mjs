@@ -9,7 +9,7 @@ import {
   USER_BUBBLE_PRESETS,
   resolveWallpaperSwatch,
 } from "./presets.mjs";
-import { BUILTIN_WALLPAPERS, resolveEffectiveFit } from "./wallpaper.mjs";
+import { resolveEffectiveFit } from "./wallpaper.mjs";
 
 export const PANEL_STYLE_ID = "ag-optics-panel-styles";
 
@@ -97,8 +97,8 @@ export function ensurePanelStyles(doc) {
 .optics-panel {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  color: var(--text-primary, #e9edf5);
+  gap: var(--space-4, 16px);
+  color: var(--text-primary);
   font-family: var(--font-sans, sans-serif);
   font-size: var(--text-base, 13px);
 }
@@ -107,52 +107,52 @@ export function ensurePanelStyles(doc) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-3, 12px);
   flex-wrap: wrap;
 }
 
 .optics-header__title {
   margin: 0;
   font-size: var(--text-md, 14px);
-  font-weight: 600;
+  font-weight: var(--weight-semibold, 600);
   letter-spacing: -0.01em;
 }
 
 .optics-header__sub {
-  margin: 2px 0 0;
-  font-size: var(--text-xs, 12px);
-  color: var(--text-muted, #7e89a2);
+  margin: var(--space-0-5, 2px) 0 0;
+  font-size: var(--text-sm, 12px);
+  color: var(--text-muted);
 }
 
 .optics-section {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px;
+  gap: var(--space-3, 12px);
+  padding: var(--space-4, 16px);
   border-radius: var(--radius-lg, 12px);
-  background: var(--bg-subtle, #141923);
-  border: 1px solid var(--border-subtle, #222938);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .optics-section__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2, 8px);
 }
 
 .optics-section__label {
-  font-size: var(--text-xs, 12px);
-  font-weight: 600;
-  color: var(--text-secondary, #b5bfd2);
+  font-size: var(--text-sm, 12px);
+  font-weight: var(--weight-semibold, 600);
+  color: var(--text-secondary);
   letter-spacing: 0.02em;
 }
 
-/* --- Visual Theme Gallery Cards --- */
+/* --- Visual Theme Gallery Cards (6-card unified model) --- */
 .optics-theme-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
-  gap: 10px;
+  gap: var(--space-3, 12px);
 }
 
 .optics-theme-card {
@@ -161,23 +161,31 @@ export function ensurePanelStyles(doc) {
   flex-direction: column;
   padding: 0;
   overflow: hidden;
-  border-radius: var(--radius-md, 10px);
-  border: 1px solid var(--border-default, #2c3548);
-  background: var(--bg-surface, #161b26);
-  color: var(--text-primary, #e9edf5);
+  border-radius: var(--radius-lg, 12px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+  transition:
+    border-color var(--dur-fast, 120ms) var(--ease-out, ease),
+    transform var(--dur-fast, 120ms) var(--ease-out, ease),
+    box-shadow var(--dur-fast, 120ms) var(--ease-out, ease);
 }
 
 .optics-theme-card:hover {
-  border-color: var(--border-strong, #3b465e);
+  border-color: var(--border-strong);
   transform: translateY(-1px);
 }
 
+.optics-theme-card:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset, 2px);
+}
+
 .optics-theme-card[data-active="true"] {
-  border-color: var(--accent, #6b83ff);
-  box-shadow: 0 0 0 1.5px var(--accent-border, rgba(107, 131, 255, 0.42));
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .optics-theme-stage {
@@ -191,56 +199,57 @@ export function ensurePanelStyles(doc) {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  padding: 8px 10px 0;
+  padding: var(--space-2, 8px) var(--space-3, 12px) 0;
+  box-sizing: border-box;
 }
 
 .optics-mode-pill {
   position: absolute;
-  top: 6px;
-  right: 6px;
+  top: var(--space-1-5, 6px);
+  right: var(--space-1-5, 6px);
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(8, 12, 18, 0.56);
+  gap: var(--space-1, 4px);
+  padding: var(--space-0-5, 2px) var(--space-1-5, 6px);
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--bg-elevated) 86%, transparent);
   backdrop-filter: blur(6px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  font-size: 9.5px;
-  color: #eef4fb;
-  line-height: 1;
+  border: 1px solid var(--border-default);
+  font-size: var(--text-xs, 11px);
+  color: var(--text-primary);
+  line-height: 1.2;
 }
 
 .optics-mode-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.35);
+  border: 1px solid var(--border-strong);
 }
 
 .optics-mini-win {
   width: 100%;
   height: 50px;
-  border-radius: 6px 6px 0 0;
+  border-radius: var(--radius-sm, 6px) var(--radius-sm, 6px) 0 0;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-bottom: none;
   overflow: hidden;
   display: grid;
   grid-template-columns: 34% 66%;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-sm);
 }
 
 .optics-mini-sb {
-  padding: 5px;
+  padding: var(--space-1, 4px);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--space-1, 4px);
   border-right: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .optics-mini-dots {
   display: flex;
-  gap: 2px;
+  gap: var(--space-0-5, 2px);
 }
 
 .optics-mini-dots i {
@@ -253,272 +262,262 @@ export function ensurePanelStyles(doc) {
 
 .optics-mini-sbar {
   height: 5px;
-  border-radius: 2px;
+  border-radius: var(--radius-pill, 999px);
   background: currentColor;
   opacity: 0.18;
 }
 
 .optics-mini-sbar[data-sel="true"] {
-  background: var(--mc-accent, #6b83ff);
+  background: var(--mc-accent, var(--accent));
   opacity: 0.85;
 }
 
 .optics-mini-main {
-  padding: 5px 6px;
+  padding: var(--space-1, 4px) var(--space-1-5, 6px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 3px;
+  gap: var(--space-1, 4px);
 }
 
 .optics-mini-bubble {
   align-self: flex-end;
   width: 52%;
   height: 7px;
-  border-radius: 3px;
-  background: var(--mc-accent, #6b83ff);
+  border-radius: var(--radius-xs, 4px);
+  background: var(--mc-accent, var(--accent));
   opacity: 0.34;
 }
 
 .optics-mini-lines {
   display: flex;
   flex-direction: column;
-  gap: 2.5px;
+  gap: var(--space-0-5, 2px);
 }
 
 .optics-mini-lines i {
   display: block;
-  height: 3.5px;
-  border-radius: 2px;
-  background: var(--mc-fg, #e9edf5);
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--mc-fg, var(--text-primary));
   opacity: 0.34;
 }
 
 .optics-mini-lines i:last-child {
   width: 68%;
-  opacity: 0.20;
+  opacity: 0.2;
 }
 
 .optics-mini-comp {
   height: 9px;
-  border-radius: 3px;
-  background: var(--mc-card, #161b26);
+  border-radius: var(--radius-xs, 4px);
+  background: var(--mc-card, var(--bg-surface));
   border: 1px solid rgba(255, 255, 255, 0.12);
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  padding: 0 2.5px;
+  padding: 0 var(--space-0-5, 2px);
 }
 
 .optics-mini-send {
   width: 5px;
   height: 5px;
-  border-radius: 2px;
-  background: var(--mc-accent, #6b83ff);
+  border-radius: 50%;
+  background: var(--mc-accent, var(--accent));
 }
 
 .optics-theme-meta {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 9px 10px;
+  gap: var(--space-1, 4px);
+  padding: var(--space-2, 8px) var(--space-3, 12px);
 }
 
 .optics-theme-meta-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--space-1-5, 6px);
 }
 
 .optics-card__name {
   font-size: var(--text-base, 13px);
-  font-weight: 600;
+  font-weight: var(--weight-semibold, 600);
 }
 
 .optics-card__desc {
-  font-size: 11px;
-  color: var(--text-muted, #7e89a2);
-  line-height: 1.35;
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .optics-theme-check {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 17px;
-  height: 17px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: var(--accent, #6b83ff);
-  color: var(--text-on-accent, #ffffff);
-  font-size: 10.5px;
-  font-weight: 700;
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: var(--text-xs, 11px);
+  font-weight: var(--weight-semibold, 600);
 }
 
 .optics-theme-dots {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: var(--space-1, 4px);
 }
 
 .optics-theme-dots i {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  border: 1px solid rgba(128, 128, 128, 0.32);
+  border: 1px solid var(--border-strong);
 }
 
-/* --- Custom Wallpaper Studio --- */
+/* --- On-Demand Custom Wallpaper Studio --- */
 .optics-studio {
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  padding: 12px;
-  border-radius: var(--radius-md, 10px);
-  background: var(--bg-surface, #161b26);
-  border: 1px solid var(--border-default, #2c3548);
+  gap: var(--space-3, 12px);
+  padding: var(--space-3, 12px);
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
 }
 
 .optics-studio-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-3, 12px);
   flex-wrap: wrap;
 }
 
+.optics-studio-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5, 2px);
+  min-width: 0;
+  flex: 1;
+}
+
 .optics-studio-title {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--text-base, 13px);
+  font-weight: var(--weight-semibold, 600);
+  color: var(--text-primary);
 }
 
 .optics-wp-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2, 8px);
   flex-wrap: wrap;
+}
+
+.optics-studio-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  padding-top: var(--space-3, 12px);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .optics-pill-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-3, 12px);
   flex-wrap: wrap;
 }
 
 .optics-pill-label {
-  font-size: 12px;
-  color: var(--text-secondary, #b5bfd2);
+  font-size: var(--text-sm, 12px);
+  color: var(--text-secondary);
 }
 
 .optics-pills {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5, 6px);
   flex-wrap: wrap;
 }
 
 .optics-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border-default, #2c3548);
-  background: var(--bg-subtle, #141923);
-  color: var(--text-secondary, #b5bfd2);
-  font-size: 11.5px;
+  gap: var(--space-1-5, 6px);
+  min-height: var(--control-h-sm, 24px);
+  padding: 0 var(--space-2, 8px);
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-sm, 12px);
+  line-height: var(--line-control, 1.35);
   cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  transition:
+    border-color var(--dur-fast, 120ms) var(--ease-out, ease),
+    background-color var(--dur-fast, 120ms) var(--ease-out, ease),
+    color var(--dur-fast, 120ms) var(--ease-out, ease);
 }
 
 .optics-pill:hover {
-  border-color: var(--border-strong, #3b465e);
-  color: var(--text-primary, #e9edf5);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.optics-pill:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset, 2px);
 }
 
 .optics-pill[data-active="true"] {
-  border-color: var(--accent, #6b83ff);
-  background: var(--accent-soft, rgba(107, 131, 255, 0.14));
-  color: var(--accent, #6b83ff);
-  font-weight: 600;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold, 600);
 }
 
 .optics-pill-dot {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  border: 1px solid rgba(128, 128, 128, 0.35);
+  border: 1px solid var(--border-strong);
   flex: none;
-}
-
-.optics-wp-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
-  gap: 8px;
-}
-
-.optics-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border-radius: var(--radius-md, 8px);
-  border: 1px solid var(--border-default, #2c3548);
-  background: var(--bg-surface, #161b26);
-  color: var(--text-primary, #e9edf5);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
-}
-
-.optics-card:hover {
-  border-color: var(--border-strong, #3b465e);
-  background: var(--bg-elevated, #1c2230);
-}
-
-.optics-card[data-active="true"] {
-  border-color: var(--accent, #6b83ff);
-  box-shadow: 0 0 0 1px var(--accent-border, rgba(107, 131, 255, 0.34));
-  background: var(--bg-elevated, #1c2230);
-}
-
-.optics-wp-thumb {
-  height: 44px;
-  width: 100%;
-  border-radius: var(--radius-sm, 6px);
-  border: 1px solid var(--border-subtle, #222938);
-  background-size: cover;
-  background-position: center;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  color: var(--text-muted, #7e89a2);
 }
 
 .optics-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: var(--radius-md, 8px);
-  border: 1px solid var(--border-default, #2c3548);
-  background: var(--bg-elevated, #1c2230);
-  color: var(--text-primary, #e9edf5);
-  font-size: var(--text-xs, 12px);
-  font-weight: 500;
+  gap: var(--space-1-5, 6px);
+  height: var(--control-h-md, 28px);
+  padding: 0 var(--space-3, 12px);
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-sm, 12px);
+  font-weight: var(--weight-medium, 500);
+  line-height: var(--line-control, 1.35);
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition:
+    background-color var(--dur-fast, 120ms) var(--ease-out, ease),
+    border-color var(--dur-fast, 120ms) var(--ease-out, ease),
+    color var(--dur-fast, 120ms) var(--ease-out, ease);
 }
 
-.optics-btn:hover {
-  background: var(--bg-hover, #212838);
-  border-color: var(--border-strong, #3b465e);
+.optics-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.optics-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset, 2px);
 }
 
 .optics-btn:disabled {
@@ -526,126 +525,186 @@ export function ensurePanelStyles(doc) {
   cursor: not-allowed;
 }
 
-.optics-btn--accent {
-  background: var(--accent, #6b83ff);
+.optics-btn--primary {
+  background: var(--btn-primary-bg);
   border-color: transparent;
-  color: var(--text-on-accent, #ffffff);
+  color: var(--btn-primary-fg);
 }
 
-.optics-btn--accent:hover {
-  background: var(--accent-hover, #7f94ff);
+.optics-btn--primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+  border-color: transparent;
 }
 
 .optics-btn--danger {
-  color: var(--danger, #f26d63);
-  border-color: var(--danger-border, rgba(242, 109, 99, 0.34));
-  background: var(--danger-soft, rgba(242, 109, 99, 0.10));
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.optics-btn--danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--text-on-accent);
 }
 
 .optics-sliders {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--space-3, 12px);
 }
 
 .optics-slider-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--space-1, 4px);
 }
 
 .optics-slider-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: var(--text-xs, 12px);
+  font-size: var(--text-sm, 12px);
+  color: var(--text-secondary);
 }
 
 .optics-slider-val {
   font-family: var(--font-mono, monospace);
-  color: var(--accent, #6b83ff);
+  color: var(--accent);
   font-variant-numeric: tabular-nums;
 }
 
 .optics-range {
   width: 100%;
-  accent-color: var(--accent, #6b83ff);
+  accent-color: var(--accent);
   cursor: pointer;
-}
-
-.optics-toggles {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 .optics-toggle-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 4px 2px;
+  gap: var(--space-3, 12px);
+  padding: var(--space-1, 4px) 0;
   flex-wrap: wrap;
 }
 
 .optics-toggle-meta {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--space-0-5, 2px);
 }
 
 .optics-toggle-title {
   font-size: var(--text-base, 13px);
-  font-weight: 500;
+  font-weight: var(--weight-medium, 500);
+  color: var(--text-primary);
 }
 
 .optics-toggle-desc {
-  font-size: 11px;
-  color: var(--text-muted, #7e89a2);
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .optics-segmented {
   display: inline-flex;
-  padding: 2px;
+  padding: var(--space-0-5, 2px);
   border-radius: var(--radius-md, 8px);
-  background: var(--bg-surface, #161b26);
-  border: 1px solid var(--border-default, #2c3548);
-  gap: 2px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  gap: var(--space-0-5, 2px);
 }
 
 .optics-seg-btn {
-  padding: 4px 10px;
+  min-height: var(--control-h-sm, 24px);
+  padding: 0 var(--space-2, 8px);
   border-radius: var(--radius-sm, 6px);
   border: none;
   background: transparent;
-  color: var(--text-secondary, #b5bfd2);
-  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+  font-size: var(--text-sm, 12px);
+  line-height: var(--line-control, 1.35);
   cursor: pointer;
 }
 
+.optics-seg-btn:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset, 2px);
+}
+
 .optics-seg-btn[data-active="true"] {
-  background: var(--accent-soft, rgba(107, 131, 255, 0.14));
-  color: var(--accent, #6b83ff);
-  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold, 600);
 }
 
 .optics-color-input {
-  width: 28px;
-  height: 24px;
+  width: var(--control-h-md, 28px);
+  height: var(--control-h-sm, 24px);
   padding: 0;
-  border: 1px solid var(--border-default, #2c3548);
-  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm, 6px);
   background: transparent;
   cursor: pointer;
 }
 
 .optics-status-msg {
-  font-size: 11px;
-  color: var(--text-muted, #7e89a2);
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .optics-status-msg[data-level="error"] {
-  color: var(--danger, #f26d63);
+  color: var(--danger);
+}
+
+/* --- Collapsible Advanced Glass Micro-Tuning --- */
+.optics-advanced {
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.optics-advanced__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  font-size: var(--text-sm, 12px);
+  font-weight: var(--weight-medium, 500);
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.optics-advanced__summary::-webkit-details-marker {
+  display: none;
+}
+
+.optics-advanced__summary:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.optics-advanced__summary:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -2px;
+}
+
+.optics-advanced__meta {
+  font-size: var(--text-xs, 11px);
+  font-family: var(--font-mono, monospace);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.optics-advanced__body {
+  padding: var(--space-3, 12px);
+  border-top: 1px solid var(--border-subtle);
 }
 `;
   doc.head.appendChild(styleEl);
@@ -733,7 +792,7 @@ export function mountSettingsPanel(container, controller) {
 
   const resetBtn = doc.createElement("button");
   resetBtn.type = "button";
-  resetBtn.className = "optics-btn";
+  resetBtn.className = "ag-btn ag-btn--md ag-btn--secondary optics-btn";
   resetBtn.setAttribute("data-action", "reset-defaults");
   resetBtn.textContent = "恢复默认";
   listen(resetBtn, "click", () => {
@@ -751,7 +810,40 @@ export function mountSettingsPanel(container, controller) {
   fileInput.style.display = "none";
   fileInput.setAttribute("data-action", "custom-wallpaper-input");
 
-  // --- Section 1: Curated Theme Gallery (6 visual mini-window cards) ---
+  // Helper for sliders
+  const makeSlider = ({ id, label, min, max, unit, onValue }) => {
+    const row = doc.createElement("div");
+    row.className = "optics-slider-row";
+    row.setAttribute("data-slider-row", id);
+    const head = doc.createElement("div");
+    head.className = "optics-slider-head";
+    const lbl = doc.createElement("span");
+    lbl.textContent = label;
+    const val = doc.createElement("span");
+    val.className = "optics-slider-val";
+    head.appendChild(lbl);
+    head.appendChild(val);
+
+    const input = doc.createElement("input");
+    input.type = "range";
+    input.className = "optics-range";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = "1";
+    input.setAttribute("data-slider", id);
+
+    listen(input, "input", () => {
+      const next = Number(input.value);
+      val.textContent = `${next}${unit}`;
+      onValue(next);
+    });
+
+    row.appendChild(head);
+    row.appendChild(input);
+    return { row, input, val, unit };
+  };
+
+  // --- Section 1: Unified 6-Card Theme Gallery + On-Demand Wallpaper Studio ---
   const presetSection = doc.createElement("section");
   presetSection.className = "optics-section";
   const presetHead = doc.createElement("div");
@@ -842,32 +934,22 @@ export function mountSettingsPanel(container, controller) {
     themeGrid.appendChild(card);
   }
 
-  presetSection.appendChild(presetHead);
-  presetSection.appendChild(themeGrid);
-  root.appendChild(presetSection);
-
-  // --- Section 2: Custom HD Wallpaper Studio & Built-in Vector Wallpapers ---
-  const wpSection = doc.createElement("section");
-  wpSection.className = "optics-section";
-  const wpHead = doc.createElement("div");
-  wpHead.className = "optics-section__head";
-  const wpLabel = doc.createElement("span");
-  wpLabel.className = "optics-section__label";
-  wpLabel.textContent = "高清壁纸工作台与智能吸色";
-  wpHead.appendChild(wpLabel);
-
+  // On-demand Custom Wallpaper Studio (collapsed to 1 compact row until image uploaded or custom selected)
   const studioBox = doc.createElement("div");
   studioBox.className = "optics-studio";
+  studioBox.setAttribute("data-section", "wallpaper-studio");
+  studioBox.setAttribute("data-expanded", "false");
 
   const studioTop = doc.createElement("div");
   studioTop.className = "optics-studio-top";
   const studioInfo = doc.createElement("div");
+  studioInfo.className = "optics-studio-info";
   const studioTitle = doc.createElement("div");
   studioTitle.className = "optics-studio-title";
-  studioTitle.textContent = "自定义高清图片主题";
+  studioTitle.textContent = "自定义高清图片壁纸";
   const studioDesc = doc.createElement("div");
   studioDesc.className = "optics-card__desc";
-  studioDesc.textContent = "支持 PNG / JPG / WebP，离线保存并自动吸取 3 组画面光影主色";
+  studioDesc.textContent = "支持 PNG / JPG / WebP，本地离线保存并自动提取 3 组光影配色";
   studioInfo.appendChild(studioTitle);
   studioInfo.appendChild(studioDesc);
 
@@ -875,12 +957,12 @@ export function mountSettingsPanel(container, controller) {
   wpActions.className = "optics-wp-actions";
   const uploadBtn = doc.createElement("button");
   uploadBtn.type = "button";
-  uploadBtn.className = "optics-btn optics-btn--accent";
+  uploadBtn.className = "ag-btn ag-btn--md ag-btn--primary optics-btn optics-btn--primary";
   uploadBtn.setAttribute("data-action", "upload-wallpaper");
   uploadBtn.textContent = "上传本地图片";
   const clearWpBtn = doc.createElement("button");
   clearWpBtn.type = "button";
-  clearWpBtn.className = "optics-btn optics-btn--danger";
+  clearWpBtn.className = "ag-btn ag-btn--md ag-btn--danger optics-btn optics-btn--danger";
   clearWpBtn.setAttribute("data-action", "clear-wallpaper");
   clearWpBtn.textContent = "清除壁纸";
   wpActions.appendChild(uploadBtn);
@@ -894,7 +976,29 @@ export function mountSettingsPanel(container, controller) {
   const statusMsg = doc.createElement("div");
   statusMsg.className = "optics-status-msg";
   statusMsg.textContent = "";
+  statusMsg.style.display = "none";
   studioBox.appendChild(statusMsg);
+
+  const setStatusMsg = (text, level = null) => {
+    if (level) statusMsg.setAttribute("data-level", level);
+    else statusMsg.removeAttribute("data-level");
+    statusMsg.textContent = text;
+    statusMsg.style.display = text ? "" : "none";
+  };
+
+  const updateWallpaperParam = (patch) => {
+    const st = controller.getState();
+    const next = { ...patch };
+    if (st.customWallpaper?.dataUrl && st.settings.wallpaper !== "custom") {
+      next.wallpaper = "custom";
+    }
+    void controller.updateSettings(next);
+  };
+
+  // Collapsible wallpaper parameters container
+  const studioControls = doc.createElement("div");
+  studioControls.className = "optics-studio-controls";
+  studioControls.setAttribute("data-section", "wallpaper-controls");
 
   // Extracted Swatches Row (3 smart color schemes)
   const swatchRow = doc.createElement("div");
@@ -907,11 +1011,12 @@ export function mountSettingsPanel(container, controller) {
   swatchGroup.className = "optics-pills";
   swatchRow.appendChild(swatchLabel);
   swatchRow.appendChild(swatchGroup);
-  studioBox.appendChild(swatchRow);
+  studioControls.appendChild(swatchRow);
 
   // Fit Mode Row
   const fitRow = doc.createElement("div");
   fitRow.className = "optics-pill-row";
+  fitRow.setAttribute("data-section", "wallpaper-fit");
   const fitLabel = doc.createElement("span");
   fitLabel.className = "optics-pill-label";
   fitLabel.textContent = "画幅铺放";
@@ -929,46 +1034,14 @@ export function mountSettingsPanel(container, controller) {
     btn.setAttribute("data-wallpaper-fit", fitId);
     btn.textContent = fitName;
     listen(btn, "click", () => {
-      void controller.updateSettings({ wallpaperFit: fitId });
+      updateWallpaperParam({ wallpaperFit: fitId });
     });
     fitButtons.set(fitId, btn);
     fitGroup.appendChild(btn);
   }
   fitRow.appendChild(fitLabel);
   fitRow.appendChild(fitGroup);
-  studioBox.appendChild(fitRow);
-
-  // Helper for sliders
-  const makeSlider = ({ id, label, min, max, unit, onValue }) => {
-    const row = doc.createElement("div");
-    row.className = "optics-slider-row";
-    const head = doc.createElement("div");
-    head.className = "optics-slider-head";
-    const lbl = doc.createElement("span");
-    lbl.textContent = label;
-    const val = doc.createElement("span");
-    val.className = "optics-slider-val";
-    head.appendChild(lbl);
-    head.appendChild(val);
-
-    const input = doc.createElement("input");
-    input.type = "range";
-    input.className = "optics-range";
-    input.min = String(min);
-    input.max = String(max);
-    input.step = "1";
-    input.setAttribute("data-slider", id);
-
-    listen(input, "input", () => {
-      const next = Number(input.value);
-      val.textContent = `${next}${unit}`;
-      onValue(next);
-    });
-
-    row.appendChild(head);
-    row.appendChild(input);
-    return { row, input, val, unit };
-  };
+  studioControls.appendChild(fitRow);
 
   const wpSliders = doc.createElement("div");
   wpSliders.className = "optics-sliders";
@@ -978,7 +1051,7 @@ export function mountSettingsPanel(container, controller) {
     min: 15,
     max: 100,
     unit: "%",
-    onValue: (v) => void controller.updateSettings({ wallpaperOpacity: v }),
+    onValue: (v) => updateWallpaperParam({ wallpaperOpacity: v }),
   });
   const wpPosYSlider = makeSlider({
     id: "wallpaperPosY",
@@ -986,7 +1059,7 @@ export function mountSettingsPanel(container, controller) {
     min: 0,
     max: 100,
     unit: "%",
-    onValue: (v) => void controller.updateSettings({ wallpaperPosY: v }),
+    onValue: (v) => updateWallpaperParam({ wallpaperPosY: v }),
   });
   const wpBlurSlider = makeSlider({
     id: "wallpaperBlur",
@@ -994,46 +1067,14 @@ export function mountSettingsPanel(container, controller) {
     min: 0,
     max: 32,
     unit: " px",
-    onValue: (v) => void controller.updateSettings({ wallpaperBlur: v }),
+    onValue: (v) => updateWallpaperParam({ wallpaperBlur: v }),
   });
   wpSliders.appendChild(wpOpacitySlider.row);
   wpSliders.appendChild(wpPosYSlider.row);
   wpSliders.appendChild(wpBlurSlider.row);
-  studioBox.appendChild(wpSliders);
+  studioControls.appendChild(wpSliders);
 
-  // Built-in ambient vector wallpapers
-  const builtinHead = doc.createElement("span");
-  builtinHead.className = "optics-pill-label";
-  builtinHead.textContent = "内置矢量氛围壁纸";
-  const wpGrid = doc.createElement("div");
-  wpGrid.className = "optics-wp-grid";
-  const wpCards = new Map();
-  for (const wp of BUILTIN_WALLPAPERS) {
-    const card = doc.createElement("button");
-    card.type = "button";
-    card.className = "optics-card";
-    card.setAttribute("data-wallpaper-id", wp.id);
-
-    const thumb = doc.createElement("div");
-    thumb.className = "optics-wp-thumb";
-    const nameEl = doc.createElement("span");
-    nameEl.className = "optics-card__name";
-    nameEl.textContent = wp.name;
-    const descEl = doc.createElement("span");
-    descEl.className = "optics-card__desc";
-    descEl.textContent = wp.subtitle;
-
-    card.appendChild(thumb);
-    card.appendChild(nameEl);
-    card.appendChild(descEl);
-
-    listen(card, "click", () => {
-      void controller.updateSettings({ wallpaper: wp.id });
-    });
-
-    wpCards.set(wp.id, { card, thumb, wp });
-    wpGrid.appendChild(card);
-  }
+  studioBox.appendChild(studioControls);
 
   listen(uploadBtn, "click", () => {
     fileInput.click?.();
@@ -1042,14 +1083,12 @@ export function mountSettingsPanel(container, controller) {
   listen(fileInput, "change", async () => {
     const file = fileInput.files?.[0];
     if (!file) return;
-    statusMsg.removeAttribute("data-level");
-    statusMsg.textContent = "正在分析图片并提取配色…";
+    setStatusMsg("正在分析图片并提取配色…");
     try {
       await controller.uploadCustomWallpaper(file);
-      statusMsg.textContent = "自定义壁纸已保存并提取 3 组光影配色";
+      setStatusMsg("自定义壁纸已保存并提取 3 组光影配色");
     } catch (err) {
-      statusMsg.setAttribute("data-level", "error");
-      statusMsg.textContent = err instanceof Error ? err.message : String(err);
+      setStatusMsg(err instanceof Error ? err.message : String(err), "error");
     } finally {
       try {
         fileInput.value = "";
@@ -1060,30 +1099,27 @@ export function mountSettingsPanel(container, controller) {
   });
 
   listen(clearWpBtn, "click", async () => {
-    statusMsg.removeAttribute("data-level");
     try {
       await controller.clearCustomWallpaper();
-      statusMsg.textContent = "已清除自定义壁纸";
+      setStatusMsg("已清除自定义壁纸");
     } catch (err) {
-      statusMsg.setAttribute("data-level", "error");
-      statusMsg.textContent = err instanceof Error ? err.message : String(err);
+      setStatusMsg(err instanceof Error ? err.message : String(err), "error");
     }
   });
 
-  wpSection.appendChild(wpHead);
-  wpSection.appendChild(studioBox);
-  wpSection.appendChild(builtinHead);
-  wpSection.appendChild(wpGrid);
-  root.appendChild(wpSection);
+  presetSection.appendChild(presetHead);
+  presetSection.appendChild(themeGrid);
+  presetSection.appendChild(studioBox);
+  root.appendChild(presetSection);
 
-  // --- Section 3: Fine-Grained Visual & Glass Controls ---
+  // --- Section 2: Fine-Grained Visual Controls & Collapsible Advanced Glass ---
   const refineSection = doc.createElement("section");
   refineSection.className = "optics-section";
   const refineHead = doc.createElement("div");
   refineHead.className = "optics-section__head";
   const refineLabel = doc.createElement("span");
   refineLabel.className = "optics-section__label";
-  refineLabel.textContent = "精细外观与毛玻璃控制";
+  refineLabel.textContent = "精细外观控制";
   refineHead.appendChild(refineLabel);
 
   // Accent Tone Pills
@@ -1216,54 +1252,7 @@ export function mountSettingsPanel(container, controller) {
   bubblePaletteRow.appendChild(bubblePaletteLabel);
   bubblePaletteRow.appendChild(bubbleGroup);
 
-  // Surface Opacity & Frosted Glass Blur Sliders
-  const glassSliders = doc.createElement("div");
-  glassSliders.className = "optics-sliders";
-  const surfaceSlider = makeSlider({
-    id: "surfaceOpacity",
-    label: "表面不透明度（低值透出壁纸）",
-    min: 45,
-    max: 100,
-    unit: "%",
-    onValue: (v) => void controller.updateSettings({ surfaceOpacity: v }),
-  });
-  const blurSlider = makeSlider({
-    id: "backdropBlur",
-    label: "毛玻璃模糊强度",
-    min: 0,
-    max: 24,
-    unit: " px",
-    onValue: (v) => void controller.updateSettings({ backdropBlur: v }),
-  });
-  glassSliders.appendChild(surfaceSlider.row);
-  glassSliders.appendChild(blurSlider.row);
-
-  // Code Ligatures & Motion Level
-  const togglesBox = doc.createElement("div");
-  togglesBox.className = "optics-toggles";
-
-  const ligRow = doc.createElement("div");
-  ligRow.className = "optics-toggle-row";
-  const ligMeta = doc.createElement("div");
-  ligMeta.className = "optics-toggle-meta";
-  const ligTitle = doc.createElement("span");
-  ligTitle.className = "optics-toggle-title";
-  ligTitle.textContent = "代码字体连字 (Ligatures)";
-  const ligDesc = doc.createElement("span");
-  ligDesc.className = "optics-toggle-desc";
-  ligDesc.textContent = "为 =>、!==、=== 等符号启用等宽连字排版";
-  ligMeta.appendChild(ligTitle);
-  ligMeta.appendChild(ligDesc);
-
-  const ligCheckbox = doc.createElement("input");
-  ligCheckbox.type = "checkbox";
-  ligCheckbox.setAttribute("data-toggle", "codeLigatures");
-  listen(ligCheckbox, "change", () => {
-    void controller.updateSettings({ codeLigatures: Boolean(ligCheckbox.checked) });
-  });
-  ligRow.appendChild(ligMeta);
-  ligRow.appendChild(ligCheckbox);
-
+  // Motion Level
   const motionRow = doc.createElement("div");
   motionRow.className = "optics-toggle-row";
   const motionMeta = doc.createElement("div");
@@ -1273,7 +1262,7 @@ export function mountSettingsPanel(container, controller) {
   motionTitle.textContent = "动效级别";
   const motionDesc = doc.createElement("span");
   motionDesc.className = "optics-toggle-desc";
-  motionDesc.textContent = "减弱动效将同步暂停流雾动画并缩短界面过渡";
+  motionDesc.textContent = "减弱动效将同步缩短界面过渡并停用装饰动画";
   motionMeta.appendChild(motionTitle);
   motionMeta.appendChild(motionDesc);
 
@@ -1300,16 +1289,56 @@ export function mountSettingsPanel(container, controller) {
   motionRow.appendChild(motionMeta);
   motionRow.appendChild(motionSeg);
 
-  togglesBox.appendChild(ligRow);
-  togglesBox.appendChild(motionRow);
+  // Collapsible <details>: Advanced Surface & Frosted Glass Micro-Tuning
+  const advancedDetails = doc.createElement("details");
+  advancedDetails.className = "optics-advanced";
+  advancedDetails.setAttribute("data-section", "advanced-glass");
+
+  const advancedSummary = doc.createElement("summary");
+  advancedSummary.className = "optics-advanced__summary";
+  const advancedTitle = doc.createElement("span");
+  advancedTitle.textContent = "高级表面与毛玻璃微调";
+  const advancedMeta = doc.createElement("span");
+  advancedMeta.className = "optics-advanced__meta";
+  advancedMeta.setAttribute("data-role", "advanced-glass-summary");
+  advancedSummary.appendChild(advancedTitle);
+  advancedSummary.appendChild(advancedMeta);
+
+  const advancedBody = doc.createElement("div");
+  advancedBody.className = "optics-advanced__body";
+
+  const glassSliders = doc.createElement("div");
+  glassSliders.className = "optics-sliders";
+  const surfaceSlider = makeSlider({
+    id: "surfaceOpacity",
+    label: "表面不透明度（低值透出壁纸）",
+    min: 45,
+    max: 100,
+    unit: "%",
+    onValue: (v) => void controller.updateSettings({ surfaceOpacity: v }),
+  });
+  const blurSlider = makeSlider({
+    id: "backdropBlur",
+    label: "毛玻璃模糊强度",
+    min: 0,
+    max: 24,
+    unit: " px",
+    onValue: (v) => void controller.updateSettings({ backdropBlur: v }),
+  });
+  glassSliders.appendChild(surfaceSlider.row);
+  glassSliders.appendChild(blurSlider.row);
+  advancedBody.appendChild(glassSliders);
+
+  advancedDetails.appendChild(advancedSummary);
+  advancedDetails.appendChild(advancedBody);
 
   refineSection.appendChild(refineHead);
   refineSection.appendChild(accentRow);
   refineSection.appendChild(cornerRow);
   refineSection.appendChild(bubbleToggleRow);
   refineSection.appendChild(bubblePaletteRow);
-  refineSection.appendChild(glassSliders);
-  refineSection.appendChild(togglesBox);
+  refineSection.appendChild(motionRow);
+  refineSection.appendChild(advancedDetails);
   root.appendChild(refineSection);
 
   let swatchCleanups = [];
@@ -1355,7 +1384,11 @@ export function mountSettingsPanel(container, controller) {
         const dotColors =
           id === "custom"
             ? ["#0C1219", activeSwatch.primary, activeSwatch.aura2]
-            : [entry.preset.preview.darkBg, entry.preset.preview.darkAccent, entry.preset.preview.darkAura];
+            : [
+                entry.preset.preview.darkBg,
+                entry.preset.preview.darkAccent,
+                entry.preset.preview.darkAura,
+              ];
         for (const color of dotColors) {
           const dot = doc.createElement("i");
           dot.style.background = color;
@@ -1364,7 +1397,7 @@ export function mountSettingsPanel(container, controller) {
       }
     }
 
-    // 2. Update Wallpaper Studio
+    // 2. Update On-Demand Wallpaper Studio
     uploadBtn.textContent = hasImg ? "更换本地图片" : "上传本地图片";
     clearWpBtn.disabled = !hasImg;
     clearWpBtn.style.display = hasImg ? "" : "none";
@@ -1403,11 +1436,19 @@ export function mountSettingsPanel(container, controller) {
       swatchGroup.appendChild(btn);
     });
 
-    const showCustomControls = hasImg || settings.preset === "custom";
-    swatchRow.style.display = showCustomControls ? "" : "none";
-    fitRow.style.display = hasImg ? "" : "none";
+    const isStudioExpanded =
+      hasImg || settings.preset === "custom" || settings.wallpaper === "custom";
     const effectiveFit = resolveEffectiveFit(settings.wallpaperFit, customWallpaper);
-    wpPosYSlider.row.style.display = hasImg && effectiveFit === "cover" ? "" : "none";
+
+    studioBox.setAttribute("data-expanded", String(isStudioExpanded));
+    studioControls.style.display = isStudioExpanded ? "" : "none";
+    swatchRow.style.display = isStudioExpanded ? "" : "none";
+    fitRow.style.display = isStudioExpanded ? "" : "none";
+    wpSliders.style.display = isStudioExpanded ? "" : "none";
+    wpOpacitySlider.row.style.display = isStudioExpanded ? "" : "none";
+    wpPosYSlider.row.style.display =
+      isStudioExpanded && effectiveFit === "cover" ? "" : "none";
+    wpBlurSlider.row.style.display = isStudioExpanded ? "" : "none";
 
     for (const [fitId, btn] of fitButtons.entries()) {
       btn.setAttribute("data-active", String(settings.wallpaperFit === fitId));
@@ -1420,12 +1461,7 @@ export function mountSettingsPanel(container, controller) {
     wpBlurSlider.input.value = String(settings.wallpaperBlur);
     wpBlurSlider.val.textContent = `${settings.wallpaperBlur}${wpBlurSlider.unit}`;
 
-    for (const [id, entry] of wpCards.entries()) {
-      entry.card.setAttribute("data-active", String(settings.wallpaper === id));
-      entry.thumb.style.background = entry.wp.preview[mode];
-    }
-
-    // 3. Update Refinement Controls
+    // 3. Update Refinement & Collapsible Advanced Glass Controls
     for (const [id, btn] of accentButtons.entries()) {
       btn.setAttribute("data-active", String(settings.accentTone === id));
     }
@@ -1439,14 +1475,14 @@ export function mountSettingsPanel(container, controller) {
     }
     bubbleColorInput.value = settings.userBubbleColor;
 
+    motionFullBtn.setAttribute("data-active", String(settings.motionLevel === "full"));
+    motionReducedBtn.setAttribute("data-active", String(settings.motionLevel === "reduced"));
+
     surfaceSlider.input.value = String(settings.surfaceOpacity);
     surfaceSlider.val.textContent = `${settings.surfaceOpacity}${surfaceSlider.unit}`;
     blurSlider.input.value = String(settings.backdropBlur);
     blurSlider.val.textContent = `${settings.backdropBlur}${blurSlider.unit}`;
-
-    ligCheckbox.checked = Boolean(settings.codeLigatures);
-    motionFullBtn.setAttribute("data-active", String(settings.motionLevel === "full"));
-    motionReducedBtn.setAttribute("data-active", String(settings.motionLevel === "reduced"));
+    advancedMeta.textContent = `表面 ${settings.surfaceOpacity}% · 模糊 ${settings.backdropBlur} px`;
   };
 
   container.textContent = "";

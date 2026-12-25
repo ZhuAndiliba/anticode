@@ -16,7 +16,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   userBubbleColor: "#2F75C3",
   backdropBlur: 0,
   surfaceOpacity: 100,
-  codeLigatures: true,
   motionLevel: "full",
 });
 
@@ -37,14 +36,7 @@ export const LEGACY_PRESET_MAP = Object.freeze({
   "cyber-minimal": "everforest",
 });
 
-export const VALID_WALLPAPERS = Object.freeze([
-  "none",
-  "aurora-mesh",
-  "orbital-rings",
-  "topographic-grid",
-  "warm-grain",
-  "custom",
-]);
+export const VALID_WALLPAPERS = Object.freeze(["none", "custom"]);
 
 export const VALID_WALLPAPER_FITS = Object.freeze(["auto", "contain", "cover"]);
 
@@ -250,8 +242,6 @@ export function normalizeSettings(raw) {
     userBubbleColor: normalizeHexColor(src.userBubbleColor, DEFAULT_SETTINGS.userBubbleColor),
     backdropBlur: Math.round(clamp(src.backdropBlur, 0, 24, DEFAULT_SETTINGS.backdropBlur)),
     surfaceOpacity: Math.round(clamp(src.surfaceOpacity, 45, 100, DEFAULT_SETTINGS.surfaceOpacity)),
-    codeLigatures:
-      typeof src.codeLigatures === "boolean" ? src.codeLigatures : DEFAULT_SETTINGS.codeLigatures,
     motionLevel,
   };
 }
@@ -356,8 +346,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(129, 140, 248, 0.30)",
           "--ambient-gradient":
             "radial-gradient(62% 52% at 14% 12%, rgba(45, 212, 191, 0.16) 0%, transparent 65%), radial-gradient(56% 48% at 86% 18%, rgba(129, 140, 248, 0.17) 0%, transparent 68%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(45, 212, 191, 0) 0%, rgba(45, 212, 191, 0.72) 48%, rgba(129, 140, 248, 0.72) 68%, rgba(129, 140, 248, 0) 100%)",
         },
       },
       light: {
@@ -391,8 +379,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(99, 102, 241, 0.24)",
           "--ambient-gradient":
             "radial-gradient(58% 48% at 15% 10%, rgba(45, 212, 191, 0.16) 0%, transparent 65%), radial-gradient(52% 46% at 88% 16%, rgba(99, 102, 241, 0.12) 0%, transparent 68%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(13, 148, 136, 0) 0%, rgba(13, 148, 136, 0.65) 45%, rgba(99, 102, 241, 0.65) 70%, rgba(99, 102, 241, 0) 100%)",
         },
       },
     },
@@ -450,8 +436,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(238, 182, 120, 0.28)",
           "--ambient-gradient":
             "radial-gradient(60% 50% at 80% 10%, rgba(238, 182, 120, 0.13) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(238, 182, 120, 0) 0%, rgba(238, 182, 120, 0.68) 50%, rgba(110, 231, 183, 0.55) 75%, rgba(110, 231, 183, 0) 100%)",
         },
       },
       light: {
@@ -485,8 +469,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(161, 98, 7, 0.24)",
           "--ambient-gradient":
             "radial-gradient(56% 48% at 85% 12%, rgba(217, 119, 6, 0.12) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(161, 98, 7, 0) 0%, rgba(161, 98, 7, 0.60) 50%, rgba(161, 98, 7, 0) 100%)",
         },
       },
     },
@@ -544,8 +526,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(228, 104, 118, 0.30)",
           "--ambient-gradient":
             "radial-gradient(62% 54% at 22% 10%, rgba(126, 156, 216, 0.14) 0%, transparent 66%), radial-gradient(50% 44% at 84% 16%, rgba(228, 104, 118, 0.12) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(126, 156, 216, 0) 0%, rgba(126, 156, 216, 0.68) 45%, rgba(228, 104, 118, 0.65) 70%, rgba(228, 104, 118, 0) 100%)",
         },
       },
       light: {
@@ -579,8 +559,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(200, 64, 83, 0.24)",
           "--ambient-gradient":
             "radial-gradient(60% 50% at 20% 8%, rgba(45, 79, 103, 0.11) 0%, transparent 66%), radial-gradient(48% 42% at 84% 16%, rgba(200, 64, 83, 0.09) 0%, transparent 66%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(45, 79, 103, 0) 0%, rgba(45, 79, 103, 0.62) 45%, rgba(200, 64, 83, 0.56) 70%, rgba(200, 64, 83, 0) 100%)",
         },
       },
     },
@@ -638,8 +616,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(127, 187, 179, 0.30)",
           "--ambient-gradient":
             "radial-gradient(56% 48% at 86% 12%, rgba(167, 192, 128, 0.12) 0%, transparent 65%), radial-gradient(48% 42% at 14% 88%, rgba(127, 187, 179, 0.11) 0%, transparent 65%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(167, 192, 128, 0) 0%, rgba(167, 192, 128, 0.72) 46%, rgba(127, 187, 179, 0.68) 68%, rgba(127, 187, 179, 0) 100%)",
         },
       },
       light: {
@@ -673,8 +649,6 @@ export const THEME_PRESETS = Object.freeze([
           "--user-bubble-border": "rgba(90, 130, 51, 0.24)",
           "--ambient-gradient":
             "radial-gradient(54% 46% at 86% 10%, rgba(90, 130, 51, 0.11) 0%, transparent 64%)",
-          "--composer-beam":
-            "linear-gradient(90deg, rgba(90, 130, 51, 0) 0%, rgba(90, 130, 51, 0.62) 48%, rgba(223, 160, 0, 0.52) 72%, rgba(223, 160, 0, 0) 100%)",
         },
       },
     },
@@ -783,8 +757,7 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark", customWall
     settings.cornerStyle === "balanced" &&
     settings.userBubbleTint === false &&
     settings.surfaceOpacity === 100 &&
-    settings.backdropBlur === 0 &&
-    settings.codeLigatures === true;
+    settings.backdropBlur === 0;
 
   if (isStockDefault) {
     return null;
@@ -797,7 +770,6 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark", customWall
     settings.wallpaper === "custom" &&
     typeof customWallpaper?.dataUrl === "string" &&
     customWallpaper.dataUrl.length > 0;
-  const hasAnyWallpaper = settings.wallpaper !== "none" && (settings.wallpaper !== "custom" || hasCustomImage);
 
   const effectiveAlpha =
     Math.round((settings.surfaceOpacity / 100) * presetDef.baseAlpha * 1000) / 1000;
@@ -821,19 +793,17 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark", customWall
     tokens["--user-bubble-border"] = rgba(a2Rgb, isDark ? 0.30 : 0.24);
     tokens["--ambient-gradient"] =
       `radial-gradient(60% 50% at 16% 12%, ${rgba(pRgb, isDark ? 0.17 : 0.14)} 0%, transparent 66%), radial-gradient(54% 46% at 86% 18%, ${rgba(a2Rgb, isDark ? 0.15 : 0.11)} 0%, transparent 66%)`;
-    tokens["--composer-beam"] =
-      `linear-gradient(90deg, ${rgba(pRgb, 0)} 0%, ${rgba(pRgb, 0.72)} 46%, ${rgba(a2Rgb, 0.68)} 68%, ${rgba(a2Rgb, 0)} 100%)`;
   }
 
   // Surface translucency & layering
   const needsSurfaceOverride =
-    presetDef.id !== "default" || effectiveAlpha < 1 || hasAnyWallpaper;
+    presetDef.id !== "default" || effectiveAlpha < 1 || hasCustomImage;
 
   if (needsSurfaceOverride && palette.surfaces) {
     const isCustomWithPhoto = presetDef.id === "custom" && hasCustomImage;
     const canvasAlpha = isCustomWithPhoto
       ? clamp(effectiveAlpha - 0.36, 0.24, 0.72, 0.34)
-      : hasAnyWallpaper
+      : hasCustomImage
         ? clamp(effectiveAlpha - 0.22, 0.22, 0.88, 0.72)
         : clamp(effectiveAlpha - 0.08, 0.35, 1, effectiveAlpha);
     const railAlpha = isCustomWithPhoto
@@ -889,9 +859,7 @@ export function buildThemeTokens(rawSettings, resolvedTheme = "dark", customWall
     }
   }
 
-  tokens["--surface-alpha"] = String(effectiveAlpha);
   tokens["--backdrop-blur"] = `${effectiveBlur}px`;
-  tokens["--code-ligatures"] = settings.codeLigatures ? "normal" : "none";
 
   return tokens;
 }

@@ -1,5 +1,5 @@
-// AntiCode Theme & Wallpaper Plugin — Smart Palette-Extracting Wallpaper Engine
-// Renders built-in vector ambient wallpapers or persisted HD custom images inside `.ag-wallpaper-slot`.
+// AntiCode Theme & Wallpaper Plugin — Smart Palette-Extracting HD Wallpaper Engine
+// Renders persisted custom HD images with adaptive contrast scrim inside `.ag-wallpaper-slot`.
 // Zero external dependencies.
 
 import { DEFAULT_WALLPAPER_SWATCHES } from "./presets.mjs";
@@ -10,58 +10,6 @@ export const MAX_STORED_DATAURL_BYTES = 3.5 * 1024 * 1024; // within 5 MB kv.jso
 export const MAX_IMAGE_EDGE_PX = 2560;
 
 export const WALLPAPER_STYLE_ID = "ag-optics-wallpaper-styles";
-
-export const BUILTIN_WALLPAPERS = Object.freeze([
-  {
-    id: "none",
-    name: "无壁纸",
-    subtitle: "纯净纯色画布",
-    preview: {
-      dark: "linear-gradient(135deg, #121722 0%, #192030 100%)",
-      light: "linear-gradient(135deg, #f5f7fb 0%, #eaedf5 100%)",
-    },
-  },
-  {
-    id: "aurora-mesh",
-    name: "极光流雾",
-    subtitle: "柔和流动的青紫极光渐变",
-    preview: {
-      dark: "radial-gradient(circle at 20% 25%, #2dd4bf 0%, transparent 55%), radial-gradient(circle at 80% 70%, #818cf8 0%, transparent 58%), #080d14",
-      light: "radial-gradient(circle at 20% 25%, #5eead4 0%, transparent 55%), radial-gradient(circle at 80% 70%, #c4b5fd 0%, transparent 58%), #f2faf8",
-    },
-  },
-  {
-    id: "orbital-rings",
-    name: "星轨几何",
-    subtitle: "精密同心矢量星轨与微光节点",
-    preview: {
-      dark: "radial-gradient(circle at 68% 36%, rgba(126, 156, 216, 0.34) 0%, transparent 52%), #16161d",
-      light: "radial-gradient(circle at 68% 36%, rgba(45, 79, 103, 0.22) 0%, transparent 52%), #f4efe1",
-    },
-  },
-  {
-    id: "topographic-grid",
-    name: "等高地形",
-    subtitle: "建筑感等高线与精密坐标网格",
-    preview: {
-      dark: "linear-gradient(145deg, #1e2326 0%, #2e383c 100%)",
-      light: "linear-gradient(145deg, #f5f1e6 0%, #e6dfcd 100%)",
-    },
-  },
-  {
-    id: "warm-grain",
-    name: "暖纸肌理",
-    subtitle: "手工棉纸光晕与细腻胶片颗粒",
-    preview: {
-      dark: "radial-gradient(circle at 75% 22%, rgba(238, 182, 120, 0.34) 0%, transparent 56%), #101010",
-      light: "radial-gradient(circle at 75% 22%, rgba(161, 98, 7, 0.22) 0%, transparent 56%), #faf8f5",
-    },
-  },
-]);
-
-function svgToDataUri(svg) {
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.trim())}`;
-}
 
 export function hslToHex(hDeg, sPct, lPct) {
   const hNorm = ((hDeg % 360) + 360) % 360;
@@ -187,88 +135,6 @@ export function extractPaletteFromRgba(data, fallbackList = DEFAULT_WALLPAPER_SW
   return { tone, swatches };
 }
 
-export function buildOrbitalSvgUri(mode) {
-  const isDark = mode !== "light";
-  const strokeMain = isDark ? "rgba(148,185,255,0.22)" : "rgba(59,91,219,0.18)";
-  const strokeFine = isDark ? "rgba(148,185,255,0.10)" : "rgba(59,91,219,0.09)";
-  const dotColor = isDark ? "#7be1ff" : "#3b82f6";
-  const dotSecondary = isDark ? "#a78bfa" : "#6366f1";
-  return svgToDataUri(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
-  <defs>
-    <radialGradient id="og" cx="72%" cy="32%" r="60%">
-      <stop offset="0%" stop-color="${isDark ? "rgba(86,214,255,0.18)" : "rgba(59,130,246,0.14)"}" />
-      <stop offset="55%" stop-color="${isDark ? "rgba(129,140,248,0.09)" : "rgba(124,58,237,0.07)"}" />
-      <stop offset="100%" stop-color="rgba(0,0,0,0)" />
-    </radialGradient>
-  </defs>
-  <rect width="1440" height="900" fill="url(#og)" />
-  <g fill="none" transform="translate(1020 300)">
-    <circle r="140" stroke="${strokeMain}" stroke-width="1" />
-    <circle r="245" stroke="${strokeFine}" stroke-width="1" stroke-dasharray="5 9" />
-    <circle r="360" stroke="${strokeMain}" stroke-width="1" />
-    <circle r="490" stroke="${strokeFine}" stroke-width="1" stroke-dasharray="2 10" />
-    <circle r="630" stroke="${strokeFine}" stroke-width="1" />
-    <line x1="-680" y1="0" x2="680" y2="0" stroke="${strokeFine}" stroke-width="0.8" />
-    <line x1="0" y1="-520" x2="0" y2="520" stroke="${strokeFine}" stroke-width="0.8" />
-    <circle cx="-140" cy="0" r="3.5" fill="${dotColor}" opacity="0.85" />
-    <circle cx="173" cy="173" r="4.2" fill="${dotSecondary}" opacity="0.8" />
-    <circle cx="-298" cy="202" r="3" fill="${dotColor}" opacity="0.7" />
-    <circle cx="240" cy="-268" r="2.8" fill="${dotSecondary}" opacity="0.7" />
-  </g>
-</svg>`);
-}
-
-export function buildTopographicSvgUri(mode) {
-  const isDark = mode !== "light";
-  const line = isDark ? "rgba(167,192,128,0.18)" : "rgba(90,130,51,0.16)";
-  const grid = isDark ? "rgba(148,163,184,0.06)" : "rgba(15,23,42,0.05)";
-  return svgToDataUri(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
-  <defs>
-    <pattern id="tg" width="48" height="48" patternUnits="userSpaceOnUse">
-      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="${grid}" stroke-width="1" />
-    </pattern>
-  </defs>
-  <rect width="1440" height="900" fill="url(#tg)" />
-  <g fill="none" stroke="${line}" stroke-width="1.25">
-    <path d="M-80 700 C 160 590, 340 780, 620 640 C 890 505, 1100 660, 1520 520" />
-    <path d="M-80 620 C 190 500, 370 700, 650 560 C 920 425, 1120 570, 1520 430" />
-    <path d="M-80 540 C 210 420, 410 610, 680 480 C 960 350, 1140 480, 1520 340" />
-    <path d="M-80 455 C 240 335, 440 515, 720 390 C 990 270, 1180 390, 1520 250" />
-    <path d="M-80 365 C 260 255, 470 425, 760 305 C 1020 195, 1220 295, 1520 165" />
-    <path d="M-80 270 C 280 175, 510 330, 810 215 C 1070 115, 1260 205, 1520 80" />
-  </g>
-</svg>`);
-}
-
-export function buildWarmGrainSvgUri(mode) {
-  const isDark = mode !== "light";
-  const glowA = isDark ? "rgba(238,182,120,0.20)" : "rgba(161,98,7,0.16)";
-  const glowB = isDark ? "rgba(180,98,54,0.14)" : "rgba(217,119,6,0.10)";
-  const grainOpacity = isDark ? "0.09" : "0.06";
-  return svgToDataUri(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
-  <defs>
-    <radialGradient id="wa" cx="80%" cy="18%" r="58%">
-      <stop offset="0%" stop-color="${glowA}" />
-      <stop offset="100%" stop-color="rgba(0,0,0,0)" />
-    </radialGradient>
-    <radialGradient id="wb" cx="16%" cy="84%" r="55%">
-      <stop offset="0%" stop-color="${glowB}" />
-      <stop offset="100%" stop-color="rgba(0,0,0,0)" />
-    </radialGradient>
-    <filter id="wn">
-      <feTurbulence type="fractalNoise" baseFrequency="0.78" numOctaves="3" stitchTiles="stitch" />
-      <feColorMatrix type="saturate" values="0" />
-    </filter>
-  </defs>
-  <rect width="1440" height="900" fill="url(#wa)" />
-  <rect width="1440" height="900" fill="url(#wb)" />
-  <rect width="1440" height="900" filter="url(#wn)" opacity="${grainOpacity}" />
-</svg>`);
-}
-
 export function ensureWallpaperStyles(doc) {
   if (!doc || !doc.head) return null;
   let styleEl = doc.getElementById?.(WALLPAPER_STYLE_ID);
@@ -277,77 +143,44 @@ export function ensureWallpaperStyles(doc) {
   styleEl = doc.createElement("style");
   styleEl.id = WALLPAPER_STYLE_ID;
   styleEl.textContent = `
-@keyframes optics-aurora-drift {
-  0% {
-    transform: translate3d(-2%, -1%, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(2.5%, 2%, 0) scale(1.06);
-  }
-  100% {
-    transform: translate3d(-2%, -1%, 0) scale(1);
-  }
-}
-
 .optics-wp-root {
   position: absolute;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
-  transition: opacity 220ms ease;
-}
-
-.optics-wp-layer {
-  position: absolute;
-  inset: -4%;
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-}
-
-.optics-wp-layer--aurora-dark {
-  background:
-    radial-gradient(52% 46% at 18% 22%, rgba(45, 212, 191, 0.38) 0%, transparent 65%),
-    radial-gradient(50% 48% at 82% 24%, rgba(129, 140, 248, 0.36) 0%, transparent 66%),
-    radial-gradient(56% 50% at 54% 84%, rgba(16, 185, 129, 0.22) 0%, transparent 68%);
-  animation: optics-aurora-drift 22s ease-in-out infinite;
-  will-change: transform;
-}
-
-.optics-wp-layer--aurora-light {
-  background:
-    radial-gradient(52% 46% at 18% 22%, rgba(45, 212, 191, 0.28) 0%, transparent 65%),
-    radial-gradient(50% 48% at 82% 24%, rgba(129, 140, 248, 0.24) 0%, transparent 66%),
-    radial-gradient(56% 50% at 54% 84%, rgba(16, 185, 129, 0.16) 0%, transparent 68%);
-  animation: optics-aurora-drift 22s ease-in-out infinite;
-  will-change: transform;
 }
 
 .optics-wp-backdrop {
-  position: absolute;
-  inset: -10%;
-  width: 120%;
-  height: 120%;
-  object-fit: cover;
-  filter: blur(28px) saturate(1.18);
-  opacity: 0.48;
-  display: block;
-}
-
-.optics-wp-img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center 50%;
+  transform: scale(1.12);
+  filter: blur(34px) saturate(1.16);
+  opacity: 0.86;
   display: block;
-  transition: filter 160ms ease, object-position 120ms ease;
 }
 
-.optics-wp-root[data-optics-motion="reduced"] *,
-.optics-wp-root[data-optics-motion="reduced"] .optics-wp-layer {
+.optics-wp-img {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: filter var(--dur-base, 180ms) ease, object-position var(--dur-fast, 120ms) ease;
+}
+
+.optics-wp-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: background var(--dur-base, 180ms) ease;
+}
+
+.optics-wp-root[data-optics-motion="reduced"] * {
   animation: none !important;
-  animation-play-state: paused !important;
   transition: none !important;
 }
 `;
@@ -516,7 +349,36 @@ export function resolveEffectiveFit(fitSetting, customWallpaper) {
 }
 
 /**
- * Render or update the wallpaper DOM inside `container`.
+ * Compute adaptive light/dark scrim overlay controlled inversely by `wallpaperOpacity`.
+ * Higher wallpaperOpacity yields a lighter scrim; cross-tone photos (e.g. bright photo in dark mode)
+ * get a gentle contrast floor so foreground text stays legible.
+ */
+export function computeWallpaperScrim(wallpaperOpacity, resolvedTheme = "dark", imageTone = "") {
+  const mode = resolvedTheme === "light" ? "light" : "dark";
+  const isDark = mode !== "light";
+  const raw = Number(wallpaperOpacity);
+  const clampedPct = Number.isFinite(raw) ? Math.max(15, Math.min(100, raw)) : 78;
+  const wpShow = clampedPct / 100;
+  const isCrossTone =
+    (isDark && imageTone === "light") || (!isDark && imageTone === "dark");
+  const crossBoost = isCrossTone ? (1 - wpShow * 0.5) * 0.14 : 0;
+  const scrimAlpha = Math.min(0.86, Math.max(0, (1 - wpShow) * 0.84 + crossBoost)).toFixed(2);
+  const edgeAlpha = Math.min(0.92, Math.max(0.04, (1 - wpShow) * 0.96 + 0.04 + crossBoost)).toFixed(2);
+  const baseCanvas = isDark ? "#080C12" : "#EAE6DF";
+  const background = isDark
+    ? `radial-gradient(84% 68% at 50% 50%, rgba(8, 12, 18, ${scrimAlpha}) 0%, rgba(6, 9, 14, ${edgeAlpha}) 100%)`
+    : `radial-gradient(84% 68% at 50% 50%, rgba(248, 246, 242, ${scrimAlpha}) 0%, rgba(240, 238, 232, ${edgeAlpha}) 100%)`;
+  return {
+    mode,
+    baseCanvas,
+    scrimAlpha,
+    edgeAlpha,
+    background,
+  };
+}
+
+/**
+ * Render or update the custom wallpaper DOM inside `container`.
  */
 export function renderWallpaper(container, { settings, resolvedTheme, motionLevel, customWallpaper }) {
   const doc = container.ownerDocument || globalThis.document;
@@ -525,78 +387,66 @@ export function renderWallpaper(container, { settings, resolvedTheme, motionLeve
   ensureWallpaperStyles(doc);
   container.textContent = "";
 
-  const wp = settings.wallpaper;
-  if (!wp || wp === "none") {
+  if (settings.wallpaper !== "custom") {
     return;
   }
 
-  const opacity = Math.max(0, Math.min(1, (Number(settings.wallpaperOpacity) || 0) / 100));
+  const dataUrl = customWallpaper?.dataUrl;
+  if (!dataUrl) {
+    return;
+  }
+
   const blurPx = Math.max(0, Math.min(32, Math.round(Number(settings.wallpaperBlur) || 0)));
   const posY = Math.max(0, Math.min(100, Math.round(Number(settings.wallpaperPosY ?? 50))));
   const mode = resolvedTheme === "light" ? "light" : "dark";
   const motion = motionLevel === "reduced" ? "reduced" : "full";
+  const effectiveFit = resolveEffectiveFit(settings.wallpaperFit, customWallpaper);
+  const scrimInfo = computeWallpaperScrim(
+    settings.wallpaperOpacity,
+    mode,
+    customWallpaper?.tone || "",
+  );
 
   const root = doc.createElement("div");
   root.className = "optics-wp-root";
-  root.setAttribute("data-optics-wallpaper", wp);
+  root.setAttribute("data-optics-wallpaper", "custom");
   root.setAttribute("data-optics-theme", mode);
   root.setAttribute("data-optics-motion", motion);
-  root.style.opacity = String(opacity);
+  root.setAttribute("data-optics-fit", effectiveFit);
+  root.style.background = scrimInfo.baseCanvas;
 
-  if (wp === "custom") {
-    const dataUrl = customWallpaper?.dataUrl;
-    if (!dataUrl) {
-      return;
-    }
-    const effectiveFit = resolveEffectiveFit(settings.wallpaperFit, customWallpaper);
-    root.setAttribute("data-optics-fit", effectiveFit);
-
-    // When showing full image (`contain`), paint a soft blurred backdrop underneath to fill margins.
-    if (effectiveFit === "contain") {
-      const backdrop = doc.createElement("img");
-      backdrop.className = "optics-wp-backdrop";
-      backdrop.setAttribute("alt", "");
-      backdrop.setAttribute("aria-hidden", "true");
-      backdrop.src = dataUrl;
-      root.appendChild(backdrop);
-    }
-
-    const img = doc.createElement("img");
-    img.className = "optics-wp-img";
-    img.setAttribute("alt", "");
-    img.setAttribute("aria-hidden", "true");
-    img.src = dataUrl;
-    img.style.objectFit = effectiveFit;
-    img.style.objectPosition = effectiveFit === "cover" ? `center ${posY}%` : "center center";
-    if (blurPx > 0) {
-      img.style.filter = `blur(${blurPx}px)`;
-      if (effectiveFit === "cover") {
-        img.style.transform = `scale(${(1 + blurPx * 0.004).toFixed(3)})`;
-      }
-    }
-    root.appendChild(img);
-    container.appendChild(root);
-    return;
+  // In `contain` mode, paint a rich blurred echo backdrop underneath so viewport margins never show black bars.
+  if (effectiveFit === "contain") {
+    const backdrop = doc.createElement("img");
+    backdrop.className = "optics-wp-backdrop";
+    backdrop.setAttribute("alt", "");
+    backdrop.setAttribute("aria-hidden", "true");
+    backdrop.src = dataUrl;
+    backdrop.style.filter = `blur(${Math.max(34, blurPx + 30)}px) saturate(1.16)`;
+    root.appendChild(backdrop);
   }
 
-  const layer = doc.createElement("div");
-  layer.className = "optics-wp-layer";
-  if (blurPx > 0) {
-    layer.style.filter = `blur(${blurPx}px)`;
-  }
+  const img = doc.createElement("img");
+  img.className = "optics-wp-img";
+  img.setAttribute("alt", "");
+  img.setAttribute("aria-hidden", "true");
+  img.src = dataUrl;
+  img.style.objectFit = effectiveFit;
+  img.style.objectPosition = effectiveFit === "cover" ? `center ${posY}%` : "center center";
+  img.style.filter = blurPx > 0 ? `blur(${blurPx}px) saturate(1.06)` : "saturate(1.04)";
+  img.style.transform =
+    effectiveFit === "contain"
+      ? "none"
+      : `scale(${(1.01 + blurPx * 0.004).toFixed(3)})`;
+  root.appendChild(img);
 
-  if (wp === "aurora-mesh") {
-    layer.className = `optics-wp-layer optics-wp-layer--aurora-${mode}`;
-  } else if (wp === "orbital-rings") {
-    layer.style.backgroundImage = `url("${buildOrbitalSvgUri(mode)}")`;
-  } else if (wp === "topographic-grid") {
-    layer.style.backgroundImage = `url("${buildTopographicSvgUri(mode)}")`;
-  } else if (wp === "warm-grain") {
-    layer.style.backgroundImage = `url("${buildWarmGrainSvgUri(mode)}")`;
-  } else {
-    return;
-  }
+  const scrim = doc.createElement("div");
+  scrim.className = "optics-wp-scrim";
+  scrim.setAttribute("aria-hidden", "true");
+  scrim.setAttribute("data-optics-scrim", mode);
+  scrim.setAttribute("data-scrim-alpha", scrimInfo.scrimAlpha);
+  scrim.style.background = scrimInfo.background;
+  root.appendChild(scrim);
 
-  root.appendChild(layer);
   container.appendChild(root);
 }

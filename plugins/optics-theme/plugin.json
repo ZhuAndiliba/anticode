@@ -2,9 +2,9 @@
   "apiVersion": 4,
   "id": "com.antigravity.optics",
   "name": "主题与壁纸",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minHostVersion": "0.3.0",
-  "description": "4 套深浅双模高定主题与自定义高清壁纸引擎，支持智能图片吸色、画幅铺放与全局毛玻璃微调。",
+  "description": "4 套深浅双模高定主题与自定义高清壁纸引擎，支持智能图片吸色、自动明暗遮罩、画幅铺放与全局毛玻璃微调。",
   "category": "appearance",
   "entry": {
     "frontend": "dist/index.mjs"
@@ -38,13 +38,9 @@
         "wallpaper": {
           "type": "string",
           "title": "背景壁纸",
-          "description": "选择内置环境壁纸或上传自定义高清图片壁纸。",
+          "description": "使用纯色画布或上传自定义高清图片壁纸。",
           "enum": [
             "none",
-            "aurora-mesh",
-            "orbital-rings",
-            "topographic-grid",
-            "warm-grain",
             "custom"
           ],
           "default": "none"
@@ -147,11 +143,6 @@
           "minimum": 45,
           "maximum": 100,
           "default": 100
-        },
-        "codeLigatures": {
-          "type": "boolean",
-          "title": "代码字体连字",
-          "default": true
         },
         "motionLevel": {
           "type": "string",
