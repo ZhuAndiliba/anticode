@@ -1584,53 +1584,15 @@ code {
   flex-shrink: 0;
 }
 
-.conflict-card {
-  margin-top: 16px;
-  max-width: 560px;
+.empty-setup-wrap,
+.empty-conflict-wrap {
   width: 100%;
-  text-align: left;
-  padding: 14px 16px;
-  border-radius: var(--radius-lg);
-  background: var(--warn-soft);
-  border: 1px solid var(--warn-border);
-  color: var(--warn);
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  justify-content: center;
 }
 
-.conflict-card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--text-base);
-}
-
-.conflict-card p {
-  margin: 0;
-  font-size: var(--text-sm);
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-.conflict-cmd {
-  display: block;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  line-height: 1.5;
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-code);
-  border: 1px solid var(--warn-border);
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-}
-
-.conflict-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.empty-conflict-wrap {
+  margin-top: var(--space-4);
 }
 
 /* ==========================================================================
@@ -1862,6 +1824,13 @@ body.is-resizing .topbar {
   width: min(100%, 480px);
   overflow: auto;
   animation: ag-fade-in var(--dur-base) var(--ease-out);
+}
+
+.empty.empty--wide {
+  width: min(100%, 720px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
 }
 
 .eyebrow {
@@ -2979,8 +2948,8 @@ body.is-resizing .topbar {
   color: var(--danger);
 }
 
-/* Not enough room for 8 labelled tabs: keep every icon visible, label only the selected one. */
-@container inspector (max-width: 620px) {
+/* Not enough room for 7 labelled tabs: keep every icon visible, label only the selected one. */
+@container inspector (max-width: 560px) {
   .panel-tabs button:not(.selected) .panel-tab-label {
     display: none;
   }

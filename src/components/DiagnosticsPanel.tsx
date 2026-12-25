@@ -48,6 +48,7 @@ import {
   type FocusTarget,
 } from "../lib/overlayFocus";
 import { copyText } from "../lib/clipboard";
+import { ICON_SIZE } from "./ui";
 
 export type DiagnosticsTab = "customizations" | "recovery" | "memory" | "logs";
 
@@ -100,6 +101,7 @@ export type LsMemoryInfo = {
 export type DiagnosticsPanelProps = {
   visible?: boolean;
   mode?: "panel" | "modal";
+  embeddedInSettings?: boolean;
   initialTab?: DiagnosticsTab;
   host: string;
   hostLabel?: string;
@@ -176,6 +178,7 @@ function triggerMarkdownDownload(filename: string, content: string): void {
 export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   const isVisible = () => props.visible ?? true;
   const isModal = () => props.mode === "modal";
+  const isSettingsEmbedded = () => Boolean(props.embeddedInSettings);
 
   const [activeTab, setActiveTab] = createSignal<DiagnosticsTab>(
     props.initialTab ?? "customizations",
@@ -681,67 +684,92 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   }
 
   const panelContent = () => (
-    <div class="diag-panel" classList={{ "is-modal-surface": isModal() }}>
-      <header class="diag-header">
-        <div class="diag-header-title">
-          <Stethoscope size={15} />
-          <strong>{zh.strong}</strong>
-          <Show when={props.hostLabel || props.host}>
-            <span class="diag-host-chip">{props.hostLabel || props.host}</span>
-          </Show>
-        </div>
-        <div class="diag-header-actions">
-          <button
-            type="button"
-            class="icon"
-            title={zh.panelContentTitle}
-            aria-label={zh.panelContentTitle}
-            disabled={currentTabBusy()}
-            onClick={handleRefreshCurrentTab}
-          >
-            <RefreshCw size={13} classList={{ spin: currentTabBusy() }} />
-          </button>
-          <Show when={props.onClose}>
+    <div
+      class="diag-panel"
+      classList={{
+        "is-modal-surface": isModal(),
+        "is-settings-embedded": isSettingsEmbedded(),
+      }}
+    >
+      <Show when={!isSettingsEmbedded()}>
+        <header class="diag-header">
+          <div class="diag-header-title">
+            <Stethoscope size={15} />
+            <strong>{zh.strong}</strong>
+            <Show when={props.hostLabel || props.host}>
+              <span class="diag-host-chip">{props.hostLabel || props.host}</span>
+            </Show>
+          </div>
+          <div class="diag-header-actions">
             <button
               type="button"
               class="icon"
-              title={zh.panelContentTitle2}
-              aria-label={zh.panelContentTitle2}
-              onClick={() => props.onClose?.()}
+              title={zh.panelContentTitle}
+              aria-label={zh.panelContentTitle}
+              disabled={currentTabBusy()}
+              onClick={handleRefreshCurrentTab}
             >
-              <X size={14} />
+              <RefreshCw size={13} classList={{ spin: currentTabBusy() }} />
             </button>
-          </Show>
-        </div>
-      </header>
+            <Show when={props.onClose}>
+              <button
+                type="button"
+                class="icon"
+                title={zh.panelContentTitle2}
+                aria-label={zh.panelContentTitle2}
+                onClick={() => props.onClose?.()}
+              >
+                <X size={14} />
+              </button>
+            </Show>
+          </div>
+        </header>
+      </Show>
 
       <nav class="diag-tabs" role="tablist" aria-label={zh.panelContentAriaLabel}>
-        {(
-          [
-            { id: "customizations", label: zh.panelContentLabel, icon: Puzzle },
-            { id: "recovery", label: zh.panelContentLabel2, icon: ArchiveRestore },
-            { id: "memory", label: zh.panelContentLabel3, icon: Cpu },
-            { id: "logs", label: zh.panelContentLabel4, icon: ScrollText },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          return (
+        <div class="diag-tabs-list">
+          {(
+            [
+              { id: "customizations", label: zh.panelContentLabel, icon: Puzzle },
+              { id: "recovery", label: zh.panelContentLabel2, icon: ArchiveRestore },
+              { id: "memory", label: zh.panelContentLabel3, icon: Cpu },
+              { id: "logs", label: zh.panelContentLabel4, icon: ScrollText },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            return (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab() === tab.id}
+                class="diag-tab-btn"
+                classList={{ active: activeTab() === tab.id }}
+                onClick={() => {
+                  setNotice(null);
+                  setActiveTab(tab.id);
+                }}
+              >
+                <Icon size={13} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <Show when={isSettingsEmbedded()}>
+          <div class="diag-tabs-actions">
             <button
               type="button"
-              role="tab"
-              aria-selected={activeTab() === tab.id}
-              class="diag-tab-btn"
-              classList={{ active: activeTab() === tab.id }}
-              onClick={() => {
-                setNotice(null);
-                setActiveTab(tab.id);
-              }}
+              class="secondary compact"
+              title={zh.panelContentTitle}
+              aria-label={zh.panelContentTitle}
+              disabled={currentTabBusy()}
+              onClick={handleRefreshCurrentTab}
             >
-              <Icon size={13} />
-              <span>{tab.label}</span>
+              <RefreshCw size={ICON_SIZE.xs} classList={{ spin: currentTabBusy() }} />
+              {commonText.refresh}
             </button>
-          );
-        })}
+          </div>
+        </Show>
       </nav>
 
       <Show when={notice()}>

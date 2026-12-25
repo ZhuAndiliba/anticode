@@ -94,6 +94,7 @@ import {
   Copy,
   CornerDownRight,
   ExternalLink,
+  Eye,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -113,7 +114,6 @@ import {
   Search,
   Settings,
   Sparkles,
-  Stethoscope,
   Terminal,
   Unplug,
   Wrench,
@@ -128,11 +128,21 @@ import { HostAvatarBadge } from "./components/HostAvatarBadge";
 import { ApprovalCard, approvalKey, type PendingApproval } from "./components/ApprovalCard";
 import { AppUpdater } from "./components/AppUpdater";
 import {
+  ArtifactPreviewPane,
   ArtifactViewerModal,
   isBrainArtifactPath,
   isHtmlFilePath,
   isImageFilePath,
 } from "./components/ArtifactViewerModal";
+import { LocalLsSetupCard } from "./components/LocalLsSetupCard";
+import { OfficialConflictGuide } from "./components/OfficialConflictGuide";
+import { isLocalLsMissingError, needsLocalLsSetup } from "./lib/lsVersionView";
+import {
+  collectArtifactPathsFromText,
+  normalizePreviewPath,
+  upsertPreviewEntry,
+  type PreviewEntry,
+} from "./lib/previewHistory";
 import {
   AssistantTimeline,
   type AssistantTimelineTurnLabels,
@@ -290,6 +300,7 @@ import {
   type ImageAttachment,
   type LiveActivityEvent,
   type LsMemoryInfo,
+  type LsStatus,
   type ModelQuotaItem,
   type OfficialConflict,
   type ParsedHostKeyError,
@@ -310,14 +321,10 @@ import {
 } from "./types";
 
 // Heavy panels are split out of the startup bundle and loaded on first use.
-const DiagnosticsPanel = lazy(() => import("./components/DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })));
 const DiffReview = lazy(() => import("./components/DiffReview").then((m) => ({ default: m.DiffReview })));
 const GitPanel = lazy(() => import("./components/GitPanel").then((m) => ({ default: m.GitPanel })));
 const TerminalPanel = lazy(() => import("./components/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
 const UsageOverview = lazy(() => import("./components/UsageOverview").then((m) => ({ default: m.UsageOverview })));
-const WorkspaceSearchPanel = lazy(() =>
-  import("./components/WorkspaceSearchPanel").then((m) => ({ default: m.WorkspaceSearchPanel })),
-);
 const ProjectFiles = lazy(() => import("./project-files"));
 const SwarmBoard = lazy(() => import("./SwarmBoard").then((m) => ({ default: m.SwarmBoard })));
 import "./style.css";
@@ -488,7 +495,7 @@ type ConversationStreamEvent =
       reason: string;
     };
 
-type WorkbenchTab = "Files" | "Search" | "Git" | "Changes" | "Terminal" | "Usage" | "Diagnostics" | "Swarm";
+type WorkbenchTab = "Preview" | "Files" | "Git" | "Changes" | "Terminal" | "Usage" | "Swarm";
 
 type HostKeyQueueItem = {
   parsed: ParsedHostKeyError;
@@ -536,15 +543,37 @@ const WORKBENCH_TABS: readonly {
   label: string;
   icon: typeof Folder;
 }[] = [
+  { name: "Preview", label: zh.workbenchTabsLabelPreview, icon: Eye },
   { name: "Files", label: zh.workbenchTabsLabel, icon: Folder },
-  { name: "Search", label: zh.workbenchTabsLabel2, icon: Search },
   { name: "Git", label: "Git", icon: GitBranch },
   { name: "Changes", label: zh.workbenchTabsLabel3, icon: GitCompareArrows },
   { name: "Terminal", label: zh.workbenchTabsLabel4, icon: Terminal },
   { name: "Usage", label: zh.workbenchTabsLabel5, icon: Sparkles },
-  { name: "Diagnostics", label: zh.workbenchTabsLabel6, icon: Stethoscope },
   { name: "Swarm", label: "Swarm", icon: LayoutGrid },
 ];
+
+const VALID_WORKBENCH_TABS = new Set<WorkbenchTab>(WORKBENCH_TABS.map((item) => item.name));
+
+function normalizeWorkbenchTab(raw: unknown, mode: "agent" | "ide" = readStoredMode()): WorkbenchTab {
+  if (typeof raw === "string") {
+    if (VALID_WORKBENCH_TABS.has(raw as WorkbenchTab)) return raw as WorkbenchTab;
+    if (raw === "Search") return "Files";
+  }
+  return mode === "ide" ? "Files" : "Changes";
+}
+
+function hasRunningThinkingOrFocus(items?: readonly LiveActivityEvent[] | null): boolean {
+  if (!items || items.length === 0) return false;
+  return items.some((item) => {
+    const kind = item.kind.trim().toLowerCase();
+    if (kind === "focus") return Boolean(item.label.trim());
+    if (kind === "thinking" || kind === "reasoning" || kind === "thought") {
+      const status = item.status.trim().toLowerCase();
+      return status === "running" || status === "in_progress" || status === "pending" || status === "active";
+    }
+    return false;
+  });
+}
 
 const clampNumber = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(value)));
 
@@ -1156,7 +1185,9 @@ function App() {
     readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 380, 680),
   );
   const [query, setQuery] = createSignal("");
-  const [tab, setTab] = createSignal<WorkbenchTab>(readStoredMode() === "ide" ? "Files" : "Changes");
+  const [tab, setTab] = createSignal<WorkbenchTab>(
+    normalizeWorkbenchTab(readStoredMode() === "ide" ? "Files" : "Changes"),
+  );
   const [inspector, setInspector] = createSignal(window.innerWidth >= 1050);
   const [terminalCount, setTerminalCount] = createSignal(0);
   const [messageListEl, setMessageListEl] = createSignal<HTMLDivElement | undefined>();
@@ -1165,7 +1196,16 @@ function App() {
   const [globalSearchOpen, setGlobalSearchOpen] = createSignal(false);
   const [chatFindOpen, setChatFindOpen] = createSignal(false);
   const [quickOpenVisible, setQuickOpenVisible] = createSignal(false);
-  const [artifactPreviewPath, setArtifactPreviewPath] = createSignal<string | null>(null);
+  const [sidebarPreviewPath, setSidebarPreviewPath] = createSignal<string | null>(null);
+  const [artifactModalPath, setArtifactModalPath] = createSignal<string | null>(null);
+  const [previewHistoryByScope, setPreviewHistoryByScope] = createStore<Record<string, PreviewEntry[]>>({});
+  const [fileSidebarModeReq, setFileSidebarModeReq] = createSignal<{
+    mode: "tree" | "search";
+    nonce: number;
+  } | null>(null);
+  const [localLsStatus, setLocalLsStatus] = createSignal<LsStatus | null>(null);
+  const [localLsProbing, setLocalLsProbing] = createSignal(false);
+  const [localLsProbeError, setLocalLsProbeError] = createSignal<string | null>(null);
   const [lightboxItem, setLightboxItem] = createSignal<LightboxItem | null>(null);
   const [activeSubagent, setActiveSubagent] = createSignal<ActiveSubagentView | null>(null);
   const [subagentScrollEl, setSubagentScrollEl] = createSignal<HTMLDivElement | undefined>(undefined);
@@ -1251,6 +1291,7 @@ function App() {
   let composerInputRef: HTMLElement | undefined;
   let loadSeq = 0;
   let openFileNonce = 0;
+  let fileSidebarModeNonce = 0;
   let btwLoadSeq = 0;
   const btwCancelledTurns = new Set<string>();
   let toastSeq = 0;
@@ -1622,15 +1663,107 @@ function App() {
     return count;
   });
 
-  const searchableProjectKey = createMemo(() =>
-    isConfiguredProject() ? JSON.stringify([selectedHost(), selectedPath(), ...activeWorkspacePaths()]) : "",
-  );
-  const [mountedSearchScope, setMountedSearchScope] = createSignal("");
-  createEffect(() => {
-    const key = searchableProjectKey();
-    if (key && panelOpen() && tab() === "Search") setMountedSearchScope(key);
-    else setMountedSearchScope((scope) => scope === key ? scope : "");
+  const previewHistoryScopeKey = createMemo(() => {
+    const host = selectedHost();
+    return host ? `project::${makeProjectScopeKey(host, selectedPath())}` : "";
   });
+
+  const previewBrainHistoryScopeKey = createMemo(() => {
+    const host = selectedHost();
+    const cid = selectedCascade();
+    return host && cid ? `brain::${hostKey(host)}::${cid}` : "";
+  });
+
+  const activeChatAutoArtifacts = createMemo<PreviewEntry[]>(() => {
+    const msgs = chat()?.messages ?? [];
+    if (msgs.length === 0) return [];
+    let acc: PreviewEntry[] = [];
+    for (const msg of msgs) {
+      const parts: string[] = [];
+      if (msg.text) parts.push(msg.text);
+      if (msg.segments?.length) {
+        for (const seg of msg.segments) {
+          if (seg.kind === "text" && seg.text) parts.push(seg.text);
+        }
+      }
+      if (parts.length === 0) continue;
+      const found = collectArtifactPathsFromText(parts.join("\n"));
+      for (const p of found) {
+        acc = upsertPreviewEntry(acc, p, 12, 0);
+      }
+    }
+    return acc;
+  });
+
+  const activePreviewRecentItems = createMemo<PreviewEntry[]>(() => {
+    const autoItems = activeChatAutoArtifacts();
+    const projectScope = previewHistoryScopeKey();
+    const brainScope = previewBrainHistoryScopeKey();
+    const projectManual = projectScope ? (previewHistoryByScope[projectScope] ?? []) : [];
+    const brainManual = brainScope ? (previewHistoryByScope[brainScope] ?? []) : [];
+    const manualItems = [...projectManual, ...brainManual].sort((a, b) => a.updatedAt - b.updatedAt);
+    if (manualItems.length === 0) return autoItems;
+    let merged: PreviewEntry[] = [...autoItems];
+    for (const entry of manualItems) {
+      merged = upsertPreviewEntry(merged, entry.path, 12, entry.updatedAt);
+    }
+    return merged;
+  });
+
+  createEffect(
+    on(
+      () => selectedHost(),
+      (nextHost, prevHost) => {
+        if (prevHost !== undefined && nextHost !== prevHost) {
+          setSidebarPreviewPath(null);
+          setArtifactModalPath(null);
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  createEffect(
+    on(
+      () => selectedCascade(),
+      (nextCid, prevCid) => {
+        if (!prevCid || prevCid === nextCid || isTemporaryCascadeId(prevCid)) return;
+        const cur = untrack(sidebarPreviewPath);
+        if (cur && isBrainArtifactPath(cur)) {
+          setSidebarPreviewPath(null);
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  const showLocalLsSetupCard = createMemo(() => {
+    const host = current();
+    if (!host || host.kind !== "local") return false;
+    if (session().phase !== "offline") return false;
+    if (session().conflict) return false;
+    return needsLocalLsSetup(localLsStatus() ?? undefined);
+  });
+
+  createEffect(
+    on(
+      () => view(),
+      (nextView, prevView) => {
+        if (nextView === "workspace" && prevView && prevView !== "workspace") {
+          const host = untrack(current);
+          const status = untrack(localLsStatus);
+          if (
+            host?.kind === "local" &&
+            untrack(() => session().phase) === "offline" &&
+            needsLocalLsSetup(status ?? undefined)
+          ) {
+            void probeLocalLsStatus(host.alias);
+          }
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   // Track workbenches whenever Files tab is opened on a configured project
   createEffect(() => {
@@ -1909,8 +2042,35 @@ function App() {
   }
 
   function selectPanel(name: WorkbenchTab) {
-    setTab(name);
+    setTab(normalizeWorkbenchTab(name, workspaceMode()));
     setInspector(true);
+  }
+
+  function openFilesSearch() {
+    if (view() !== "workspace") setView("workspace");
+    if (isConfiguredProject()) {
+      const host = selectedHost();
+      const project = selectedPath();
+      setWorkbenches((items) =>
+        items.some((item) => item.host === host && item.project === project) ? items : [...items, { host, project }],
+      );
+    }
+    selectPanel("Files");
+    setFileSidebarModeReq({ mode: "search", nonce: ++fileSidebarModeNonce });
+  }
+
+  function openInPreviewPane(rawPath: string) {
+    const normalized = normalizePreviewPath(rawPath);
+    if (!normalized) return;
+    const scope = isBrainArtifactPath(normalized)
+      ? previewBrainHistoryScopeKey()
+      : previewHistoryScopeKey();
+    if (scope) {
+      setPreviewHistoryByScope(scope, (prev) => upsertPreviewEntry(prev ?? [], normalized, 12));
+    }
+    setSidebarPreviewPath(normalized);
+    setView("workspace");
+    selectPanel("Preview");
   }
 
   function switchWorkspaceMode(next: "agent" | "ide") {
@@ -2378,9 +2538,11 @@ function App() {
       const defaultHost = result.hosts.find((host) => host.alias === defaultAlias);
       const firstWorkspaceFor = (alias: string) => nextWorkspaces[alias]?.[0];
 
+      let willAutoConnectLocal = false;
       if (!didAutoConnect) {
         didAutoConnect = true;
         if (result.settings?.autoConnect && defaultHost) {
+          willAutoConnectLocal = defaultHost.kind === "local";
           const first = firstWorkspaceFor(defaultHost.alias);
           open(defaultHost.alias, first?.primaryPath ?? result.projects[defaultHost.alias]?.[0] ?? "", "", first?.id ?? "");
           void connect(defaultHost.alias);
@@ -2393,6 +2555,13 @@ function App() {
         const alias = defaultHost?.alias ?? result.hosts[0]?.alias ?? "";
         const first = firstWorkspaceFor(alias);
         open(alias, first?.primaryPath ?? result.projects[alias]?.[0] ?? "", "", first?.id ?? "");
+      }
+
+      if (!willAutoConnectLocal) {
+        const localHost = result.hosts.find((host) => host.kind === "local");
+        if (localHost && sessions[hostKey(localHost.alias)]?.phase === "offline") {
+          void probeLocalLsStatus(localHost.alias);
+        }
       }
 
       for (const host of result.hosts) {
@@ -2431,6 +2600,8 @@ function App() {
     for (const h of hosts()) {
       finishDisconnect(h.alias);
     }
+    setLocalLsStatus(null);
+    setLocalLsProbeError(null);
     await refresh();
     await restoreStoredDrafts();
     if (connected) {
@@ -2739,11 +2910,10 @@ function App() {
         return;
       }
 
-      // Mod+Shift+F -> Workspace Search panel
+      // Mod+Shift+F -> Focus search inside Files workbench
       if (matchesShortcutCombo(event, "Mod+Shift+F")) {
         event.preventDefault();
-        if (view() !== "workspace") setView("workspace");
-        selectPanel("Search");
+        openFilesSearch();
         return;
       }
 
@@ -4452,6 +4622,38 @@ function App() {
     showToast(zh.handleLsRestarted, "success");
   }
 
+  async function probeLocalLsStatus(host: string): Promise<LsStatus | null> {
+    const hostObj = hosts().find((h) => h.alias === host);
+    if (!hostObj || hostObj.kind !== "local") return null;
+    setLocalLsProbing(true);
+    setLocalLsProbeError(null);
+    try {
+      const st = await invoke<LsStatus>("ls_status", { host });
+      setLocalLsStatus(st);
+      return st;
+    } catch (err) {
+      setLocalLsProbeError(String(err));
+      return null;
+    } finally {
+      setLocalLsProbing(false);
+    }
+  }
+
+  async function refreshHostSessionAfterLsSwitch(alias: string) {
+    if (!alias) return;
+    const key = hostKey(alias);
+    const phase = sessions[key]?.phase;
+    if (phase && phase !== "offline") {
+      const epoch = (epochs.get(alias) ?? 0) + 1;
+      epochs.set(alias, epoch);
+      await poll(alias, epoch);
+      void refreshHostLsMemory(alias);
+      void refreshHostQuota(alias);
+    } else if (hosts().find((h) => h.alias === alias)?.kind === "local") {
+      await probeLocalLsStatus(alias);
+    }
+  }
+
   // Host Connection, Conflict & LS Lifecycle
   async function poll(host: string, epoch: number, attempt = 0) {
     if (epochs.get(host) !== epoch) return;
@@ -4510,6 +4712,25 @@ function App() {
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
     dismissedRuntimeConflict.delete(host);
+    const hostObj = hosts().find((h) => h.alias === host);
+    if (hostObj?.kind === "local") {
+      const lsSt = await probeLocalLsStatus(host);
+      if (epochs.get(host) !== epoch) return;
+      if (lsSt && needsLocalLsSetup(lsSt)) {
+        pendingResume.delete(host);
+        setSessions(hostKey(host), {
+          phase: "offline",
+          filesReady: false,
+          error: undefined,
+          conflict: null,
+          runtimeConflict: null,
+        });
+        if (view() === "settings") {
+          showToast("请先为本机准备内核版本后再连接", "info");
+        }
+        return;
+      }
+    }
     setSessions(hostKey(host), {
       phase: "connecting",
       filesReady: false,
@@ -4531,6 +4752,9 @@ function App() {
         const conflict = parseOfficialConflictError(error);
         if (conflict) {
           setSessions(hostKey(host), { phase: "offline", conflict, error: undefined });
+        } else if (hostObj?.kind === "local" && isLocalLsMissingError(error)) {
+          setSessions(hostKey(host), { phase: "offline", conflict: null, error: undefined });
+          void probeLocalLsStatus(host);
         } else {
           setSessions(hostKey(host), { phase: "offline", conflict: null, error: String(error) });
         }
@@ -4768,6 +4992,18 @@ function App() {
     });
   }
 
+  function resolvePreviewTargetPath(info: { path: string; rootPath?: string }): string {
+    const resolved =
+      !isBrainArtifactPath(info.path) && activeWorkspacePaths().length > 1
+        ? resolveWorkspaceTargetPath(activeWorkspacePaths(), info.path, info.rootPath)
+        : null;
+    return resolved
+      ? resolveFullPath(resolved.rootPath, resolved.relativePath)
+      : info.rootPath
+        ? resolveFullPath(info.rootPath, info.path)
+        : info.path;
+  }
+
   function openFileAtLine(info: {
     path: string;
     rootPath?: string;
@@ -4784,16 +5020,7 @@ function App() {
         (Boolean(project) &&
           (isImageFilePath(info.path) || (isHtmlFilePath(info.path) && !info.startLine))))
     ) {
-      const resolved =
-        !isBrainArtifactPath(info.path) && activeWorkspacePaths().length > 1
-          ? resolveWorkspaceTargetPath(activeWorkspacePaths(), info.path, info.rootPath)
-          : null;
-      const targetPreviewPath = resolved
-        ? resolveFullPath(resolved.rootPath, resolved.relativePath)
-        : info.rootPath
-          ? resolveFullPath(info.rootPath, info.path)
-          : info.path;
-      setArtifactPreviewPath(targetPreviewPath);
+      openInPreviewPane(resolvePreviewTargetPath(info));
       return;
     }
     openFileInEditor(info);
@@ -5563,7 +5790,7 @@ function App() {
       hostKeyModal() ||
       globalSearchOpen() ||
       accountAuthModalHost() ||
-      artifactPreviewPath() ||
+      artifactModalPath() ||
       lightboxItem() ||
       quickOpenVisible() ||
       fileMenuState()
@@ -8110,7 +8337,18 @@ function App() {
                   accountBusyHost={accountBusyHost()}
                   runWithHostKeyRetry={runWithHostKeyRetry}
                   onRemoteConnectionChanged={(connected) => void handleRemoteConnectionChanged(connected)}
-                  onLsVersionActivated={(alias) => clearNativeSuggestionHostState(alias)}
+                  onReconnectHost={async (alias) => {
+                    await disconnect(alias);
+                    await connect(alias);
+                  }}
+                  onLsVersionActivated={(alias, _version) => {
+                    clearNativeSuggestionHostState(alias);
+                    void refreshHostSessionAfterLsSwitch(alias);
+                  }}
+                  activeStreamCount={activeStreamCount()}
+                  onOpenConversation={(host, cascadeId) => void openOrphanConversation(host, cascadeId)}
+                  onLsRestarted={(host) => void handleLsRestarted(host)}
+                  diagnosticsErrorCount={activeDiagnosticsErrorCount()}
                 />
               }
             >
@@ -8406,98 +8644,94 @@ function App() {
                             </div>
                           }
                         >
-                          <div class="empty">
-                            <div class="emblem">
-                              <Show
-                                when={session().phase === "online"}
-                                fallback={<HostKindIcon kind={current()!.kind} size={28} />}
-                              >
-                                <Folder size={28} />
-                              </Show>
-                            </div>
-                            <div class="eyebrow">{t.empty.workspaceEyebrow(current()?.kind)}</div>
-                            <h1>
-                              {session().phase === "signIn" || session().phase === "authorizing"
-                                ? t.empty.signInTitle
-                                : session().phase === "online"
-                                  ? t.empty.chooseProjectTitle
-                                  : current()?.label}
-                            </h1>
-                            <p class="endpoint">{current() ? hostEndpointSummary(current()!) : ""}</p>
-                            <SwitchPhase
-                              phase={session().phase}
-                              kind={current()?.kind}
-                              connect={() => connect(selectedHost())}
-                              add={() => showAdd(selectedHost())}
-                              newChat={() => startNewChat(selectedHost(), "")}
-                              canNewChat={canStartNewChat()}
-                              open={() => login("open_login")}
-                              submit={() => login("submit_login")}
-                              manageLs={() => openSettings(selectedHost())}
-                              callback={callback()}
-                              setCallback={setCallback}
-                            />
-                            <Show when={session().conflict}>
-                              {(conflict) => (
-                                <div class="conflict-card" role="alert">
-                                  <div class="conflict-card-head">
-                                    <AlertTriangle size={16} />
-                                    <strong>
-                                      {zh.strong}{conflict().process}
-                                      {conflict().pid ? ` / PID ${conflict().pid}` : ""}）
-                                    </strong>
+                          <div
+                            class="empty"
+                            classList={{
+                              "empty--wide": showLocalLsSetupCard() || Boolean(session().conflict),
+                            }}
+                          >
+                            <Show
+                              when={showLocalLsSetupCard()}
+                              fallback={
+                                <>
+                                  <div class="emblem">
+                                    <Show
+                                      when={session().phase === "online"}
+                                      fallback={<HostKindIcon kind={current()!.kind} size={28} />}
+                                    >
+                                      <Folder size={28} />
+                                    </Show>
                                   </div>
-                                  <p>{conflict().reason}</p>
-                                  <Show when={conflict().commandPreview}>
-                                    {(cmd) => (
-                                      <code class="conflict-cmd" title={cmd()}>
-                                        {cmd()}
-                                      </code>
+                                  <div class="eyebrow">{t.empty.workspaceEyebrow(current()?.kind)}</div>
+                                  <h1>
+                                    {session().phase === "signIn" || session().phase === "authorizing"
+                                      ? t.empty.signInTitle
+                                      : session().phase === "online"
+                                        ? t.empty.chooseProjectTitle
+                                        : current()?.label}
+                                  </h1>
+                                  <p class="endpoint">{current() ? hostEndpointSummary(current()!) : ""}</p>
+                                  <Show when={!session().conflict}>
+                                    <SwitchPhase
+                                      phase={session().phase}
+                                      kind={current()?.kind}
+                                      connect={() => connect(selectedHost())}
+                                      add={() => showAdd(selectedHost())}
+                                      newChat={() => startNewChat(selectedHost(), "")}
+                                      canNewChat={canStartNewChat()}
+                                      open={() => login("open_login")}
+                                      submit={() => login("submit_login")}
+                                      manageLs={() => openSettings(selectedHost())}
+                                      callback={callback()}
+                                      setCallback={setCallback}
+                                    />
+                                  </Show>
+                                  <Show when={session().conflict}>
+                                    {(conflict) => (
+                                      <div class="empty-conflict-wrap">
+                                        <OfficialConflictGuide
+                                          conflict={conflict()}
+                                          variant="card"
+                                          stopping={stoppingConflictHost() === selectedHost()}
+                                          onRetryShared={() => connect(selectedHost())}
+                                          onStopOfficialAndConnect={() =>
+                                            stopOfficialConflictAndConnect(selectedHost(), conflict())
+                                          }
+                                          onSwitchIsolatedPermanent={() =>
+                                            setHostDataDirMode(selectedHost(), "isolated", true)
+                                          }
+                                          onConnectIsolatedOnce={() =>
+                                            connect(selectedHost(), { isolated: true })
+                                          }
+                                        />
+                                      </div>
                                     )}
                                   </Show>
-                                  <div class="conflict-card-actions">
-                                    <button
-                                      type="button"
-                                      class="primary compact"
-                                      disabled={stoppingConflictHost() === selectedHost()}
-                                      onClick={() => void connect(selectedHost())}
-                                    >
-                                      {zh.primary}
-                                    </button>
-                                    <Show when={conflict().canStopProcess && conflict().pid}>
-                                      <button
-                                        type="button"
-                                        class="secondary compact"
-                                        disabled={stoppingConflictHost() === selectedHost()}
-                                        onClick={() => void stopOfficialConflictAndConnect(selectedHost(), conflict())}
-                                      >
-                                        {stoppingConflictHost() === selectedHost()
-                                          ? zh.secondary2
-                                          : zh.secondary3(conflict().pid)}
-                                      </button>
-                                    </Show>
-                                    <button
-                                      type="button"
-                                      class="secondary compact"
-                                      disabled={stoppingConflictHost() === selectedHost()}
-                                      onClick={() => void setHostDataDirMode(selectedHost(), "isolated", true)}
-                                    >
-                                      {zh.secondary4}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="secondary compact"
-                                      disabled={stoppingConflictHost() === selectedHost()}
-                                      onClick={() => void connect(selectedHost(), { isolated: true })}
-                                    >
-                                      {zh.secondary5}
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-                            </Show>
-                            <Show when={session().error}>
-                              <div class="notice error">{session().error}</div>
+                                  <Show when={session().error}>
+                                    <div class="notice error">{session().error}</div>
+                                  </Show>
+                                </>
+                              }
+                            >
+                              <div class="empty-setup-wrap">
+                                <LocalLsSetupCard
+                                  hostAlias={selectedHost()}
+                                  hostLabel={current()!.label}
+                                  status={localLsStatus()}
+                                  loading={localLsProbing()}
+                                  error={localLsProbeError()}
+                                  onRefreshStatus={async () => {
+                                    await probeLocalLsStatus(selectedHost());
+                                  }}
+                                  onReadyAndConnect={async () => {
+                                    const alias = selectedHost();
+                                    await probeLocalLsStatus(alias);
+                                    await connect(alias);
+                                  }}
+                                  onOpenSettings={() => openSettings(selectedHost(), "clients")}
+                                  runWithHostKeyRetry={runWithHostKeyRetry}
+                                />
+                              </div>
                             </Show>
                           </div>
                         </Show>
@@ -8898,7 +9132,10 @@ function App() {
                                                               const showPlainLiveFeed = () =>
                                                                 showLiveFeed() &&
                                                                 !hasSegments() &&
-                                                                (!message().text?.trim() || hasConcreteLiveActivity(chat()?.liveActivities));
+                                                                (!message().text?.trim() ||
+                                                                  hasConcreteLiveActivity(chat()?.liveActivities) ||
+                                                                  (isStreamingThis() &&
+                                                                    hasRunningThinkingOrFocus(chat()?.liveActivities)));
                                                               const copyBody = () => extractNextButtons(message().text).body;
                                                               const canShowTurnFooter = () => !isStreamingThis() && Boolean(message().text);
                                                               const canForkTurn = () =>
@@ -9142,7 +9379,7 @@ function App() {
                                       <button
                                         type="button"
                                         class="secondary compact"
-                                        onClick={() => selectPanel("Diagnostics")}
+                                        onClick={() => openSettings("", "diagnostics")}
                                       >
                                         {zh.secondary7}
                                       </button>
@@ -9554,7 +9791,7 @@ function App() {
                               contextStatus={composerContextStatus()}
                               cacheStatus={composerCacheStatus()}
                               lsMemoryStatus={composerLsMemoryStatus()}
-                              onOpenDiagnostics={() => selectPanel("Diagnostics")}
+                              onOpenDiagnostics={() => openSettings("", "diagnostics")}
                               stallHint={activeStallHint()}
                               onCopyStallDiagnostics={(text) => {
                                 void copyText(text).then((ok) => {
@@ -9673,9 +9910,6 @@ function App() {
                         <Show when={item.name === "Terminal" && terminalCount() > 0}>
                           <span class="count">{terminalCount()}</span>
                         </Show>
-                        <Show when={item.name === "Diagnostics" && activeDiagnosticsErrorCount() > 0}>
-                          <span class="count count-danger">{activeDiagnosticsErrorCount()}</span>
-                        </Show>
                         <Show when={item.name === "Swarm" && (activeSwarmBadge()?.workingCount ?? 0) > 0}>
                           <span class="count count-live">
                             <span class="count-pulse" aria-hidden="true" />
@@ -9686,6 +9920,24 @@ function App() {
                     )}
                   </For>
                 </nav>
+
+                {/* Preview Pane (Brain Artifacts, HTML & Images) */}
+                <Show when={panelOpen() && tab() === "Preview"}>
+                  <ArtifactPreviewPane
+                    host={selectedHost()}
+                    project={selectedPath() || undefined}
+                    path={sidebarPreviewPath()}
+                    recentItems={activePreviewRecentItems()}
+                    onSelectPath={(path) => openInPreviewPane(path)}
+                    onClearPath={() => setSidebarPreviewPath(null)}
+                    onOpenModal={(path) => setArtifactModalPath(path)}
+                    onOpenInEditor={(path) => openFileInEditor({ path })}
+                    onOpenFileAtLine={(info) => openFileAtLine(info)}
+                    onOpenSwarm={() => selectPanel("Swarm")}
+                    onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
+                    onOpenLightbox={setLightboxItem}
+                  />
+                </Show>
 
                 {/* Files (ProjectFiles workbenches preserved per host+project) */}
                 <For each={workbenches()}>
@@ -9713,6 +9965,11 @@ function App() {
                           ? openFileRequest()
                           : null
                       }
+                      sidebarModeRequest={
+                        selectedHost() === item.host && selectedPath() === item.project
+                          ? fileSidebarModeReq()
+                          : null
+                      }
                       onCiteSelections={(citations) => {
                         if (selectedHost() !== item.host || selectedPath() !== item.project) return;
                         appendComposerParts(citations.map((text) => ({ kind: "file", id: makeUid("file-tag"), text })));
@@ -9722,7 +9979,7 @@ function App() {
                       }}
                       onRevealInExplorer={(path) => void revealInExplorer(item.host, path)}
                       onOpenInExternalEditor={(path, line) => void openInExternalEditor(item.host, path, line)}
-                      onPreviewHtml={(path) => setArtifactPreviewPath(path)}
+                      onPreviewHtml={(path) => openInPreviewPane(path)}
                       onOpenLightbox={setLightboxItem}
                       mermaidLabels={mermaidBlockText}
                       codeFont={codeFontSettings()}
@@ -9730,26 +9987,6 @@ function App() {
                     />
                   )}
                 </For>
-
-                {/* Workspace Search Panel — stays mounted per scope so results survive tab switches */}
-                <Show when={searchableProjectKey() === mountedSearchScope() && mountedSearchScope()} keyed>
-                  <WorkspaceSearchPanel
-                    host={selectedHost()}
-                    project={selectedPath()}
-                    roots={activeWorkspacePaths()}
-                    visible={panelOpen() && tab() === "Search"}
-                    connected={canBrowse()}
-                    onOpenMatch={(path, line, column, literal, rootPath) =>
-                      openFileInEditor({
-                        path,
-                        rootPath,
-                        startLine: line,
-                        column,
-                        searchMatch: { literal },
-                      })}
-                    onClose={() => setInspector(false)}
-                  />
-                </Show>
 
                 {/* Git Panel */}
                 <Show when={panelOpen() && tab() === "Git" && isConfiguredProject()}>
@@ -9851,29 +10088,12 @@ function App() {
                       if (chats[k]) setChats(k, "lastErrorDiagnosis", null);
                     }}
                     onOpenSettings={() => openSettings()}
-                    onOpenDiagnostics={() => selectPanel("Diagnostics")}
+                    onOpenDiagnostics={() => openSettings("", "diagnostics")}
                     onToggleExpand={() => openOverview({ subTab: "charts" })}
                     onConnect={(alias) => void connect(alias)}
                     onAccountLogin={(alias) => openAccountLogin(alias)}
                     onAccountLogout={(alias) => logoutHostAccount(alias)}
                     accountBusyHost={accountBusyHost()}
-                  />
-                </Show>
-
-                {/* Diagnostics & Customizations Center */}
-                <Show when={panelOpen() && tab() === "Diagnostics"}>
-                  <DiagnosticsPanel
-                    visible={panelOpen() && tab() === "Diagnostics"}
-                    mode="panel"
-                    host={selectedHost()}
-                    hostLabel={current()?.label}
-                    online={session().phase === "online"}
-                    activeStreams={activeStreamCount()}
-                    onConnect={() => {
-                      if (selectedHost()) void connect(selectedHost());
-                    }}
-                    onOpenConversation={(cascadeId) => void openOrphanConversation(selectedHost(), cascadeId)}
-                    onLsRestarted={(host) => void handleLsRestarted(host)}
                   />
                 </Show>
 
@@ -9897,7 +10117,7 @@ function App() {
                 {/* Placeholders when project not selected / offline */}
                 <Show
                   when={
-                    ((tab() === "Files" || tab() === "Search" || tab() === "Git") && !isConfiguredProject()) ||
+                    ((tab() === "Files" || tab() === "Git") && !isConfiguredProject()) ||
                     (tab() === "Swarm" && (!isConfiguredProject() || session().phase !== "online")) ||
                     (tab() === "Changes" &&
                       (!isConfiguredProject() || (session().phase !== "online" && !matchingGitDiffPreview())))
@@ -9907,8 +10127,6 @@ function App() {
                     <div class="emblem">
                       {tab() === "Files" ? (
                         <Folder size={25} />
-                      ) : tab() === "Search" ? (
-                        <Search size={25} />
                       ) : tab() === "Git" ? (
                         <GitBranch size={25} />
                       ) : tab() === "Swarm" ? (
@@ -9920,13 +10138,11 @@ function App() {
                     <h1>
                       {tab() === "Files"
                         ? ui("filesTitle")
-                        : tab() === "Search"
-                          ? zh.h1
-                          : tab() === "Git"
-                            ? zh.h12
-                            : tab() === "Swarm"
-                              ? ui("swarmTitle")
-                              : ui("changesTitle")}
+                        : tab() === "Git"
+                          ? zh.h12
+                          : tab() === "Swarm"
+                            ? ui("swarmTitle")
+                            : ui("changesTitle")}
                     </h1>
                     <p>
                       {tab() !== "Swarm" || !isConfiguredProject()
@@ -10038,29 +10254,36 @@ function App() {
           onSignedIn={(host) => void handleAccountSignedIn(host, true)}
         />
 
-        {/* Read-only Brain Artifact, Image & HTML Preview Modal */}
+        {/* Fullscreen Read-only Brain Artifact, Image & HTML Preview Modal */}
         <ArtifactViewerModal
           host={selectedHost()}
           project={selectedPath() || undefined}
-          path={artifactPreviewPath()}
-          onClose={() => setArtifactPreviewPath(null)}
-          onOpenInEditor={(path) => openFileInEditor({ path })}
+          path={artifactModalPath()}
+          onClose={() => setArtifactModalPath(null)}
+          onOpenInEditor={(path) => {
+            setArtifactModalPath(null);
+            openFileInEditor({ path });
+          }}
           onOpenFileAtLine={(info) => {
-            if (
-              !isBrainArtifactPath(info.path) &&
-              !isImageFilePath(info.path) &&
-              !(isHtmlFilePath(info.path) && !info.startLine)
-            ) {
-              setArtifactPreviewPath(null);
+            const isPreviewTarget =
+              isBrainArtifactPath(info.path) ||
+              (Boolean(selectedPath()) &&
+                (isImageFilePath(info.path) || (isHtmlFilePath(info.path) && !info.startLine)));
+            if (isPreviewTarget) {
+              const target = resolvePreviewTargetPath(info);
+              openInPreviewPane(target);
+              setArtifactModalPath(normalizePreviewPath(target) || target);
+              return;
             }
+            setArtifactModalPath(null);
             openFileAtLine(info);
           }}
           onOpenSwarm={() => {
-            setArtifactPreviewPath(null);
+            setArtifactModalPath(null);
             selectPanel("Swarm");
           }}
           onOpenConversation={(cid) => {
-            setArtifactPreviewPath(null);
+            setArtifactModalPath(null);
             void openOrphanConversation(selectedHost(), cid);
           }}
           onOpenLightbox={setLightboxItem}

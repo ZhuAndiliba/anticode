@@ -2,6 +2,7 @@ import { Channel, invoke } from "../lib/backend";
 import { macDragRegion } from "../lib/platform";
 import {
   AlertTriangle,
+  AppWindow,
   ArrowLeft,
   Box,
   Check,
@@ -36,9 +37,9 @@ import {
   ShieldCheck,
   Sliders,
   Smartphone,
+  Stethoscope,
   Trash2,
   Unplug,
-  Wrench,
   X,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
@@ -58,7 +59,6 @@ import {
   type DataDirMode,
   type Host,
   type HostSessionState,
-  type InstalledLsVersion,
   type KnownHostRecord,
   type LsInstallProgress,
   type LsReleaseItem,
@@ -77,6 +77,8 @@ import {
 import type { ComposerModel } from "./ChatComposer";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import { OfficialConflictGuide } from "./OfficialConflictGuide";
 import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
@@ -92,6 +94,15 @@ import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
+import {
+  buildUnifiedLsVersions,
+  formatInstalledDisplayName,
+  formatLsVersion,
+  isDataDirModePendingReconnect,
+  lsSourceLabel,
+  needsLocalLsSetup,
+  resolveImportedMatchedVersion,
+} from "../lib/lsVersionView";
 import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import {
   captureOverlayTrigger,
@@ -108,10 +119,13 @@ export type SettingsTab =
   | "clients"
   | "ssh"
   | "workflow"
+  | "appearance"
   | "extensions"
   | "plugins"
   | "mobile_link"
   | "remote_workspace"
+  | "diagnostics"
+  | "desktop_update"
   | "shortcuts_data";
 type ClientFilter = "all" | TargetKind;
 
@@ -124,20 +138,21 @@ type SettingsSearchItem = {
 
 const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "clients", tab: "clients", title: zh.settingsSearchIndexTitle, keywords: zh.settingsSearchIndexKeywords },
+  { id: "clients-startup", tab: "clients", title: zh.settingsSearchIndexTitle5, keywords: zh.settingsSearchIndexKeywords5 },
   { id: "ssh", tab: "ssh", title: zh.settingsSearchIndexTitle2, keywords: zh.settingsSearchIndexKeywords2 },
   { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
-  { id: "workflow-theme", tab: "workflow", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
-  { id: "workflow-code-font", tab: "workflow", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
-  { id: "workflow-terminal", tab: "workflow", title: zh.settingsSearchIndexTitleTerminal, keywords: zh.settingsSearchIndexKeywordsTerminal },
-  { id: "workflow-startup", tab: "workflow", title: zh.settingsSearchIndexTitle5, keywords: zh.settingsSearchIndexKeywords5 },
-  { id: "workflow-editor", tab: "workflow", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
   { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
-  { id: "workflow-hidden", tab: "workflow", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
+  { id: "appearance-theme", tab: "appearance", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
+  { id: "appearance-code-font", tab: "appearance", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
+  { id: "appearance-terminal", tab: "appearance", title: zh.settingsSearchIndexTitleTerminal, keywords: zh.settingsSearchIndexKeywordsTerminal },
   { id: "ext-mcp", tab: "extensions", title: zh.settingsSearchIndexTitle9, keywords: zh.settingsSearchIndexKeywords9 },
   { id: "ext-rules", tab: "extensions", title: "Rules / Skills / Workflows / GEMINI.md", keywords: zh.settingsSearchIndexKeywords10 },
   { id: "desktop-plugins", tab: "plugins", title: zh.settingsSearchIndexTitlePlugins, keywords: zh.settingsSearchIndexKeywordsPlugins },
   { id: "mobile-link", tab: "mobile_link", title: zh.settingsSearchIndexTitleMobileLink, keywords: zh.settingsSearchIndexKeywordsMobileLink },
   { id: "remote-workspace", tab: "remote_workspace", title: zh.settingsSearchIndexTitleRemoteWorkspace, keywords: zh.settingsSearchIndexKeywordsRemoteWorkspace },
+  { id: "diagnostics", tab: "diagnostics", title: zh.settingsSearchIndexTitleDiagnostics, keywords: zh.settingsSearchIndexKeywordsDiagnostics },
+  { id: "desktop-editor", tab: "desktop_update", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
+  { id: "desktop-hidden", tab: "desktop_update", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
 ];
@@ -248,22 +263,6 @@ const stageLabel = (stage: LsInstallProgress["stage"]): string => {
   }
 };
 
-const formatLsVersion = (version: string): string => {
-  if (version === "custom") return zh.formatLsVersion;
-  return /^\d/.test(version) ? `v${version}` : version;
-};
-
-const compareSemverDesc = (a: string, b: string): number => {
-  const pa = a.replace(/^v/i, "").split(".").map((s) => Number.parseInt(s, 10) || 0);
-  const pb = b.replace(/^v/i, "").split(".").map((s) => Number.parseInt(s, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return b.localeCompare(a);
-};
-
 const formatPlatformFriendly = (platform?: string | null): string => {
   const p = (platform ?? "").trim().toLowerCase();
   switch (p) {
@@ -284,40 +283,15 @@ const formatPlatformFriendly = (platform?: string | null): string => {
   }
 };
 
-const resolveImportedMatchedVersion = (
-  item: InstalledLsVersion,
-  candidates: readonly { matchedVersion?: string | null; sizeBytes: number; alreadyImported?: boolean }[],
-): string | null => {
-  if (/^\d/.test(item.version)) return item.version;
-  if (!item.version.startsWith("imported-")) return null;
-  const importedCands = candidates.filter((c) => c.alreadyImported && c.matchedVersion);
-  const exactSize = importedCands.find((c) => c.sizeBytes === item.sizeBytes);
-  if (exactSize?.matchedVersion) return exactSize.matchedVersion;
-  if (importedCands.length === 1 && importedCands[0].matchedVersion) {
-    return importedCands[0].matchedVersion;
-  }
-  return null;
-};
-
-const formatInstalledDisplayName = (
-  item: InstalledLsVersion,
-  candidates: readonly { matchedVersion?: string | null; sizeBytes: number; alreadyImported?: boolean }[],
-): string => {
-  const matched = resolveImportedMatchedVersion(item, candidates);
-  if (matched) return formatLsVersion(matched);
-  return formatLsVersion(item.version);
-};
-
-const sourceLabel = (source: InstalledLsVersion["source"]): string => {
-  switch (source) {
-    case "managed":
-      return zh.sourceLabel;
-    case "imported":
-      return zh.sourceLabel2;
-    case "custom":
-      return commonText.custom;
-  }
-};
+function isActivationDeferredByActiveTask(err: unknown): boolean {
+  const msg = String(err ?? "").toLowerCase();
+  return (
+    msg.includes("wait for the current chat") ||
+    msg.includes("file operation to finish") ||
+    msg.includes("wait for host startup") ||
+    msg.includes("sign-in is still pending")
+  );
+}
 
 export function HostKindIcon(props: { kind: TargetKind; size?: number }) {
   const size = () => props.size ?? ICON_SIZE.sm;
@@ -363,7 +337,12 @@ export type SettingsViewProps = {
   onAccountLogout?: (alias: string) => Promise<void> | void;
   accountBusyHost?: string | null;
   onRemoteConnectionChanged?: (connected: boolean) => void;
-  onLsVersionActivated?: (alias: string) => void;
+  onReconnectHost?: (alias: string) => Promise<void>;
+  onLsVersionActivated?: (alias: string, version?: string) => void;
+  activeStreamCount?: number;
+  onOpenConversation?: (host: string, cascadeId: string) => void | Promise<void>;
+  onLsRestarted?: (host: string) => void | Promise<void>;
+  diagnosticsErrorCount?: number;
 };
 
 export function SettingsView(props: SettingsViewProps) {
@@ -376,7 +355,16 @@ export function SettingsView(props: SettingsViewProps) {
   const [mobileConnectedCount, setMobileConnectedCount] = createSignal(0);
   const [settingsSearch, setSettingsSearch] = createSignal("");
   const [filter, setFilter] = createSignal<ClientFilter>("all");
-  const [banner, setBanner] = createSignal<{ kind: "info" | "success" | "error"; text: string } | null>(null);
+  const [banner, setBanner] = createSignal<{
+    kind: "info" | "success" | "error";
+    text: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
+  const [reconnectingHost, setReconnectingHost] = createSignal<string | null>(null);
+  const [diagHostAlias, setDiagHostAlias] = createSignal(
+    props.activeHost || props.hosts[0]?.alias || "local",
+  );
 
   onMount(() => {
     void invoke<{ connectedPhones?: unknown[] }>("mobile_link_status")
@@ -426,6 +414,7 @@ export function SettingsView(props: SettingsViewProps) {
   const [lsStatuses, setLsStatuses] = createStore<Record<string, LsStatus | undefined>>({});
   const [lsLoading, setLsLoading] = createStore<Record<string, boolean>>({});
   const [lsError, setLsError] = createStore<Record<string, string | undefined>>({});
+  const [lsNotice, setLsNotice] = createStore<Record<string, { kind: "info" | "success"; text: string } | undefined>>({});
   const [lsActionBusy, setLsActionBusy] = createStore<Record<string, string | undefined>>({});
   const [installProgress, setInstallProgress] = createStore<Record<string, LsInstallProgress | undefined>>({});
   const [customPathOpen, setCustomPathOpen] = createSignal(false);
@@ -438,6 +427,9 @@ export function SettingsView(props: SettingsViewProps) {
   const [moreReleasesOpen, setMoreReleasesOpen] = createSignal(false);
   const [showAllOtherReleases, setShowAllOtherReleases] = createSignal(false);
   const [officialImportOpen, setOfficialImportOpen] = createSignal(false);
+  const [officialImportTouched, setOfficialImportTouched] = createSignal(false);
+  const lsInFlight = new Set<string>();
+  const lsPreloadAttempted = new Set<string>();
   let lsPanelRef: HTMLDivElement | undefined;
   let lsTrigger: FocusTarget | null = null;
   const lsOpen = createMemo(() => Boolean(lsHostAlias()));
@@ -556,29 +548,56 @@ export function SettingsView(props: SettingsViewProps) {
     return alias ? lsStatuses[hostKey(alias)] : undefined;
   });
 
-  const mergedReleases = createMemo(() => {
-    const status = selectedLsStatus();
-    const map = new Map<string, LsReleaseItem>();
-    for (const item of status?.verifiedReleases ?? []) {
-      map.set(item.version, item);
+  const selectedLsUnified = createMemo(() =>
+    buildUnifiedLsVersions(selectedLsStatus(), officialReleases()),
+  );
+
+  const diagHostOptions = createMemo(() =>
+    props.hosts.map((host) => {
+      const online = props.sessions[hostKey(host.alias)]?.phase === "online";
+      return {
+        value: host.alias,
+        label: host.label,
+        badge: online ? t.phase.online : hostKindLabel(host.kind),
+      };
+    }),
+  );
+
+  const selectedDiagHost = createMemo(() =>
+    props.hosts.find((h) => h.alias === diagHostAlias()),
+  );
+
+  const selectedDiagOnline = createMemo(
+    () => props.sessions[hostKey(diagHostAlias())]?.phase === "online",
+  );
+
+  createEffect(() => {
+    const valid = props.hosts.some((h) => h.alias === diagHostAlias());
+    if (!valid && props.hosts.length > 0) {
+      setDiagHostAlias(props.activeHost || props.hosts[0].alias);
     }
-    for (const item of officialReleases()) {
-      if (!map.has(item.version)) {
-        map.set(item.version, item);
+  });
+
+  createEffect(() => {
+    if (activeTab() !== "diagnostics") {
+      const preferred = props.activeHost || props.hosts[0]?.alias || "local";
+      if (preferred && props.hosts.some((h) => h.alias === preferred)) {
+        setDiagHostAlias(preferred);
       }
     }
-    const list = Array.from(map.values());
-    const verified = list
-      .filter((r) => r.verified)
-      .sort((a, b) => compareSemverDesc(a.version, b.version));
-    const experimental = list
-      .filter((r) => !r.verified)
-      .sort((a, b) => compareSemverDesc(a.version, b.version));
-    return {
-      verified,
-      experimental,
-      maxTestedVersion: verified[0]?.version ?? "",
-    };
+  });
+
+  createEffect(() => {
+    if (activeTab() !== "clients") return;
+    for (const host of props.hosts) {
+      const key = hostKey(host.alias);
+      const phase = props.sessions[key]?.phase;
+      const shouldPreload = host.kind === "local" || phase === "online";
+      if (!shouldPreload) continue;
+      if (lsStatuses[key] || lsInFlight.has(key) || lsPreloadAttempted.has(key)) continue;
+      lsPreloadAttempted.add(key);
+      void loadLsStatus(host.alias, { silent: true });
+    }
   });
 
   createEffect(() => {
@@ -615,8 +634,33 @@ export function SettingsView(props: SettingsViewProps) {
     }
   });
 
-  function showNotice(kind: "info" | "success" | "error", text: string) {
-    setBanner({ kind, text });
+  function showNotice(
+    kind: "info" | "success" | "error",
+    text: string,
+    action?: { label: string; onClick: () => void },
+  ) {
+    setBanner({
+      kind,
+      text,
+      actionLabel: action?.label,
+      onAction: action?.onClick,
+    });
+  }
+
+  async function reconnectHost(alias: string) {
+    setReconnectingHost(alias);
+    try {
+      if (props.onReconnectHost) {
+        await props.onReconnectHost(alias);
+      } else {
+        await props.onDisconnect(alias);
+        await props.onConnect(alias);
+      }
+    } finally {
+      if (reconnectingHost() === alias) {
+        setReconnectingHost(null);
+      }
+    }
   }
 
   async function scanLocalTargets() {
@@ -646,12 +690,30 @@ export function SettingsView(props: SettingsViewProps) {
       const releases = await invoke<LsReleaseItem[]>("ls_fetch_official_releases");
       setOfficialReleases(releases);
       const expCount = releases.filter((r) => !r.verified).length;
-      showNotice(
-        "success",
+      const msg =
         expCount > 0
           ? zh.fetchOfficialReleases(releases.length, expCount)
-          : zh.fetchOfficialReleases2(releases.length),
-      );
+          : zh.fetchOfficialReleases2(releases.length);
+      if (lsHostAlias()) {
+        setMoreReleasesOpen(true);
+        showNotice("success", msg);
+      } else {
+        const defaultAlias =
+          props.hosts.find((h) => h.alias === props.settings.defaultTarget)?.alias ??
+          props.hosts.find((h) => h.kind === "local")?.alias ??
+          props.hosts[0]?.alias;
+        showNotice(
+          "success",
+          msg,
+          defaultAlias
+            ? {
+                label: zh.viewVersionList,
+                onClick: () =>
+                  void openLsManager(defaultAlias, { expandMoreReleases: true }),
+              }
+            : undefined,
+        );
+      }
     } catch (err) {
       showNotice("error", zh.fetchOfficialReleases3(String(err)));
     } finally {
@@ -701,12 +763,14 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
-  async function openLsManager(alias: string) {
+  async function openLsManager(alias: string, options?: { expandMoreReleases?: boolean }) {
     setLsHostAlias(alias);
+    setLsNotice(hostKey(alias), undefined);
     setCustomPathOpen(false);
-    setMoreReleasesOpen(false);
+    setMoreReleasesOpen(Boolean(options?.expandMoreReleases));
     setShowAllOtherReleases(false);
     setOfficialImportOpen(false);
+    setOfficialImportTouched(false);
     requestAnimationFrame(() => {
       if (lsPanelRef && !lsPanelRef.contains(document.activeElement) && isTopmostModal(lsPanelRef)) {
         restoreOverlayFocus(lsPanelRef);
@@ -715,28 +779,50 @@ export function SettingsView(props: SettingsViewProps) {
     await loadLsStatus(alias);
   }
 
-  async function loadLsStatus(alias: string) {
+  async function loadLsStatus(alias: string, options?: { silent?: boolean }) {
     const key = hostKey(alias);
+    if (lsInFlight.has(key)) return;
+    lsInFlight.add(key);
+    const silent = Boolean(options?.silent);
     setLsLoading(key, true);
-    setLsError(key, undefined);
+    if (!silent) {
+      setLsError(key, undefined);
+    }
     try {
-      const status = await props.runWithHostKeyRetry(() =>
-        invoke<LsStatus>("ls_status", { host: alias }),
-      );
+      const status = silent
+        ? await invoke<LsStatus>("ls_status", { host: alias })
+        : await props.runWithHostKeyRetry(() =>
+            invoke<LsStatus>("ls_status", { host: alias }),
+          );
       setLsStatuses(key, status);
       if (lsHostAlias() === alias) {
         setCustomPathDraft(status.customPath ?? "");
       }
     } catch (err) {
-      setLsError(key, String(err));
+      if (!silent) {
+        setLsError(key, String(err));
+      }
     } finally {
+      lsInFlight.delete(key);
       setLsLoading(key, false);
     }
   }
 
-  async function installLsRelease(alias: string, release: LsReleaseItem) {
+  function formatDisplayVersionForStatus(version: string, status?: LsStatus): string {
+    if (status) {
+      const item = status.installed.find((i) => i.version === version);
+      if (item) {
+        const matched = resolveImportedMatchedVersion(item, status.officialCandidates);
+        if (matched) return formatLsVersion(matched);
+      }
+    }
+    return formatLsVersion(version);
+  }
+
+  async function installLsRelease(alias: string, release: LsReleaseItem, autoActivate = true) {
     const key = hostKey(alias);
     setLsError(key, undefined);
+    setLsNotice(key, undefined);
     setLsActionBusy(key, `install:${release.version}`);
     setInstallProgress(key, {
       stage: "probing",
@@ -760,7 +846,53 @@ export function SettingsView(props: SettingsViewProps) {
         });
       });
       setLsStatuses(key, updated);
-      showNotice("success", zh.installLsRelease(selectedLsHost()?.label ?? alias, release.version));
+
+      const isOnline = props.sessions[key]?.phase === "online";
+      const runningVer = props.sessions[key]?.languageServerVersion;
+      const shouldActivate =
+        autoActivate &&
+        (updated.activeVersion !== release.version ||
+          Boolean(updated.customPath) ||
+          (isOnline && runningVer !== release.version));
+
+      if (shouldActivate) {
+        setLsActionBusy(key, `activate:${release.version}`);
+        setInstallProgress(key, {
+          stage: "activating",
+          version: release.version,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: 100,
+          message: zh.stageLabel5,
+        });
+        try {
+          const activated = await props.runWithHostKeyRetry(() =>
+            invoke<LsStatus>("ls_activate", { host: alias, version: release.version }),
+          );
+          setLsStatuses(key, activated);
+          props.onLsVersionActivated?.(alias, release.version);
+          const displayVer = formatDisplayVersionForStatus(release.version, activated);
+          const msg = isOnline
+            ? zh.activateLsVersion(displayVer)
+            : zh.installAndActivateOffline(displayVer);
+          setLsNotice(key, { kind: "success", text: msg });
+          showNotice("success", msg);
+        } catch (actErr) {
+          if (isActivationDeferredByActiveTask(actErr)) {
+            setLsNotice(key, { kind: "info", text: zh.lsReadyDeferredSwitch });
+            showNotice("info", zh.lsReadyDeferredSwitch);
+          } else {
+            setLsError(key, zh.activateLsVersion3(String(actErr)));
+          }
+        }
+      } else {
+        if (updated.activeVersion === release.version && !updated.customPath) {
+          props.onLsVersionActivated?.(alias, release.version);
+        }
+        const msg = zh.installLsRelease(selectedLsHost()?.label ?? alias, release.version);
+        setLsNotice(key, { kind: "success", text: msg });
+        showNotice("success", msg);
+      }
     } catch (err) {
       setLsError(key, zh.installLsRelease2(String(err)));
     } finally {
@@ -773,9 +905,17 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }
 
-  async function importOfficialLs(alias: string, candidatePath: string, version?: string | null) {
+  async function importOfficialLs(
+    alias: string,
+    candidatePath: string,
+    version?: string | null,
+    autoActivate = true,
+    candidateSizeBytes?: number,
+  ) {
     const key = hostKey(alias);
+    const prevVersions = new Set((lsStatuses[key]?.installed ?? []).map((i) => i.version));
     setLsError(key, undefined);
+    setLsNotice(key, undefined);
     setLsActionBusy(key, `import:${candidatePath}`);
     try {
       const updated = await props.runWithHostKeyRetry(() =>
@@ -786,7 +926,55 @@ export function SettingsView(props: SettingsViewProps) {
         }),
       );
       setLsStatuses(key, updated);
-      showNotice("success", zh.importOfficialLs);
+
+      const targetVersion =
+        (version && updated.installed.find((i) => i.version === version)?.version) ??
+        updated.installed.find((i) => i.source === "imported" && !prevVersions.has(i.version))?.version ??
+        (candidateSizeBytes != null
+          ? updated.installed.find((i) => i.source === "imported" && i.sizeBytes === candidateSizeBytes)?.version
+          : undefined) ??
+        updated.installed.find((i) => i.source === "imported")?.version ??
+        updated.activeVersion ??
+        null;
+
+      const isOnline = props.sessions[key]?.phase === "online";
+      const runningVer = props.sessions[key]?.languageServerVersion;
+      const shouldActivate =
+        autoActivate &&
+        Boolean(targetVersion) &&
+        (updated.activeVersion !== targetVersion ||
+          Boolean(updated.customPath) ||
+          (isOnline && runningVer !== targetVersion));
+
+      if (shouldActivate && targetVersion) {
+        setLsActionBusy(key, `activate:${targetVersion}`);
+        try {
+          const activated = await props.runWithHostKeyRetry(() =>
+            invoke<LsStatus>("ls_activate", { host: alias, version: targetVersion }),
+          );
+          setLsStatuses(key, activated);
+          props.onLsVersionActivated?.(alias, targetVersion);
+          const displayVer = formatDisplayVersionForStatus(targetVersion, activated);
+          const msg = isOnline
+            ? zh.activateLsVersion(displayVer)
+            : zh.importAndActivateOffline(displayVer);
+          setLsNotice(key, { kind: "success", text: msg });
+          showNotice("success", msg);
+        } catch (actErr) {
+          if (isActivationDeferredByActiveTask(actErr)) {
+            setLsNotice(key, { kind: "info", text: zh.lsReadyDeferredSwitch });
+            showNotice("info", zh.lsReadyDeferredSwitch);
+          } else {
+            setLsError(key, zh.activateLsVersion3(String(actErr)));
+          }
+        }
+      } else {
+        if (targetVersion && updated.activeVersion === targetVersion && !updated.customPath) {
+          props.onLsVersionActivated?.(alias, targetVersion);
+        }
+        setLsNotice(key, { kind: "success", text: zh.importOfficialLs });
+        showNotice("success", zh.importOfficialLs);
+      }
     } catch (err) {
       setLsError(key, zh.importOfficialLs2(String(err)));
     } finally {
@@ -797,30 +985,36 @@ export function SettingsView(props: SettingsViewProps) {
   async function activateLsVersion(alias: string, version: string) {
     const key = hostKey(alias);
     setLsError(key, undefined);
+    setLsNotice(key, undefined);
     setLsActionBusy(key, `activate:${version}`);
     try {
       const updated = await props.runWithHostKeyRetry(() =>
         invoke<LsStatus>("ls_activate", { host: alias, version }),
       );
       setLsStatuses(key, updated);
-      props.onLsVersionActivated?.(alias);
+      props.onLsVersionActivated?.(alias, version);
       const isOnline = props.sessions[key]?.phase === "online";
-      const displayVer = formatLsVersion(version);
-      showNotice(
-        "success",
-        isOnline
-          ? zh.activateLsVersion(displayVer)
-          : zh.activateLsVersion2(displayVer),
-      );
+      const displayVer = formatDisplayVersionForStatus(version, updated);
+      const msg = isOnline
+        ? zh.activateLsVersion(displayVer)
+        : zh.activateLsVersion2(displayVer);
+      setLsNotice(key, { kind: "success", text: msg });
+      showNotice("success", msg);
     } catch (err) {
-      setLsError(key, zh.activateLsVersion3(String(err)));
+      if (isActivationDeferredByActiveTask(err)) {
+        setLsNotice(key, { kind: "info", text: zh.lsSwitchDeferredByActiveTask });
+        showNotice("info", zh.lsSwitchDeferredByActiveTask);
+      } else {
+        setLsError(key, zh.activateLsVersion3(String(err)));
+      }
     } finally {
       setLsActionBusy(key, undefined);
     }
   }
 
   async function uninstallLsVersion(alias: string, version: string) {
-    const displayVer = formatLsVersion(version);
+    const key = hostKey(alias);
+    const displayVer = formatDisplayVersionForStatus(version, lsStatuses[key]);
     const ok = await askConfirm({
       title: zh.okTitle2,
       message: zh.okMessage2(displayVer),
@@ -828,7 +1022,6 @@ export function SettingsView(props: SettingsViewProps) {
       tone: "danger",
     });
     if (!ok) return;
-    const key = hostKey(alias);
     setLsError(key, undefined);
     setLsActionBusy(key, `uninstall:${version}`);
     try {
@@ -836,7 +1029,9 @@ export function SettingsView(props: SettingsViewProps) {
         invoke<LsStatus>("ls_uninstall", { host: alias, version }),
       );
       setLsStatuses(key, updated);
-      showNotice("success", zh.uninstallLsVersion(displayVer));
+      const msg = zh.uninstallLsVersion(displayVer);
+      setLsNotice(key, { kind: "success", text: msg });
+      showNotice("success", msg);
     } catch (err) {
       setLsError(key, zh.uninstallLsVersion2(String(err)));
     } finally {
@@ -889,7 +1084,9 @@ export function SettingsView(props: SettingsViewProps) {
       );
       setLsStatuses(key, updated);
       setCustomPathDraft(updated.customPath ?? "");
-      showNotice("success", pathValue ? zh.saveCustomLsPath : zh.saveCustomLsPath2);
+      const msg = pathValue ? zh.saveCustomLsPath : zh.saveCustomLsPath2;
+      setLsNotice(key, { kind: "success", text: msg });
+      showNotice("success", msg);
     } catch (err) {
       setLsError(key, zh.saveCustomLsPath3(String(err)));
     } finally {
@@ -1039,8 +1236,10 @@ export function SettingsView(props: SettingsViewProps) {
     const cached = lsStatuses[hostKey(host.alias)];
     if (cached) {
       if (cached.customPath) return { text: zh.lsSummaryBadgeText, tone: "ok" };
-      if (cached.activeVersion) return { text: `LS ${formatLsVersion(cached.activeVersion)}`, tone: "ok" };
+      const unified = buildUnifiedLsVersions(cached, officialReleases());
+      if (unified.activeVersion) return { text: `LS ${formatLsVersion(unified.activeVersion)}`, tone: "ok" };
       if (!cached.supported) return { text: zh.lsSummaryBadgeText2, tone: "warn" };
+      if (needsLocalLsSetup(cached)) return { text: zh.lsSummaryBadgeText3, tone: "warn" };
       return { text: zh.lsSummaryBadgeText3, tone: "muted" };
     }
     const liveVer = props.sessions[hostKey(host.alias)]?.languageServerVersion;
@@ -1143,6 +1342,16 @@ export function SettingsView(props: SettingsViewProps) {
           <button
             type="button"
             class="settings-nav-item"
+            classList={{ active: activeTab() === "appearance" }}
+            aria-current={activeTab() === "appearance" ? "page" : undefined}
+            onClick={() => setActiveTab("appearance")}
+          >
+            <Palette size={ICON_SIZE.sm} />
+            <span>{zh.spanAppearance}</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
             classList={{ active: activeTab() === "extensions" }}
             aria-current={activeTab() === "extensions" ? "page" : undefined}
             onClick={() => setActiveTab("extensions")}
@@ -1188,6 +1397,31 @@ export function SettingsView(props: SettingsViewProps) {
             <Show when={remoteSession()?.connected}>
               <span class="settings-nav-count">连</span>
             </Show>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "diagnostics" }}
+            aria-current={activeTab() === "diagnostics" ? "page" : undefined}
+            onClick={() => setActiveTab("diagnostics")}
+          >
+            <Stethoscope size={ICON_SIZE.sm} />
+            <span>{zh.spanDiagnostics}</span>
+            <Show when={(props.diagnosticsErrorCount ?? 0) > 0}>
+              <span class="settings-nav-count is-danger">
+                {props.diagnosticsErrorCount}
+              </span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "desktop_update" }}
+            aria-current={activeTab() === "desktop_update" ? "page" : undefined}
+            onClick={() => setActiveTab("desktop_update")}
+          >
+            <AppWindow size={ICON_SIZE.sm} />
+            <span>{zh.spanDesktopUpdate}</span>
           </button>
           <button
             type="button"
@@ -1238,11 +1472,27 @@ export function SettingsView(props: SettingsViewProps) {
 
               <Show when={banner()}>
                 {(item) => (
-                  <div class={`settings-banner ${item().kind}`}>
+                  <div class={`settings-banner ${item().kind}`} role="status">
                     <span>{item().text}</span>
-                    <button type="button" class="icon" aria-label={commonText.dismissNotice} onClick={() => setBanner(null)}>
-                      <X size={ICON_SIZE.sm} />
-                    </button>
+                    <div class="settings-banner-actions">
+                      <Show when={item().actionLabel && item().onAction}>
+                        <button
+                          type="button"
+                          class="secondary compact settings-banner-cta"
+                          onClick={() => item().onAction?.()}
+                        >
+                          {item().actionLabel}
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="icon"
+                        aria-label={commonText.dismissNotice}
+                        onClick={() => setBanner(null)}
+                      >
+                        <X size={ICON_SIZE.sm} />
+                      </button>
+                    </div>
                   </div>
                 )}
               </Show>
@@ -1320,10 +1570,15 @@ export function SettingsView(props: SettingsViewProps) {
                                 <Show when={host.kind === "ssh"}>
                                   <span class="auth-pill">{authMethodLabel(host.authMethod)}</span>
                                 </Show>
-                                <span class={`ls-summary-pill tone-${badge().tone}`}>
+                                <button
+                                  type="button"
+                                  class={`ls-summary-pill is-clickable tone-${badge().tone}`}
+                                  title={zh.lsSummaryBadgeClickTitle}
+                                  onClick={() => void openLsManager(host.alias)}
+                                >
                                   <HardDrive size={ICON_SIZE.xs} />
                                   {badge().text}
-                                </span>
+                                </button>
                               </div>
                             </div>
                             <div class="client-phase-badge">
@@ -1334,55 +1589,15 @@ export function SettingsView(props: SettingsViewProps) {
 
                           <Show when={sess().conflict}>
                             {(conflict) => (
-                              <div class="client-inline-note warn">
-                                <span>
-                                  {conflict().reason}
-                                  {conflict().pid ? `（PID ${conflict().pid}）` : ""}
-                                </span>
-                                <Show when={conflict().commandPreview}>
-                                  {(cmd) => (
-                                    <code class="client-conflict-cmd" title={cmd()}>
-                                      {cmd()}
-                                    </code>
-                                  )}
-                                </Show>
-                                <div class="client-conflict-actions">
-                                  <button
-                                    type="button"
-                                    class="primary compact"
-                                    disabled={isStoppingConflict()}
-                                    onClick={() => void props.onConnect(host.alias)}
-                                  >
-                                    {zh.primary2}
-                                  </button>
-                                  <Show when={conflict().canStopProcess && conflict().pid}>
-                                    <button
-                                      type="button"
-                                      class="secondary compact"
-                                      disabled={isStoppingConflict()}
-                                      onClick={() => void props.onStopConflict(host.alias, conflict())}
-                                    >
-                                      {isStoppingConflict() ? zh.secondary4 : zh.secondary5(conflict().pid)}
-                                    </button>
-                                  </Show>
-                                  <button
-                                    type="button"
-                                    class="secondary compact"
-                                    disabled={isStoppingConflict()}
-                                    onClick={() => void props.onSetHostMode(host.alias, "isolated", true)}
-                                  >
-                                    {zh.secondary6}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    class="secondary compact"
-                                    disabled={isStoppingConflict()}
-                                    onClick={() => void props.onConnect(host.alias, { isolated: true })}
-                                  >
-                                    {zh.secondary7}
-                                  </button>
-                                </div>
-                              </div>
+                              <OfficialConflictGuide
+                                conflict={conflict()}
+                                variant="compact"
+                                stopping={isStoppingConflict()}
+                                onRetryShared={() => props.onConnect(host.alias)}
+                                onStopOfficialAndConnect={() => props.onStopConflict(host.alias, conflict())}
+                                onSwitchIsolatedPermanent={() => props.onSetHostMode(host.alias, "isolated", true)}
+                                onConnectIsolatedOnce={() => props.onConnect(host.alias, { isolated: true })}
+                              />
                             )}
                           </Show>
 
@@ -1419,29 +1634,162 @@ export function SettingsView(props: SettingsViewProps) {
                             </div>
                           </Show>
 
-                          <div class="client-mode-row">
-                            <span class="client-mode-label">{zh.clientModeLabel}</span>
-                            <CustomSelect
-                              class="client-mode-select"
-                              compact
-                              ariaLabel={zh.ariaLabel6(host.label)}
-                              value={overrideMode() ?? "default"}
-                              options={hostDataDirModeOptions()}
-                              onChange={(value) =>
-                                void props.onSetHostMode(
-                                  host.alias,
-                                  value as DataDirMode | "default",
-                                  false,
-                                )
-                              }
-                            />
-                            <span
-                              class="client-mode-pill"
-                              classList={{ isolated: activeMode() === "isolated" }}
-                            >
-                              {activeMode() === "shared" ? zh.clientModePill : zh.clientModePill2}
-                            </span>
-                          </div>
+                          {(() => {
+                            const cached = () => lsStatuses[key];
+                            const loadingLs = () => !!lsLoading[key];
+                            const unified = createMemo(() =>
+                              buildUnifiedLsVersions(cached(), officialReleases()),
+                            );
+                            const needsSetup = () => needsLocalLsSetup(cached());
+                            const hasOfficialCand = () => (cached()?.officialCandidates.length ?? 0) > 0;
+                            const liveVer = () => sess().languageServerVersion;
+                            return (
+                              <div class="client-ls-row" classList={{ "is-warn": needsSetup() }}>
+                                <span class="client-ls-label">{zh.clientLsRowLabel}</span>
+                                <div class="client-ls-value">
+                                  <Show
+                                    when={cached()}
+                                    fallback={
+                                      <Show
+                                        when={liveVer()}
+                                        fallback={
+                                          <span class="client-ls-muted">
+                                            {loadingLs() ? zh.clientLsLoading : zh.clientLsUnprobed}
+                                          </span>
+                                        }
+                                      >
+                                        {(ver) => (
+                                          <div class="client-ls-meta">
+                                            <strong class="client-ls-version">{formatLsVersion(ver())}</strong>
+                                          </div>
+                                        )}
+                                      </Show>
+                                    }
+                                  >
+                                    {(st) => {
+                                      const activeSrc = () =>
+                                        st().customPath ? ("custom" as const) : unified().activeSource;
+                                      return (
+                                        <Show
+                                          when={!needsSetup()}
+                                          fallback={
+                                            <span class="client-ls-warn-text">
+                                              {hasOfficialCand()
+                                                ? zh.clientLsNeedSetupOfficial
+                                                : !st().supported
+                                                  ? zh.clientLsUnsupported
+                                                  : zh.clientLsNeedSetupMissing}
+                                            </span>
+                                          }
+                                        >
+                                          <div class="client-ls-meta">
+                                            <strong class="client-ls-version">
+                                              {st().customPath
+                                                ? zh.formatLsVersion
+                                                : unified().activeVersion
+                                                  ? formatLsVersion(unified().activeVersion!)
+                                                  : liveVer()
+                                                    ? formatLsVersion(liveVer()!)
+                                                    : zh.strong}
+                                            </strong>
+                                            <Show when={activeSrc()}>
+                                              {(src) => (
+                                                <span class={`source-pill source-${src()}`}>
+                                                  {lsSourceLabel(src())}
+                                                </span>
+                                              )}
+                                            </Show>
+                                            <Show
+                                              when={
+                                                unified().canUpgradeToRecommended &&
+                                                unified().recommendedRelease
+                                              }
+                                            >
+                                              {(rec) => (
+                                                <span class="client-ls-upgrade-pill">
+                                                  {zh.clientLsUpgradeBadge(rec().version)}
+                                                </span>
+                                              )}
+                                            </Show>
+                                          </div>
+                                        </Show>
+                                      );
+                                    }}
+                                  </Show>
+                                </div>
+                                <div class="client-ls-actions">
+                                  <button
+                                    type="button"
+                                    class={needsSetup() ? "primary compact" : "secondary compact"}
+                                    classList={{ "active-toggle": !needsSetup() && isLsSelected() }}
+                                    onClick={() => void openLsManager(host.alias)}
+                                  >
+                                    {needsSetup() ? zh.clientLsConfigureNow : zh.clientLsManageBtn}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
+
+                          {(() => {
+                            const pendingReconnect = () =>
+                              isDataDirModePendingReconnect(phase(), sess().dataDirMode, activeMode());
+                            const isReconnecting = () => reconnectingHost() === host.alias;
+                            return (
+                              <div class="client-mode-block">
+                                <div class="client-mode-row">
+                                  <span class="client-mode-label">{zh.clientModeLabel}</span>
+                                  <CustomSelect
+                                    class="client-mode-select"
+                                    compact
+                                    ariaLabel={zh.ariaLabel6(host.label)}
+                                    value={overrideMode() ?? "default"}
+                                    options={hostDataDirModeOptions()}
+                                    onChange={(value) =>
+                                      void props.onSetHostMode(
+                                        host.alias,
+                                        value as DataDirMode | "default",
+                                        false,
+                                      )
+                                    }
+                                  />
+                                  <span
+                                    class="client-mode-pill"
+                                    classList={{ isolated: activeMode() === "isolated" }}
+                                  >
+                                    {activeMode() === "shared" ? zh.clientModePill : zh.clientModePill2}
+                                  </span>
+                                </div>
+                                <p class="client-mode-desc">
+                                  {activeMode() === "shared"
+                                    ? zh.clientModeDescShared
+                                    : zh.clientModeDescIsolated}
+                                </p>
+                                <Show when={pendingReconnect()}>
+                                  <div class="client-reconnect-bar" role="status">
+                                    <span class="client-reconnect-text">
+                                      <AlertTriangle size={ICON_SIZE.xs} />
+                                      {zh.clientModePendingReconnect}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="secondary compact"
+                                      disabled={isReconnecting() || isBusyConnecting()}
+                                      onClick={() => void reconnectHost(host.alias)}
+                                    >
+                                      <RefreshCw
+                                        size={ICON_SIZE.xs}
+                                        classList={{ spin: isReconnecting() }}
+                                      />
+                                      {isReconnecting()
+                                        ? zh.clientModeReconnecting
+                                        : zh.clientModeReconnectNow}
+                                    </button>
+                                  </div>
+                                </Show>
+                              </div>
+                            );
+                          })()}
 
                           <Show when={phase() === "online"}>
                             {(() => {
@@ -1534,8 +1882,8 @@ export function SettingsView(props: SettingsViewProps) {
                               </button>
                             </Show>
 
-                            <div class="client-ssh-manage">
-                              <Show when={host.kind === "ssh"}>
+                            <Show when={host.kind === "ssh"}>
+                              <div class="client-ssh-manage">
                                 <button
                                   type="button"
                                   class="icon"
@@ -1546,18 +1894,6 @@ export function SettingsView(props: SettingsViewProps) {
                                 >
                                   <RefreshCw size={ICON_SIZE.sm} classList={{ spin: !!testState()?.busy }} />
                                 </button>
-                              </Show>
-                              <button
-                                type="button"
-                                class="icon"
-                                classList={{ active: isLsSelected() }}
-                                title={zh.lsSummaryBadgeText4}
-                                aria-label={zh.lsSummaryBadgeText4}
-                                onClick={() => void openLsManager(host.alias)}
-                              >
-                                <Wrench size={ICON_SIZE.sm} />
-                              </button>
-                              <Show when={host.kind === "ssh"}>
                                 <button
                                   type="button"
                                   class="icon"
@@ -1577,8 +1913,8 @@ export function SettingsView(props: SettingsViewProps) {
                                 >
                                   <Trash2 size={ICON_SIZE.sm} />
                                 </button>
-                              </Show>
-                            </div>
+                              </div>
+                            </Show>
                           </div>
                         </article>
                       );
@@ -1587,735 +1923,916 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
               </Show>
 
+              {/* 默认启动与全局数据目录（归位至客户端管理底部，与上方单机覆写同页联动） */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <HardDrive size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.clientsDefaultsCardTitle}</h3>
+                      <p>{zh.clientsDefaultsCardDesc}</p>
+                    </div>
+                  </div>
+                  <Show when={settingsSavedHint()}>
+                    <span class="saved-indicator">
+                      <Check size={ICON_SIZE.sm} />
+                      {settingsSavedHint()}
+                    </span>
+                  </Show>
+                </div>
+
+                <Show when={settingsError()}>
+                  <div class="settings-banner error" role="alert">
+                    <span>{settingsError()}</span>
+                  </div>
+                </Show>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.strong12}</strong>
+                    <p>{zh.p27}</p>
+                  </div>
+                  <label class="switch" aria-label={zh.strong12}>
+                    <input
+                      type="checkbox"
+                      checked={props.settings.autoConnect}
+                      disabled={savingSettings()}
+                      onChange={(e) => void updateSettings({ autoConnect: e.currentTarget.checked })}
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.strong13}</strong>
+                    <p>{zh.p28}</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel={zh.strong13}
+                    value={props.settings.defaultTarget}
+                    options={defaultTargetOptions()}
+                    placeholder={zh.placeholder2}
+                    disabled={savingSettings() || props.hosts.length === 0}
+                    onChange={(value) => void updateSettings({ defaultTarget: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-block">
+                  <div class="general-setting-info">
+                    <strong>{zh.strong14}</strong>
+                    <p>
+                      {zh.p29}<code>--app_data_dir</code>{zh.p30}
+                    </p>
+                  </div>
+                  <div class="data-dir-options" role="radiogroup" aria-label={zh.ariaLabel8}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.settings.dataDirMode === "shared"}
+                      class="data-dir-option"
+                      classList={{ active: props.settings.dataDirMode === "shared" }}
+                      disabled={savingSettings()}
+                      onClick={() => void updateSettings({ dataDirMode: "shared" })}
+                    >
+                      <div class="data-dir-option-head">
+                        <strong>{zh.strong15}</strong>
+                        <code>antigravity</code>
+                      </div>
+                      <span>
+                        {zh.span13}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.settings.dataDirMode === "isolated"}
+                      class="data-dir-option"
+                      classList={{ active: props.settings.dataDirMode === "isolated" }}
+                      disabled={savingSettings()}
+                      onClick={() => void updateSettings({ dataDirMode: "isolated" })}
+                    >
+                      <div class="data-dir-option-head">
+                        <strong>{zh.strong16}</strong>
+                        <code>antigravity-desktop</code>
+                      </div>
+                      <span>{zh.span14}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               {/* Inline Detail LS Version Management Panel */}
               <Show when={selectedLsHost()}>
                 {(host) => {
                   const alias = () => host().alias;
                   const key = () => hostKey(alias());
                   const status = () => selectedLsStatus();
+                  const unified = () => selectedLsUnified();
                   const loading = () => !!lsLoading[key()];
                   const error = () => lsError[key()];
+                  const drawerNotice = () => lsNotice[key()];
                   const busy = () => lsActionBusy[key()];
                   const progress = () => installProgress[key()];
-                  const installedVersions = createMemo(() => {
-                    const st = status();
-                    const set = new Set<string>();
-                    if (!st) return set;
-                    for (const item of st.installed) {
-                      set.add(item.version);
-                      const matched = resolveImportedMatchedVersion(item, st.officialCandidates);
-                      if (matched) set.add(matched);
-                    }
-                    return set;
-                  });
-                  const activeInstalledItem = createMemo(() => {
-                    const st = status();
-                    if (!st) return undefined;
-                    return st.installed.find((i) => i.active);
-                  });
-                  const effectiveActiveVersion = createMemo(() => {
-                    const st = status();
-                    const active = activeInstalledItem();
-                    if (!st || !active) return st?.activeVersion ?? null;
-                    return resolveImportedMatchedVersion(active, st.officialCandidates) ?? active.version;
-                  });
-                  const maxTestedVersion = () => mergedReleases().maxTestedVersion;
-                  const recommendedRelease = createMemo(
-                    () =>
-                      mergedReleases().verified.find((r) => r.recommended) ??
-                      mergedReleases().verified[0] ??
-                      null,
-                  );
-                  const unimportedCandidates = createMemo(
-                    () => status()?.officialCandidates.filter((c) => !c.alreadyImported) ?? [],
-                  );
-                  const hasReadyLs = createMemo(() => {
-                    const st = status();
-                    return Boolean(st && (st.customPath || activeInstalledItem()));
-                  });
-                  const canUpgradeToMaxTested = createMemo(() => {
-                    const st = status();
-                    const rec = recommendedRelease();
-                    const cur = effectiveActiveVersion();
-                    if (!st || !st.supported || st.customPath || !rec || !cur || !/^\d/.test(cur)) {
-                      return false;
-                    }
-                    return compareSemverDesc(cur, rec.version) > 0;
-                  });
-                  const visibleOtherReleases = createMemo(() => {
-                    const all = mergedReleases().experimental;
+                  const isHostOnline = () => props.sessions[key()]?.phase === "online";
+                  const visibleMoreRows = createMemo(() => {
+                    const all = unified().moreRows;
                     return showAllOtherReleases() ? all : all.slice(0, 5);
                   });
+                  const isOfficialImportExpanded = () =>
+                    officialImportTouched()
+                      ? officialImportOpen()
+                      : unified().hasReadyLs && unified().unimportedCandidates.length > 0;
+
+                  const triggerUpgradeToRecommended = () => {
+                    const rec = unified().recommendedRelease;
+                    if (!rec) return;
+                    const existingRow = unified().primaryRows.find(
+                      (r) => r.version === rec.version && r.isInstalled && r.activateTarget,
+                    );
+                    if (existingRow?.activateTarget) {
+                      void activateLsVersion(alias(), existingRow.activateTarget);
+                    } else {
+                      void installLsRelease(alias(), rec, true);
+                    }
+                  };
 
                   return (
                     <Portal>
-                    <div class="ls-drawer-backdrop" onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }} />
-                    <div
-                      class="ls-detail-panel"
-                      ref={lsPanelRef}
-                      role="dialog"
-                      aria-modal="true"
-                      aria-label={`${host().label} 核心版本管理`}
-                      tabindex={-1}
-                      onKeyDown={(e) => {
-                        if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(e.currentTarget)) return;
-                        if (e.key === "Escape") {
-                          e.preventDefault();
-                          e.stopPropagation();
+                      <div
+                        class="ls-drawer-backdrop"
+                        onClick={() => {
                           if (!browsingLsPath()) setLsHostAlias("");
-                        } else {
-                          trapOverlayTab(e, e.currentTarget);
-                        }
-                      }}
-                    >
-                      <div class="ls-panel-header">
-                        <div class="ls-panel-title">
-                          <div class={`client-kind-icon small kind-${host().kind}`}>
-                            <HostKindIcon kind={host().kind} size={14} />
-                          </div>
-                          <div>
-                            <div class="ls-panel-title-row">
-                              <h3>{host().label} 核心版本管理</h3>
-                              <Show when={status()?.platform}>
-                                {(plat) => (
-                                  <span class="ls-platform-pill">{formatPlatformFriendly(plat())}</span>
-                                )}
-                              </Show>
-                            </div>
-                            <span>管理当前设备运行的官方语言服务器，推荐复用本机官方版或安装已实测版本</span>
-                          </div>
-                        </div>
-                        <div class="ls-panel-head-actions">
-                          <button
-                            type="button"
-                            class="secondary compact"
-                            disabled={loading() || browsingLsPath()}
-                            onClick={() => void loadLsStatus(alias())}
-                          >
-                            <RefreshCw size={12} classList={{ spin: loading() }} />
-                            {zh.secondary12}
-                          </button>
-                          <button
-                            type="button"
-                            class="icon"
-                            title={commonText.close}
-                            aria-label={commonText.close}
-                            disabled={browsingLsPath()}
-                            onClick={() => { if (!browsingLsPath()) setLsHostAlias(""); }}
-                          >
-                            <X size={ICON_SIZE.md} />
-                          </button>
-                        </div>
-                      </div>
-
-                      <Show when={error()}>
-                        <div class="settings-banner error" role="alert">
-                          <span>{error()}</span>
-                        </div>
-                      </Show>
-
-                      <Show
-                        when={status()}
-                        fallback={
-                          <div class="ls-loading-state">
-                            <Show when={loading()} fallback={<span>{zh.span8}</span>}>
-                              <span class="spinner" />
-                              <span>{zh.span9}{host().label}{zh.span10}</span>
-                            </Show>
-                          </div>
-                        }
+                        }}
+                      />
+                      <div
+                        class="ls-detail-panel"
+                        ref={lsPanelRef}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label={`${host().label}${zh.lsDrawerTitleSuffix}`}
+                        tabindex={-1}
+                        onKeyDown={(e) => {
+                          if (e.defaultPrevented || isCompositionKey(e) || !isTopmostModal(e.currentTarget)) return;
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (!browsingLsPath()) setLsHostAlias("");
+                          } else {
+                            trapOverlayTab(e, e.currentTarget);
+                          }
+                        }}
                       >
-                        {(st) => (
-                          <div class="ls-panel-body">
-                            {/* Hero Status & Single Recommended CTA */}
-                            <Show
-                              when={hasReadyLs()}
-                              fallback={
-                                <Show
-                                  when={unimportedCandidates().length > 0}
-                                  fallback={
-                                    <Show
-                                      when={st().supported && recommendedRelease()}
-                                      fallback={
-                                        <div class="ls-hero-card is-warn">
-                                          <div class="ls-hero-main">
-                                            <AlertTriangle size={ICON_SIZE.lg} class="ls-hero-icon" />
-                                            <div>
-                                              <strong>尚未安装可用版本</strong>
-                                              <p>
-                                                {st().unsupportedReason ||
-                                                  "当前平台暂不支持在线下载，请先安装官方 Antigravity 后点右上角刷新导入，或在下方高级选项中指定路径。"}
-                                              </p>
-                                            </div>
-                                          </div>
-                                        </div>
-                                      }
-                                    >
-                                      {(rec) => (
-                                        <div class="ls-hero-card is-action">
-                                          <div class="ls-hero-main">
-                                            <Download size={ICON_SIZE.lg} class="ls-hero-icon" />
-                                            <div>
-                                              <strong>推荐安装 v{rec().version}</strong>
-                                              <p>
-                                                本软件当前最高实测支持 v{maxTestedVersion()}，一键下载并自动启用后即可连接。
-                                              </p>
-                                            </div>
-                                          </div>
-                                          <button
-                                            type="button"
-                                            class="primary compact"
-                                            disabled={!!busy()}
-                                            onClick={() => void installLsRelease(alias(), rec())}
-                                          >
-                                            <Download size={ICON_SIZE.sm} />
-                                            {busy() === `install:${rec().version}`
-                                              ? zh.button4
-                                              : `一键下载 v${rec().version}（推荐）`}
-                                          </button>
-                                        </div>
-                                      )}
-                                    </Show>
-                                  }
-                                >
-                                  {(() => {
-                                    const best = () => unimportedCandidates()[0];
-                                    return (
-                                      <div class="ls-hero-card is-action">
-                                        <div class="ls-hero-main">
-                                          <FolderInput size={ICON_SIZE.lg} class="ls-hero-icon" />
-                                          <div>
-                                            <strong>推荐一键复用官方版本（免下载）</strong>
-                                            <p>
-                                              检测到已安装 {best().label}
-                                              <Show when={best().matchedVersion}>
-                                                {(v) => `（${formatLsVersion(v())}）`}
-                                              </Show>
-                                              ，直接复制即可使用，无需重新从网络下载。
-                                            </p>
-                                          </div>
-                                        </div>
-                                        <button
-                                          type="button"
-                                          class="primary compact"
-                                          disabled={!!busy()}
-                                          onClick={() =>
-                                            void importOfficialLs(
-                                              alias(),
-                                              best().path,
-                                              best().matchedVersion ?? null,
-                                            )
-                                          }
-                                        >
-                                          <FolderInput size={ICON_SIZE.sm} />
-                                          {busy() === `import:${best().path}`
-                                            ? zh.button
-                                            : "一键免下载导入（推荐）"}
-                                        </button>
-                                      </div>
-                                    );
-                                  })()}
-                                </Show>
-                              }
-                            >
-                              <div class="ls-hero-card is-ready">
-                                <div class="ls-hero-main">
-                                  <CheckCircle2 size={ICON_SIZE.lg} class="ls-hero-icon" />
-                                  <div>
-                                    <strong>
-                                      已就绪，可直接连接使用
-                                    </strong>
-                                    <p>
-                                      <Show
-                                        when={st().customPath}
-                                        fallback={
-                                          <>
-                                            当前正在使用{" "}
-                                            <b>
-                                              {effectiveActiveVersion()
-                                                ? formatLsVersion(effectiveActiveVersion()!)
-                                                : zh.strong}
-                                            </b>
-                                            {activeInstalledItem()?.source === "imported"
-                                              ? "（来自官方客户端导入）"
-                                              : ""}
-                                            ，无需重复下载。
-                                            <Show when={maxTestedVersion()}>
-                                              {(maxVer) => ` 本软件当前最高实测至 v${maxVer()}。`}
-                                            </Show>
-                                          </>
-                                        }
-                                      >
-                                        {(custom) => `当前使用自定义路径：${custom()}`}
-                                      </Show>
-                                    </p>
-                                  </div>
-                                </div>
-                                <Show when={canUpgradeToMaxTested() && recommendedRelease()}>
-                                  {(rec) => (
-                                    <button
-                                      type="button"
-                                      class="primary compact"
-                                      disabled={!!busy()}
-                                      onClick={() => void installLsRelease(alias(), rec())}
-                                    >
-                                      <Download size={ICON_SIZE.sm} />
-                                      {busy() === `install:${rec().version}`
-                                        ? zh.button4
-                                        : `升级到 v${rec().version}`}
-                                    </button>
+                        <div class="ls-panel-header">
+                          <div class="ls-panel-title">
+                            <div class={`client-kind-icon small kind-${host().kind}`}>
+                              <HostKindIcon kind={host().kind} size={ICON_SIZE.sm} />
+                            </div>
+                            <div>
+                              <div class="ls-panel-title-row">
+                                <h3>
+                                  {host().label}
+                                  {zh.lsDrawerTitleSuffix}
+                                </h3>
+                                <Show when={status()?.platform}>
+                                  {(plat) => (
+                                    <span class="ls-platform-pill">{formatPlatformFriendly(plat())}</span>
                                   )}
                                 </Show>
                               </div>
-                            </Show>
-
-                            {/* Live Install Progress */}
-                            <Show when={progress()}>
-                              {(p) => (
-                                <div class="ls-progress-card" role="status" aria-live="polite">
-                                  <div class="ls-progress-top">
-                                    <strong>
-                                      {stageLabel(p().stage)} v{p().version}
-                                    </strong>
-                                    <span class="ls-progress-metrics">
-                                      {formatBytes(p().downloadedBytes)}
-                                      <Show when={p().totalBytes}>
-                                        {(total) => ` / ${formatBytes(total())}`}
-                                      </Show>
-                                      <Show when={p().percent != null}>
-                                        {` (${Math.round(p().percent!)}%)`}
-                                      </Show>
-                                    </span>
-                                  </div>
-                                  <div class="ls-progress-track">
-                                    <div
-                                      class="ls-progress-fill"
-                                      classList={{ indeterminate: p().percent == null && p().stage !== "done" }}
-                                      style={{
-                                        width:
-                                          p().stage === "done"
-                                            ? "100%"
-                                            : p().percent != null
-                                              ? `${Math.min(100, Math.max(2, p().percent!))}%`
-                                              : "35%",
-                                      }}
-                                    />
-                                  </div>
-                                  <Show when={p().message}>
-                                    <span class="ls-progress-msg">{p().message}</span>
-                                  </Show>
-                                </div>
-                              )}
-                            </Show>
-
-                            {/* Tested Versions (tracks max tested version in this app) */}
-                            <div class="ls-subblock">
-                              <div class="ls-subblock-head">
-                                <div>
-                                  <h4>
-                                    本软件已实测版本
-                                    <Show when={maxTestedVersion()}>
-                                      {(maxVer) => `（当前最高实测至 v${maxVer()}）`}
-                                    </Show>
-                                  </h4>
-                                  <span class="ls-subblock-note">
-                                    {st().supported
-                                      ? "均已经过本软件兼容性实测与完整性校验，推荐优先使用最新版本"
-                                      : st().unsupportedReason || "当前平台暂不支持在线下载，请通过官方客户端导入"}
-                                  </span>
-                                </div>
-                              </div>
-                              <div class="ls-release-list">
-                                <For each={mergedReleases().verified}>
-                                  {(rel, idx) => {
-                                    const isActiveVer = () => effectiveActiveVersion() === rel.version;
-                                    const alreadyInstalled = () => installedVersions().has(rel.version);
-                                    const matchingInstalled = () =>
-                                      st().installed.find(
-                                        (i) =>
-                                          i.version === rel.version ||
-                                          resolveImportedMatchedVersion(i, st().officialCandidates) === rel.version,
-                                      );
-                                    const isTopRecommended = () => rel.recommended || idx() === 0;
-                                    return (
-                                      <div
-                                        class="ls-release-row"
-                                        classList={{ active: isActiveVer() }}
-                                        title={`Build ${rel.executionId}`}
-                                      >
-                                        <div class="ls-release-info">
-                                          <div class="ls-release-title">
-                                            <strong>v{rel.version}</strong>
-                                            <Show when={isTopRecommended()}>
-                                              <span class="pill-recommended">推荐</span>
-                                            </Show>
-                                            <Show
-                                              when={isActiveVer()}
-                                              fallback={
-                                                <Show when={alreadyInstalled()}>
-                                                  <span class="pill-installed">{zh.pillInstalled2}</span>
-                                                </Show>
-                                              }
-                                            >
-                                              <span class="active-pill">
-                                                <CheckCircle2 size={ICON_SIZE.xs} />
-                                                当前使用中
-                                              </span>
-                                            </Show>
-                                          </div>
-                                          <span class="ls-release-desc">
-                                            {isTopRecommended()
-                                              ? "本软件当前最高实测版本，兼容性最佳"
-                                              : "历史已实测版本，可供需要时回退"}
-                                          </span>
-                                        </div>
-                                        <div class="ls-version-actions">
-                                          <Show
-                                            when={!isActiveVer() && matchingInstalled()}
-                                            fallback={
-                                              <button
-                                                type="button"
-                                                class="secondary compact"
-                                                disabled={!st().supported || !!busy()}
-                                                onClick={() => void installLsRelease(alias(), rel)}
-                                              >
-                                                <Download size={12} />
-                                                {busy() === `install:${rel.version}`
-                                                  ? zh.button4
-                                                  : alreadyInstalled()
-                                                    ? zh.button5
-                                                    : zh.button6}
-                                              </button>
-                                            }
-                                          >
-                                            {(inst) => (
-                                              <button
-                                                type="button"
-                                                class="secondary compact"
-                                                disabled={!!busy()}
-                                                onClick={() => void activateLsVersion(alias(), inst().version)}
-                                              >
-                                                {busy() === `activate:${inst().version}`
-                                                  ? zh.secondary13
-                                                  : "切换到此版本"}
-                                              </button>
-                                            )}
-                                          </Show>
-                                        </div>
-                                      </div>
-                                    );
-                                  }}
-                                </For>
-                              </div>
+                              <span>{zh.lsDrawerSubtitle}</span>
                             </div>
+                          </div>
+                          <div class="ls-panel-head-actions">
+                            <button
+                              type="button"
+                              class="secondary compact"
+                              disabled={loading() || browsingLsPath()}
+                              onClick={() => void loadLsStatus(alias())}
+                            >
+                              <RefreshCw size={ICON_SIZE.xs} classList={{ spin: loading() }} />
+                              {zh.secondary12}
+                            </button>
+                            <button
+                              type="button"
+                              class="icon"
+                              title={commonText.close}
+                              aria-label={commonText.close}
+                              disabled={browsingLsPath()}
+                              onClick={() => {
+                                if (!browsingLsPath()) setLsHostAlias("");
+                              }}
+                            >
+                              <X size={ICON_SIZE.md} />
+                            </button>
+                          </div>
+                        </div>
 
-                            {/* Installed Versions (shown when at least 1 version is installed) */}
-                            <Show when={st().installed.length > 0}>
-                              <div class="ls-subblock">
-                                <div class="ls-subblock-head">
-                                  <h4>{zh.h42}</h4>
-                                  <span class="count">{st().installed.length}{zh.count}</span>
-                                </div>
-                                <div class="ls-version-list">
-                                  <For each={st().installed}>
-                                    {(item) => {
-                                      const friendlyVer = () =>
-                                        formatInstalledDisplayName(item, st().officialCandidates);
-                                      return (
-                                        <div class="ls-version-row" classList={{ active: item.active }}>
-                                          <div class="ls-version-info">
-                                            <div class="ls-version-title">
-                                              <strong title={item.version}>{friendlyVer()}</strong>
-                                              <span class={`source-pill source-${item.source}`}>
-                                                {sourceLabel(item.source)}
-                                              </span>
-                                              <Show when={item.active}>
-                                                <span class="active-pill">
-                                                  <CheckCircle2 size={ICON_SIZE.xs} />
-                                                  {zh.activePill}
-                                                </span>
-                                              </Show>
-                                              <span class="ls-size-text">{formatBytes(item.sizeBytes)}</span>
-                                            </div>
-                                            <code class="ls-path-text" title={item.path}>
-                                              {item.path}
-                                            </code>
-                                          </div>
-                                          <div class="ls-version-actions">
-                                            <Show when={!item.active}>
-                                              <button
-                                                type="button"
-                                                class="secondary compact"
-                                                disabled={!!busy()}
-                                                onClick={() => void activateLsVersion(alias(), item.version)}
-                                              >
-                                                {busy() === `activate:${item.version}` ? zh.secondary13 : zh.secondary14}
-                                              </button>
-                                            </Show>
-                                            <button
-                                              type="button"
-                                              class="secondary compact danger-text"
-                                              disabled={item.active || !!busy()}
-                                              title={
-                                                item.active
-                                                  ? zh.secondary15
-                                                  : zh.secondary16(friendlyVer())
-                                              }
-                                              onClick={() => void uninstallLsVersion(alias(), item.version)}
-                                            >
-                                              <Trash2 size={12} />
-                                              {busy() === `uninstall:${item.version}` ? zh.secondary17 : commonText.delete}
-                                            </button>
-                                          </div>
-                                        </div>
-                                      );
-                                    }}
-                                  </For>
-                                </div>
-                              </div>
-                            </Show>
+                        <Show when={error()}>
+                          <div class="settings-banner error" role="alert">
+                            <span>{error()}</span>
+                          </div>
+                        </Show>
 
-                            {/* Detected Official Installations (expanded only if unimported exists when ready; otherwise collapsible) */}
-                            <Show when={st().officialCandidates.length > 0}>
-                              <div class="ls-custom-section">
-                                <button
-                                  type="button"
-                                  class="ls-custom-toggle"
-                                  aria-expanded={officialImportOpen() || (hasReadyLs() && unimportedCandidates().length > 0)}
-                                  onClick={() => setOfficialImportOpen(!officialImportOpen())}
-                                >
-                                  <Show
-                                    when={officialImportOpen() || (hasReadyLs() && unimportedCandidates().length > 0)}
-                                    fallback={<ChevronRight size={14} />}
-                                  >
-                                    <ChevronDown size={14} />
-                                  </Show>
-                                  <span>从官方客户端导入（免下载）</span>
-                                  <span class="pill-installed">
-                                    检测到 {st().officialCandidates.length} 个
-                                  </span>
-                                </button>
-                                <Show when={officialImportOpen() || (hasReadyLs() && unimportedCandidates().length > 0)}>
-                                  <div class="ls-custom-body">
-                                    <p>直接复制本机/远端官方 Antigravity 的语言服务器，免流量、无需网络下载。</p>
-                                    <div class="ls-candidate-list">
-                                      <For each={st().officialCandidates}>
-                                        {(cand) => (
-                                          <div class="ls-candidate-row">
-                                            <div class="ls-candidate-info">
-                                              <div class="ls-candidate-title">
-                                                <strong>{cand.label}</strong>
-                                                <Show when={cand.matchedVersion}>
-                                                  {(ver) => (
-                                                    <span class="pill-verified">
-                                                      {formatLsVersion(ver())}
-                                                    </span>
-                                                  )}
-                                                </Show>
-                                                <Show when={cand.alreadyImported}>
-                                                  <span class="pill-installed">{zh.pillInstalled}</span>
-                                                </Show>
-                                                <span class="ls-size-text">{formatBytes(cand.sizeBytes)}</span>
-                                              </div>
-                                              <code class="ls-path-text" title={cand.path}>
-                                                {cand.path}
-                                              </code>
-                                            </div>
-                                            <button
-                                              type="button"
-                                              class="secondary compact"
-                                              disabled={!!busy()}
-                                              onClick={() =>
-                                                void importOfficialLs(alias(), cand.path, cand.matchedVersion ?? null)
-                                              }
-                                            >
-                                              <FolderInput size={12} />
-                                              {busy() === `import:${cand.path}`
-                                                ? zh.button
-                                                : cand.alreadyImported
-                                                  ? zh.button2
-                                                  : zh.button3}
-                                            </button>
-                                          </div>
-                                        )}
-                                      </For>
-                                    </div>
-                                  </div>
-                                </Show>
-                              </div>
-                            </Show>
-
-                            {/* Collapsible More Official Versions (Newer Untested & Older Legacy) */}
-                            <div class="ls-custom-section">
+                        <Show when={drawerNotice()}>
+                          {(item) => (
+                            <div class={`settings-banner ${item().kind}`} role="status">
+                              <span>{item().text}</span>
                               <button
                                 type="button"
-                                class="ls-custom-toggle"
-                                aria-expanded={moreReleasesOpen()}
-                                onClick={() => setMoreReleasesOpen(!moreReleasesOpen())}
+                                class="icon"
+                                aria-label={commonText.dismissNotice}
+                                onClick={() => setLsNotice(key(), undefined)}
                               >
-                                <Show when={moreReleasesOpen()} fallback={<ChevronRight size={14} />}>
-                                  <ChevronDown size={14} />
-                                </Show>
-                                <span>更多官方版本（尝鲜新版与历史旧版）</span>
-                                <Show when={mergedReleases().experimental.length > 0}>
-                                  <span class="pill-installed">
-                                    {mergedReleases().experimental.length} 个
-                                  </span>
-                                </Show>
+                                <X size={ICON_SIZE.sm} />
                               </button>
-                              <Show when={moreReleasesOpen()}>
-                                <div class="ls-custom-body">
-                                  <div class="ls-subblock-head ls-more-head">
-                                    <span class="ls-subblock-note">
-                                      {st().supported
-                                        ? `高于 v${maxTestedVersion() || "当前"} 的官方新版尚未经本软件实测，历史旧版仅建议排障回退时使用`
-                                        : "当前平台暂不支持在线拉取更多官方版本"}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      class="secondary compact"
-                                      disabled={!st().supported || fetchingReleases()}
-                                      onClick={() => void fetchOfficialReleases()}
-                                    >
-                                      <RefreshCw size={12} classList={{ spin: fetchingReleases() }} />
-                                      拉取官方版本列表
-                                    </button>
-                                  </div>
-                                  <Show
-                                    when={mergedReleases().experimental.length > 0}
-                                    fallback={
-                                      <p class="ls-muted-empty">
-                                        {st().supported
-                                          ? "点击右上角「拉取官方版本列表」可查看官方最新发布版和历史旧版。"
-                                          : st().unsupportedReason || zh.lsMutedEmpty3}
-                                      </p>
-                                    }
-                                  >
-                                    <div class="ls-release-list">
-                                      <For each={visibleOtherReleases()}>
-                                        {(rel) => {
-                                          const alreadyInstalled = () => installedVersions().has(rel.version);
-                                          const isNewerThanTested = () =>
-                                            Boolean(maxTestedVersion()) &&
-                                            compareSemverDesc(rel.version, maxTestedVersion()) < 0;
-                                          return (
-                                            <div class="ls-release-row" title={`Build ${rel.executionId}`}>
-                                              <div class="ls-release-info">
-                                                <div class="ls-release-title">
-                                                  <strong>v{rel.version}</strong>
-                                                  <Show
-                                                    when={isNewerThanTested()}
-                                                    fallback={<span class="pill-installed">历史旧版</span>}
-                                                  >
-                                                    <span class="pill-experimental">官方新版（尚未实测）</span>
-                                                  </Show>
-                                                  <Show when={alreadyInstalled()}>
-                                                    <span class="pill-installed">{zh.pillInstalled2}</span>
-                                                  </Show>
+                            </div>
+                          )}
+                        </Show>
+
+                        <Show
+                          when={status()}
+                          fallback={
+                            <div class="ls-loading-state">
+                              <Show when={loading()} fallback={<span>{zh.span8}</span>}>
+                                <span class="spinner" />
+                                <span>
+                                  {zh.span9}
+                                  {host().label}
+                                  {zh.span10}
+                                </span>
+                              </Show>
+                            </div>
+                          }
+                        >
+                          {(st) => {
+                            const activeSrc = () =>
+                              st().customPath ? ("custom" as const) : unified().activeSource;
+                            return (
+                              <div class="ls-panel-body">
+                                {/* Top Hero Status Card */}
+                                <Show
+                                  when={unified().hasReadyLs}
+                                  fallback={
+                                    <Show
+                                      when={unified().unimportedCandidates.length > 0}
+                                      fallback={
+                                        <Show
+                                          when={st().supported && unified().recommendedRelease}
+                                          fallback={
+                                            <div class="ls-hero-card is-warn">
+                                              <div class="ls-hero-main">
+                                                <AlertTriangle size={ICON_SIZE.lg} class="ls-hero-icon" />
+                                                <div>
+                                                  <strong>{zh.clientLsNeedSetupMissing}</strong>
+                                                  <p>
+                                                    {st().unsupportedReason ||
+                                                      "当前平台暂不支持在线下载，请先安装官方 Antigravity 后点右上角刷新导入，或在下方高级选项中指定路径。"}
+                                                  </p>
+                                                  <span class="ls-hero-conn-hint" classList={{ "is-online": isHostOnline() }}>
+                                                    {isHostOnline()
+                                                      ? zh.lsStatusOnlineSwitchHint
+                                                      : zh.lsStatusOfflineSwitchHint}
+                                                  </span>
+                                                </div>
+                                              </div>
+                                            </div>
+                                          }
+                                        >
+                                          {(rec) => (
+                                            <div class="ls-hero-card is-action">
+                                              <div class="ls-hero-main">
+                                                <Download size={ICON_SIZE.lg} class="ls-hero-icon" />
+                                                <div>
+                                                  <strong>{zh.lsHeroDownloadTitle(rec().version)}</strong>
+                                                  <p>
+                                                    本软件当前最高实测支持 v{unified().maxTestedVersion}，一键下载校验并自动启用。
+                                                  </p>
+                                                  <span class="ls-hero-conn-hint" classList={{ "is-online": isHostOnline() }}>
+                                                    {isHostOnline()
+                                                      ? zh.lsStatusOnlineSwitchHint
+                                                      : zh.lsStatusOfflineSwitchHint}
+                                                  </span>
                                                 </div>
                                               </div>
                                               <button
                                                 type="button"
-                                                class="secondary compact"
-                                                disabled={!st().supported || !!busy()}
-                                                onClick={() => void installLsRelease(alias(), rel)}
+                                                class="primary compact"
+                                                disabled={!!busy()}
+                                                onClick={() => void installLsRelease(alias(), rec(), true)}
                                               >
-                                                <Download size={12} />
-                                                {busy() === `install:${rel.version}`
+                                                <Download size={ICON_SIZE.sm} />
+                                                {busy() === `install:${rec().version}`
                                                   ? zh.button4
-                                                  : alreadyInstalled()
-                                                    ? zh.button5
-                                                    : zh.button6}
+                                                  : zh.lsHeroDownloadBtn(rec().version)}
                                               </button>
+                                            </div>
+                                          )}
+                                        </Show>
+                                      }
+                                    >
+                                      {(() => {
+                                        const best = () => unified().unimportedCandidates[0];
+                                        return (
+                                          <div class="ls-hero-card is-action">
+                                            <div class="ls-hero-main">
+                                              <FolderInput size={ICON_SIZE.lg} class="ls-hero-icon" />
+                                              <div>
+                                                <strong>{zh.lsHeroImportTitle}</strong>
+                                                <p>
+                                                  检测到已安装 {best().label}
+                                                  <Show when={best().matchedVersion}>
+                                                    {(v) => `（${formatLsVersion(v())}）`}
+                                                  </Show>
+                                                  ，仅只读复制到 AntiCode 托管目录，免下载且不改动原官方客户端。
+                                                </p>
+                                                <span class="ls-hero-conn-hint" classList={{ "is-online": isHostOnline() }}>
+                                                  {isHostOnline()
+                                                    ? zh.lsStatusOnlineSwitchHint
+                                                    : zh.lsStatusOfflineSwitchHint}
+                                                </span>
+                                              </div>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              class="primary compact"
+                                              disabled={!!busy()}
+                                              onClick={() =>
+                                                void importOfficialLs(
+                                                  alias(),
+                                                  best().path,
+                                                  best().matchedVersion ?? null,
+                                                  true,
+                                                  best().sizeBytes,
+                                                )
+                                              }
+                                            >
+                                              <FolderInput size={ICON_SIZE.sm} />
+                                              {busy() === `import:${best().path}`
+                                                ? zh.lsOfficialCopying
+                                                : zh.lsHeroImportBtn}
+                                            </button>
+                                          </div>
+                                        );
+                                      })()}
+                                    </Show>
+                                  }
+                                >
+                                  <div class="ls-hero-card is-ready">
+                                    <div class="ls-hero-main">
+                                      <CheckCircle2 size={ICON_SIZE.lg} class="ls-hero-icon" />
+                                      <div>
+                                        <div class="ls-hero-title-row">
+                                          <strong>
+                                            {zh.lsHeroReadyTitle} ·{" "}
+                                            {st().customPath
+                                              ? zh.formatLsVersion
+                                              : unified().activeVersion
+                                                ? formatLsVersion(unified().activeVersion!)
+                                                : zh.strong}
+                                          </strong>
+                                          <Show when={activeSrc()}>
+                                            {(src) => (
+                                              <span class={`source-pill source-${src()}`}>
+                                                {lsSourceLabel(src())}
+                                              </span>
+                                            )}
+                                          </Show>
+                                        </div>
+                                        <p>
+                                          <Show
+                                            when={st().customPath}
+                                            fallback={
+                                              <>
+                                                <Show when={unified().maxTestedVersion}>
+                                                  {(maxVer) => `当前最高实测支持 v${maxVer()}。`}
+                                                </Show>
+                                                可在下方列表随时切换或回退版本。
+                                              </>
+                                            }
+                                          >
+                                            {(custom) => (
+                                              <span title={custom()}>
+                                                当前指向外部路径：{custom()}
+                                              </span>
+                                            )}
+                                          </Show>
+                                        </p>
+                                        <span class="ls-hero-conn-hint" classList={{ "is-online": isHostOnline() }}>
+                                          {isHostOnline()
+                                            ? zh.lsStatusOnlineSwitchHint
+                                            : zh.lsStatusOfflineSwitchHint}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <Show when={unified().canUpgradeToRecommended && unified().recommendedRelease}>
+                                      {(rec) => {
+                                        const activateTarget = () =>
+                                          unified().primaryRows.find(
+                                            (r) =>
+                                              r.version === rec().version &&
+                                              r.isInstalled &&
+                                              r.activateTarget,
+                                          )?.activateTarget ?? rec().version;
+                                        return (
+                                          <button
+                                            type="button"
+                                            class="primary compact"
+                                            disabled={!!busy()}
+                                            onClick={triggerUpgradeToRecommended}
+                                          >
+                                            <Download size={ICON_SIZE.sm} />
+                                            {busy() === `install:${rec().version}`
+                                              ? zh.button4
+                                              : busy() === `activate:${rec().version}` ||
+                                                  busy() === `activate:${activateTarget()}`
+                                                ? zh.secondary13
+                                                : zh.lsHeroUpgradeBtn(rec().version)}
+                                          </button>
+                                        );
+                                      }}
+                                    </Show>
+                                  </div>
+                                </Show>
+
+                                {/* Live Install Progress */}
+                                <Show when={progress()}>
+                                  {(p) => (
+                                    <div class="ls-progress-card" role="status" aria-live="polite">
+                                      <div class="ls-progress-top">
+                                        <strong>
+                                          {stageLabel(p().stage)} v{p().version}
+                                        </strong>
+                                        <span class="ls-progress-metrics">
+                                          {formatBytes(p().downloadedBytes)}
+                                          <Show when={p().totalBytes}>
+                                            {(total) => ` / ${formatBytes(total())}`}
+                                          </Show>
+                                          <Show when={p().percent != null}>
+                                            {` (${Math.round(p().percent!)}%)`}
+                                          </Show>
+                                        </span>
+                                      </div>
+                                      <div class="ls-progress-track">
+                                        <div
+                                          class="ls-progress-fill"
+                                          classList={{ indeterminate: p().percent == null && p().stage !== "done" }}
+                                          style={{
+                                            width:
+                                              p().stage === "done"
+                                                ? "100%"
+                                                : p().percent != null
+                                                  ? `${Math.min(100, Math.max(2, p().percent!))}%`
+                                                  : "35%",
+                                          }}
+                                        />
+                                      </div>
+                                      <Show when={p().message}>
+                                        <span class="ls-progress-msg">{p().message}</span>
+                                      </Show>
+                                    </div>
+                                  )}
+                                </Show>
+
+                                {/* Unified Primary Version Selection List */}
+                                <div class="ls-subblock">
+                                  <div class="ls-subblock-head">
+                                    <div>
+                                      <h4>
+                                        {zh.lsUnifiedSectionTitle}
+                                        <Show when={unified().maxTestedVersion}>
+                                          {(maxVer) => `（当前最高实测至 v${maxVer()}）`}
+                                        </Show>
+                                      </h4>
+                                      <span class="ls-subblock-note">
+                                        {st().supported
+                                          ? zh.lsUnifiedSectionNoteSupported
+                                          : st().unsupportedReason || zh.lsUnifiedSectionNoteUnsupported}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <Show
+                                    when={unified().primaryRows.length > 0}
+                                    fallback={<p class="ls-muted-empty">{zh.lsMutedEmpty}</p>}
+                                  >
+                                    <div class="ls-release-list">
+                                      <For each={unified().primaryRows}>
+                                        {(row) => {
+                                          const rowTooltip = () =>
+                                            row.path ||
+                                            (row.executionId ? `Build ${row.executionId}` : undefined);
+                                          const rowDesc = () => {
+                                            if (row.isRecommended) return zh.lsRowDescRecommended;
+                                            if (row.isVerified) return zh.lsRowDescVerified;
+                                            return zh.lsRowDescInstalledOther;
+                                          };
+                                          return (
+                                            <div
+                                              class="ls-release-row"
+                                              classList={{ active: row.isActive }}
+                                              title={rowTooltip()}
+                                            >
+                                              <div class="ls-release-info">
+                                                <div class="ls-release-title">
+                                                  <strong>{row.displayName}</strong>
+                                                  <Show when={row.isRecommended}>
+                                                    <span class="pill-recommended">{zh.pillRecommended}</span>
+                                                  </Show>
+                                                  <Show
+                                                    when={row.isActive}
+                                                    fallback={
+                                                      <Show when={row.isInstalled}>
+                                                        <span class="pill-installed">{zh.pillInstalled2}</span>
+                                                      </Show>
+                                                    }
+                                                  >
+                                                    <span class="active-pill">
+                                                      <CheckCircle2 size={ICON_SIZE.xs} />
+                                                      当前使用中
+                                                    </span>
+                                                  </Show>
+                                                  <Show when={row.source}>
+                                                    {(src) => (
+                                                      <span class={`source-pill source-${src()}`}>
+                                                        {lsSourceLabel(src())}
+                                                      </span>
+                                                    )}
+                                                  </Show>
+                                                  <Show when={row.sizeBytes != null && row.sizeBytes > 0}>
+                                                    <span class="ls-size-text">
+                                                      {formatBytes(row.sizeBytes!)}
+                                                    </span>
+                                                  </Show>
+                                                </div>
+                                                <span class="ls-release-desc">{rowDesc()}</span>
+                                              </div>
+                                              <div class="ls-version-actions">
+                                                <Show
+                                                  when={row.isActive}
+                                                  fallback={
+                                                    <Show
+                                                      when={row.isInstalled && row.activateTarget}
+                                                      fallback={
+                                                        <Show when={row.release}>
+                                                          {(rel) => (
+                                                            <button
+                                                              type="button"
+                                                              class="secondary compact"
+                                                              disabled={!st().supported || !!busy()}
+                                                              onClick={() =>
+                                                                void installLsRelease(alias(), rel(), true)
+                                                              }
+                                                            >
+                                                              <Download size={ICON_SIZE.xs} />
+                                                              {busy() === `install:${rel().version}`
+                                                                ? zh.button4
+                                                                : zh.lsActionDownloadAndEnable}
+                                                            </button>
+                                                          )}
+                                                        </Show>
+                                                      }
+                                                    >
+                                                      {(target) => (
+                                                        <>
+                                                          <button
+                                                            type="button"
+                                                            class="secondary compact"
+                                                            disabled={!!busy()}
+                                                            onClick={() =>
+                                                              void activateLsVersion(alias(), target())
+                                                            }
+                                                          >
+                                                            {busy() === `activate:${target()}`
+                                                              ? zh.secondary13
+                                                              : zh.lsActionSwitchTo}
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            class="secondary compact danger-text"
+                                                            disabled={!!busy()}
+                                                            title={zh.secondary16(row.displayName)}
+                                                            onClick={() =>
+                                                              void uninstallLsVersion(alias(), target())
+                                                            }
+                                                          >
+                                                            <Trash2 size={ICON_SIZE.xs} />
+                                                            {busy() === `uninstall:${target()}`
+                                                              ? zh.secondary17
+                                                              : commonText.delete}
+                                                          </button>
+                                                        </>
+                                                      )}
+                                                    </Show>
+                                                  }
+                                                >
+                                                  <span class="ls-in-use-tag">{zh.lsActionInUse}</span>
+                                                </Show>
+                                              </div>
                                             </div>
                                           );
                                         }}
                                       </For>
-                                      <Show when={mergedReleases().experimental.length > 5}>
+                                    </div>
+                                  </Show>
+                                </div>
+
+                                {/* Official Reuse (No Download, Read-Only Copy) */}
+                                <Show when={st().officialCandidates.length > 0}>
+                                  <div class="ls-custom-section">
+                                    <button
+                                      type="button"
+                                      class="ls-custom-toggle"
+                                      aria-expanded={isOfficialImportExpanded()}
+                                      onClick={() => {
+                                        const next = !isOfficialImportExpanded();
+                                        setOfficialImportTouched(true);
+                                        setOfficialImportOpen(next);
+                                      }}
+                                    >
+                                      <Show
+                                        when={isOfficialImportExpanded()}
+                                        fallback={<ChevronRight size={ICON_SIZE.sm} />}
+                                      >
+                                        <ChevronDown size={ICON_SIZE.sm} />
+                                      </Show>
+                                      <span>
+                                        {host().kind === "local"
+                                          ? zh.lsOfficialReuseTitleLocal
+                                          : zh.lsOfficialReuseTitleRemote}
+                                      </span>
+                                      <span class="pill-installed">
+                                        检测到 {st().officialCandidates.length} 个
+                                      </span>
+                                    </button>
+                                    <Show when={isOfficialImportExpanded()}>
+                                      <div class="ls-custom-body">
+                                        <p>{zh.lsOfficialReuseExplain}</p>
+                                        <div class="ls-candidate-list">
+                                          <For each={st().officialCandidates}>
+                                            {(cand) => (
+                                              <div class="ls-candidate-row" title={cand.path}>
+                                                <div class="ls-candidate-info">
+                                                  <div class="ls-candidate-title">
+                                                    <strong>{cand.label}</strong>
+                                                    <Show when={cand.matchedVersion}>
+                                                      {(ver) => (
+                                                        <span class="pill-verified">
+                                                          {formatLsVersion(ver())}
+                                                        </span>
+                                                      )}
+                                                    </Show>
+                                                    <Show when={cand.alreadyImported}>
+                                                      <span class="pill-installed">
+                                                        {zh.lsOfficialCopiedBadge}
+                                                      </span>
+                                                    </Show>
+                                                    <span class="ls-size-text">
+                                                      {formatBytes(cand.sizeBytes)}
+                                                    </span>
+                                                  </div>
+                                                  <code class="ls-path-text" title={cand.path}>
+                                                    {cand.path}
+                                                  </code>
+                                                </div>
+                                                <button
+                                                  type="button"
+                                                  class="secondary compact"
+                                                  disabled={!!busy()}
+                                                  onClick={() =>
+                                                    void importOfficialLs(
+                                                      alias(),
+                                                      cand.path,
+                                                      cand.matchedVersion ?? null,
+                                                      true,
+                                                      cand.sizeBytes,
+                                                    )
+                                                  }
+                                                >
+                                                  <FolderInput size={ICON_SIZE.xs} />
+                                                  {busy() === `import:${cand.path}`
+                                                    ? zh.lsOfficialCopying
+                                                    : cand.alreadyImported
+                                                      ? zh.lsOfficialRecopy
+                                                      : zh.lsOfficialCopyAndEnable}
+                                                </button>
+                                              </div>
+                                            )}
+                                          </For>
+                                        </div>
+                                      </div>
+                                    </Show>
+                                  </div>
+                                </Show>
+
+                                {/* Collapsible More Official Versions (Newer Untested & Older Legacy) */}
+                                <div class="ls-custom-section">
+                                  <button
+                                    type="button"
+                                    class="ls-custom-toggle"
+                                    aria-expanded={moreReleasesOpen()}
+                                    onClick={() => setMoreReleasesOpen(!moreReleasesOpen())}
+                                  >
+                                    <Show when={moreReleasesOpen()} fallback={<ChevronRight size={ICON_SIZE.sm} />}>
+                                      <ChevronDown size={ICON_SIZE.sm} />
+                                    </Show>
+                                    <span>{zh.lsMoreVersionsTitle}</span>
+                                    <Show when={unified().moreRows.length > 0}>
+                                      <span class="pill-installed">
+                                        {unified().moreRows.length} 个
+                                      </span>
+                                    </Show>
+                                  </button>
+                                  <Show when={moreReleasesOpen()}>
+                                    <div class="ls-custom-body">
+                                      <div class="ls-subblock-head ls-more-head">
+                                        <span class="ls-subblock-note">
+                                          {st().supported
+                                            ? `高于 v${unified().maxTestedVersion || "当前"} 的官方新版尚未经本软件实测，历史旧版仅建议排障回退时使用`
+                                            : "当前平台暂不支持在线拉取更多官方版本"}
+                                        </span>
                                         <button
                                           type="button"
-                                          class="ls-more-toggle-btn"
-                                          onClick={() => setShowAllOtherReleases(!showAllOtherReleases())}
+                                          class="secondary compact"
+                                          disabled={!st().supported || fetchingReleases()}
+                                          onClick={() => void fetchOfficialReleases()}
                                         >
-                                          {showAllOtherReleases()
-                                            ? "收起旧版本列表"
-                                            : `展开其余 ${mergedReleases().experimental.length - 5} 个历史版本`}
+                                          <RefreshCw
+                                            size={ICON_SIZE.xs}
+                                            classList={{ spin: fetchingReleases() }}
+                                          />
+                                          拉取官方版本列表
                                         </button>
+                                      </div>
+                                      <Show
+                                        when={unified().moreRows.length > 0}
+                                        fallback={
+                                          <p class="ls-muted-empty">
+                                            {st().supported
+                                              ? "点击右上角「拉取官方版本列表」可查看官方最新发布版和历史旧版。"
+                                              : st().unsupportedReason || zh.lsMutedEmpty3}
+                                          </p>
+                                        }
+                                      >
+                                        <div class="ls-release-list">
+                                          <For each={visibleMoreRows()}>
+                                            {(row) => (
+                                              <div
+                                                class="ls-release-row"
+                                                title={row.executionId ? `Build ${row.executionId}` : undefined}
+                                              >
+                                                <div class="ls-release-info">
+                                                  <div class="ls-release-title">
+                                                    <strong>{row.displayName}</strong>
+                                                    <Show
+                                                      when={row.isNewerThanTested}
+                                                      fallback={<span class="pill-installed">历史旧版</span>}
+                                                    >
+                                                      <span class="pill-experimental">官方新版（尚未实测）</span>
+                                                    </Show>
+                                                  </div>
+                                                </div>
+                                                <Show when={row.release}>
+                                                  {(rel) => (
+                                                    <button
+                                                      type="button"
+                                                      class="secondary compact"
+                                                      disabled={!st().supported || !!busy()}
+                                                      onClick={() =>
+                                                        void installLsRelease(alias(), rel(), true)
+                                                      }
+                                                    >
+                                                      <Download size={ICON_SIZE.xs} />
+                                                      {busy() === `install:${rel().version}`
+                                                        ? zh.button4
+                                                        : zh.lsActionDownloadAndEnable}
+                                                    </button>
+                                                  )}
+                                                </Show>
+                                              </div>
+                                            )}
+                                          </For>
+                                          <Show when={unified().moreRows.length > 5}>
+                                            <button
+                                              type="button"
+                                              class="ls-more-toggle-btn"
+                                              onClick={() => setShowAllOtherReleases(!showAllOtherReleases())}
+                                            >
+                                              {showAllOtherReleases()
+                                                ? "收起旧版本列表"
+                                                : `展开其余 ${unified().moreRows.length - 5} 个历史版本`}
+                                            </button>
+                                          </Show>
+                                        </div>
                                       </Show>
                                     </div>
                                   </Show>
                                 </div>
-                              </Show>
-                            </div>
 
-                            {/* Collapsible Advanced Custom Path */}
-                            <div class="ls-custom-section">
-                              <button
-                                type="button"
-                                class="ls-custom-toggle"
-                                aria-expanded={customPathOpen()}
-                                disabled={browsingLsPath()}
-                                onClick={() => { if (!browsingLsPath()) setCustomPathOpen(!customPathOpen()); }}
-                              >
-                                <Show when={customPathOpen()} fallback={<ChevronRight size={14} />}>
-                                  <ChevronDown size={14} />
-                                </Show>
-                                <span>{zh.span11}</span>
-                                <Show when={st().customPath}>
-                                  <span class="pill-installed">{zh.pillInstalled3}</span>
-                                </Show>
-                              </button>
-                              <Show when={customPathOpen()}>
-                                <div class="ls-custom-body">
-                                  <p>
-                                    {zh.p7}<code>language_server</code>{zh.p8}
-                                  </p>
-                                  <div class="ls-custom-row">
-                                    <input
-                                      ref={(el) => { customLsInputRef = el; }}
-                                      placeholder="/path/to/language_server"
-                                      value={customPathDraft()}
-                                      onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
-                                    />
-                                    <Show when={host().kind === "local"}>
-                                      <button
-                                        ref={(el) => { customLsBrowseBtnRef = el; }}
-                                        type="button"
-                                        class="secondary compact"
-                                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
-                                        disabled={!nativeDialogAvailable || busy() === "customPath" || browsingLsPath()}
-                                        onClick={() => void handleBrowseCustomLsPath(alias())}
-                                      >
-                                        <FolderOpen size={ICON_SIZE.sm} />
-                                        {commonText.browse}
-                                      </button>
+                                {/* Collapsible Advanced Custom Path & Managed Paths */}
+                                <div class="ls-custom-section">
+                                  <button
+                                    type="button"
+                                    class="ls-custom-toggle"
+                                    aria-expanded={customPathOpen()}
+                                    disabled={browsingLsPath()}
+                                    onClick={() => {
+                                      if (!browsingLsPath()) setCustomPathOpen(!customPathOpen());
+                                    }}
+                                  >
+                                    <Show when={customPathOpen()} fallback={<ChevronRight size={ICON_SIZE.sm} />}>
+                                      <ChevronDown size={ICON_SIZE.sm} />
                                     </Show>
-                                    <button
-                                      type="button"
-                                      class="primary compact"
-                                      disabled={busy() === "customPath" || browsingLsPath()}
-                                      onClick={() =>
-                                        void saveCustomLsPath(alias(), customPathDraft().trim() || null)
-                                      }
-                                    >
-                                      {commonText.save}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="secondary compact"
-                                      disabled={busy() === "customPath" || browsingLsPath() || !st().customPath}
-                                      onClick={() => void saveCustomLsPath(alias(), null)}
-                                    >
-                                      {commonText.clear}
-                                    </button>
-                                  </div>
+                                    <span>{zh.lsCustomPathTitle}</span>
+                                    <Show when={st().customPath}>
+                                      <span class="pill-installed">{zh.pillInstalled3}</span>
+                                    </Show>
+                                  </button>
+                                  <Show when={customPathOpen()}>
+                                    <div class="ls-custom-body">
+                                      <p>
+                                        {zh.p7}
+                                        <code>language_server</code>
+                                        {zh.p8}
+                                      </p>
+                                      <p class="ls-custom-warning">{zh.lsCustomPathWarning}</p>
+                                      <div class="ls-custom-row">
+                                        <input
+                                          ref={(el) => {
+                                            customLsInputRef = el;
+                                          }}
+                                          placeholder="/path/to/language_server"
+                                          value={customPathDraft()}
+                                          onInput={(e) => setCustomPathDraft(e.currentTarget.value)}
+                                        />
+                                        <Show when={host().kind === "local"}>
+                                          <button
+                                            ref={(el) => {
+                                              customLsBrowseBtnRef = el;
+                                            }}
+                                            type="button"
+                                            class="secondary compact"
+                                            title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                                            disabled={!nativeDialogAvailable || busy() === "customPath" || browsingLsPath()}
+                                            onClick={() => void handleBrowseCustomLsPath(alias())}
+                                          >
+                                            <FolderOpen size={ICON_SIZE.sm} />
+                                            {commonText.browse}
+                                          </button>
+                                        </Show>
+                                        <button
+                                          type="button"
+                                          class="primary compact"
+                                          disabled={busy() === "customPath" || browsingLsPath()}
+                                          onClick={() =>
+                                            void saveCustomLsPath(alias(), customPathDraft().trim() || null)
+                                          }
+                                        >
+                                          {commonText.save}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="secondary compact"
+                                          disabled={busy() === "customPath" || browsingLsPath() || !st().customPath}
+                                          onClick={() => void saveCustomLsPath(alias(), null)}
+                                        >
+                                          {commonText.clear}
+                                        </button>
+                                      </div>
+
+                                      <Show when={st().installed.length > 0}>
+                                        <div class="ls-managed-paths">
+                                          <span class="ls-managed-paths-label">{zh.lsManagedPathsTitle}</span>
+                                          <div class="ls-managed-paths-list">
+                                            <For each={st().installed}>
+                                              {(item) => (
+                                                <div class="ls-managed-path-item">
+                                                  <span class="ls-managed-path-ver">
+                                                    {formatInstalledDisplayName(item, st().officialCandidates)}
+                                                    {" · "}
+                                                    {lsSourceLabel(item.source)}
+                                                  </span>
+                                                  <code class="ls-path-text" title={item.path}>
+                                                    {item.path}
+                                                  </code>
+                                                </div>
+                                              )}
+                                            </For>
+                                          </div>
+                                        </div>
+                                      </Show>
+                                    </div>
+                                  </Show>
                                 </div>
-                              </Show>
-                            </div>
-                          </div>
-                        )}
-                      </Show>
-                    </div>
+                              </div>
+                            );
+                          }}
+                        </Show>
+                      </div>
                     </Portal>
                   );
                 }}
@@ -2658,170 +3175,11 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
               </div>
 
-              {/* 外观 */}
-              <div class="settings-card">
-                <div class="settings-card-head">
-                  <div class="settings-card-title">
-                    <Palette size={16} />
-                    <div>
-                      <h3>{zh.h35}</h3>
-                      <p>{zh.p21}</p>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong10}</strong>
-                    <p>{zh.p22}</p>
-                  </div>
-                  <ThemeToggle variant="segmented" />
-                </div>
-
-              </div>
-
-              {/* 代码字体与终端配置 */}
-              <SettingsEditorTerminalCards
-                settings={props.settings}
-                savingSettings={savingSettings()}
-                onUpdateSettings={updateSettings}
-              />
-
-              {/* 启动、连接与数据目录 */}
-              <div class="settings-card">
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong12}</strong>
-                    <p>{zh.p27}</p>
-                  </div>
-                  <label class="switch" aria-label={zh.strong12}>
-                    <input
-                      type="checkbox"
-                      checked={props.settings.autoConnect}
-                      disabled={savingSettings()}
-                      onChange={(e) => void updateSettings({ autoConnect: e.currentTarget.checked })}
-                    />
-                    <span class="switch-slider" />
-                  </label>
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong13}</strong>
-                    <p>{zh.p28}</p>
-                  </div>
-                  <CustomSelect
-                    class="settings-select"
-                    ariaLabel={zh.strong13}
-                    value={props.settings.defaultTarget}
-                    options={defaultTargetOptions()}
-                    placeholder={zh.placeholder2}
-                    disabled={savingSettings() || props.hosts.length === 0}
-                    onChange={(value) => void updateSettings({ defaultTarget: value })}
-                  />
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-block">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong14}</strong>
-                    <p>
-                      {zh.p29}<code>--app_data_dir</code>{zh.p30}
-                    </p>
-                  </div>
-                  <div class="data-dir-options" role="radiogroup" aria-label={zh.ariaLabel8}>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={props.settings.dataDirMode === "shared"}
-                      class="data-dir-option"
-                      classList={{ active: props.settings.dataDirMode === "shared" }}
-                      disabled={savingSettings()}
-                      onClick={() => void updateSettings({ dataDirMode: "shared" })}
-                    >
-                      <div class="data-dir-option-head">
-                        <strong>{zh.strong15}</strong>
-                        <code>antigravity</code>
-                      </div>
-                      <span>
-                        {zh.span13}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={props.settings.dataDirMode === "isolated"}
-                      class="data-dir-option"
-                      classList={{ active: props.settings.dataDirMode === "isolated" }}
-                      disabled={savingSettings()}
-                      onClick={() => void updateSettings({ dataDirMode: "isolated" })}
-                    >
-                      <div class="data-dir-option-head">
-                        <strong>{zh.strong16}</strong>
-                        <code>antigravity-desktop</code>
-                      </div>
-                      <span>{zh.span14}</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* 外部编辑器、桌面通知与托盘 */}
-              <div class="settings-card">
-                <div class="settings-card-head">
-                  <div class="settings-card-title">
-                    <Code2 size={16} />
-                    <div>
-                      <h3>{zh.h36}</h3>
-                      <p>{zh.p31}</p>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong17}</strong>
-                    <p>{zh.p32}</p>
-                  </div>
-                  <CustomSelect
-                    class="settings-select"
-                    ariaLabel={zh.strong17}
-                    value={props.settings.externalEditor || "auto"}
-                    options={EXTERNAL_EDITOR_OPTIONS}
-                    disabled={savingSettings()}
-                    onChange={(value) => void updateSettings({ externalEditor: value })}
-                  />
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.strong18}</strong>
-                    <p>{zh.p33}</p>
-                  </div>
-                  <label class="switch" aria-label={zh.strong18}>
-                    <input
-                      type="checkbox"
-                      checked={props.settings.minimizeToTray ?? false}
-                      disabled={savingSettings()}
-                      onChange={(e) =>
-                        void updateSettings({ minimizeToTray: e.currentTarget.checked })
-                      }
-                    />
-                    <span class="switch-slider" />
-                  </label>
-                </div>
-              </div>
-
               {/* 上下文与缓存保护 */}
               <div class="settings-card">
                 <div class="settings-card-head">
                   <div class="settings-card-title">
-                    <Flame size={16} />
+                    <Flame size={ICON_SIZE.md} />
                     <div>
                       <h3>{zh.settingsSearchIndexTitle7}</h3>
                       <p>{zh.p34}</p>
@@ -2961,117 +3319,58 @@ export function SettingsView(props: SettingsViewProps) {
                   </div>
                 </div>
               </div>
+            </section>
+          </Show>
 
-              {/* 已隐藏项目管理 */}
-              <div class="settings-card">
-                <div class="settings-card-head">
-                  <div class="settings-card-title">
-                    <EyeOff size={16} />
-                    <div>
-                      <h3>{zh.h37}</h3>
-                      <p>{zh.p39}</p>
-                    </div>
-                  </div>
-                  <span class="count">{totalHiddenProjects()}{zh.count3}</span>
+          {/* TAB 4: 外观与编辑器 */}
+          <Show when={activeTab() === "appearance"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>{zh.spanAppearance}</h2>
+                  <p>{zh.appearanceDesc}</p>
                 </div>
-
-                <Show
-                  when={hiddenProjectGroups().length > 0}
-                  fallback={
-                    <p class="ls-muted-empty">
-                      {zh.lsMutedEmpty6}
-                    </p>
-                  }
-                >
-                  <div class="hidden-projects-groups">
-                    <For each={hiddenProjectGroups()}>
-                      {(group) => (
-                        <div class="hidden-project-group">
-                          <div class="hidden-project-group-head">
-                            <div class="hidden-project-host">
-                              <HostKindIcon kind={group.kind} size={14} />
-                              <strong>{group.label}</strong>
-                              <Show when={group.knownHost}>
-                                <span class={`kind-pill kind-${group.kind}`}>
-                                  {hostKindLabel(group.kind)}
-                                </span>
-                              </Show>
-                              <span class="count">{group.paths.length}{zh.count4}</span>
-                            </div>
-                            <Show when={group.paths.length > 1}>
-                              <button
-                                type="button"
-                                class="secondary compact"
-                                disabled={savingSettings()}
-                                onClick={() => void restoreAllHiddenProjectsForHost(group.alias)}
-                              >
-                                <Eye size={12} />
-                                {zh.secondary27}
-                              </button>
-                            </Show>
-                          </div>
-                          <div class="hidden-project-list">
-                            <For each={group.paths}>
-                              {(projectPath) => (
-                                <div class="hidden-project-row">
-                                  <code class="hidden-project-path" title={projectPath}>
-                                    {projectPath}
-                                  </code>
-                                  <button
-                                    type="button"
-                                    class="secondary compact"
-                                    disabled={savingSettings()}
-                                    onClick={() => void restoreHiddenProject(group.alias, projectPath)}
-                                  >
-                                    <Eye size={12} />
-                                    {zh.secondary28}
-                                  </button>
-                                </div>
-                              )}
-                            </For>
-                          </div>
-                        </div>
-                      )}
-                    </For>
-                  </div>
+                <Show when={settingsSavedHint()}>
+                  <span class="saved-indicator">
+                    <Check size={ICON_SIZE.sm} />
+                    {settingsSavedHint()}
+                  </span>
                 </Show>
               </div>
 
+              <Show when={settingsError()}>
+                <div class="settings-banner error" role="alert">
+                  <span>{settingsError()}</span>
+                </div>
+              </Show>
+
+              {/* 外观 */}
               <div class="settings-card">
                 <div class="settings-card-head">
                   <div class="settings-card-title">
-                    <Download size={16} />
+                    <Palette size={ICON_SIZE.md} />
                     <div>
-                      <h3>{zh.h38}</h3>
-                      <p>{zh.p40}</p>
+                      <h3>{zh.h35}</h3>
+                      <p>{zh.p21}</p>
                     </div>
                   </div>
                 </div>
+
                 <div class="general-setting-row">
                   <div class="general-setting-info">
-                    <strong>{zh.updateChannelLabel}</strong>
-                    <p>{zh.updateChannelDesc}</p>
+                    <strong>{zh.strong10}</strong>
+                    <p>{zh.p22}</p>
                   </div>
-                  <CustomSelect
-                    class="settings-select"
-                    ariaLabel={zh.updateChannelLabel}
-                    value={currentLocalUpdateChannel()}
-                    options={UPDATE_CHANNEL_OPTIONS}
-                    disabled={isSavingUpdateChannel() || isAppUpdaterInstalling()}
-                    onChange={(value) => {
-                      const next = normalizeUpdateChannel(value);
-                      if (next === currentLocalUpdateChannel()) return;
-                      void switchLocalUpdateChannel(next);
-                    }}
-                  />
+                  <ThemeToggle variant="segmented" />
                 </div>
-                <div class="general-divider" />
-                <AppUpdater
-                  variant="panel"
-                  autoCheck={false}
-                  channel={currentLocalUpdateChannel()}
-                />
               </div>
+
+              {/* 代码字体与终端配置 */}
+              <SettingsEditorTerminalCards
+                settings={props.settings}
+                savingSettings={savingSettings()}
+                onUpdateSettings={updateSettings}
+              />
             </section>
           </Show>
 
@@ -3106,7 +3405,246 @@ export function SettingsView(props: SettingsViewProps) {
             />
           </Show>
 
-          {/* TAB 5: 快捷键与数据 */}
+          {/* TAB 8: 运行诊断 */}
+          <Show when={activeTab() === "diagnostics"}>
+            <section class="settings-section settings-section-wide">
+              <div class="settings-section-head">
+                <div>
+                  <h2>{zh.diagnosticsTitle}</h2>
+                  <p>{zh.diagnosticsDesc}</p>
+                </div>
+                <div class="settings-head-actions">
+                  <CustomSelect
+                    class="settings-select compact"
+                    ariaLabel={zh.diagnosticsHostAria}
+                    value={diagHostAlias()}
+                    options={diagHostOptions()}
+                    disabled={props.hosts.length === 0}
+                    onChange={(val) => setDiagHostAlias(val)}
+                  />
+                </div>
+              </div>
+
+              <Show
+                when={props.hosts.length > 0}
+                fallback={
+                  <div class="settings-empty-card">
+                    <Stethoscope size={ICON_SIZE.lg} />
+                    <p>{zh.diagnosticsEmptyHost}</p>
+                  </div>
+                }
+              >
+                <DiagnosticsPanel
+                  visible={activeTab() === "diagnostics"}
+                  mode="panel"
+                  embeddedInSettings={true}
+                  host={diagHostAlias()}
+                  hostLabel={selectedDiagHost()?.label}
+                  online={selectedDiagOnline()}
+                  activeStreams={props.activeStreamCount ?? 0}
+                  onConnect={() => {
+                    const alias = diagHostAlias();
+                    if (alias) void props.onConnect(alias);
+                  }}
+                  onOpenConversation={
+                    props.onOpenConversation
+                      ? (cascadeId) => {
+                          const alias = diagHostAlias();
+                          if (alias) void props.onOpenConversation?.(alias, cascadeId);
+                        }
+                      : undefined
+                  }
+                  onLsRestarted={(host) => void props.onLsRestarted?.(host)}
+                />
+              </Show>
+            </section>
+          </Show>
+
+          {/* TAB 10: 桌面与更新 */}
+          <Show when={activeTab() === "desktop_update"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>{zh.spanDesktopUpdate}</h2>
+                  <p>{zh.desktopUpdateDesc}</p>
+                </div>
+                <Show when={settingsSavedHint()}>
+                  <span class="saved-indicator">
+                    <Check size={ICON_SIZE.sm} />
+                    {settingsSavedHint()}
+                  </span>
+                </Show>
+              </div>
+
+              <Show when={settingsError()}>
+                <div class="settings-banner error" role="alert">
+                  <span>{settingsError()}</span>
+                </div>
+              </Show>
+
+              {/* 外部编辑器、桌面通知与托盘 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Code2 size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.h36}</h3>
+                      <p>{zh.p31}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.strong17}</strong>
+                    <p>{zh.p32}</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel={zh.strong17}
+                    value={props.settings.externalEditor || "auto"}
+                    options={EXTERNAL_EDITOR_OPTIONS}
+                    disabled={savingSettings()}
+                    onChange={(value) => void updateSettings({ externalEditor: value })}
+                  />
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.strong18}</strong>
+                    <p>{zh.p33}</p>
+                  </div>
+                  <label class="switch" aria-label={zh.strong18}>
+                    <input
+                      type="checkbox"
+                      checked={props.settings.minimizeToTray ?? false}
+                      disabled={savingSettings()}
+                      onChange={(e) =>
+                        void updateSettings({ minimizeToTray: e.currentTarget.checked })
+                      }
+                    />
+                    <span class="switch-slider" />
+                  </label>
+                </div>
+              </div>
+
+              {/* 已隐藏项目管理 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <EyeOff size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.h37}</h3>
+                      <p>{zh.p39}</p>
+                    </div>
+                  </div>
+                  <span class="count">{totalHiddenProjects()}{zh.count3}</span>
+                </div>
+
+                <Show
+                  when={hiddenProjectGroups().length > 0}
+                  fallback={
+                    <p class="ls-muted-empty">
+                      {zh.lsMutedEmpty6}
+                    </p>
+                  }
+                >
+                  <div class="hidden-projects-groups">
+                    <For each={hiddenProjectGroups()}>
+                      {(group) => (
+                        <div class="hidden-project-group">
+                          <div class="hidden-project-group-head">
+                            <div class="hidden-project-host">
+                              <HostKindIcon kind={group.kind} size={ICON_SIZE.sm} />
+                              <strong>{group.label}</strong>
+                              <Show when={group.knownHost}>
+                                <span class={`kind-pill kind-${group.kind}`}>
+                                  {hostKindLabel(group.kind)}
+                                </span>
+                              </Show>
+                              <span class="count">{group.paths.length}{zh.count4}</span>
+                            </div>
+                            <Show when={group.paths.length > 1}>
+                              <button
+                                type="button"
+                                class="secondary compact"
+                                disabled={savingSettings()}
+                                onClick={() => void restoreAllHiddenProjectsForHost(group.alias)}
+                              >
+                                <Eye size={ICON_SIZE.xs} />
+                                {zh.secondary27}
+                              </button>
+                            </Show>
+                          </div>
+                          <div class="hidden-project-list">
+                            <For each={group.paths}>
+                              {(projectPath) => (
+                                <div class="hidden-project-row">
+                                  <code class="hidden-project-path" title={projectPath}>
+                                    {projectPath}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    class="secondary compact"
+                                    disabled={savingSettings()}
+                                    onClick={() => void restoreHiddenProject(group.alias, projectPath)}
+                                  >
+                                    <Eye size={ICON_SIZE.xs} />
+                                    {zh.secondary28}
+                                  </button>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
+              {/* 应用版本与更新 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Download size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.h38}</h3>
+                      <p>{zh.p40}</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.updateChannelLabel}</strong>
+                    <p>{zh.updateChannelDesc}</p>
+                  </div>
+                  <CustomSelect
+                    class="settings-select"
+                    ariaLabel={zh.updateChannelLabel}
+                    value={currentLocalUpdateChannel()}
+                    options={UPDATE_CHANNEL_OPTIONS}
+                    disabled={isSavingUpdateChannel() || isAppUpdaterInstalling()}
+                    onChange={(value) => {
+                      const next = normalizeUpdateChannel(value);
+                      if (next === currentLocalUpdateChannel()) return;
+                      void switchLocalUpdateChannel(next);
+                    }}
+                  />
+                </div>
+                <div class="general-divider" />
+                <AppUpdater
+                  variant="panel"
+                  autoCheck={false}
+                  channel={currentLocalUpdateChannel()}
+                />
+              </div>
+            </section>
+          </Show>
+
+          {/* TAB 11: 快捷键与数据 */}
           <Show when={activeTab() === "shortcuts_data"}>
             <SettingsShortcutsDataTab
               settings={props.settings}
