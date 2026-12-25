@@ -22,6 +22,7 @@ import {
   HardDrive,
   Keyboard,
   KeyRound,
+  Layers,
   LogIn,
   LogOut,
   MessageSquare,
@@ -87,8 +88,13 @@ import { SettingsRemoteWorkspaceTab } from "./SettingsRemoteWorkspaceTab";
 import { remoteSession } from "../lib/backend";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
 import { pluginHost } from "../plugins/host";
+import { SlotHost } from "../plugins/SlotHost";
+import {
+  selectAppearanceSettingsPlugins,
+  selectInactiveAppearancePlugins,
+} from "../lib/appearancePlugins";
 import { ThemeToggle } from "./ThemeToggle";
-import { ICON_SIZE, Input } from "./ui";
+import { Button, ICON_SIZE, Input } from "./ui";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -150,6 +156,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
   { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
   { id: "appearance-theme", tab: "appearance", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
+  { id: "appearance-extensions", tab: "appearance", title: zh.settingsSearchIndexTitleAppearancePlugins, keywords: zh.settingsSearchIndexKeywordsAppearancePlugins },
   { id: "appearance-code-font", tab: "appearance", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
   { id: "appearance-terminal", tab: "appearance", title: zh.settingsSearchIndexTitleTerminal, keywords: zh.settingsSearchIndexKeywordsTerminal },
   { id: "ext-mcp", tab: "extensions", title: zh.settingsSearchIndexTitle9, keywords: zh.settingsSearchIndexKeywords9 },
@@ -419,6 +426,18 @@ export function SettingsView(props: SettingsViewProps) {
         item.title.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q),
     );
   });
+
+  const appearancePlugins = createMemo(() => {
+    pluginHost.slotsVersion();
+    return selectAppearanceSettingsPlugins(
+      pluginHost.plugins(),
+      pluginHost.getSlotEntries("settings.panel"),
+    );
+  });
+
+  const inactiveAppearancePlugins = createMemo(() =>
+    selectInactiveAppearancePlugins(pluginHost.plugins(), appearancePlugins()),
+  );
 
   const defaultModelOptions = createMemo(() => {
     const base = [{ value: "", label: zh.baseLabel }];
@@ -3498,6 +3517,90 @@ export function SettingsView(props: SettingsViewProps) {
                   </div>
                   <ThemeToggle variant="segmented" />
                 </div>
+              </div>
+
+              {/* 主题与外观扩展（通用 appearance 类桌面插件入口） */}
+              <div class="settings-card appearance-plugins-card" data-appearance-plugins-card="true">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Layers size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.appearancePluginsTitle}</h3>
+                      <p>{zh.appearancePluginsDesc}</p>
+                    </div>
+                  </div>
+                  <Show when={appearancePlugins().length > 0}>
+                    <div class="settings-card-actions">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setActiveTab("plugins")}
+                      >
+                        <Box size={ICON_SIZE.xs} />
+                        <span>{zh.appearancePluginsManageBtn}</span>
+                      </Button>
+                    </div>
+                  </Show>
+                </div>
+
+                <Show
+                  when={appearancePlugins().length > 0}
+                  fallback={
+                    <div
+                      class="general-setting-row appearance-plugins-empty"
+                      data-appearance-plugins-empty="true"
+                    >
+                      <div class="general-setting-info">
+                        <strong>
+                          {inactiveAppearancePlugins().length > 0
+                            ? zh.appearancePluginsInactiveTitle
+                            : zh.appearancePluginsEmptyTitle}
+                        </strong>
+                        <p>
+                          {inactiveAppearancePlugins().length > 0
+                            ? zh.appearancePluginsInactiveDesc
+                            : zh.appearancePluginsEmptyDesc}
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        onClick={() => setActiveTab("plugins")}
+                      >
+                        <Box size={ICON_SIZE.sm} />
+                        <span>{zh.appearancePluginsGoBtn}</span>
+                      </Button>
+                    </div>
+                  }
+                >
+                  <div class="appearance-plugins-list">
+                    <For each={appearancePlugins()}>
+                      {(plugin, index) => (
+                        <div
+                          class="appearance-plugin-item"
+                          classList={{ "has-divider": index() > 0 }}
+                          data-appearance-plugin-id={plugin.id}
+                        >
+                          <Show when={appearancePlugins().length > 1}>
+                            <div class="appearance-plugin-item-head">
+                              <strong class="appearance-plugin-item-name">
+                                {plugin.name || plugin.id}
+                              </strong>
+                              <span class="appearance-plugin-item-version">
+                                v{plugin.version}
+                              </span>
+                            </div>
+                          </Show>
+                          <SlotHost
+                            slotId="settings.panel"
+                            pluginId={plugin.id}
+                            class="appearance-plugin-panel-host"
+                          />
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </div>
 
               {/* 代码字体与终端配置 */}
