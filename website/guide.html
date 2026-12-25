@@ -1,0 +1,1582 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AntiCode 使用与排障教程 — 安装放行、内核准备、SSH 免密与跨设备互联</title>
+    <meta
+      name="description"
+      content="AntiCode 图文使用与排障教程：涵盖 macOS / Windows / Linux 安装放行、准备官方 language_server 与双开、登录回调排障、工作台分区图解、WSL2 与 3 步 SSH 免密、远程电脑接管、BaoCode 手机互联与常见问题排查。"
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="AntiCode 使用与排障教程" />
+    <meta
+      property="og:description"
+      content="从安装放行、准备内核到 SSH 免密、公司连家里、BaoCode 手机扫码和 8 类常见报错排查的完整图文手册。"
+    />
+    <meta property="og:url" content="https://zhuandiliba.github.io/anticode/guide.html" />
+    <meta property="og:image" content="https://zhuandiliba.github.io/anticode/assets/shots/og-workspace.jpg" />
+    <link rel="canonical" href="https://zhuandiliba.github.io/anticode/guide.html" />
+    <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("anticode-site-theme");
+          const preferDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.setAttribute(
+            "data-theme",
+            saved === "dark" || saved === "light" ? saved : preferDark ? "dark" : "light"
+          );
+        } catch {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      })();
+    </script>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="guide.css" />
+  </head>
+  <body>
+    <div class="page-aura" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">跳到正文</a>
+
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="index.html" aria-label="返回 AntiCode 首页">
+          <img src="assets/icon.svg" width="28" height="28" alt="" />
+          <span>AntiCode</span>
+        </a>
+
+        <nav class="header-nav" aria-label="主导航">
+          <a href="index.html">首页</a>
+          <a href="index.html#architecture">工作原理</a>
+          <a href="index.html#features">核心能力</a>
+          <a href="index.html#download">下载</a>
+          <a class="is-current" href="guide.html" aria-current="page">使用教程</a>
+        </nav>
+
+        <div class="header-actions">
+          <button type="button" id="theme-toggle" class="icon-pill-btn" aria-label="切换浅色或暗色主题">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span id="theme-toggle-label">浅色</span>
+          </button>
+          <a class="icon-pill-btn" href="https://github.com/ZhuAndiliba/anticode" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.59 2 12.253c0 4.53 2.865 8.374 6.839 9.73.5.095.682-.222.682-.493 0-.243-.009-.887-.014-1.741-2.782.62-3.369-1.375-3.369-1.375-.454-1.182-1.11-1.497-1.11-1.497-.908-.637.069-.624.069-.624 1.003.073 1.531 1.057 1.531 1.057.892 1.568 2.341 1.115 2.91.852.092-.663.35-1.115.636-1.371-2.22-.259-4.555-1.139-4.555-5.07 0-1.12.39-2.036 1.029-2.753-.103-.26-.446-1.303.098-2.716 0 0 .84-.276 2.75 1.052A9.36 9.36 0 0 1 12 6.844c.85.004 1.705.118 2.504.346 1.909-1.328 2.747-1.052 2.747-1.052.546 1.413.203 2.456.1 2.716.64.717 1.028 1.633 1.028 2.753 0 3.941-2.339 4.808-4.566 5.062.359.317.678.943.678 1.901 0 1.372-.012 2.478-.012 2.815 0 .274.18.594.688.493C19.138 20.623 22 16.782 22 12.253 22 6.59 17.523 2 12 2Z" />
+            </svg>
+            <span>GitHub</span>
+          </a>
+          <a class="nav-cta" href="index.html#download">下载</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="guide-main">
+      <div class="wrap guide-layout">
+        <!-- Desktop Sticky TOC -->
+        <aside class="guide-toc" aria-label="本页目录">
+          <div class="toc-heading">
+            <span>本页目录</span>
+            <span>8 节</span>
+          </div>
+          <ul class="toc-list">
+            <li>
+              <a class="toc-link" href="#install" data-toc-target="install"><span class="toc-num">01</span><span>安装与首次放行</span></a>
+            </li>
+            <li>
+              <a class="toc-link" href="#ls-setup" data-toc-target="ls-setup"><span class="toc-num">02</span><span>准备内核与双开</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#ls-prepare" data-toc-target="ls-prepare">复用本机 / 下载 v2.43.0</a></li>
+                <li><a class="toc-sublink" href="#ls-coexist" data-toc-target="ls-coexist">与官方客户端并存</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#login-flow" data-toc-target="login-flow"><span class="toc-num">03</span><span>登录、项目与对话</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#login-oauth" data-toc-target="login-oauth">两套登录入口与回调排障</a></li>
+                <li><a class="toc-sublink" href="#open-project" data-toc-target="open-project">单目录 / 多目录 / 独立对话</a></li>
+                <li><a class="toc-sublink" href="#chat-controls" data-toc-target="chat-controls">审批策略、/btw 与后台任务</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#workbench" data-toc-target="workbench"><span class="toc-num">04</span><span>工作台图解与快捷键</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#workbench-tabs" data-toc-target="workbench-tabs">右侧 6 个标签页</a></li>
+                <li><a class="toc-sublink" href="#shortcuts" data-toc-target="shortcuts">高频快捷键速查</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#wsl-ssh" data-toc-target="wsl-ssh"><span class="toc-num">05</span><span>WSL2 与 SSH 免密</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#wsl2" data-toc-target="wsl2">Windows WSL2（免 sshd）</a></li>
+                <li><a class="toc-sublink" href="#ssh-3step" data-toc-target="ssh-3step">远程 SSH 3 步免密</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#cross-device" data-toc-target="cross-device"><span class="toc-num">06</span><span>公司连家里与手机扫码</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#remote-desktop" data-toc-target="remote-desktop">远程电脑接管 (:47600)</a></li>
+                <li><a class="toc-sublink" href="#mobile-link" data-toc-target="mobile-link">手机互联 BaoCode (:47500)</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#themes-updates" data-toc-target="themes-updates"><span class="toc-num">07</span><span>主题插件与自动更新</span></a>
+              <ul class="toc-sublist">
+                <li><a class="toc-sublink" href="#plugins-themes" data-toc-target="plugins-themes">主题壁纸与蜂巢皮肤</a></li>
+                <li><a class="toc-sublink" href="#auto-updates" data-toc-target="auto-updates">stable / dev 双通道更新</a></li>
+              </ul>
+            </li>
+            <li>
+              <a class="toc-link" href="#troubleshooting" data-toc-target="troubleshooting"><span class="toc-num">08</span><span>常见问题排障速查</span></a>
+            </li>
+          </ul>
+          <a
+            class="toc-footer-link"
+            href="https://github.com/ZhuAndiliba/anticode/blob/main/docs/user-guide.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span>查看 Markdown 原版 ↗</span>
+          </a>
+        </aside>
+
+        <!-- Right Main Document Content -->
+        <article class="guide-content">
+          <!-- Mobile Collapsible TOC -->
+          <details class="guide-toc-mobile" id="mobile-toc">
+            <summary>
+              <span>本页目录（8 节）</span>
+              <span class="guide-toc-mobile-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="guide-toc-mobile-body">
+              <ul class="toc-list">
+                <li><a class="toc-link" href="#install"><span class="toc-num">01</span><span>安装与首次放行</span></a></li>
+                <li><a class="toc-link" href="#ls-setup"><span class="toc-num">02</span><span>准备内核（LS）与官方客户端并存</span></a></li>
+                <li><a class="toc-link" href="#login-flow"><span class="toc-num">03</span><span>登录账号、打开项目与开始对话</span></a></li>
+                <li><a class="toc-link" href="#workbench"><span class="toc-num">04</span><span>主界面工作台分区图解与快捷键</span></a></li>
+                <li><a class="toc-link" href="#wsl-ssh"><span class="toc-num">05</span><span>连接 Windows WSL2 与远程 Linux SSH</span></a></li>
+                <li><a class="toc-link" href="#cross-device"><span class="toc-num">06</span><span>公司连家里与手机扫码互联</span></a></li>
+                <li><a class="toc-link" href="#themes-updates"><span class="toc-num">07</span><span>主题壁纸插件、用量、3D Swarm 与更新</span></a></li>
+                <li><a class="toc-link" href="#troubleshooting"><span class="toc-num">08</span><span>常见问题排障速查（支持搜索）</span></a></li>
+              </ul>
+              <div class="mobile-toc-foot">
+                <a href="index.html">← 返回官网首页</a>
+                <a href="https://github.com/ZhuAndiliba/anticode/blob/main/docs/user-guide.md" target="_blank" rel="noopener noreferrer">Markdown 原版 ↗</a>
+              </div>
+            </div>
+          </details>
+
+          <!-- Guide Hero -->
+          <header class="guide-hero">
+            <div class="guide-hero-top">
+              <div class="guide-breadcrumb">
+                <a href="index.html">AntiCode</a>
+                <span aria-hidden="true">/</span>
+                <span>使用与排障教程</span>
+              </div>
+              <a
+                class="md-source-link"
+                href="https://github.com/ZhuAndiliba/anticode/blob/main/docs/user-guide.md"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>查看 Markdown 原版 ↗</span>
+              </a>
+            </div>
+
+            <h1>AntiCode 使用与排障教程</h1>
+            <p class="guide-hero-lead">
+              按实际操作顺序说明从安装放行、准备内核、登录对话到连接 WSL2 / SSH、公司连家里、手机扫码和常见报错排查的完整步骤。文中菜单路径与按钮名称均与客户端界面一致。
+            </p>
+
+            <nav class="quick-chips" aria-label="快速直达场景">
+              <a class="quick-chip" href="#install"><span class="quick-chip-idx">01</span>安装放行</a>
+              <a class="quick-chip" href="#ls-setup"><span class="quick-chip-idx">02</span>内核与双开</a>
+              <a class="quick-chip" href="#login-oauth"><span class="quick-chip-idx">03</span>登录排障</a>
+              <a class="quick-chip" href="#ssh-3step"><span class="quick-chip-idx">05</span>SSH 免密</a>
+              <a class="quick-chip" href="#remote-desktop"><span class="quick-chip-idx">06</span>公司连家里</a>
+              <a class="quick-chip" href="#mobile-link"><span class="quick-chip-idx">06</span>手机扫码</a>
+              <a class="quick-chip" href="#troubleshooting"><span class="quick-chip-idx">08</span>常见报错</a>
+            </nav>
+
+            <div class="doc-callout">
+              <strong>使用前提：</strong>AntiCode 是开源免费的轻量桌面客户端，底层直接调用 Antigravity 官方 <code>language_server</code>（下文简称 <strong>LS</strong> 或<strong>内核</strong>）。使用对话与模型服务需要你拥有有效的 Antigravity（Google）账号与可用额度。
+            </div>
+          </header>
+
+          <!-- ====================================================
+               SECTION 1: Install & First Launch
+               ==================================================== -->
+          <section id="install" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">01 · INSTALL</span>
+              <h2>安装与首次打开放行</h2>
+              <p class="section-intro">
+                先前往 <a href="https://github.com/ZhuAndiliba/anticode/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a> 下载对应操作系统的安装包，再按下方系统标签完成安装与首次放行。
+              </p>
+            </div>
+
+            <div class="os-tabs-wrap" data-os-tabs>
+              <div class="os-tablist" role="tablist" aria-label="选择操作系统安装说明">
+                <button type="button" class="os-tab" role="tab" aria-selected="true" data-os="macos">
+                  <span class="os-tab-icon" aria-hidden="true">⌘</span>
+                  <span>macOS</span>
+                  <span class="os-detected-badge" hidden>当前系统</span>
+                </button>
+                <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="windows">
+                  <span class="os-tab-icon" aria-hidden="true">⊞</span>
+                  <span>Windows</span>
+                  <span class="os-detected-badge" hidden>当前系统</span>
+                </button>
+                <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="linux">
+                  <span class="os-tab-icon" aria-hidden="true">&gt;_</span>
+                  <span>Linux</span>
+                  <span class="os-detected-badge" hidden>当前系统</span>
+                </button>
+              </div>
+
+              <!-- macOS Panel -->
+              <div class="os-panel" role="tabpanel" data-os-panel="macos">
+                <div class="arch-pill-row">
+                  <span class="arch-pill"><strong>Apple Silicon（M1 / M2 / M3 / M4）</strong><code>AntiCode_&lt;版本&gt;_aarch64.dmg</code></span>
+                  <span class="arch-pill"><strong>Intel 旧款 Mac</strong><code>AntiCode_&lt;版本&gt;_x64.dmg</code></span>
+                </div>
+                <p class="guide-p">
+                  打开 <code>.dmg</code> 后把 <code>AntiCode.app</code> 拖进 <code>Applications</code>（应用程序）文件夹。因开源构建暂未购买 Apple 开发者商业签名，首次打开会被 macOS Gatekeeper 拦截（提示「无法验证开发者」或「已损坏，无法打开」），任选下面一种方式放行一次即可：
+                </p>
+
+                <div class="code-block">
+                  <div class="code-block-head">
+                    <span class="code-block-lang">方式一（最快）· 打开 macOS 终端执行一次</span>
+                    <button type="button" class="copy-btn">复制</button>
+                  </div>
+                  <pre><code>xattr -cr /Applications/AntiCode.app</code></pre>
+                </div>
+
+                <!-- Method A Visual: macOS System Settings Path Card -->
+                <div class="macos-gate-card" aria-label="macOS 系统设置界面放行路径示意">
+                  <div class="macos-gate-bar">
+                    <span class="macos-gate-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <span class="macos-gate-path">方式二 · 系统设置界面放行路径</span>
+                    <span>仅首次需要</span>
+                  </div>
+                  <div class="macos-gate-body">
+                    <div class="macos-path-steps">
+                      <span class="macos-path-node">1. 关掉拦截弹窗（点完成/取消）</span>
+                      <span class="macos-path-arrow" aria-hidden="true">→</span>
+                      <span class="macos-path-node">2. 系统设置</span>
+                      <span class="macos-path-arrow" aria-hidden="true">→</span>
+                      <span class="macos-path-node">3. 隐私与安全性（滑到底部）</span>
+                    </div>
+                    <div class="macos-allow-row">
+                      <div class="macos-allow-text">
+                        <strong>安全性 · 已阻止使用“AntiCode”，因为来自身份不明的开发者</strong>
+                        <span>点击右侧按钮并输入锁屏密码或按指纹确认，此后双击即可直接启动。</span>
+                      </div>
+                      <span class="macos-allow-btn">仍要打开</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Windows Panel -->
+              <div class="os-panel" role="tabpanel" data-os-panel="windows" hidden>
+                <div class="arch-pill-row">
+                  <span class="arch-pill"><strong>推荐安装程序（x64）</strong><code>*-setup.exe</code></span>
+                  <span class="arch-pill"><strong>MSI 安装包（x64）</strong><code>*.msi</code></span>
+                </div>
+                <p class="guide-p">
+                  下载 x64 的 <code>*-setup.exe</code>（推荐）或 <code>*.msi</code> 安装包并运行。
+                </p>
+                <div class="doc-callout">
+                  <div class="doc-callout-title">关于 Microsoft Edge WebView2 组件</div>
+                  <p>
+                    AntiCode 使用系统级 <strong>Microsoft Edge WebView2</strong> 渲染界面，因此安装包只有几 MB，无需内置几百 MB 浏览器内核。Windows 10 和 Windows 11 通常已自带 WebView2；若首次双击后窗口白屏或提示缺少 WebView2，从微软官网下载安装「Evergreen WebView2 Runtime（常青版引导程序）」后重新打开软件即可。
+                  </p>
+                </div>
+              </div>
+
+              <!-- Linux Panel -->
+              <div class="os-panel" role="tabpanel" data-os-panel="linux" hidden>
+                <p class="guide-p">
+                  按 CPU 架构选择 <code>amd64</code> / <code>x86_64</code> 或 <code>arm64</code> / <code>aarch64</code> 包（桌面环境需具备 <strong>GTK 3</strong> 与 <strong>WebKitGTK 4.1</strong>）。注意文件名首字母 <code>AntiCode</code> 为大写。
+                </p>
+
+                <div class="code-block">
+                  <div class="code-block-head">
+                    <span class="code-block-lang">Ubuntu / Debian（推荐 .deb，apt 自动补齐图形库依赖）</span>
+                    <button type="button" class="copy-btn" data-copy-text="sudo apt install ./AntiCode_*_amd64.deb">复制</button>
+                  </div>
+                  <pre><code>sudo apt install ./AntiCode_*_amd64.deb
+# ARM64 架构请改用：sudo apt install ./AntiCode_*_arm64.deb</code></pre>
+                </div>
+
+                <div class="code-block">
+                  <div class="code-block-head">
+                    <span class="code-block-lang">Fedora / RHEL / openSUSE（.rpm）</span>
+                    <button type="button" class="copy-btn">复制</button>
+                  </div>
+                  <pre><code>sudo dnf install ./AntiCode-*.rpm</code></pre>
+                </div>
+
+                <div class="code-block">
+                  <div class="code-block-head">
+                    <span class="code-block-lang">通用免安装版（.AppImage）</span>
+                    <button type="button" class="copy-btn" data-copy-text="chmod +x AntiCode_*.AppImage && ./AntiCode_*.AppImage">复制</button>
+                  </div>
+                  <pre><code>chmod +x AntiCode_*.AppImage
+./AntiCode_*.AppImage</code></pre>
+                </div>
+
+                <div class="doc-callout is-warn">
+                  <div class="doc-callout-title">AppImage 双击无反应或报错缺少 <code>libfuse.so.2</code>？</div>
+                  <p>
+                    Ubuntu 22.04 / 24.04 默认仅预装 FUSE 3。你可以安装 FUSE 2（Ubuntu 22.04 执行 <code>sudo apt install libfuse2</code>，Ubuntu 24.04 执行 <code>sudo apt install libfuse2t64</code>），或免装 FUSE 直接解包运行：
+                  </p>
+                  <div class="code-block">
+                    <div class="code-block-head">
+                      <span class="code-block-lang">无需 FUSE 2 直接启动 AppImage</span>
+                      <button type="button" class="copy-btn">复制</button>
+                    </div>
+                    <pre><code>./AntiCode_*.AppImage --appimage-extract-and-run</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ====================================================
+               SECTION 2: Prepare LS & Coexistence
+               ==================================================== -->
+          <section id="ls-setup" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">02 · LANGUAGE SERVER</span>
+              <h2>准备内核（LS）与官方客户端并存</h2>
+              <p class="section-intro">
+                AntiCode 不打包闭源引擎。首次打开软件时，主窗口会停在引导卡片并自动检测你的本机环境，按卡片提示二选一即可。
+              </p>
+            </div>
+
+            <!-- Method A Card 1: Prepare Local LS -->
+            <h3 id="ls-prepare" class="guide-subhead">首次使用前，先准备本机内核</h3>
+            <div class="mock-window" role="region" aria-label="首次准备本机内核界面示意">
+              <div class="mock-window-bar">
+                <span class="mock-window-title">首次使用前，先准备本机内核</span>
+                <span class="mock-status-pill">环境自动检测 · 按需选择</span>
+              </div>
+              <div class="mock-window-body">
+                <div class="mock-split">
+                  <div class="mock-option-card is-primary">
+                    <div class="mock-option-head">
+                      <span class="mock-option-tag ok">情况 A · 已检测到官方内核</span>
+                      <code>免下载</code>
+                    </div>
+                    <h4>电脑里已安装官方 Antigravity</h4>
+                    <p>
+                      软件会把官方自带的 <code>language_server</code> <strong>只读复制</strong>一份到 AntiCode 自己的独立托管目录，几秒即可启动。分开存放后两边互不改动文件，官方后台升级也不会冲掉正在用的内核。
+                    </p>
+                    <div class="mock-btn-stack">
+                      <span class="mock-btn primary">复制本机官方内核并启动（推荐 · 免下载）</span>
+                    </div>
+                  </div>
+
+                  <div class="mock-option-card">
+                    <div class="mock-option-head">
+                      <span class="mock-option-tag accent">情况 B · 未安装官方版</span>
+                      <code>推荐 v2.43.0</code>
+                    </div>
+                    <h4>在线提取官方推荐内核</h4>
+                    <p>
+                      <code>v2.43.0</code> 是当前内置经过实测的推荐版本。macOS 通过 HTTP Range 仅拉取官方包内约 <strong>82 MB</strong> 压缩段（完整包 226 MB）；全平台下载后均强制核对内置 SHA-256 校验值。
+                    </p>
+                    <div class="mock-btn-stack">
+                      <span class="mock-btn primary">一键下载 v2.43.0 并启动（推荐）</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ls-stage-bar" aria-label="内核准备进度阶段">
+                  <div class="ls-stage-head">
+                    <strong>下载与启用阶段流转</strong>
+                    <span>全部通过后自动连接进入工作区</span>
+                  </div>
+                  <div class="ls-steps">
+                    <div class="ls-step is-done"><div class="ls-step-track"></div><span>正在检查环境</span></div>
+                    <div class="ls-step is-done"><div class="ls-step-track"></div><span>正在下载内核</span></div>
+                    <div class="ls-step is-done"><div class="ls-step-track"></div><span>正在解压文件</span></div>
+                    <div class="ls-step is-active"><div class="ls-step-track"></div><span>正在校验完整性</span></div>
+                    <div class="ls-step"><div class="ls-step-track"></div><span>正在启用内核</span></div>
+                    <div class="ls-step"><div class="ls-step-track"></div><span>准备完成</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="doc-callout">
+              <strong>特殊架构说明：</strong>Windows ARM64 等暂不支持在线直连提取裸内核的环境，可先安装一次官方 Antigravity 后点 <span class="ui-label">重新检测</span> 走免下载复用，或点 <span class="ui-label">前往设置配置自定义路径</span> 手动指定可执行文件。
+            </div>
+
+            <!-- Method A Card 2: Coexistence with Official Client -->
+            <h3 id="ls-coexist" class="guide-subhead">遇到「检测到官方 Antigravity 正在运行」怎么选</h3>
+            <p class="guide-p">
+              AntiCode 默认与官方客户端共用 <code>antigravity</code> 会话目录。两个客户端同时写同一份目录容易损坏聊天记录，因此检测到官方正在运行时会弹窗让你按习惯二选一：
+            </p>
+
+            <div class="mock-window" role="region" aria-label="官方客户端正在运行冲突处理示意">
+              <div class="mock-window-bar">
+                <span class="mock-window-title">检测到官方 Antigravity 正在运行</span>
+                <span class="mock-status-pill is-warn">防止共享目录同时写入</span>
+              </div>
+              <div class="mock-window-body">
+                <div class="mock-split">
+                  <div class="mock-option-card">
+                    <div class="mock-option-head">
+                      <span class="mock-option-tag accent">方案一 · 推荐日常单开</span>
+                      <code>antigravity</code>
+                    </div>
+                    <h4>共用官方聊天记录</h4>
+                    <p>
+                      用 AntiCode 时先停掉官方客户端，两边错开使用，历史对话与全局规则完全互通。点击停掉只会结束官方后台引擎进程，不会关闭你的浏览器或其他应用窗口。
+                    </p>
+                    <div class="mock-btn-stack">
+                      <span class="mock-btn primary">停止官方后台内核并进入</span>
+                      <span class="mock-btn secondary">我已手动关闭，重试连接（或 我已关闭官方，重试连接）</span>
+                    </div>
+                  </div>
+
+                  <div class="mock-option-card is-primary">
+                    <div class="mock-option-head">
+                      <span class="mock-option-tag ok">方案二 · 需要同时并排开</span>
+                      <code>antigravity-desktop</code>
+                    </div>
+                    <h4>和官方同时双开（独立目录）</h4>
+                    <p>
+                      把 AntiCode 会话和状态存进独立的 <code>antigravity-desktop</code> 数据目录，两边随时同时运行、互不抢锁；代价是两边的聊天记录分开保存、不再互通。
+                    </p>
+                    <div class="mock-btn-stack">
+                      <span class="mock-btn primary">长期设为独立目录并进入</span>
+                      <span class="mock-btn secondary">仅本次临时双开</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <p class="guide-p">
+              <strong>以后想改主意去哪调：</strong>点左侧栏底部 <span class="ui-label">设置</span>（<kbd>⌘,</kbd> / <kbd>Ctrl+,</kbd>）→ <span class="ui-label">客户端与语言服务器</span>，在顶部「默认启动与全局数据目录」切换 <span class="ui-label">共享官方目录（推荐）</span> 或 <span class="ui-label">独立隔离目录</span>；也可在下方单个主机卡片的 <span class="ui-label">数据目录</span> 下拉框单独调整，改完点 <span class="ui-label">立即重连生效</span>。
+            </p>
+          </section>
+
+          <!-- ====================================================
+               SECTION 3: Login, Projects & Chat Controls
+               ==================================================== -->
+          <section id="login-flow" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">03 · LOGIN &amp; CHAT</span>
+              <h2>登录账号、打开项目与开始对话</h2>
+            </div>
+
+            <h3 id="login-oauth" class="guide-subhead">两套真实登录入口与回调排障</h3>
+            <p class="guide-p">
+              内核启动后若目标主机尚未登录，状态会显示 <strong>需要登录</strong>。按触发位置不同，客户端提供两种登录界面：
+            </p>
+
+            <div class="doc-grid-2">
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>入口 1：主界面内联登录页</h4>
+                  <span class="doc-badge accent">标题：登录 Antigravity</span>
+                </div>
+                <p>
+                  首次连接时直接出现在主界面。点击 <span class="ui-label">打开 Google 登录</span> 拉起默认浏览器；本地回环畅通时自动完成登录。
+                </p>
+                <p>
+                  <strong>注意：</strong>该页面不会再弹子窗口，页面下方原本就摆着 <span class="ui-label">授权码或回调链接</span> 输入框和 <span class="ui-label">完成登录</span> 按钮。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>入口 2：配置中心 / 用量页弹窗</h4>
+                  <span class="doc-badge">标题：登录 Google 账号</span>
+                </div>
+                <p>
+                  在 <span class="ui-label">设置 → 客户端与语言服务器</span>（或用量页）点主机卡片上的 <span class="ui-label">登录账号</span>（已登录时为 <span class="ui-label">切换账号</span>）弹出窗口。
+                </p>
+                <p>
+                  弹窗会自动拉起浏览器；未拉起或想换浏览器时，点 <span class="ui-label">打开 Google 登录页</span> 或 <span class="ui-label">复制登录链接</span>。
+                </p>
+              </div>
+            </div>
+
+            <div class="doc-callout is-warn">
+              <div class="doc-callout-title">卡住了？浏览器显示无法访问 <code>localhost</code> / <code>127.0.0.1</code> 或一直「等待浏览器回调完成…」</div>
+              <p>
+                <strong>原因：</strong>代理软件开启了 <strong>TUN 虚拟网卡模式</strong> 或 <strong>全局代理模式</strong>，把发往本机 <code>127.0.0.1</code> 的回调流量劫持到了远端代理。任选以下一种处理：
+              </p>
+              <ol class="guide-list">
+                <li>
+                  <strong>直接粘贴授权码或回调链接（最快，不改网络）：</strong>在浏览器完成授权后，复制授权码或地址栏里完整的 <code>http://localhost:...</code> 回调链接：
+                  主界面 <strong>登录 Antigravity</strong> 页直接粘进下方 <span class="ui-label">授权码或回调链接</span> 点 <span class="ui-label">完成登录</span>；
+                  设置页 <strong>登录 Google 账号</strong> 弹窗先点底部 <span class="ui-label">浏览器无法自动回调？改用粘贴授权码</span>，再粘进 <span class="ui-label">第 2 步：粘贴回调链接或授权码</span> 点 <span class="ui-label">完成登录</span>。
+                </li>
+                <li>
+                  <strong>修复代理规则：</strong>把 <code>127.0.0.1</code> 和 <code>localhost</code> 加入代理直连（绕过代理）名单，或临时关掉 TUN 模式重试。
+                </li>
+              </ol>
+            </div>
+
+            <div class="doc-callout is-danger">
+              <strong>账号安全提醒：</strong>登录令牌仅留在当前目标主机（本机、WSL2 或该 SSH 服务器）的 LS 数据中。授权码与 <code>localhost</code> 回调链接包含一次性登录凭据，切勿发给他人，求助截图时务必打码。
+            </div>
+
+            <h3 id="open-project" class="guide-subhead">打开单目录项目、多目录工作区或无项目对话</h3>
+            <div class="doc-grid-3">
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>单目录项目</h4>
+                  <span class="doc-badge accent">最常用</span>
+                </div>
+                <p>
+                  点左侧主机旁 <code>+</code>（悬停提示 <span class="ui-label">添加项目目录</span>）或主窗口 <span class="ui-label">添加项目目录</span>。本机点 <span class="ui-label">从访达添加…</span>（Windows 为 <span class="ui-label">从文件资源管理器添加…</span>，Linux 为 <span class="ui-label">从文件管理器添加…</span>）或 <span class="ui-label">手动输入路径</span>；WSL2 / SSH 路径输入框默认展开，填远端绝对路径（如 <code>/home/ubuntu/my-app</code>）点 <span class="ui-label">添加</span> / <span class="ui-label">添加目录</span>。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>多目录工作区</h4>
+                  <span class="doc-badge">前后端联调</span>
+                </div>
+                <p>
+                  在弹窗继续添加第 2、第 3 个目录，标题与按钮会自动变为 <span class="ui-label">创建工作区</span>（也可右键已有项目选 <span class="ui-label">添加目录到工作区...</span> / <span class="ui-label">管理工作区目录...</span>，或点顶栏 <code>N 目录</code> 胶囊增删）。智能体可同时读写全部目录，带 <span class="ui-label">主目录</span> 标签的文件夹（可点 <span class="ui-label">设为主目录</span> 切换）决定内置终端默认路径。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>无项目独立对话</h4>
+                  <span class="doc-badge">随手问答</span>
+                </div>
+                <p>
+                  只想问语法、查命令或讨论方案、不关联任何本地目录时，在欢迎页点 <span class="ui-label">新建对话</span>，或点左侧栏底部 <span class="ui-label">其他会话</span> 右侧的 <code>+</code>（<span class="ui-label">新建无项目对话</span>）直接开聊。
+                </p>
+              </div>
+            </div>
+
+            <h3 id="chat-controls" class="guide-subhead">对话框高频控件与三档审批策略</h3>
+            <p class="guide-p">
+              底部输入框支持直接粘贴截图或拖入图片附件。左下角可切换模型与 <strong>推理强度</strong>（<strong>低 / 中 / 高 / 极高</strong>，支持按模型 <span class="ui-label">独立记忆</span>）。想固定中文回复，前往 <span class="ui-label">设置 → 对话与工作流</span> 把 <span class="ui-label">智能体回复语言</span> 设为 <span class="ui-label">简体中文</span>（Swarm 与子智能体同步继承），同页可改 <span class="ui-label">消息发送快捷键</span>（<kbd>Enter</kbd> 或 <kbd>⌘Enter</kbd> / <kbd>Ctrl+Enter</kbd>）。
+            </p>
+
+            <div class="doc-grid-3">
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>逐次询问</h4>
+                  <span class="doc-badge">设置页：逐次询问确认（推荐）</span>
+                </div>
+                <p>
+                  每次写文件或跑终端命令都会弹审批卡：按 <kbd>Enter</kbd> 点 <span class="ui-label">允许一次</span>，也可点 <span class="ui-label">本对话都允许</span> / <span class="ui-label">本工作区都允许</span> 或按 <kbd>Esc</kbd> 点 <span class="ui-label">拒绝</span>；终端命令还支持先改参数再允许。适合初次上手或关键代码库。
+                </p>
+              </div>
+
+              <div class="doc-card is-recommended">
+                <div class="doc-card-head">
+                  <h4>仅高危询问</h4>
+                  <span class="doc-badge ok">日常本地开发推荐</span>
+                </div>
+                <p>
+                  设置页显示为 <strong>仅高危命令询问</strong>。常规代码检索与读写文件自动放行，仅执行终端命令时弹窗让你过目确认，兼顾节奏与安全。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>全自动放行</h4>
+                  <span class="doc-badge rose">设置页：全自动放行（谨慎）</span>
+                </div>
+                <p>
+                  改文件与运行命令全部自动放行。只建议在受信任的 Docker 容器、沙盒虚拟机等随时可重置的隔离环境中开启。
+                </p>
+              </div>
+            </div>
+
+            <p class="guide-p">
+              点击输入框底部盾牌图标修改 <span class="ui-label">本对话审批策略</span>，全局默认值在 <span class="ui-label">设置 → 对话与工作流 → 新建对话默认审批策略</span>。无论选哪一档，<code>askQuestion</code>、<code>deploy</code> 与 <code>elicitation</code> 始终停留等待确认。
+            </p>
+
+            <div class="doc-grid-3">
+              <div class="doc-card">
+                <h4>选择题卡片（ask_question）</h4>
+                <p>
+                  出现 <span class="ui-label">回答智能体的问题</span> 卡片时，直接勾选方案（标有 <span class="ui-label">可多选</span> 时可多选）；选项都不合意可在 <span class="ui-label">其他回答（可选，直接输入补充）</span> 补充说明，不想答点 <span class="ui-label">跳过此题</span>，最后点 <span class="ui-label">提交回答</span>。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <h4><code>/btw</code> 旁路追问</h4>
+                <p>
+                  想插问一段正则或报错码又不想污染主会话上下文？输入 <code>/btw</code> 加空格回车、按 <kbd>⇧⌘B</kbd> / <kbd>Ctrl+Shift+B</kbd>，或划选代码/文字点 <span class="ui-label">/btw 旁路问</span> 展开 <span class="ui-label">临时旁路提问</span> 卡片。得出结论可点 <span class="ui-label">发送总结回主对话</span>。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <h4>后台任务日志与停止</h4>
+                <p>
+                  开发服务或长构建转入后台时，顶栏出现 <code>后台任务 (N)</code> 胶囊。点击跳到 <span class="ui-label">终端 → 后台任务</span> 看实时日志（含 <span class="ui-label">自动刷新</span>、<span class="ui-label">复制日志</span>、<span class="ui-label">定位原消息</span>）；点右上角方形停止按钮（<span class="ui-label">停止此后台任务</span> / <span class="ui-label">停止全部</span>）终止。注：受官方 LS 接口限制，停止按会话生效，会停掉当前对话全部后台任务。
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- ====================================================
+               SECTION 4: Workbench Anatomy & Shortcuts
+               ==================================================== -->
+          <section id="workbench" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">04 · WORKBENCH</span>
+              <h2>主界面工作台分区图解与快捷键</h2>
+              <p class="section-intro">
+                顶栏右侧可切换 <strong>Agent</strong>（对话居中，右侧面板按需展开）与 <strong>IDE</strong>（编辑器、Git 与终端放中央，对话停靠最右侧）两种布局。点击下方截图中的编号圆点或卡片可双向定位分区，点击图片任意空白处可放大查看大图。
+              </p>
+            </div>
+
+            <!-- Real Light/Dark Screenshot with 4 Clickable Hotspots + Lightbox -->
+            <figure class="doc-figure">
+              <div class="doc-figure-bar">
+                <span><strong>AntiCode 主界面工作台（IDE 模式）</strong> · 点编号 ①–④ 联动定位</span>
+                <button type="button" class="zoom-btn" data-lightbox-btn>查看大图 ⤢</button>
+              </div>
+              <div
+                class="shot-stage"
+                data-lightbox-trigger
+                data-light-src="assets/shots/workspace-light.webp"
+                data-dark-src="assets/shots/workspace-dark.webp"
+                data-caption="AntiCode 主界面工作台（IDE 模式）：多宿主侧栏、多目录 Monaco 编辑器、右侧对话与顶栏模式切换"
+                data-alt="AntiCode 主界面工作台实拍截图"
+              >
+                <img
+                  class="theme-img-light"
+                  src="assets/shots/workspace-light.webp"
+                  width="1440"
+                  height="900"
+                  alt="AntiCode 浅色工作台界面：左侧多宿主与项目树，中间多目录文件树与 Monaco 编辑器，右侧 Agent 对话，顶部模式与状态栏"
+                />
+                <img
+                  class="theme-img-dark"
+                  src="assets/shots/workspace-dark.webp"
+                  width="1440"
+                  height="900"
+                  alt="AntiCode 暗色工作台界面：左侧多宿主与项目树，中间多目录文件树与 Monaco 编辑器，右侧 Agent 对话，顶部模式与状态栏"
+                />
+                <button type="button" class="hotspot-pin is-active" data-hotspot="1" style="left: 10%; top: 76%;" aria-label="分区 1：左侧多宿主与项目树" aria-pressed="true">1</button>
+                <button type="button" class="hotspot-pin" data-hotspot="2" style="left: 59%; top: 21%;" aria-label="分区 2：中间多目录文件与 Monaco / 6 签页工作台" aria-pressed="false">2</button>
+                <button type="button" class="hotspot-pin" data-hotspot="3" style="left: 92%; top: 69%;" aria-label="分区 3：右侧 Agent 对话与审批策略" aria-pressed="false">3</button>
+                <button type="button" class="hotspot-pin" data-hotspot="4" style="left: 73%; top: max(3.6%, 16px);" aria-label="分区 4：顶部模式与状态栏" aria-pressed="false">4</button>
+              </div>
+              <figcaption class="doc-figcaption">
+                实拍截图随右上角主题按钮自动切换浅色 / 暗色版本，演示数据已脱敏。
+              </figcaption>
+            </figure>
+
+            <div class="hotspot-cards" aria-label="工作台 4 大分区说明">
+              <button type="button" class="hotspot-card is-active" data-hotspot-card="1" aria-pressed="true">
+                <span class="hotspot-badge">1</span>
+                <span class="hotspot-card-body">
+                  <strong>左侧多宿主与项目树</strong>
+                  <span>集中切换本机、WSL2 与多台远程 SSH 主机；新建/搜索对话、管理项目与工作区，底部直达设置。悬停主机行头像可速览额度。</span>
+                </span>
+              </button>
+              <button type="button" class="hotspot-card" data-hotspot-card="2" aria-pressed="false">
+                <span class="hotspot-badge">2</span>
+                <span class="hotspot-card-body">
+                  <strong>中间多目录文件与 Monaco / 6 签页工作台</strong>
+                  <span>承载预览、文件（含全文搜与 Monaco 编辑器）、Git、终端、用量与 Swarm 6 大工作台面板，支持多目录同屏切换。</span>
+                </span>
+              </button>
+              <button type="button" class="hotspot-card" data-hotspot-card="3" aria-pressed="false">
+                <span class="hotspot-badge">3</span>
+                <span class="hotspot-card-body">
+                  <strong>右侧 Agent 对话与审批策略</strong>
+                  <span>流式查看思维链与工具执行结果，底部按对话切换模型、推理强度、<code>/btw</code> 旁路快问与三档工具审批策略。</span>
+                </span>
+              </button>
+              <button type="button" class="hotspot-card" data-hotspot-card="4" aria-pressed="false">
+                <span class="hotspot-badge">4</span>
+                <span class="hotspot-card-body">
+                  <strong>顶部模式与状态栏</strong>
+                  <span>左侧显示当前环境与 <code>N 目录</code> 工作区胶囊，右侧一键切换 <strong>Agent / IDE</strong> 布局、呼出 <code>⌘K</code> 全局搜索并查看连接与后台任务状态。</span>
+                </span>
+              </button>
+            </div>
+
+            <!-- 6 Workbench Tabs -->
+            <h3 id="workbench-tabs" class="guide-subhead">右侧 6 个工作台标签页</h3>
+            <div class="tab-spec-grid">
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>1. 预览</strong>
+                  <span class="doc-badge">媒体上限 20 MB</span>
+                </div>
+                <p>
+                  内置渲染 <strong>CSV / TSV</strong> 虚拟大表格（排序、调列宽、框选复制为 TSV）、<strong>Markdown</strong>（<code>源码 / 分栏 / 预览</code>、Mermaid 导出 PNG 与 KaTeX）、<strong>HTML</strong>（<code>隔离沙盒</code>）、<strong>Jupyter（.ipynb）</strong>、<strong>SVG</strong>，以及 <strong>20 MB 以内</strong>图片（灯箱缩放、复制或 <code>保存为 PNG</code>）、音视频与 PDF；超 20 MB 可点 <span class="ui-label">外部打开</span>。
+                </p>
+              </div>
+
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>2. 文件</strong>
+                  <span class="doc-badge">文本编辑上限 2 MiB</span>
+                </div>
+                <p>
+                  左侧项目树支持新建/重命名/删除及右键 <span class="ui-label">在外部编辑器中打开</span>（Cursor / VS Code / Zed / Windsurf）；右侧 Monaco 编辑器支持 <strong>2 MiB 以内</strong> UTF-8 文本。选中代码按 <kbd>⇧⌘L</kbd> / <kbd>Ctrl+Shift+L</kbd>（或 <span class="ui-label">带选中内容加入聊天</span>）带精确行号引用。顶部搜索图标打开 <span class="ui-label">工作区搜索</span> 支持全项目关键词/正则查找与批量替换。
+                </p>
+              </div>
+
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>3. Git</strong>
+                  <span class="doc-badge">变更 + 仓库合并页</span>
+                </div>
+                <p>
+                  <strong>变更</strong>：审阅智能体本轮改动，切换 <strong>并排 / 行内</strong> Diff，点 <span class="ui-label">保留</span> / <span class="ui-label">全部保留</span> 或 <span class="ui-label">撤销此文件更改</span> / <span class="ui-label">全部撤销</span>，支持对单差异块追问。<br />
+                  <strong>仓库</strong>：切换/新建分支、<span class="ui-label">拉取</span> / <span class="ui-label">推送</span>、<span class="ui-label">暂存全部更改</span>、<span class="ui-label">AI 生成提交说明</span>、<span class="ui-label">提交</span>，底部管理 <span class="ui-label">暂存栈</span> 与 <span class="ui-label">最近提交</span>。
+                </p>
+              </div>
+
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>4. 终端</strong>
+                  <span class="doc-badge">独立通道不阻塞</span>
+                </div>
+                <p>
+                  点 <code>+</code>（<span class="ui-label">新建终端</span>）在当前项目主目录启动对应环境交互式 Shell（本机 / WSL2 / SSH），双击标签名可重命名。独立会话通道保证刷屏构建不卡对话；左侧分组可切到 <span class="ui-label">后台任务</span> 看日志。
+                </p>
+              </div>
+
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>5. 用量</strong>
+                  <span class="doc-badge">5h / 周池额度</span>
+                </div>
+                <p>
+                  查看当前账号各模型池 <strong>5 小时限额</strong> 与 <strong>周限额</strong> 百分比及重置倒计时（悬停左侧栏主机头像也可弹出额度卡）；下方查看请求/费用热力图、报错流水、缓存命中异常原因与 Token 明细。
+                </p>
+              </div>
+
+              <div class="tab-spec-card">
+                <div class="tab-spec-head">
+                  <strong>6. Swarm</strong>
+                  <span class="doc-badge">原生多代理协作</span>
+                </div>
+                <p>
+                  直连官方 Swarm 协议，点 <span class="ui-label">启动协作</span> 由协调员并行派发成员。上方 <span class="ui-label">蜂群 · 实时空间</span> 3D 视图支持拖动旋转、滚轮缩放、点击任意蜜蜂看独立对话，下方同步 <span class="ui-label">协作概览</span> 与 <span class="ui-label">消息板</span>。
+                </p>
+              </div>
+            </div>
+
+            <!-- Shortcuts Table -->
+            <h3 id="shortcuts" class="guide-subhead">高频快捷键速查</h3>
+            <p class="guide-p">
+              前 6 项全局动作可在 <span class="ui-label">设置 → 快捷键与数据</span> 的「全局快捷键」卡片点击 <span class="ui-label">录制</span> 自定义；后 4 项为编辑器与工作台内置固定快捷键。
+            </p>
+
+            <div class="table-wrap">
+              <table class="doc-table">
+                <thead>
+                  <tr>
+                    <th>功能</th>
+                    <th>macOS</th>
+                    <th>Windows / Linux</th>
+                    <th>自定义</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>快速打开项目文件（按文件名模糊跳转）</td>
+                    <td><kbd>⌘P</kbd></td>
+                    <td><kbd>Ctrl+P</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>全局搜索会话与历史消息（跨主机与项目）</td>
+                    <td><kbd>⌘K</kbd></td>
+                    <td><kbd>Ctrl+K</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>在当前项目中新建对话</td>
+                    <td><kbd>⌘N</kbd></td>
+                    <td><kbd>Ctrl+N</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>打开 <code>/btw</code> 临时旁路快问</td>
+                    <td><kbd>⇧⌘B</kbd></td>
+                    <td><kbd>Ctrl+Shift+B</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>在当前会话（或编辑器焦点内）查找文本</td>
+                    <td><kbd>⌘F</kbd></td>
+                    <td><kbd>Ctrl+F</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>打开配置中心（设置）</td>
+                    <td><kbd>⌘,</kbd></td>
+                    <td><kbd>Ctrl+,</kbd></td>
+                    <td><span class="doc-badge accent">可录制修改</span></td>
+                  </tr>
+                  <tr>
+                    <td>保存当前编辑的文件</td>
+                    <td><kbd>⌘S</kbd></td>
+                    <td><kbd>Ctrl+S</kbd></td>
+                    <td><span class="doc-badge">内置固定</span></td>
+                  </tr>
+                  <tr>
+                    <td>关闭当前打开的文件标签页</td>
+                    <td><kbd>⌘W</kbd></td>
+                    <td><kbd>Ctrl+W</kbd></td>
+                    <td><span class="doc-badge">内置固定</span></td>
+                  </tr>
+                  <tr>
+                    <td>将当前代码文件或选中行引用到对话输入框</td>
+                    <td><kbd>⇧⌘L</kbd></td>
+                    <td><kbd>Ctrl+Shift+L</kbd></td>
+                    <td><span class="doc-badge">内置固定</span></td>
+                  </tr>
+                  <tr>
+                    <td>快速展开或切换到右侧 <strong>终端</strong> 面板</td>
+                    <td><kbd>⌃`</kbd>（Control + 反引号）</td>
+                    <td><kbd>Ctrl+`</kbd></td>
+                    <td><span class="doc-badge">内置固定</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- ====================================================
+               SECTION 5: WSL2 & Remote Linux SSH
+               ==================================================== -->
+          <section id="wsl-ssh" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">05 · WSL2 &amp; REMOTE SSH</span>
+              <h2>连接 Windows WSL2 与远程 Linux SSH 服务器</h2>
+              <p class="section-intro">
+                无论连接 WSL2 还是远程 Linux，AntiCode 都在目标环境直接运行 Linux 版 <code>language_server</code>——代码、终端、Docker 与 GPU 留在远端，无需同步回本地桌面。
+              </p>
+            </div>
+
+            <figure class="doc-figure">
+              <div class="doc-figure-bar">
+                <span><strong>配置中心 · 客户端与语言服务器</strong>（本机 / WSL2 / SSH 统一托管）</span>
+                <button type="button" class="zoom-btn" data-lightbox-btn>查看大图 ⤢</button>
+              </div>
+              <div
+                class="shot-stage"
+                role="button"
+                tabindex="0"
+                aria-label="点击放大查看配置中心客户端管理截图"
+                data-lightbox-trigger
+                data-light-src="assets/shots/settings-light.webp"
+                data-dark-src="assets/shots/settings-dark.webp"
+                data-caption="配置中心 · 客户端与语言服务器：集中管理本机、WSL2 与独立 SSH 主机、数据目录模式与扫描入口"
+                data-alt="AntiCode 配置中心客户端管理界面实拍截图"
+              >
+                <img
+                  class="theme-img-light"
+                  src="assets/shots/settings-light.webp"
+                  width="1440"
+                  height="900"
+                  loading="lazy"
+                  alt="AntiCode 浅色配置中心界面：展示本机、Ubuntu-24.04 WSL 与两台 SSH 主机卡片，以及扫描本机/WSL 与添加 SSH 主机按钮"
+                />
+                <img
+                  class="theme-img-dark"
+                  src="assets/shots/settings-dark.webp"
+                  width="1440"
+                  height="900"
+                  loading="lazy"
+                  alt="AntiCode 暗色配置中心界面：展示本机、Ubuntu-24.04 WSL 与两台 SSH 主机卡片，以及扫描本机/WSL 与添加 SSH 主机按钮"
+                />
+              </div>
+              <figcaption class="doc-figcaption">
+                在「设置 → 客户端与语言服务器」可一键扫描本机/WSL、添加 SSH 主机、管理内核版本，并按主机切换共享官方或独立数据目录。
+              </figcaption>
+            </figure>
+
+            <h3 id="wsl2" class="guide-subhead">连接 Windows WSL2（免配 sshd）</h3>
+            <ol class="guide-list">
+              <li>
+                <strong>自动发现：</strong>Windows 装好 WSL2 发行版（如 Ubuntu）后，AntiCode 通过 <code>wsl.exe</code> 自动列出在左侧 <strong>客户端</strong> 列表，<strong>无需</strong>在 WSL 内安装或配置 <code>openssh-server</code>（<code>sshd</code>）。新装发行版未出现时，在 <span class="ui-label">设置 → 客户端与语言服务器</span> 点右上角 <span class="ui-label">扫描本机 / WSL</span>。
+              </li>
+              <li>
+                <strong>连接与初始化：</strong>左侧栏选中该 WSL 客户端并点 <span class="ui-label">连接 WSL</span>，首次连接会自动在 WSL 内下载校验 Linux 版 LS 并提示登录一次 Google 账号。
+              </li>
+            </ol>
+
+            <div class="doc-callout is-warn">
+              <strong>代码存放位置提醒：</strong>请把项目源码放在 <strong>WSL 原生 Linux 目录</strong>（如 <code>~/code/my-app</code> 即 <code>/home/用户名/code/my-app</code>），<strong>不要</strong>放在 <code>/mnt/c/Users/...</code> 下。WSL2 跨文件系统访问 <code>/mnt/c</code> 的 I/O 慢一个数量级，且文件变更监听容易漏事件。
+            </div>
+
+            <h3 id="ssh-3step" class="guide-subhead">连接远程 Linux SSH 服务器（3 步免密）</h3>
+            <p class="guide-p">
+              AntiCode 内置纯 Rust SSH 客户端（<code>russh</code>），主机配置、专属密钥与指纹独立保存在软件私有目录，<strong>完全不读写本机 <code>~/.ssh</code></strong>（Windows 没装 OpenSSH 也能直接用）。
+            </p>
+
+            <div class="doc-callout">
+              <div class="doc-callout-title">前置检查：极简 Linux 镜像先补齐基础依赖</div>
+              <p>
+                远程主机在线拉取并运行 LS 需要 <code>curl</code>、<code>sha256sum</code>、<code>timeout</code>（由 <code>coreutils</code> 提供）、<code>openssl</code> 和 <code>python3</code>（3.8+），且 SSH 允许本地回环端口转发。极简镜像先登录服务器跑一行装齐：
+              </p>
+              <div class="code-block">
+                <div class="code-block-head">
+                  <span class="code-block-lang">Ubuntu / Debian</span>
+                  <button type="button" class="copy-btn">复制</button>
+                </div>
+                <pre><code>sudo apt-get update && sudo apt-get install -y curl coreutils openssl python3 ca-certificates</code></pre>
+              </div>
+              <div class="code-block">
+                <div class="code-block-head">
+                  <span class="code-block-lang">Fedora / CentOS / Rocky / AlmaLinux / RHEL</span>
+                  <button type="button" class="copy-btn">复制</button>
+                </div>
+                <pre><code>sudo dnf install -y curl coreutils openssl python3 ca-certificates || sudo yum install -y curl coreutils openssl python3 ca-certificates</code></pre>
+              </div>
+            </div>
+
+            <div class="step-stack">
+              <div class="step-card">
+                <div class="step-card-head">
+                  <span class="step-num-pill">STEP 1</span>
+                  <h4>添加 SSH 主机并复制软件专属公钥</h4>
+                </div>
+                <p class="guide-p">
+                  点左侧栏 <strong>客户端</strong> 旁的 <code>+</code>（<span class="ui-label">添加 SSH 主机</span>），依次填写 <strong>别名</strong>（如 <code>gpu-dev</code>，不能有空格也不能叫 <code>local</code>）、<strong>主机地址</strong>、<strong>端口</strong>（默认 <code>22</code>）和 <strong>用户名</strong>。<strong>认证方式</strong>选 <span class="ui-label">软件专属密钥</span>（推荐，软件自动生成 Ed25519 密钥；亦可选 <span class="ui-label">密码登录</span> 或 <span class="ui-label">自定义私钥</span>），点 <span class="ui-label">复制公钥</span> 拷出 <code>ssh-ed25519 AAAA...</code>，再点 <span class="ui-label">添加主机</span> 保存。（日后可在 <span class="ui-label">设置 → SSH 密钥与指纹</span> 随时查看。）
+                </p>
+              </div>
+
+              <div class="step-card">
+                <div class="step-card-head">
+                  <span class="step-num-pill">STEP 2</span>
+                  <h4>一行命令把公钥写进服务器（自带权限修复）</h4>
+                </div>
+                <p class="guide-p">
+                  先用现有终端登录远程服务器，把下面命令中的 <code>粘贴你刚才复制的公钥</code> 替换为整行 <code>ssh-ed25519 ...</code> 后回车执行。该命令同时把 <code>~/.ssh</code> 设为 <code>700</code>、<code>authorized_keys</code> 设为 <code>600</code>，防止 <code>sshd</code> 因权限过宽静默拒绝：
+                </p>
+                <div class="code-block">
+                  <div class="code-block-head">
+                    <span class="code-block-lang">在远程 Linux 服务器上执行</span>
+                    <button type="button" class="copy-btn">复制</button>
+                  </div>
+                  <pre><code>mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' '粘贴你刚才复制的公钥' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys</code></pre>
+                </div>
+              </div>
+
+              <div class="step-card">
+                <div class="step-card-head">
+                  <span class="step-num-pill">STEP 3</span>
+                  <h4>连接并核对 SHA-256 主机指纹</h4>
+                </div>
+                <p class="guide-p">
+                  回到 AntiCode 点击该主机并点 <span class="ui-label">连接主机</span>（或点设置卡片的 <span class="ui-label">测试连接</span>）。首次连接会弹出 <strong>确认 SSH 主机指纹</strong> 窗口展示密钥算法与 <strong>SHA-256 指纹</strong>，核对无误点 <span class="ui-label">信任并继续</span> 记入独立 <code>known_hosts</code>。连上后软件自动识别服务器 <code>x86_64</code> / <code>ARM64</code> 架构并拉取校验远端官方 LS。
+                </p>
+              </div>
+            </div>
+
+            <div class="doc-callout">
+              <strong>当前限制：</strong>内置 SSH 支持直连（专属密钥 / 密码 / 自定义私钥），暂不支持 <code>ProxyJump</code> 跳板机、<code>ProxyCommand</code> 与 SSH 主机证书。
+            </div>
+          </section>
+
+          <!-- ====================================================
+               SECTION 6: Remote Desktop Takeover & Mobile Link v2
+               ==================================================== -->
+          <section id="cross-device" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">06 · CROSS-DEVICE</span>
+              <h2>跨设备使用：公司连家里 &amp; 手机扫码互联</h2>
+            </div>
+
+            <!-- Part A: Remote Desktop Takeover -->
+            <h3 id="remote-desktop" class="guide-subhead">远程电脑接管（公司电脑连家里主力机 · TCP <code>47600</code>）</h3>
+            <p class="guide-p">
+              把主力项目、WSL2 和内网 SSH 都留在家里电脑，白天在公司打开 AntiCode 作为纯原生前端，通过 <strong>TLS 1.3 加密连接 + 证书 SHA-256 指纹钉扎</strong>直接接管家里主力机的全部环境、聊天、Git 与终端。
+            </p>
+
+            <div class="step-stack">
+              <div class="step-card">
+                <div class="step-card-head">
+                  <span class="step-num-pill">第 1 步</span>
+                  <h4>家里主力机开启接入</h4>
+                </div>
+                <p class="guide-p">
+                  家里电脑保持开机联网不休眠，进入 <span class="ui-label">设置 → 远程电脑</span>，找到「开放本机供远程连接（家里宿主机端）」卡片并打开 <span class="ui-label">启用远程电脑接入</span>，右上角胶囊变为 <code>监听中 :47600</code>（默认 <code>0.0.0.0</code> TCP 端口 <code>47600</code>）。修改端口、显示名称或外网/组网地址后记得点 <span class="ui-label">保存宿主配置</span>。
+                </p>
+              </div>
+            </div>
+
+            <!-- Method A: 3-Route Network Topology Card -->
+            <p class="guide-p"><strong>第 2 步：按网络条件打通两台电脑到 TCP <code>47600</code> 的链路（三选一）：</strong></p>
+            <div class="route-grid" aria-label="远程电脑接管 3 种网络打通路线">
+              <div class="route-card">
+                <div class="doc-card-head">
+                  <h4>路线 1 · 同局域网直连</h4>
+                  <span class="doc-badge">零配置</span>
+                </div>
+                <div class="route-path-mini"><span>笔记本</span><span>→</span><span>路由器</span><span>→</span><span>192.168.x.x:47600</span></div>
+                <p>
+                  两台电脑在同一 Wi-Fi / 路由器下无需额外工具，直接连家里卡片底部的 <strong>本机局域网监听地址</strong>（如 <code>192.168.1.25:47600</code>）。注意该地址出了家门在外网连不上。
+                </p>
+              </div>
+
+              <div class="route-card">
+                <div class="doc-card-head">
+                  <h4>路线 2 · 有公网 IP 端口映射</h4>
+                  <span class="doc-badge">路由器转发</span>
+                </div>
+                <div class="route-path-mini"><span>公司电脑</span><span>→</span><span>公网/DDNS :47600</span><span>→</span><span>家里主机</span></div>
+                <p>
+                  在家里路由器将外部 TCP <code>47600</code> 转发到主机内网 TCP <code>47600</code> 并放行防火墙；在家里 AntiCode 的 <strong>公网 / DDNS / 组网地址（可选）</strong> 填入 <code>公网IP或域名:47600</code> 并点 <span class="ui-label">保存宿主配置</span>。
+                </p>
+              </div>
+
+              <div class="route-card is-best">
+                <div class="doc-card-head">
+                  <h4>路线 3 · 无公网 IP 异地组网</h4>
+                  <span class="doc-badge accent">推荐 · 免改路由器</span>
+                </div>
+                <div class="route-path-mini"><span>公司电脑</span><span>⇄</span><span>Tailscale / ZeroTier</span><span>⇄</span><span>100.x.y.z:47600</span></div>
+                <p>
+                  家用宽带无公网 IP 时最省心：两台电脑装免费 <strong>Tailscale</strong> 或 <strong>ZeroTier</strong> 登同一账号，直接连家里电脑的虚拟 IP（如 <code>100.64.0.5:47600</code>），并把该地址填入宿主机配置保存。
+                </p>
+              </div>
+            </div>
+
+            <div class="step-stack">
+              <div class="step-card">
+                <div class="step-card-head">
+                  <span class="step-num-pill">第 3 步</span>
+                  <h4>生成 8 位一次性配对码并在公司端连入</h4>
+                </div>
+                <p class="guide-p">
+                  在家里点 <span class="ui-label">生成一次性配对码（10 分钟有效）</span>，推荐直接点 <span class="ui-label">复制完整连接码</span>（已打包地址、TLS 证书指纹与一次性配对码）：
+                </p>
+                <div class="pair-preview" aria-label="一次性配对码与完整连接码格式示意">
+                  <div>
+                    <div class="pair-code-box">7K9P-3MX2</div>
+                    <span class="pair-sub-code">格式示意：anticode://connect?d=...</span>
+                  </div>
+                  <span class="mock-status-pill is-ok">10 分钟有效 · TLS 1.3 指纹固定</span>
+                </div>
+                <ul class="guide-list">
+                  <li>
+                    <strong>公司端接入：</strong>进入 <span class="ui-label">设置 → 远程电脑</span>（或点顶栏左上角 <code>本机</code> 胶囊 → <span class="ui-label">连接新远程电脑 / 管理共享…</span>），在「连接远程 AntiCode（公司端）」点 <span class="ui-label">粘贴完整连接码</span> 粘入 <code>anticode://connect?d=...</code>，点 <span class="ui-label">一键配对并连接</span>；也可在 <span class="ui-label">输入 IP:端口 + 配对码</span> 手动填 <code>IP:47600</code>、8 位码及 <strong>TLS 证书指纹</strong> 后点 <span class="ui-label">配对并连接家里 AntiCode</span>。
+                  </li>
+                  <li>
+                    <strong>日常一键切换：</strong>绑定后存入「已保存的远程电脑（免配对码一键直连）」，以后点 <span class="ui-label">一键连接</span> 秒连。顶栏胶囊显示绿点 <code>远程 · &lt;家里主机名&gt;</code>，点击可随时 <span class="ui-label">切回本机</span>（或设置页点 <span class="ui-label">断开并切回本机</span>），菜单底部可设启动偏好（<strong>每次询问 / 延续上次 / 始终本机</strong>）；不再使用时在家里「已授权的远端电脑」点 <span class="ui-label">撤销权限</span>。
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            <!-- Part B: Mobile Link v2 (BaoCode) -->
+            <h3 id="mobile-link" class="guide-subhead">手机互联（BaoCode Link v2 扫码配对 · UDP <code>47500</code>）</h3>
+            <p class="guide-p">
+              离开工位开会或通勤时，用手机扫码绑定电脑端 AntiCode，基于 Rust 原生 Iroh（端到端加密 QUIC）随时看进度、点审批、撤销 Diff 或发下一条指令。
+            </p>
+
+            <!-- Prominent BaoCode Pre-step & Appreciation Card -->
+            <div class="baocode-banner" role="region" aria-label="下载 BaoCode 手机客户端与开源致谢">
+              <div class="baocode-banner-head">
+                <h4>前置步骤：下载 BaoCode 手机客户端 · 致谢 BaoCode</h4>
+                <span class="doc-badge ok">Android APK · iOS TestFlight</span>
+              </div>
+              <p>
+                AntiCode 没有单独打包手机 App，直接复用开源项目 <strong>BaoCode</strong> 的手机客户端、<code>BaoCode Link v2</code> 协议与默认社区中继节点。使用手机互联前请先从 BaoCode 官网安装移动客户端（也可在 AntiCode <span class="ui-label">设置 → 手机互联</span> 里直接打开官网或复制下载链接发到手机）。感谢 BaoCode 团队开源贡献，欢迎前往原仓库点 Star 支持。
+              </p>
+              <div class="baocode-actions">
+                <a class="btn-doc-primary" href="https://baocode.dev" target="_blank" rel="noopener noreferrer">前往 BaoCode 官网下载手机 App ↗</a>
+                <a class="btn-doc-secondary" href="https://github.com/baocode-dev/baocode" target="_blank" rel="noopener noreferrer">BaoCode GitHub 仓库 ↗</a>
+              </div>
+            </div>
+
+            <div class="doc-grid-3">
+              <div class="doc-card is-recommended">
+                <div class="doc-card-head">
+                  <h4>自动（直连优先 + 中继兜底）</h4>
+                  <span class="doc-badge ok">默认推荐</span>
+                </div>
+                <p>
+                  同 Wi-Fi 自动走局域网 UDP <code>47500</code> 直连；切 4G/5G 外网时先 P2P 打洞，打不通自动走 BaoCode 加密中继。全程端到端加密，中继节点只转发密文包，看不到任何对话与代码明文。
+                </p>
+              </div>
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>仅直连（无中继）</h4>
+                  <span class="doc-badge">零外网中继</span>
+                </div>
+                <p>
+                  不连接外部中继，仅允许同 Wi-Fi 局域网直连，或自配路由器公网 UDP <code>47500</code> 端口映射并填写 <strong>公网直连地址（可选）</strong>。
+                </p>
+              </div>
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>自定义中继</h4>
+                  <span class="doc-badge">私有部署</span>
+                </div>
+                <p>
+                  直连优先，打洞受限时走自建 Iroh 中继：在 <strong>自定义中继服务器列表（每行一个 URL）</strong> 填入私有 <code>https://...</code> 地址。
+                </p>
+              </div>
+            </div>
+
+            <p class="guide-p">
+              <strong>配对步骤：</strong>进入 <span class="ui-label">设置 → 手机互联</span> 打开 <span class="ui-label">启用手机互联</span>（状态变为 <code>已就绪</code> 或 <code>局域网直连就绪</code>；改过网络策略记得点 <span class="ui-label">保存网络配置</span>），点击 <span class="ui-label">生成配对二维码</span>（10 分钟有效，也可点 <span class="ui-label">复制配对链接</span> 复制 <code>baocode://pair?d=...</code>），用手机 BaoCode App 点 <span class="ui-label">添加电脑 / 扫码配对</span> 扫描：
+            </p>
+
+            <!-- Method A High-Fidelity 12-Digit Security Code Card -->
+            <div class="security-code-card" aria-label="12 位安全码双端核对示意">
+              <div class="security-code-top">
+                <strong>肉眼核对电脑与手机上的 12 位安全码完全一致</strong>
+                <span class="mock-status-pill is-ok">防中间人校验 · 4 组 3 位数字</span>
+              </div>
+              <div class="digit-groups" aria-hidden="true">
+                <div class="digit-group">482</div>
+                <div class="digit-group">917</div>
+                <div class="digit-group">305</div>
+                <div class="digit-group">641</div>
+              </div>
+              <div class="security-code-foot">
+                <span>确认两端数字一致后点击确认完成绑定</span>
+                <span class="mock-btn primary">安全码一致，允许配对</span>
+              </div>
+            </div>
+
+            <ul class="guide-list">
+              <li><strong>绑定后手机端能做什么：</strong>切换查看电脑已连的本机、WSL2 与远程 SSH 项目和实时对话，继续发消息、换模型与看剩余额度；</li>
+              <li>远程批准或拒绝工具命令、回答 <code>ask_question</code> 选择题；浏览代码与 Diff，改歪了可一键撤销 Diff；实时看 Swarm 成员状态、消息板与后台任务胶囊。</li>
+            </ul>
+          </section>
+
+          <!-- ====================================================
+               SECTION 7: Themes, Plugins, Usage, Swarm & Updates
+               ==================================================== -->
+          <section id="themes-updates" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">07 · PLUGINS &amp; UPDATES</span>
+              <h2>主题壁纸插件、用量配额、3D Swarm 与自动更新</h2>
+              <p class="section-intro">
+                基础明暗模式、编辑器等宽字体（如 JetBrains Mono 编程连字）和终端 Nerd Font 样式在 <span class="ui-label">设置 → 外观与编辑器</span> 调整；整套配色壁纸、3D 蜂群皮肤与双通道自动更新则由内置插件商店与更新器管理。
+              </p>
+            </div>
+
+            <!-- Side-by-side Usage & Swarm Real Shots -->
+            <div class="dual-shots">
+              <figure class="doc-figure">
+                <div class="doc-figure-bar">
+                  <span><strong>用量概览与模型池额度</strong></span>
+                  <button type="button" class="zoom-btn" data-lightbox-btn>放大 ⤢</button>
+                </div>
+                <div
+                  class="shot-stage"
+                  role="button"
+                  tabindex="0"
+                  aria-label="点击放大查看用量概览截图"
+                  data-lightbox-trigger
+                  data-light-src="assets/shots/usage-light.webp"
+                  data-dark-src="assets/shots/usage-dark.webp"
+                  data-caption="用量概览：Claude / Gemini 5 小时与周限额、缓存保活开关、自动压缩阈值与费用统计"
+                  data-alt="AntiCode 用量概览实拍截图"
+                >
+                  <img class="theme-img-light" src="assets/shots/usage-light.webp" width="1440" height="900" loading="lazy" alt="AntiCode 浅色用量概览：模型池 5 小时与周限额、缓存保活与费用统计" />
+                  <img class="theme-img-dark" src="assets/shots/usage-dark.webp" width="1440" height="900" loading="lazy" alt="AntiCode 暗色用量概览：模型池 5 小时与周限额、缓存保活与费用统计" />
+                </div>
+                <figcaption class="doc-figcaption">同步各模型池 5h / 周剩余额度、缓存命中率、自动压缩阈值与费用明细。</figcaption>
+              </figure>
+
+              <figure class="doc-figure">
+                <div class="doc-figure-bar">
+                  <span><strong>原生 3D Swarm 协作蜂群</strong></span>
+                  <button type="button" class="zoom-btn" data-lightbox-btn>放大 ⤢</button>
+                </div>
+                <div
+                  class="shot-stage"
+                  role="button"
+                  tabindex="0"
+                  aria-label="点击放大查看 3D Swarm 截图"
+                  data-lightbox-trigger
+                  data-light-src="assets/shots/swarm-light.webp"
+                  data-dark-src="assets/shots/swarm-dark.webp"
+                  data-caption="原生 3D Swarm：体素蜂巢空间、多成员并行状态、协作概览与消息板"
+                  data-alt="AntiCode 原生 3D Swarm 实拍截图"
+                >
+                  <img class="theme-img-light" src="assets/shots/swarm-light.webp" width="1440" height="900" loading="lazy" alt="AntiCode 浅色 3D Swarm 界面：体素蜂巢空间与多成员状态" />
+                  <img class="theme-img-dark" src="assets/shots/swarm-dark.webp" width="1440" height="900" loading="lazy" alt="AntiCode 暗色 3D Swarm 界面：体素蜂巢空间与多成员状态" />
+                </div>
+                <figcaption class="doc-figcaption">点击 3D 空间中的任意蜜蜂可直接查看该成员的独立对话，并支持安装皮肤插件。</figcaption>
+              </figure>
+            </div>
+
+            <h3 id="plugins-themes" class="guide-subhead">官方签名插件一键安装（<code>设置 → 桌面插件 → 发现插件</code>）</h3>
+            <p class="guide-p">
+              切换到 <span class="ui-label">发现插件</span> 标签页（官方包均带 <span class="ui-label">含官方签名</span> 标记），点击右侧 <span class="ui-label">安装 v...</span>，在确认窗勾选权限后点 <span class="ui-label">验签并安装</span>——Rust 后端校验 SHA-256 摘要与 <code>minisign</code> 官方数字签名通过后自动启用。
+            </p>
+
+            <div class="doc-grid-2">
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>主题与壁纸</h4>
+                  <code>com.antigravity.optics</code>
+                </div>
+                <p>
+                  在右侧 <strong>插件配置面板</strong> 可视化卡片区点选整套双模配色（联动 Monaco 编辑器与终端），或在壁纸工作台点 <span class="ui-label">上传本地图片</span>（<span class="ui-label">我的壁纸</span> 卡片）自动提取主色生成 <strong>智能吸色</strong> 方案，并微调 <strong>壁纸显影度</strong>、<strong>背景柔焦度</strong>、<strong>表面不透明度（低值透出壁纸）</strong> 与 <strong>毛玻璃模糊强度</strong>。
+                </p>
+                <div class="theme-swatch-row" aria-label="内置主题卡片名">
+                  <span class="theme-swatch"><i class="swatch-dot swatch-native"></i>原生跟随</span>
+                  <span class="theme-swatch"><i class="swatch-dot swatch-aurora"></i>极光琉璃</span>
+                  <span class="theme-swatch"><i class="swatch-dot swatch-dusk"></i>黑金暮影</span>
+                  <span class="theme-swatch"><i class="swatch-dot swatch-wave"></i>神奈川浪</span>
+                  <span class="theme-swatch"><i class="swatch-dot swatch-pine"></i>苍松雾林</span>
+                  <span class="theme-swatch"><i class="swatch-dot swatch-wallpaper"></i>我的壁纸（智能吸色）</span>
+                </div>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>蜂巢圣诞皮肤</h4>
+                  <code>com.antigravity.swarm-christmas</code>
+                </div>
+                <p>
+                  零特殊权限要求。启用后打开右侧工作台 <strong>Swarm</strong> 面板，3D 蜂群换上体素圣诞树、小雪人、花环彩灯蜂巢、戴圣诞帽与驯鹿角的蜜蜂，传话投递变为圣诞礼盒或闪光雪球。插件面板可调 <strong>圣诞氛围预设</strong>（默认 <span class="ui-label">跟随明暗</span>）、<strong>飘雪强度</strong> 与 <strong>传话投递外观</strong>。
+                </p>
+                <p>
+                  <strong>导入第三方 / 本地开发插件：</strong>在 <span class="ui-label">已安装</span> 页展开 <span class="ui-label">本地安装与开发挂载</span>，拖入 <code>.agplugin</code> / <code>.zip</code> 点 <span class="ui-label">检查并安装</span>，或填含 <code>plugin.json</code> 的本地目录点 <span class="ui-label">挂载开发目录</span>。
+                </p>
+              </div>
+            </div>
+
+            <h3 id="auto-updates" class="guide-subhead">检查客户端更新与双通道选择（<code>设置 → 桌面与更新</code>）</h3>
+            <div class="doc-grid-2">
+              <div class="doc-card is-recommended">
+                <div class="doc-card-head">
+                  <h4>正式版（stable）</h4>
+                  <span class="doc-badge ok">主力开发推荐</span>
+                </div>
+                <p>
+                  在「应用版本与更新」卡片的 <strong>更新通道</strong> 中选择。只接收正式发布的稳定版本；从测试版切回 <code>stable</code> 无需卸载重装，下个更高版本号正式版发布时自动平顺回轨。
+                </p>
+              </div>
+
+              <div class="doc-card">
+                <div class="doc-card-head">
+                  <h4>测试版（dev）</h4>
+                  <span class="doc-badge accent">抢先体验新特性</span>
+                </div>
+                <p>
+                  提前收到最新功能与修复的 <code>dev</code> 测试版（遇到更高版本正式版同样接收）。点 <span class="ui-label">检查更新</span> / <span class="ui-label">重新检查</span> 展示中文更新说明：支持应用内签名更新的平台点 <span class="ui-label">安装并重启</span>，未签名平台点 <span class="ui-label">前往 GitHub Releases 下载</span> 覆盖安装，所有配置、密钥和历史均保留。
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- ====================================================
+               SECTION 8: Troubleshooting with Real-Time Filter
+               ==================================================== -->
+          <section id="troubleshooting" class="guide-section">
+            <div class="section-header">
+              <span class="section-kicker">08 · TROUBLESHOOTING</span>
+              <h2>常见问题排障速查</h2>
+              <p class="section-intro">
+                按「症状 → 原因 → 解决步骤」整理。直接在下方输入关键词（如 <code>代理</code>、<code>SSH</code>、<code>双开</code>、<code>内核</code>、<code>额度</code>、<code>丢失</code> 或 <code>macOS</code>）实时筛选。
+              </p>
+            </div>
+
+            <div class="trouble-toolbar">
+              <div class="trouble-search-row">
+                <div class="trouble-search-box">
+                  <svg class="trouble-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="M21 21l-4.35-4.35" />
+                  </svg>
+                  <input
+                    id="trouble-search"
+                    class="trouble-search-input"
+                    type="search"
+                    placeholder="输入关键词筛选：代理、SSH、双开、内核、额度、GetStatus、macOS…"
+                    autocomplete="off"
+                    aria-label="按关键词筛选常见排障条目"
+                  />
+                  <button type="button" id="trouble-clear" class="trouble-clear-btn" aria-label="清空搜索" hidden>×</button>
+                </div>
+                <span class="trouble-count" id="trouble-count" aria-live="polite">共 8 条排障</span>
+              </div>
+              <div class="trouble-chips" role="group" aria-label="快捷排障关键词">
+                <button type="button" class="trouble-chip is-active" data-filter-query="">全部</button>
+                <button type="button" class="trouble-chip" data-filter-query="内核">内核 / 卡顿</button>
+                <button type="button" class="trouble-chip" data-filter-query="双开">共享 / 双开</button>
+                <button type="button" class="trouble-chip" data-filter-query="代理">登录 / 代理</button>
+                <button type="button" class="trouble-chip" data-filter-query="SSH">SSH 认证与转发</button>
+                <button type="button" class="trouble-chip" data-filter-query="额度">额度 / 缓存</button>
+                <button type="button" class="trouble-chip" data-filter-query="丢失">找回历史会话</button>
+              </div>
+            </div>
+
+            <!-- macOS Gatekeeper Contextual Shortcut (shows when typing macOS / Gatekeeper / 损坏) -->
+            <div class="trouble-macos-hint" id="trouble-macos-hint" hidden>
+              <span>在找 macOS「无法验证开发者 / 已损坏」放行方法？第 1 节已提供 <code>xattr -cr</code> 一行命令与系统设置路径。</span>
+              <a class="trouble-macos-jump" id="trouble-macos-jump" href="#install">跳到第 1 节 macOS 放行 →</a>
+            </div>
+
+            <div class="trouble-list" id="trouble-list">
+              <!-- Trouble 1 -->
+              <details class="trouble-item" open data-keywords="连接中 启动中 内核 失败 变慢 卡顿 内存 RSS 冲突 双开 平滑重启 app.log 诊断">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">01</span>
+                    <span>状态一直停在「连接中 / 启动中」、内核启动失败，或长时运行后响应变慢</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>官方客户端占用了共享数据目录；目标环境缺少依赖或端口握手异常；或连续多轮高强度对话后 <code>language_server</code> 进程常驻内存（RSS）膨胀。
+                  </div>
+                  <ol class="guide-list">
+                    <li>先看主界面是否弹出共享目录冲突提示：若官方 Antigravity 在后台运行，关掉它，或去 <span class="ui-label">设置 → 客户端与语言服务器</span> 把 <strong>数据目录</strong> 切为 <strong>独立隔离目录（antigravity-desktop）</strong> 后重连。</li>
+                    <li>打开 <span class="ui-label">设置 → 运行诊断</span>，顶部选定出问题的主机，切到 <span class="ui-label">运行日志</span> 页签把级别筛成 <code>error</code> 或 <code>warn</code> 查看 <code>app.log</code> 最后的报错（去 GitHub 提 Issue 时可点右上角 <span class="ui-label">一键复制诊断报告</span>，注意检查并去除敏感凭据）。</li>
+                    <li>若是已连上但越用越慢、内存超过 1.5 GB / 3.0 GB：在 <span class="ui-label">设置 → 运行诊断</span> 切到 <span class="ui-label">语言服务器内存守护</span> 页签，确认无正在输出的对话流后点 <span class="ui-label">平滑重启 LS（深度回血）</span> → <span class="ui-label">立即重启</span>，无需关窗即可释放内存并重连。</li>
+                  </ol>
+                </div>
+              </details>
+
+              <!-- Trouble 2 -->
+              <details class="trouble-item" data-keywords="内核 LS 版本 新版 回滚 v2.43.0 模型列表 刷不出 对话异常 RPC">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">02</span>
+                    <span>尝鲜或切换了新版内核（LS）后报错、模型列表刷不出或对话异常</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>客户端直连官方版本相关的私有 RPC 接口，未经实测的实验新版 LS 可能改动了接口字段。
+                  </div>
+                  <ol class="guide-list">
+                    <li>切换版本自带启动健康检查：若新内核连启动握手都没过，会自动回滚到上一个可用版本。</li>
+                    <li>若能启动但聊天报错，去 <span class="ui-label">设置 → 客户端与语言服务器</span>，在对应主机卡片的「内核版本」行点 <span class="ui-label">切换 / 管理版本</span>。</li>
+                    <li>在 <strong>版本选择</strong> 列表找到已实测推荐版本（如 <code>v2.43.0</code>，或此前正常的本地副本），点右侧 <span class="ui-label">切换到此版本</span>（未下载则点 <span class="ui-label">下载并启用</span>）自动平滑退回。</li>
+                  </ol>
+                </div>
+              </details>
+
+              <!-- Trouble 3 -->
+              <details class="trouble-item" data-keywords="登录 Google 回调 localhost 127.0.0.1 代理 TUN 虚拟网卡 授权码 没反应">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">03</span>
+                    <span>点击 Google 登录后浏览器打不开 <code>localhost</code>，或网页授权完了客户端没反应</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>代理软件的 TUN 虚拟网卡或全局规则劫持了 <code>127.0.0.1</code> / <code>localhost</code> 本地回环地址；或在另一台设备/隔离容器浏览器里打开了登录链接。
+                  </div>
+                  <ol class="guide-list">
+                    <li>在浏览器完成 Google 授权后，复制页面给出的授权码（若跳到打不开的 <code>http://localhost:...</code> 页面，直接全选复制地址栏里整串 <code>http://localhost:...</code> 链接）。</li>
+                    <li>
+                      回到 AntiCode 粘贴提交：主界面 <strong>登录 Antigravity</strong> 页粘进下方 <span class="ui-label">授权码或回调链接</span> 点 <span class="ui-label">完成登录</span>；设置页 <strong>登录 Google 账号</strong> 弹窗先点底部 <span class="ui-label">浏览器无法自动回调？改用粘贴授权码</span>，再粘进 <span class="ui-label">第 2 步：粘贴回调链接或授权码</span> 点 <span class="ui-label">完成登录</span>。
+                    </li>
+                    <li>长期建议把 <code>127.0.0.1</code> 与 <code>localhost</code> 加入代理软件的直连绕过列表。</li>
+                  </ol>
+                </div>
+              </details>
+
+              <!-- Trouble 4 -->
+              <details class="trouble-item" data-keywords="SSH 公钥 authorized_keys 认证失败 权限 chmod SELinux restorecon 免密">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">04</span>
+                    <span>远程 SSH 已经把公钥写进 <code>authorized_keys</code>，点连接还是报认证失败</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>Linux <code>sshd</code> 对权限极其严格——只要 <code>~</code>、<code>~/.ssh</code> 或 <code>~/.ssh/authorized_keys</code> 允许同组/其他用户写入（如 <code>777</code>、<code>775</code>、<code>664</code>），<code>sshd</code> 会直接拒绝免密；或粘贴公钥时断行、选错认证方式/用户名。
+                  </div>
+                  <ol class="guide-list">
+                    <li>去 <span class="ui-label">设置 → SSH 密钥与指纹</span> 核对「软件专属 Ed25519 公钥」末尾特征是否与服务器一致，并确认主机 <strong>认证方式</strong> 为 <span class="ui-label">软件专属密钥</span> 且用户名无误。</li>
+                    <li>登录远程服务器执行标准权限收紧命令：</li>
+                  </ol>
+                  <div class="code-block">
+                    <div class="code-block-head">
+                      <span class="code-block-lang">修复远程主机 SSH 目录与公钥权限</span>
+                      <button type="button" class="copy-btn">复制</button>
+                    </div>
+                    <pre><code>chmod go-w ~ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys</code></pre>
+                  </div>
+                  <p class="guide-p">
+                    开启了 SELinux 的 CentOS / RHEL 系发行版，再补跑一句修复安全上下文：<code>restorecon -Rv ~/.ssh</code>。
+                  </p>
+                </div>
+              </details>
+
+              <!-- Trouble 5 -->
+              <details class="trouble-item" data-keywords="SSH 远程 Linux 下载 慢 超时 离线 内网 LS 内核 自定义路径 scp">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">05</span>
+                    <span>远程 Linux 主机在线下载 LS 很慢、超时失败，或内网服务器不通外网</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>服务器访问海外官方更新源网络不稳、内网隔离，或缺少 <code>curl</code> / <code>sha256sum</code> 等基础命令。
+                  </div>
+                  <ol class="guide-list">
+                    <li>若提示缺少命令，先按第 5 节装齐 <code>curl</code>、<code>coreutils</code>、<code>openssl</code> 与 <code>python3</code>。</li>
+                    <li><strong>方法 A（复用服务器上已有的官方服务端）：</strong>机器曾装过 <code>~/.antigravity-hub-server</code> 或 <code>~/.antigravity-ide-server</code> 时，打开 <span class="ui-label">设置 → 客户端与语言服务器 → 切换 / 管理版本</span>，在「从官方客户端复用（免下载）」点 <span class="ui-label">复制并启用</span>。</li>
+                    <li><strong>方法 B（本机下载后手动传上去指定路径）：</strong>把对应架构（<code>x86_64</code> / <code>arm64</code>）的 <code>language_server</code> 通过 <code>scp</code> / <code>sftp</code> 传到如 <code>~/anticode-bin/language_server</code> 并执行 <code>chmod +x ~/anticode-bin/language_server</code>；在 <span class="ui-label">切换 / 管理版本</span> 抽屉最底部展开 <strong>高级：自定义内核路径</strong>，填入绝对路径点 <span class="ui-label">保存</span> 后重连。（注：离线导入内核后，正常聊天仍需服务器能访问上游模型接口。）</li>
+                  </ol>
+                </div>
+              </details>
+
+              <!-- Trouble 6 -->
+              <details class="trouble-item" data-keywords="SSH 测试连接 成功 GetStatus 失败 端口转发 AllowTcpForwarding sshd_config">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">06</span>
+                    <span>远程 SSH「测试连接」提示成功，但正式连接卡在获取状态（<code>GetStatus</code>）失败</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong><code>测试连接</code> 只校验 SSH 登录认证，正式驱动 LS 需经 SSH Direct TCP Forwarding 隧道访问远端 <code>127.0.0.1</code> 回环端口；部分加固服务器在 <code>/etc/ssh/sshd_config</code> 禁用了 <code>AllowTcpForwarding</code>。
+                  </div>
+                  <p class="guide-p">
+                    <strong>解决步骤：</strong>在远程服务器编辑 <code>/etc/ssh/sshd_config</code>，确认 <code>AllowTcpForwarding yes</code>（或 <code>AllowTcpForwarding local</code>）未被设为 <code>no</code>，执行 <code>sudo systemctl reload sshd</code> 后回到 AntiCode 重连。
+                  </p>
+                </div>
+              </details>
+
+              <!-- Trouble 7 -->
+              <details class="trouble-item" data-keywords="长对话 上下文 额度 消耗快 compact 压缩 缓存 保活 256K 512K">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">07</span>
+                    <span>单个长对话聊久了上下文越来越大，额度掉得比平时快</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>历史累积到数十万 Token 后每轮都要携带庞大上下文；若两次提问间隔超过约 5 分钟，云端前缀缓存冷却失效后重算也会消耗更多额度。
+                  </div>
+                  <ol class="guide-list">
+                    <li><strong>立即给当前会话瘦身：</strong>在输入框发斜杠命令 <code>/compact</code> 回车，把前文压缩为结构化摘要释放窗口（切新任务时更推荐直接按 <kbd>⌘N</kbd> / <kbd>Ctrl+N</kbd> 新开对话）。</li>
+                    <li><strong>开启自动压缩与缓存保活：</strong>前往 <span class="ui-label">设置 → 对话与工作流</span> 的「上下文与缓存保护」区域，将 <strong>自动压缩阈值 (Auto-Compact)</strong> 设为 <code>256K</code> 或 <code>512K</code>，并打开 <strong>Prompt 缓存保活 (Cache Keepalive)</strong> 开关减少 5 分钟缓存失效。</li>
+                  </ol>
+                </div>
+              </details>
+
+              <!-- Trouble 8 -->
+              <details class="trouble-item" data-keywords="丢失 找不到 项目 对话 历史 归档 隐藏 双开 孤立会话 找回 索引快照">
+                <summary>
+                  <span class="trouble-summary-left">
+                    <span class="trouble-idx">08</span>
+                    <span>左侧边栏里之前聊过的项目或某条历史对话找不到了</span>
+                  </span>
+                </summary>
+                <div class="trouble-body">
+                  <div class="trouble-cause">
+                    <strong>常见原因：</strong>误点过「从列表隐藏项目」或「归档会话」；切换过共享官方目录 / 独立隔离目录（两边记录分开存）；或索引异常导致磁盘上的历史文件成了孤立会话。
+                  </div>
+                  <ol class="guide-list">
+                    <li>先按 <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> 全局搜索关键词；检查左侧栏底部 <span class="ui-label">已归档</span> 分组，点开可 <span class="ui-label">取消归档</span>。</li>
+                    <li>整个项目不见时，去 <span class="ui-label">设置 → 桌面与更新</span> 的「已隐藏项目管理」点 <span class="ui-label">恢复显示</span>；并到 <span class="ui-label">设置 → 客户端与语言服务器</span> 确认该主机的 <strong>数据目录</strong> 模式与之前一致（共享 vs 隔离）。</li>
+                    <li>若仍找不到，去 <span class="ui-label">设置 → 运行诊断</span> 切到 <span class="ui-label">孤立会话找回</span> 点 <span class="ui-label">重新扫描</span>，扫描磁盘残留会话文件后可点 <span class="ui-label">打开会话</span> 或 <span class="ui-label">导出 Markdown</span>（平时也可点 <span class="ui-label">立即生成索引快照</span> 留存备份）。</li>
+                  </ol>
+                </div>
+              </details>
+            </div>
+
+            <div class="trouble-empty" id="trouble-empty" hidden>
+              没有匹配该关键词的排障条目。试试搜索 <code>内核</code>、<code>代理</code>、<code>SSH</code>、<code>双开</code>、<code>额度</code>，或前往
+              <a href="https://github.com/ZhuAndiliba/anticode/issues" target="_blank" rel="noopener noreferrer">GitHub Issues ↗</a>
+              提交你的诊断日志。
+            </div>
+          </section>
+
+          <!-- Bottom Next Steps -->
+          <section class="guide-next-bar" aria-label="下一步">
+            <div class="guide-next-title">下一步</div>
+            <div class="guide-next-grid">
+              <a class="guide-next-card" href="index.html">
+                <span>HOME · 交互体验</span>
+                <strong>返回官网首页体验沙箱</strong>
+                <small>在浏览器里体验工作台、3D Swarm、用量与多宿主连接图</small>
+              </a>
+              <a class="guide-next-card" href="index.html#download">
+                <span>DOWNLOAD · 5 平台</span>
+                <strong>下载对应平台安装包</strong>
+                <small>macOS / Windows / Linux 全平台安装包与自动更新</small>
+              </a>
+              <a class="guide-next-card" href="https://github.com/ZhuAndiliba/anticode/issues" target="_blank" rel="noopener noreferrer">
+                <span>FEEDBACK · 开源社区</span>
+                <strong>提交 Issue 反馈问题 ↗</strong>
+                <small>附上「运行诊断 → 一键复制诊断报告」可加速定位</small>
+              </a>
+            </div>
+          </section>
+        </article>
+      </div>
+    </main>
+
+    <!-- Shared Footer (Consistent with index.html) -->
+    <footer class="site-footer">
+      <div class="wrap">
+        <div class="footer-inner">
+          <a class="brand" href="index.html">
+            <img src="assets/icon.svg" width="24" height="24" alt="" />
+            <span>AntiCode</span>
+          </a>
+          <div class="footer-links">
+            <a href="https://github.com/ZhuAndiliba/anticode" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a href="guide.html">使用教程</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/releases" target="_blank" rel="noopener noreferrer">发布下载</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/issues" target="_blank" rel="noopener noreferrer">反馈问题</a>
+            <a href="https://github.com/ZhuAndiliba/anticode/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0 协议</a>
+          </div>
+        </div>
+        <div class="footer-thanks">
+          <span class="footer-thanks-label">开源致谢</span>
+          <p>
+            致谢开源项目 <a href="https://github.com/baocode-dev/baocode" target="_blank" rel="noopener noreferrer">BaoCode</a>（<a href="https://baocode.dev" target="_blank" rel="noopener noreferrer">baocode.dev</a>）—— AntiCode 手机互联基于其 <code>BaoCode Link v2</code> 协议并直接复用 BaoCode 手机客户端，部分桌面交互设计亦受其启发；手机端 App（Android APK / iOS TestFlight）请前往 <a href="https://baocode.dev" target="_blank" rel="noopener noreferrer">BaoCode 官网</a>下载，欢迎支持原项目。
+          </p>
+        </div>
+        <p class="footer-disclaimer">
+          AntiCode 是非官方独立开源项目，与 Google 或 Antigravity 官方团队无隶属、合作或背书关系。Antigravity 名称及相关商标归其各自所有者所有。
+        </p>
+      </div>
+    </footer>
+
+    <!-- Lightweight Accessible Image Lightbox -->
+    <div class="guide-lightbox" id="guide-lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" hidden>
+      <div class="lightbox-dialog">
+        <div class="lightbox-head">
+          <div class="lightbox-meta">
+            <span class="lightbox-theme-tag" id="lightbox-theme-tag">浅色实拍</span>
+            <span class="lightbox-caption" id="lightbox-caption">AntiCode 界面实拍截图</span>
+          </div>
+          <button type="button" class="lightbox-close" id="lightbox-close">关闭 (Esc)</button>
+        </div>
+        <div class="lightbox-body">
+          <img id="lightbox-img" src="assets/shots/workspace-light.webp" alt="AntiCode 界面实拍截图" />
+        </div>
+      </div>
+    </div>
+
+    <script src="guide.js" defer></script>
+  </body>
+</html>

@@ -5,7 +5,7 @@
 <p align="center">非官方开源客户端 · macOS / Windows / Linux 全 5 平台 · GPL-3.0</p>
 <p align="center">
   <a href="https://zhuandiliba.github.io/anticode/">项目官网</a> ·
-  <a href="docs/user-guide.md">使用教程</a> ·
+  <a href="https://zhuandiliba.github.io/anticode/guide.html">在线教程</a> ·
   <a href="https://github.com/ZhuAndiliba/anticode/releases/latest">下载客户端</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="https://github.com/ZhuAndiliba/anticode/issues">反馈问题</a>
@@ -87,7 +87,7 @@ sudo apt install ./AntiCode_*_amd64.deb
 
 ## 快速开始
 
-首次安装或配置遇到问题，可先查看 [完整使用与排障教程](docs/user-guide.md)（含 macOS 放行、与官方客户端双开、SSH 免密、异地组网接管与常见报错排查）。
+首次安装或配置遇到问题，可先查看 [在线图文教程（推荐）](https://zhuandiliba.github.io/anticode/guide.html) 或仓库内 [Markdown 版](docs/user-guide.md)（含 macOS 放行、与官方客户端双开、SSH 免密、异地组网接管与常见报错排查）。
 
 ### 1. 准备目标环境与语言服务器（LS）
 
@@ -194,7 +194,7 @@ plugins/swarm-christmas-skin/  官方 3D 蜂群圣诞皮肤插件（Swarm 皮肤
 examples/hello-plugin/         最小桌面插件开发与故障隔离示例
 scripts/                       插件打包与注册表、UI Token 校验、发布说明生成与 Swarm 演示脚本
 docs/                          新手使用教程（user-guide.md）、LS RPC 清单、桌面 UX 规划、工作台升级与 3D Swarm 文档
-website/                       零构建依赖静态官网（部署至 GitHub Pages）
+website/                       零构建依赖静态官网与独立图文教程页（guide.html，部署至 GitHub Pages）
 .github/                       中文 Issue / PR 模板与 Actions（release.yml / release-plugin.yml / pages.yml）
 ```
 
