@@ -1,0 +1,163 @@
+/* ==========================================================================
+   Settings -> Notifications Tab
+   Strictly consumes tokens.css variables & .ag-* primitives (zero lint:ui).
+   ========================================================================== */
+
+.notif-subgroup,
+.notif-when-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.notif-subgroup.is-disabled,
+.notif-when-block.is-disabled {
+  opacity: 0.54;
+}
+
+.notif-event-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.notif-event-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+}
+
+.notif-event-row + .notif-event-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.notif-event-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.notif-event-info strong {
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.notif-event-info span {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.notif-when-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.notif-when-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1-5);
+  text-align: left;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.notif-when-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.notif-when-card:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.notif-when-card.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-xs);
+}
+
+.notif-when-card:disabled {
+  cursor: not-allowed;
+}
+
+.notif-when-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.notif-when-card-head strong {
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.notif-when-card.active .notif-when-card-head strong {
+  color: var(--accent);
+}
+
+.notif-when-card-desc {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.notif-sound-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.notif-sound-select {
+  width: 240px;
+}
+
+.notif-inline-hint {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--warn);
+  line-height: 1.45;
+}
+
+@container (max-width: 680px) {
+  .notif-when-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .notif-sound-controls {
+    width: 100%;
+  }
+
+  .notif-sound-select {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+}

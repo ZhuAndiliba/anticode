@@ -21,6 +21,7 @@ import { Portal } from "solid-js/web";
 import "./PriorityBell.css";
 import { commonText, relativeTime, priorityBellText as zh } from "../locales/zh-CN";
 import { pathBasename } from "../lib/paths";
+import { dispatchDesktopNotification } from "../lib/notifications";
 import { formatRelativeTime } from "../lib/time";
 
 export type PriorityItemStatus =
@@ -87,7 +88,8 @@ function statusLabel(status: PriorityItemStatus): string {
 }
 
 /**
- * Safely display a native desktop notification using the standard Notification API.
+ * Safely display a native desktop notification (prefers Tauri native bridge,
+ * falls back to Web Notification API outside Tauri).
  * Returns true if the notification was shown, false if unsupported, denied, or blocked.
  */
 export async function sendDesktopNotification(
@@ -95,38 +97,11 @@ export async function sendDesktopNotification(
   body: string,
   onClick?: () => void,
 ): Promise<boolean> {
-  if (typeof window === "undefined" || typeof Notification === "undefined") {
-    return false;
-  }
-
-  try {
-    let permission: NotificationPermission = Notification.permission;
-    if (permission === "default" && typeof Notification.requestPermission === "function") {
-      permission = await Notification.requestPermission();
-    }
-    if (permission !== "granted") {
-      return false;
-    }
-
-    const notification = new Notification(title, {
-      body,
-      silent: false,
-    });
-    if (onClick) {
-      notification.onclick = () => {
-        try {
-          window.focus();
-        } catch {
-          // Ignore focus restrictions.
-        }
-        onClick();
-        notification.close();
-      };
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return dispatchDesktopNotification({
+    title,
+    body,
+    onClick,
+  });
 }
 
 export function PriorityBell(props: PriorityBellProps): JSX.Element {

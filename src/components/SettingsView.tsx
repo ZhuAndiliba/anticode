@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   AppWindow,
   ArrowLeft,
+  Bell,
   Box,
   Check,
   CheckCircle2,
@@ -83,6 +84,7 @@ import { OfficialConflictGuide } from "./OfficialConflictGuide";
 import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
 import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
 import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
+import { SettingsNotificationsTab } from "./SettingsNotificationsTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsRemoteWorkspaceTab } from "./SettingsRemoteWorkspaceTab";
 import { remoteSession } from "../lib/backend";
@@ -132,6 +134,7 @@ export type SettingsTab =
   | "clients"
   | "ssh"
   | "workflow"
+  | "notifications"
   | "appearance"
   | "extensions"
   | "plugins"
@@ -155,6 +158,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "ssh", tab: "ssh", title: zh.settingsSearchIndexTitle2, keywords: zh.settingsSearchIndexKeywords2 },
   { id: "workflow-chat", tab: "workflow", title: zh.settingsSearchIndexTitle3, keywords: zh.settingsSearchIndexKeywords3 },
   { id: "workflow-cache", tab: "workflow", title: zh.settingsSearchIndexTitle7, keywords: zh.settingsSearchIndexKeywords7 },
+  { id: "notifications", tab: "notifications", title: zh.settingsSearchIndexTitleNotifications, keywords: zh.settingsSearchIndexKeywordsNotifications },
   { id: "appearance-theme", tab: "appearance", title: zh.settingsSearchIndexTitle4, keywords: zh.settingsSearchIndexKeywords4 },
   { id: "appearance-extensions", tab: "appearance", title: zh.settingsSearchIndexTitleAppearancePlugins, keywords: zh.settingsSearchIndexKeywordsAppearancePlugins },
   { id: "appearance-code-font", tab: "appearance", title: zh.settingsSearchIndexTitleCodeFont, keywords: zh.settingsSearchIndexKeywordsCodeFont },
@@ -1442,6 +1446,16 @@ export function SettingsView(props: SettingsViewProps) {
           >
             <Sliders size={ICON_SIZE.sm} />
             <span>{zh.span4}</span>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "notifications" }}
+            aria-current={activeTab() === "notifications" ? "page" : undefined}
+            onClick={() => setActiveTab("notifications")}
+          >
+            <Bell size={ICON_SIZE.sm} />
+            <span>{zh.spanNotifications}</span>
           </button>
           <button
             type="button"
@@ -3474,6 +3488,17 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
               </div>
             </section>
+          </Show>
+
+          {/* TAB: 桌面通知 */}
+          <Show when={activeTab() === "notifications"}>
+            <SettingsNotificationsTab
+              settings={props.settings}
+              savingSettings={savingSettings()}
+              savedHint={settingsSavedHint()}
+              error={settingsError()}
+              onUpdateSettings={updateSettings}
+            />
           </Show>
 
           {/* TAB 4: 外观与编辑器 */}

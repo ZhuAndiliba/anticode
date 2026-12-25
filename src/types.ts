@@ -9,8 +9,19 @@ import {
   normalizeReplySuggestionSource,
   type ReplySuggestionSource,
 } from "./lib/replySuggestions";
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  normalizeNotificationSettings,
+  type NotificationEvents,
+  type NotificationWhen,
+} from "./lib/notifications";
 import { sanitizeResponseLanguage } from "./lib/responseLanguage";
-export type { ReplySuggestionSource, TerminalCursorStyle };
+export type {
+  NotificationEvents,
+  NotificationWhen,
+  ReplySuggestionSource,
+  TerminalCursorStyle,
+};
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
 export type DataDirMode = "shared" | "isolated";
@@ -50,6 +61,10 @@ export type AppSettings = {
   collapsedProjects?: Record<string, string[]>;
   externalEditor?: ExternalEditor | string;
   notificationsEnabled?: boolean;
+  notificationEvents?: NotificationEvents;
+  notificationWhen?: NotificationWhen | string;
+  notificationSound?: string;
+  notificationDockBadge?: boolean;
   minimizeToTray?: boolean;
   cacheKeepaliveEnabled?: boolean;
   autoCompactTokens?: number;
@@ -90,7 +105,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   projectAliases: {},
   collapsedProjects: {},
   externalEditor: "auto",
-  notificationsEnabled: true,
+  ...DEFAULT_NOTIFICATION_SETTINGS,
+  notificationEvents: { ...DEFAULT_NOTIFICATION_SETTINGS.notificationEvents },
   minimizeToTray: false,
   cacheKeepaliveEnabled: false,
   autoCompactTokens: 0,
@@ -116,6 +132,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
   return {
     ...DEFAULT_APP_SETTINGS,
     ...(raw ?? {}),
+    ...normalizeNotificationSettings(raw),
     ...normalizeEditorTerminalSettings(raw),
     responseLanguage: sanitizeResponseLanguage(raw?.responseLanguage),
     replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),

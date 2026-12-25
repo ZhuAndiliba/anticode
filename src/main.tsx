@@ -22,6 +22,21 @@ import {
 } from "./lib/gitWorkbench";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  buildNotificationId,
+  createSoundDebouncer,
+  dispatchDesktopNotification,
+  isMainWindowFocused,
+  normalizeNotificationSettings,
+  playNotificationSound,
+  requestWindowAttention,
+  resolveHistorySyncIntervalMs,
+  setAppBadgeCount,
+  shouldDispatchDesktopNotification,
+  updateTrayAttention,
+  type DesktopNotificationClickedPayload,
+} from "./lib/notifications";
 import { initPlatform, macDragRegion } from "./lib/platform";
 import { isDroppedImagePath, resolveDroppedPathForHost } from "./lib/droppedFiles";
 import { reconcileSnapshotMessages, replaceMessagePatch } from "./lib/chatMerge";
@@ -203,7 +218,7 @@ import {
   type FileLinkInfo,
   type MessageImage,
 } from "./components/MarkdownMessage";
-import { PriorityBell, sendDesktopNotification, type PriorityNotificationItem } from "./components/PriorityBell";
+import { PriorityBell, type PriorityNotificationItem } from "./components/PriorityBell";
 import { SelectionQuoteBar } from "./components/SelectionQuoteBar";
 import {
   formatShortcutDisplay,
@@ -1300,6 +1315,13 @@ function App() {
     createSignal<ConversationApprovalOverrides>(loadConversationApprovalOverrides());
   const [btwThreads, setBtwThreads] = createStore<Record<string, ManagedBtwThread[]>>({});
   const [unreadMap, setUnreadMap] = createSignal<Record<string, UnreadEntry>>({});
+  const [windowFocused, setWindowFocused] = createSignal(
+    typeof document !== "undefined" ? !document.hidden && document.hasFocus() : true,
+  );
+  const [documentHidden, setDocumentHidden] = createSignal(
+    typeof document !== "undefined" ? document.hidden : false,
+  );
+  const notificationSoundDebouncer = createSoundDebouncer(1000);
   const [stallNowMs, setStallNowMs] = createSignal(Date.now());
   const [chatHydrating, setChatHydrating] = createSignal(false);
   const [toast, setToast] = createSignal<ToastMessage | null>(null);
@@ -2289,6 +2311,7 @@ function App() {
     }
 
     if (
+      windowFocused() &&
       typeof document !== "undefined" &&
       !document.hidden &&
       view() === "workspace" &&
@@ -2376,7 +2399,11 @@ function App() {
     const upsert = (item: PriorityNotificationItem) => {
       const k = makeUnreadKey(item.hostAlias, item.cascadeId);
       const existing = byId.get(k);
-      if (!existing || rankOf(item.status) < rankOf(existing.status)) {
+      if (
+        !existing ||
+        rankOf(item.status) < rankOf(existing.status) ||
+        (rankOf(item.status) === rankOf(existing.status) && item.summary && !existing.summary)
+      ) {
         byId.set(k, item);
       }
     };
@@ -2398,7 +2425,7 @@ function App() {
     for (const host of hosts()) {
       if (sessions[hostKey(host.alias)]?.phase !== "online") continue;
       for (const conv of hostHistory(host.alias).items) {
-        if (conv.archived || conv.status !== "running") continue;
+        if (conv.archived || (conv.status !== "running" && conv.status !== "waiting")) continue;
         const p = conv.workspacePaths[0] ?? "";
         upsert({
           cascadeId: conv.cascadeId,
@@ -2407,7 +2434,7 @@ function App() {
           projectPath: p,
           projectName: p ? projectAliasFor(host.alias, p) || basename(p) : "",
           title: conv.title || t.sidebar.untitledConversation,
-          status: "running",
+          status: conv.status === "waiting" ? "awaitingApproval" : "running",
           updatedAt: conv.updatedAt ?? conv.createdAt,
         });
       }
@@ -2457,6 +2484,35 @@ function App() {
     }
 
     return Array.from(byId.values());
+  });
+
+  const attentionCounts = createMemo(() => {
+    let awaitingCount = 0;
+    let unreadCount = 0;
+    let runningCount = 0;
+    for (const item of priorityItems()) {
+      if (item.status === "awaitingApproval") awaitingCount += 1;
+      else if (item.status === "finishedUnread") unreadCount += 1;
+      else if (item.status === "running") runningCount += 1;
+    }
+    return { awaitingCount, unreadCount, runningCount };
+  });
+
+  let lastSyncedBadgeCount: number | null = null;
+  let lastSyncedTrayKey = "";
+  createEffect(() => {
+    const { awaitingCount, unreadCount, runningCount } = attentionCounts();
+    const dockBadgeEnabled = normalizeNotificationSettings(settings()).notificationDockBadge;
+    const badgeCount = dockBadgeEnabled ? awaitingCount + unreadCount : 0;
+    if (badgeCount !== lastSyncedBadgeCount) {
+      lastSyncedBadgeCount = badgeCount;
+      void setAppBadgeCount(badgeCount);
+    }
+    const trayKey = `${awaitingCount}:${unreadCount}:${runningCount}`;
+    if (trayKey !== lastSyncedTrayKey) {
+      lastSyncedTrayKey = trayKey;
+      void updateTrayAttention({ awaitingCount, unreadCount, runningCount });
+    }
   });
 
   // Searchable cached conversations across all hosts for GlobalSearchModal
@@ -3069,12 +3125,14 @@ function App() {
     };
     window.addEventListener("contextmenu", onContextMenu);
 
-    // Tauri close-guard, close-tab menu, drag-drop & conversations:updated events
+    // Tauri close-guard, close-tab menu, drag-drop, notifications & conversations:updated events
     let unlistenClose: UnlistenFn | undefined;
     let unlistenCloseTab: UnlistenFn | undefined;
     let unlistenConvs: UnlistenFn | undefined;
     let unlistenAccountAuth: UnlistenFn | undefined;
     let unlistenDragDrop: UnlistenFn | undefined;
+    let unlistenNotificationClick: UnlistenFn | undefined;
+    let unlistenWindowFocus: UnlistenFn | undefined;
     let mounted = true;
 
     let checkCloseAgain = false;
@@ -3365,7 +3423,33 @@ function App() {
       // Non-Tauri browser environment
     }
 
-    const onWindowFocusOrVisible = () => {
+    void listen<DesktopNotificationClickedPayload>("desktop-notification-clicked", (event) => {
+      if (!mounted) return;
+      const payload = event.payload;
+      if (!payload) return;
+      const host = payload.host?.trim() ?? "";
+      const projectPath = payload.projectPath?.trim() ?? "";
+      const cascadeId = payload.cascadeId?.trim() ?? "";
+      if (host && cascadeId) {
+        clearUnread(host, cascadeId);
+        focusConversationFromNotification(host, projectPath, cascadeId);
+      } else if (typeof window !== "undefined") {
+        window.focus();
+      }
+    })
+      .then((fn) => {
+        if (mounted) unlistenNotificationClick = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void isMainWindowFocused().then((focused) => {
+      if (mounted) {
+        setWindowFocused(focused && !document.hidden);
+      }
+    });
+
+    const refreshActiveViewOnFocus = () => {
       if (document.hidden || view() !== "workspace") return;
       const h = selectedHost();
       const cid = activePersistedCascade();
@@ -3376,8 +3460,50 @@ function App() {
         }
       }
     };
-    window.addEventListener("focus", onWindowFocusOrVisible);
-    document.addEventListener("visibilitychange", onWindowFocusOrVisible);
+
+    const onWindowFocus = () => {
+      setDocumentHidden(document.hidden);
+      const focused = !document.hidden;
+      setWindowFocused(focused);
+      if (focused) refreshActiveViewOnFocus();
+    };
+
+    const onWindowBlur = () => {
+      setWindowFocused(false);
+    };
+
+    const onVisibilityChange = () => {
+      const hidden = document.hidden;
+      setDocumentHidden(hidden);
+      if (hidden) {
+        setWindowFocused(false);
+        return;
+      }
+      const focused = document.hasFocus();
+      setWindowFocused(focused);
+      if (focused) refreshActiveViewOnFocus();
+    };
+
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    try {
+      void getCurrentWindow()
+        .onFocusChanged(({ payload: focused }) => {
+          if (!mounted) return;
+          const nextFocused = Boolean(focused) && !document.hidden;
+          setWindowFocused(nextFocused);
+          if (nextFocused) refreshActiveViewOnFocus();
+        })
+        .then((fn) => {
+          if (mounted) unlistenWindowFocus = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri browser environment
+    }
 
     onCleanup(() => {
       mounted = false;
@@ -3387,13 +3513,16 @@ function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mouseup", onNavigationClick);
       window.removeEventListener("contextmenu", onContextMenu);
-      window.removeEventListener("focus", onWindowFocusOrVisible);
-      document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlistenClose?.();
       unlistenCloseTab?.();
       unlistenConvs?.();
       unlistenAccountAuth?.();
       unlistenDragDrop?.();
+      unlistenNotificationClick?.();
+      unlistenWindowFocus?.();
     });
   });
 
@@ -3949,7 +4078,7 @@ function App() {
     [] as string[],
     { equals: (a, b) => a.length === b.length && a.every((alias, i) => alias === b[i]) },
   );
-  const historySyncIntervalMs = createMemo(() => {
+  const historySyncIntervalMs = createMemo<number | null>(() => {
     const onlineHosts = onlineHostAliases();
     const hasAnyActive = onlineHosts.some((alias) => {
       const items = hostHistory(alias).items;
@@ -3966,23 +4095,30 @@ function App() {
       }
       return false;
     });
-    if (hasAnyActive) return 3500;
-    const hasAnyStandby = onlineHosts.some((alias) =>
-      hostHistory(alias).items.some((it) => it.status === "standby"),
-    );
-    return hasAnyStandby ? 6000 : 12_000;
+    const hasAnyStandby =
+      !hasAnyActive &&
+      onlineHosts.some((alias) =>
+        hostHistory(alias).items.some((it) => it.status === "standby"),
+      );
+    const notificationsEnabled = normalizeNotificationSettings(settings()).notificationsEnabled;
+    return resolveHistorySyncIntervalMs({
+      documentHidden: documentHidden(),
+      notificationsEnabled,
+      hasAnyActive,
+      hasAnyStandby,
+    });
   });
   createEffect(() => {
     const onlineHosts = onlineHostAliases();
-    if (onlineHosts.length === 0) return;
+    const intervalMs = historySyncIntervalMs();
+    if (onlineHosts.length === 0 || intervalMs === null) return;
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
       for (const alias of onlineHosts) {
         if (sessions[hostKey(alias)]?.phase === "online") {
           void loadHistory(alias, epochs.get(alias), false, true);
         }
       }
-    }, historySyncIntervalMs());
+    }, intervalMs);
     onCleanup(() => window.clearInterval(timer));
   });
 
@@ -6551,6 +6687,7 @@ function App() {
     summary?: string,
   ) {
     const isFocusedOnChat =
+      windowFocused() &&
       typeof document !== "undefined" &&
       !document.hidden &&
       view() === "workspace" &&
@@ -6574,20 +6711,40 @@ function App() {
       }));
     }
 
-    if (settings().notificationsEnabled !== false && !isFocusedOnChat) {
-      if (kind === "approval") {
-        void sendDesktopNotification(
-          zh.notifyIfNeeded,
-          zh.notifyIfNeeded2(title),
-          () => focusConversationFromNotification(host, projectPath, cascadeId),
-        );
-      } else {
-        const preview = summary ? summary.replace(/\s+/g, " ").slice(0, 80) : zh.preview;
-        void sendDesktopNotification(
-          zh.notifyIfNeeded3,
-          `${title}：${preview}`,
-          () => focusConversationFromNotification(host, projectPath, cascadeId),
-        );
+    const notifSettings = normalizeNotificationSettings(settings());
+    if (
+      shouldDispatchDesktopNotification({
+        settings: notifSettings,
+        kind,
+        isFocusedOnChat,
+      })
+    ) {
+      const notificationId = buildNotificationId(host, cascadeId, kind);
+      const notifTitle = kind === "approval" ? zh.notifyIfNeeded : zh.notifyIfNeeded3;
+      const notifBody =
+        kind === "approval"
+          ? zh.notifyIfNeeded2(title)
+          : `${title}：${summary ? summary.replace(/\s+/g, " ").slice(0, 80) : zh.preview}`;
+
+      void dispatchDesktopNotification({
+        id: notificationId,
+        title: notifTitle,
+        body: notifBody,
+        host,
+        projectPath,
+        cascadeId,
+        onClick: () => {
+          clearUnread(host, cascadeId);
+          focusConversationFromNotification(host, projectPath, cascadeId);
+        },
+      });
+
+      void playNotificationSound(notifSettings.notificationSound, {
+        debouncer: notificationSoundDebouncer,
+      });
+
+      if (kind === "approval" && notifSettings.notificationDockBadge) {
+        void requestWindowAttention(false);
       }
     }
   }
