@@ -10,6 +10,10 @@ import {
   setRemoteWorkspaceSession,
 } from "./lib/backend";
 import { resolveRemoteStartupAction } from "./lib/remoteStartup";
+import {
+  formatRunningBackgroundTasksTooltip,
+  summarizeSessionBackgroundTasks,
+} from "./lib/backgroundTasks";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { initPlatform, macDragRegion } from "./lib/platform";
@@ -213,6 +217,11 @@ import {
 } from "./components/ProjectSidebarTree";
 import { QuickOpenModal } from "./components/QuickOpenModal";
 import { ResizeHandle } from "./components/ResizeHandle";
+import {
+  BackgroundTasksModal,
+  BackgroundTasksPill,
+  BackgroundTasksStatusBar,
+} from "./components/BackgroundTasksPopover";
 import {
   EnvironmentPickerModal,
   EnvironmentSwitcherPill,
@@ -1076,6 +1085,8 @@ function App() {
   const [envModalMode, setEnvModalMode] = createSignal<"startup" | "switch" | null>(null);
   const [envSwitchingId, setEnvSwitchingId] = createSignal<string | null>(null);
   const [envSwitchError, setEnvSwitchError] = createSignal<string | null>(null);
+  const [bgTasksModalOpen, setBgTasksModalOpen] = createSignal(false);
+  const [bgTasksInitialId, setBgTasksInitialId] = createSignal<string | null>(null);
   const [overviewInit, setOverviewInit] = createSignal<{
     subTab?: OverviewSubTab;
     eventFilter?: OverviewEventFilter;
@@ -2249,6 +2260,32 @@ function App() {
       }
     }
     return map;
+  }
+
+  function conversationStatusTooltipsForHost(host: string): Record<string, string> {
+    const map: Record<string, string> = {};
+    if (sessions[hostKey(host)]?.phase !== "online") return map;
+    for (const key of Object.keys(chats)) {
+      let parsed: [string, string, string];
+      try {
+        parsed = JSON.parse(key) as [string, string, string];
+      } catch {
+        continue;
+      }
+      if (parsed[0] !== host) continue;
+      const c = chats[key];
+      const cid = c?.cascadeId || persistedCascadeId(parsed[2]);
+      if (!cid || !c || c.loading) continue;
+      const summary = summarizeSessionBackgroundTasks(c.messages);
+      const tip = formatRunningBackgroundTasksTooltip(summary.runningTasks);
+      if (tip) map[cid] = tip;
+    }
+    return map;
+  }
+
+  function openBackgroundTasksModal(taskId?: string) {
+    setBgTasksInitialId(taskId ?? null);
+    setBgTasksModalOpen(true);
   }
 
   function unreadCascadeSetForHost(host: string): Set<string> {
@@ -7379,6 +7416,10 @@ function App() {
     return activeConversationSummary()?.swarm ?? null;
   });
 
+  const activeBackgroundTasks = createMemo(() =>
+    summarizeSessionBackgroundTasks(chat()?.messages),
+  );
+
   const activeSlashCommands = createMemo<readonly SlashCommandItem[]>(
     () => slashCommandsByScope[activeProjectScope()] ?? slashCommandsByScope[makeProjectScopeKey(selectedHost(), "")] ?? [],
   );
@@ -8122,6 +8163,7 @@ function App() {
                               }
                               collapsedProjects={collapsedProjectSetForHost(host.alias)}
                               conversationStatuses={conversationStatusesForHost(host.alias)}
+                              conversationStatusTooltips={conversationStatusTooltipsForHost(host.alias)}
                               unreadCascadeIds={unreadCascadeSetForHost(host.alias)}
                               awaitingApprovalCascadeIds={awaitingApprovalSetForHost(host.alias)}
                               onToggleProjectCollapse={(path, wsId) => void toggleProjectCollapse(host.alias, path, wsId)}
@@ -8780,6 +8822,18 @@ function App() {
                                 </button>
                               )}
                             </Show>
+                            <BackgroundTasksPill
+                              totalCount={activeBackgroundTasks().totalCount}
+                              runningCount={activeBackgroundTasks().runningCount}
+                              tooltip={formatRunningBackgroundTasksTooltip(
+                                activeBackgroundTasks().runningTasks,
+                              )}
+                              onClick={() =>
+                                openBackgroundTasksModal(
+                                  activeBackgroundTasks().primaryRunningTask?.taskId,
+                                )
+                              }
+                            />
                             <div class="chat-header-actions">
                               <button type="button" class="icon" title={zh.readingBack} aria-label={zh.readingBack}
                                 disabled={conversationNavigation().index <= 0} onClick={() => navigateConversation(-1)}>
@@ -9711,6 +9765,12 @@ function App() {
                                 </div>
                               )}
                             </Show>
+                            <Show when={!chat()?.pending && activeBackgroundTasks().runningCount > 0}>
+                              <BackgroundTasksStatusBar
+                                runningTasks={activeBackgroundTasks().runningTasks}
+                                onOpen={(taskId) => openBackgroundTasksModal(taskId)}
+                              />
+                            </Show>
                             <SlotHost slotId="composer.status" />
                             <ChatComposer
                               value={drafts[chatKey()] ?? ""}
@@ -10316,6 +10376,19 @@ function App() {
           items={fileMenuItems()}
           onClose={() => setFileMenuState(null)}
           ariaLabel={zh.ariaLabel3}
+        />
+
+        {/* Background Tasks & Live Logs Modal */}
+        <BackgroundTasksModal
+          open={bgTasksModalOpen()}
+          host={selectedHost()}
+          tasks={activeBackgroundTasks().tasks}
+          initialTaskId={bgTasksInitialId()}
+          onJumpToMessage={(msgIdx) => jumpToMessage(msgIdx)}
+          onClose={() => {
+            setBgTasksModalOpen(false);
+            setBgTasksInitialId(null);
+          }}
         />
 
         {/* Startup / Menu Environment Switcher Modal */}

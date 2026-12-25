@@ -1222,6 +1222,42 @@ export const environmentSwitcherText = {
   relativeUnknown: "未知",
 };
 
+export const backgroundTasksText = {
+  pillRunning: (count: number) => `后台任务 (${count})`,
+  pillHistory: (count: number) => `后台任务 (${count})`,
+  pillTitleRunning: (count: number) => `当前有 ${count} 个后台任务运行中，点击查看实时日志`,
+  pillTitleHistory: (count: number) => `查看本会话的 ${count} 个后台任务与日志`,
+  statusBarRunningSingle: (title: string) => `后台任务运行中：${title}`,
+  statusBarRunningMulti: (count: number, title: string) =>
+    `后台任务运行中 (${count})：${title}`,
+  openLogsBtn: "查看实时日志",
+  modalTitle: "后台任务与实时日志",
+  modalSubtitleRunning: (running: number, total: number) =>
+    `当前有 ${running} 个运行中任务（本会话共 ${total} 个后台任务）`,
+  modalSubtitleIdle: (total: number) => `本会话共有 ${total} 个已结束的后台任务`,
+  groupRunning: "运行中",
+  groupFinished: "已结束",
+  emptyTasks: "当前会话暂无后台任务记录。",
+  statusRunning: "运行中",
+  statusDone: "已完成",
+  statusFailed: "已失败",
+  statusCanceled: "已取消",
+  exitCodeLabel: (code: number) => `退出码 ${code}`,
+  jumpToMessage: "定位原消息",
+  autoRefresh: "自动刷新",
+  refreshNow: "刷新日志",
+  copyLog: "复制日志",
+  copiedLog: "已复制",
+  commandLabel: "命令",
+  logPathLabel: "日志文件",
+  logTruncatedNote: (sizeText: string) => `日志总大小 ${sizeText}，当前展示末尾 32 KB`,
+  logLiveBadge: "实时同步",
+  logEmpty: "暂无日志输出。",
+  logMissing: "日志文件尚未生成或已被清理。",
+  logErrorPrefix: "读取实时日志失败：",
+  lastUpdatedAt: (time: string) => `更新于 ${time}`,
+};
+
 export const btwSideChatText = {
   heading: (title: unknown) => `### 旁路讨论总结：${title}`,
   heading2: "### 旁路讨论总结 (/btw)",

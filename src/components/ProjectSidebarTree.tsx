@@ -83,6 +83,7 @@ export type ProjectSidebarTreeProps = {
   selectedCascadeId?: string | null;
   collapsedProjects?: ReadonlySet<string> | readonly string[];
   conversationStatuses?: Readonly<Record<string, ConversationStatusBadge>>;
+  conversationStatusTooltips?: Readonly<Record<string, string>>;
   unreadCascadeIds?: ReadonlySet<string> | readonly string[];
   awaitingApprovalCascadeIds?: ReadonlySet<string> | readonly string[];
   overflowLimit?: number;
@@ -1060,9 +1061,10 @@ export function ProjectSidebarTree(props: ProjectSidebarTreeProps): JSX.Element 
                 : badge() === "running"
                   ? commonText.running
                   : badge() === "background"
-                    ? conv.swarm?.state === "working"
-                      ? `蜂群工作中（${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机）`
-                      : "后台任务运行中"
+                    ? props.conversationStatusTooltips?.[conv.cascadeId]
+                      || (conv.swarm?.state === "working"
+                        ? `蜂群工作中（${conv.swarm.workingCount} 工作中，${conv.swarm.standbyCount} 待机）`
+                        : "后台任务运行中")
                     : badge() === "standby"
                       ? conv.swarm?.state === "standby"
                         ? `蜂群待机中（${conv.swarm.standbyCount} 名成员等待唤醒）`
