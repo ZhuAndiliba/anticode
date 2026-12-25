@@ -37,6 +37,10 @@ on:
           - auto
           - publish
           - draft
+      notes:
+        description: '更新说明（Markdown，留空则自动根据上次发布以来的提交记录生成）'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -59,11 +63,16 @@ jobs:
       matrix: ${{ steps.draft.outputs.matrix }}
       required_platforms: ${{ steps.draft.outputs.required_platforms }}
     steps:
-      - name: 检出代码以解析版本
+      - name: 检出代码以解析版本与更新日志
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: 解析发布参数并准备草稿发布
         id: draft
@@ -75,6 +84,7 @@ jobs:
           INPUT_TARGETS: ${{ github.event.inputs.targets }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_PUBLISH_MODE: ${{ github.event.inputs.publish_mode }}
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
           GITHUB_SHA: ${{ github.sha }}
@@ -88,6 +98,7 @@ jobs:
           input_targets = (os.environ.get("INPUT_TARGETS") or "all").strip().lower() or "all"
           input_tag = (os.environ.get("INPUT_TAG") or "").strip()
           input_publish_mode = (os.environ.get("INPUT_PUBLISH_MODE") or "auto").strip().lower() or "auto"
+          input_notes = (os.environ.get("INPUT_NOTES") or "").strip()
           ref_name = (os.environ.get("REF_NAME") or "").strip()
           run_number = (os.environ.get("RUN_NUMBER") or "1").strip()
           commit_sha = os.environ["GITHUB_SHA"]
@@ -231,11 +242,29 @@ jobs:
           )
           existing = next((r for r in releases if r.get("tag_name") == tag), None)
           if existing is None:
-              body = (
-                  f"AntiCode 测试版（dev）桌面安装包（目标平台：{targets_key}），支持应用内测试通道自动更新。"
-                  if channel == "dev"
-                  else "AntiCode 桌面安装包，支持应用内自动更新。"
-              )
+              notes_cmd = [
+                  "node",
+                  "scripts/generate-release-notes.mjs",
+                  "--tag",
+                  tag,
+                  "--channel",
+                  channel,
+                  "--targets",
+                  targets_key,
+                  "--head",
+                  commit_sha,
+                  "--repo",
+                  repo,
+              ]
+              if input_notes:
+                  notes_cmd.extend(["--custom-notes", input_notes])
+              body = subprocess.check_output(notes_cmd, text=True).strip()
+              if not body:
+                  body = (
+                      f"AntiCode 测试版（dev）桌面安装包（目标平台：{targets_key}），支持应用内测试通道自动更新。"
+                      if channel == "dev"
+                      else "AntiCode 桌面安装包，支持应用内自动更新。"
+                  )
               cmd = [
                   "gh",
                   "api",
@@ -629,6 +658,8 @@ jobs:
                   f"- 本次更新平台：{', '.join(required)}\n"
                   f"- 说明：各平台独立维护 `latest-<target>-<arch>.json`，单平台发版不会覆盖其他平台的已有测试版清单。"
               )
+              if notes:
+                  dev_body = f"{dev_body}\n\n---\n\n## {tag} 更新内容\n\n{notes}"
               if dev_latest is None:
                   dev_latest = json.loads(
                       subprocess.check_output(
