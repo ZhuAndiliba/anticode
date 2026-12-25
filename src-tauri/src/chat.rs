@@ -1316,6 +1316,14 @@ struct TaskCompletion {
     output: Option<String>,
 }
 
+#[derive(Default)]
+struct TaskLifecycleIndex {
+    completions: BTreeMap<String, TaskCompletion>,
+    /// Maps `<conversation_id>/task-<n>` -> `(step_idx, optional message content)` from `<SYSTEM_MESSAGE> ... sender=...`.
+    sender_triggers: BTreeMap<String, (usize, Option<String>)>,
+    last_restart_step: Option<usize>,
+}
+
 enum TurnChunk {
     Text(String),
     Tool(String),
@@ -1387,18 +1395,136 @@ fn extract_log_uri_from_text(text: &str) -> Option<String> {
     None
 }
 
-fn extract_task_completions(
-    indexed: &[(usize, &Value)],
-) -> (BTreeMap<String, TaskCompletion>, Option<usize>) {
-    let mut map: BTreeMap<String, TaskCompletion> = BTreeMap::new();
-    let mut last_restart_step: Option<usize> = None;
+fn extract_step_tool_args(step: &Value) -> Option<Value> {
+    [
+        "/metadata/toolCall/argumentsJson",
+        "/generic/toolCall/argumentsJson",
+        "/generic/argumentsJson",
+        "/generic/arguments",
+        "/generic/args",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        let v = step.pointer(ptr)?;
+        if let Some(s) = v.as_str() {
+            serde_json::from_str::<Value>(s).ok()
+        } else if v.is_object() {
+            Some(v.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn extract_sender_task_message(text: &str) -> Option<(String, Option<String>)> {
+    let idx = text.find("sender=")?;
+    let rest = &text[idx + "sender=".len()..];
+    let sender = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .trim();
+    if !sender.contains("/task-") || !is_plausible_task_id(sender) {
+        return None;
+    }
+    let content = rest
+        .find("content=")
+        .map(|c| {
+            let body = &rest[c + "content=".len()..];
+            let body = body.split("</SYSTEM_MESSAGE>").next().unwrap_or(body);
+            truncate_tail_chars(body, 2000)
+        })
+        .filter(|s| !s.is_empty());
+    Some((sender.to_owned(), content))
+}
+
+fn extract_killed_task_id_from_manage_step(step: &Value) -> Option<String> {
+    if !step_tool_name(step).eq_ignore_ascii_case("manage_task") {
+        return None;
+    }
+    let status_upper = step["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if status_upper.contains("RUNNING")
+        || status_upper.contains("WAITING")
+        || status_upper.contains("ERROR")
+        || status_upper.contains("FAIL")
+        || status_upper.contains("CANCEL")
+    {
+        return None;
+    }
+    let args = extract_step_tool_args(step)?;
+    let action = args
+        .get("Action")
+        .or_else(|| args.get("action"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if !action.eq_ignore_ascii_case("kill") {
+        return None;
+    }
+    let task_id = args
+        .get("TaskId")
+        .or_else(|| args.get("taskId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| is_plausible_task_id(id))?;
+    Some(task_id.to_owned())
+}
+
+fn is_one_shot_timer_task(step: &Value, args_val: Option<&Value>, output_text: &str) -> bool {
+    if let Some(args) = args_val {
+        let has_cron = args
+            .get("CronExpression")
+            .or_else(|| args.get("cronExpression"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_cron {
+            return false;
+        }
+        let has_duration = args
+            .get("DurationSeconds")
+            .or_else(|| args.get("durationSeconds"))
+            .is_some_and(|v| !v.is_null());
+        if has_duration {
+            return true;
+        }
+    }
+    if output_text.contains("Task Description: Cron:") {
+        return false;
+    }
+    if output_text.contains("Task Description: Timer:") {
+        return true;
+    }
+    step_tool_name(step).eq_ignore_ascii_case("schedule") && args_val.is_none()
+}
+
+fn extract_task_completions(indexed: &[(usize, &Value)]) -> TaskLifecycleIndex {
+    let mut index = TaskLifecycleIndex::default();
 
     for &(step_idx, step) in indexed {
+        if let Some(killed_id) = extract_killed_task_id_from_manage_step(step) {
+            index
+                .completions
+                .entry(killed_id)
+                .or_insert_with(|| TaskCompletion {
+                    status: "canceled".to_owned(),
+                    duration: None,
+                    exit_code: None,
+                    log_path: None,
+                    output: None,
+                });
+            continue;
+        }
         let Some(txt) = extract_raw_system_text(step) else {
             continue;
         };
         if txt.contains("All your subagents and background tasks have been stopped") {
-            last_restart_step = Some(step_idx);
+            index.last_restart_step = Some(step_idx);
+        }
+        if let Some((sender_id, content)) = extract_sender_task_message(&txt) {
+            index.sender_triggers.insert(sender_id, (step_idx, content));
         }
         let Some(task_id) = extract_quoted_task_id(&txt) else {
             continue;
@@ -1430,7 +1556,7 @@ fn extract_task_completions(
             } else {
                 "done".to_owned()
             };
-            map.insert(
+            index.completions.insert(
                 task_id,
                 TaskCompletion {
                     status,
@@ -1441,7 +1567,7 @@ fn extract_task_completions(
                 },
             );
         } else if txt.contains("was canceled") || txt.contains("was cancelled") {
-            map.insert(
+            index.completions.insert(
                 task_id,
                 TaskCompletion {
                     status: "canceled".to_owned(),
@@ -1454,7 +1580,7 @@ fn extract_task_completions(
         }
     }
 
-    (map, last_restart_step)
+    index
 }
 
 fn extract_step_output_text(step: &Value) -> Option<String> {
@@ -1602,8 +1728,7 @@ fn is_plausible_task_id(id: &str) -> bool {
 fn extract_background_task_step(
     step_idx: usize,
     step: &Value,
-    completions: &BTreeMap<String, TaskCompletion>,
-    last_restart_step: Option<usize>,
+    lifecycle: &TaskLifecycleIndex,
 ) -> Option<TaskChunkData> {
     let output_text = extract_step_output_text(step).unwrap_or_default();
     let task_details = extract_task_details_obj(step);
@@ -1637,24 +1762,7 @@ fn extract_background_task_step(
         return None;
     };
 
-    let args_val = [
-        "/metadata/toolCall/argumentsJson",
-        "/generic/toolCall/argumentsJson",
-        "/generic/argumentsJson",
-        "/generic/arguments",
-        "/generic/args",
-    ]
-    .into_iter()
-    .find_map(|ptr| {
-        let v = step.pointer(ptr)?;
-        if let Some(s) = v.as_str() {
-            serde_json::from_str::<Value>(s).ok()
-        } else if v.is_object() {
-            Some(v.clone())
-        } else {
-            None
-        }
-    });
+    let args_val = extract_step_tool_args(step);
 
     let command = step
         .pointer("/runCommand/commandLine")
@@ -1693,6 +1801,21 @@ fn extract_background_task_step(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| {
+            output_text.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("Task Description:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .or_else(|| {
+            args_val
+                .as_ref()
+                .and_then(|v| v.get("Prompt").or_else(|| v.get("prompt")).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(|s| truncate_activity(s, 72))
         .or_else(|| command.as_deref().map(|c| truncate_activity(c, 72)))
         .unwrap_or_else(|| "后台命令任务".to_owned());
@@ -1722,7 +1845,7 @@ fn extract_background_task_step(
             }
         });
 
-    if let Some(done) = completions.get(&task_id) {
+    if let Some(done) = lifecycle.completions.get(&task_id) {
         return Some(TaskChunkData {
             task_id,
             title,
@@ -1732,6 +1855,22 @@ fn extract_background_task_step(
             exit_code: done.exit_code,
             log_path: done.log_path.clone().or(initial_log_path),
             output: done.output.clone().or(initial_output),
+        });
+    }
+
+    if is_one_shot_timer_task(step, args_val.as_ref(), &output_text)
+        && let Some((trigger_step, trigger_output)) = lifecycle.sender_triggers.get(&task_id)
+        && *trigger_step > step_idx
+    {
+        return Some(TaskChunkData {
+            task_id,
+            title,
+            command,
+            status: "done".to_owned(),
+            duration: None,
+            exit_code: None,
+            log_path: initial_log_path,
+            output: trigger_output.clone().or(initial_output),
         });
     }
 
@@ -1763,7 +1902,7 @@ fn extract_background_task_step(
         });
     }
 
-    let status = if last_restart_step.is_some_and(|r| r > step_idx) {
+    let status = if lifecycle.last_restart_step.is_some_and(|r| r > step_idx) {
         "canceled".to_owned()
     } else {
         "running".to_owned()
@@ -2082,7 +2221,7 @@ fn parse_indexed_steps(
 ) -> Vec<HistoryMessage> {
     let mut messages: Vec<HistoryMessage> = Vec::new();
     let mut current_turn: Vec<TurnChunk> = Vec::new();
-    let (task_completions, last_restart_step) = extract_task_completions(indexed);
+    let task_lifecycle = extract_task_completions(indexed);
     // Last trajectory step folded into the assistant turn being collected.
     let mut turn_last_step: Option<usize> = None;
     let flush = |turn: &mut Vec<TurnChunk>,
@@ -2166,9 +2305,7 @@ fn parse_indexed_steps(
             });
             continue;
         }
-        if let Some(task) =
-            extract_background_task_step(step_idx, step, &task_completions, last_restart_step)
-        {
+        if let Some(task) = extract_background_task_step(step_idx, step, &task_lifecycle) {
             current_turn.push(TurnChunk::Task(task));
             turn_last_step = Some(step_idx);
             continue;
@@ -8358,6 +8495,93 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, HistorySegment::Task { .. }))
         );
+    }
+
+    #[test]
+    fn closes_one_shot_timer_on_sender_wakeup_and_respects_cron_and_manage_task_kill() {
+        // 1) One-shot timer stays running before wakeup, closes to "done" once sender=<task_id> arrives
+        let timer_launch = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {
+                "toolCall": {
+                    "name": "schedule",
+                    "argumentsJson": "{\"DurationSeconds\":20,\"Prompt\":\"检查构建状态\"}"
+                }
+            },
+            "generic": {
+                "result": {
+                    "result": "Tool is running as a background task with task id: conv-9/task-548\nTask Description: Timer: 20s, Prompt: 检查构建状态\nTask logs are available at: file:///tmp/task-548.log"
+                }
+            }
+        });
+        let before_fire = parse_history_steps(std::slice::from_ref(&timer_launch));
+        assert!(matches!(
+            &before_fire[0].segments[0],
+            HistorySegment::Task { task_id, status, title, .. }
+                if task_id == "conv-9/task-548" && status == "running" && title.contains("Timer: 20s")
+        ));
+
+        let timer_wakeup = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "systemMessage": {
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T01:57:36Z sender=conv-9/task-548 priority=MESSAGE_PRIORITY_HIGH content=检查构建状态\n</SYSTEM_MESSAGE>"
+            }
+        });
+        let after_fire = parse_history_steps(&[timer_launch, timer_wakeup]);
+        assert!(matches!(
+            &after_fire[0].segments[0],
+            HistorySegment::Task { task_id, status, output: Some(out), .. }
+                if task_id == "conv-9/task-548" && status == "done" && out.contains("检查构建状态")
+        ));
+
+        // 2) Recurring cron job stays "running" after a trigger, then closes to "canceled" on manage_task(kill)
+        let cron_launch = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {
+                "toolCall": {
+                    "name": "schedule",
+                    "argumentsJson": "{\"CronExpression\":\"*/5 * * * *\",\"Prompt\":\"巡检队列\"}"
+                }
+            },
+            "generic": {
+                "result": {
+                    "result": "Tool is running as a background task with task id: conv-9/task-600\nTask Description: Cron: */5 * * * *, Prompt: 巡检队列"
+                }
+            }
+        });
+        let cron_tick = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "systemMessage": {
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T02:00:00Z sender=conv-9/task-600 priority=MESSAGE_PRIORITY_HIGH content=巡检队列\n</SYSTEM_MESSAGE>"
+            }
+        });
+        let after_tick = parse_history_steps(&[cron_launch.clone(), cron_tick.clone()]);
+        assert!(matches!(
+            &after_tick[0].segments[0],
+            HistorySegment::Task { task_id, status, .. }
+                if task_id == "conv-9/task-600" && status == "running"
+        ));
+
+        let kill_step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "toolCall": {
+                    "name": "manage_task",
+                    "argumentsJson": "{\"Action\":\"kill\",\"TaskId\":\"conv-9/task-600\"}"
+                }
+            }
+        });
+        let after_kill = parse_history_steps(&[cron_launch, cron_tick, kill_step]);
+        assert!(matches!(
+            &after_kill[0].segments[0],
+            HistorySegment::Task { task_id, status, .. }
+                if task_id == "conv-9/task-600" && status == "canceled"
+        ));
     }
 
     #[test]
