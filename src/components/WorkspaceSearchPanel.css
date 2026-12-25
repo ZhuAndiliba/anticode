@@ -255,6 +255,11 @@
   animation: ag-slide-down var(--dur-fast) var(--ease-out) both;
 }
 
+.ws-banner > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .ws-banner.error {
   background: var(--danger-soft);
   border-bottom-color: var(--danger-border);
@@ -269,12 +274,30 @@
 
 .ws-summary {
   flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
   padding: 6px 12px;
   font-size: var(--text-xs);
   color: var(--text-muted);
   background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   font-variant-numeric: tabular-nums;
+}
+
+.ws-summary-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-summary-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  flex: none;
 }
 
 .ws-truncated {
@@ -285,6 +308,9 @@
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
   padding: 6px 0 16px;
 }
 
@@ -443,4 +469,169 @@
   border-radius: var(--radius-xs);
   padding: 0 1px;
   font-weight: 600;
+}
+
+.ws-icon-btn .spin {
+  animation: ag-spin 0.9s linear infinite;
+}
+
+.ws-icon-btn:focus-visible,
+.ws-replace-toggle:focus-visible,
+.ws-flag-btn:focus-visible,
+.ws-replace-all-btn:focus-visible,
+.ws-root-chip:focus-visible,
+.ws-group-toggle:focus-visible,
+.ws-group-replace-btn:focus-visible,
+.ws-match-row:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -1px;
+}
+
+/* ==========================================================================
+   Embedded Sidebar Compact Mode (ProjectFiles 220px~420px)
+   ========================================================================== */
+
+.ws-panel--embedded {
+  background: transparent;
+}
+
+.ws-panel--embedded .ws-controls {
+  padding: var(--space-2);
+  gap: var(--space-1-5);
+  background: transparent;
+}
+
+.ws-panel--embedded .ws-control-row {
+  gap: var(--space-1);
+}
+
+.ws-panel--embedded .ws-replace-toggle,
+.ws-panel--embedded .ws-replace-spacer {
+  width: 20px;
+  height: var(--control-h-md);
+}
+
+.ws-panel--embedded .ws-input-box {
+  gap: var(--space-0-5);
+  padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.ws-panel--embedded .ws-input {
+  padding: var(--space-1) 0;
+}
+
+.ws-panel--embedded .ws-flag-btn {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 var(--space-1);
+}
+
+.ws-replace-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
+  padding-left: var(--space-6);
+  min-width: 0;
+}
+
+.ws-panel--embedded .ws-replace-all-btn {
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
+  border-radius: var(--radius-sm);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-panel--embedded .ws-regex-note {
+  padding: 0 var(--space-0-5) 0 var(--space-6);
+  line-height: var(--line-control);
+}
+
+.ws-panel--embedded .ws-root-filter {
+  padding: var(--space-1-5) var(--space-2);
+  gap: var(--space-1);
+  background: transparent;
+  scrollbar-width: none;
+}
+
+.ws-panel--embedded .ws-root-filter::-webkit-scrollbar {
+  display: none;
+}
+
+.ws-panel--embedded .ws-banner {
+  padding: var(--space-1-5) var(--space-2);
+  gap: var(--space-1-5);
+}
+
+.ws-panel--embedded .ws-summary {
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-h-md);
+}
+
+.ws-panel--embedded .ws-icon-btn {
+  width: 22px;
+  height: 22px;
+}
+
+.ws-panel--embedded .ws-results {
+  padding: var(--space-1) 0 var(--space-3);
+}
+
+.ws-panel--embedded .ws-empty {
+  padding: var(--space-6) var(--space-3);
+  line-height: 1.5;
+}
+
+.ws-panel--embedded .ws-group {
+  margin-bottom: var(--space-0-5);
+}
+
+.ws-panel--embedded .ws-group-header {
+  padding: 0 var(--space-1);
+  gap: var(--space-0-5);
+}
+
+.ws-panel--embedded .ws-group-toggle {
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-1-5);
+}
+
+.ws-panel--embedded .ws-group-name {
+  flex: 0 1 auto;
+  max-width: none;
+  min-width: 0;
+}
+
+.ws-panel--embedded .ws-group-dir {
+  flex: 1 2 0;
+  min-width: 0;
+}
+
+.ws-panel--embedded .ws-group-root-badge {
+  max-width: 72px;
+  padding: 0 var(--space-1);
+}
+
+.ws-panel--embedded .ws-group-count {
+  min-width: 18px;
+  padding: 0 var(--space-1-5);
+}
+
+.ws-panel--embedded .ws-group-matches {
+  padding-left: var(--space-2);
+}
+
+.ws-panel--embedded .ws-match-row {
+  gap: var(--space-1-5);
+  width: calc(100% - var(--space-2));
+  margin: 0 var(--space-1);
+  padding: var(--space-1) var(--space-1-5);
+}
+
+.ws-panel--embedded .ws-match-line {
+  min-width: 24px;
 }

@@ -1,5 +1,6 @@
 import { invoke } from "./lib/backend";
 import {
+  ArrowLeft,
   AtSign,
   BookOpen,
   ChevronDown,
@@ -15,17 +16,19 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderTree,
   Globe,
   MoreHorizontal,
   Pencil,
   RefreshCw,
   Save,
+  Search,
   Star,
   Trash2,
   X,
 } from "lucide-solid";
 import type { editor } from "monaco-editor";
-import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { Dynamic } from "solid-js/web";
 import { askConfirm } from "./components/ConfirmDialog";
@@ -35,6 +38,7 @@ import type { LightboxItem } from "./components/LightboxModal";
 import type { MermaidBlockLabels } from "./components/MermaidBlock";
 import { BINARY_PREVIEW_MAX_BYTES, defaultPreviewRegistry } from "./components/previewers";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { WorkspaceSearchPanel } from "./components/WorkspaceSearchPanel";
 import { Button, EmptyState, ICON_SIZE } from "./components/ui";
 import { commonText, editorText as t } from "./locales/zh-CN";
 import { resolvedTheme } from "./theme";
@@ -45,6 +49,18 @@ import { formatFileCitation } from "./lib/droppedFiles";
 import { reorderTabs, selectTreeItems, uncoveredTreeItems, type TreeItem } from "./lib/fileTreeSelection";
 import type { PreviewFileDescriptor, PreviewMatchResult, Previewer } from "./lib/previewRegistry";
 import { workspaceSearchColumns } from "./lib/workspaceSearch";
+import {
+  applySidebarModeRequest,
+  createInitialProjectFilesSearchLayoutState,
+  onOpenFileInLayout,
+  onRevealDirectoryInLayout,
+  resolveProjectFilesPaneVisibility,
+  returnToCompactSidebar,
+  selectSidebarMode,
+  showCompactEditor,
+  type ProjectFilesSidebarMode,
+  type ProjectFilesSidebarModeRequest,
+} from "./lib/projectFilesSearchState";
 import { toProjectRelativePath } from "./lib/paths";
 import { buildMonacoEditorOptions, type CodeFontSettings } from "./lib/editorTerminalSettings";
 import {
@@ -129,6 +145,8 @@ export type ProjectCodeSelection = {
   unsaved: boolean;
 };
 
+export type { ProjectFilesSidebarMode, ProjectFilesSidebarModeRequest };
+
 export type ProjectFilesProps = {
   host: string;
   project: string;
@@ -136,6 +154,7 @@ export type ProjectFilesProps = {
   visible: boolean;
   connected: boolean;
   openFileRequest?: OpenFileRequest | null;
+  sidebarModeRequest?: { mode: "tree" | "search"; nonce: number } | null;
   onCiteSelections?: (citations: string[]) => void;
   onCiteSelectedCode?: (snippets: ProjectCodeSelection[]) => void;
   onRevealInExplorer?: (path: string) => void;
@@ -148,9 +167,9 @@ export type ProjectFilesProps = {
 };
 
 const EXPLORER_WIDTH_KEY = "ag-explorer-width";
-const EXPLORER_DEFAULT_WIDTH = 216;
-const EXPLORER_MIN_WIDTH = 150;
-const EXPLORER_MAX_WIDTH = 380;
+const EXPLORER_DEFAULT_WIDTH = 232;
+const EXPLORER_MIN_WIDTH = 196;
+const EXPLORER_MAX_WIDTH = 420;
 
 const editorModule = () => import("./monaco");
 export type MonacoApi = Awaited<ReturnType<typeof editorModule>>["monaco"];
@@ -228,8 +247,8 @@ export function ensureMonacoThemes(monaco: MonacoApi) {
 function readExplorerWidth(): number {
   try {
     const raw = Number(localStorage.getItem(EXPLORER_WIDTH_KEY));
-    if (Number.isFinite(raw) && raw >= EXPLORER_MIN_WIDTH && raw <= EXPLORER_MAX_WIDTH) {
-      return Math.round(raw);
+    if (Number.isFinite(raw) && raw >= 150 && raw <= EXPLORER_MAX_WIDTH) {
+      return Math.max(EXPLORER_MIN_WIDTH, Math.round(raw));
     }
   } catch {
     // Ignore storage read errors
@@ -342,9 +361,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
   const [activeContent, setActiveContent] = createSignal("");
   const [rowMenu, setRowMenu] = createSignal<RowMenuState | null>(null);
   const [directoryRevealPath, setDirectoryRevealPath] = createSignal<string>();
+  const [workbenchWidth, setWorkbenchWidth] = createSignal(0);
+  const [searchLayout, setSearchLayout] = createSignal(createInitialProjectFilesSearchLayoutState("tree"));
+  const [searchMounted, setSearchMounted] = createSignal(false);
+
+  const sidebarMode = () => searchLayout().sidebarMode;
+  const paneVisibility = createMemo(() => resolveProjectFilesPaneVisibility(searchLayout(), workbenchWidth()));
 
   const requests = new Map<string, symbol>();
   const reads = new Map<string, Promise<Tab | undefined>>();
+  let workbenchRef!: HTMLDivElement;
   let tree!: HTMLDivElement;
   let container!: HTMLDivElement;
   let instance: editor.IStandaloneCodeEditor | undefined;
@@ -726,13 +752,49 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     }
   });
 
-  // Relayout Monaco when toggling preview modes or becoming visible
+  // Relayout Monaco when toggling preview modes, compact editor visibility, or becoming visible
   createEffect(() => {
     const mode = effectiveViewMode();
-    const isVis = props.visible;
+    const isVis = props.visible && paneVisibility().showEditor;
     const tab = active();
     if (isVis && tab && tab.kind === "text" && mode !== "preview" && instance) {
       requestAnimationFrame(() => instance?.layout());
+    }
+  });
+
+  function measureWorkbenchWidth() {
+    if (!workbenchRef) return;
+    const width = workbenchRef.getBoundingClientRect().width || workbenchRef.clientWidth;
+    if (width > 0) setWorkbenchWidth(Math.round(width));
+  }
+
+  onMount(() => {
+    measureWorkbenchWidth();
+    if (typeof ResizeObserver !== "undefined" && workbenchRef) {
+      const observer = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect.width ?? workbenchRef.clientWidth;
+        if (width > 0) setWorkbenchWidth(Math.round(width));
+      });
+      observer.observe(workbenchRef);
+      onCleanup(() => observer.disconnect());
+    }
+  });
+
+  createEffect(() => {
+    if (!props.visible || !props.connected) return;
+    const frame = requestAnimationFrame(() => measureWorkbenchWidth());
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
+
+  createEffect(() => {
+    const req = props.sidebarModeRequest;
+    if (!req) return;
+    setSearchLayout((prev) => applySidebarModeRequest(prev, req));
+  });
+
+  createEffect(() => {
+    if (sidebarMode() === "search" && !untrack(searchMounted)) {
+      setSearchMounted(true);
     }
   });
 
@@ -747,7 +809,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   function activate(tab: Tab, stillCurrent: () => boolean, location?: FileLocation) {
     if (!stillCurrent() || !tabs().includes(tab)) return;
-    const focus = props.visible;
+    const focus = props.visible && paneVisibility().showEditor;
     batch(() => {
       if (location?.startLine !== undefined) {
         ensureCodeVisibleForLine(tab);
@@ -761,7 +823,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       // The active-tab effect owns model changes and view-state restoration.
       if (!stillCurrent() || active() !== tab || !instance || instance.getModel() !== tab.model) return;
       if (location) revealAndHighlight(instance, tab, location);
-      if (focus && props.visible && effectiveViewMode() !== "preview") instance.focus();
+      if (focus && props.visible && paneVisibility().showEditor && effectiveViewMode() !== "preview") instance.focus();
     });
   }
 
@@ -1050,6 +1112,27 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     setDirectoryRevealPath(targetKey);
   }
 
+  function handleSearchOpenMatch(
+    path: string,
+    line: number,
+    column: number,
+    literal?: string,
+    rootPath?: string,
+  ) {
+    const stillCurrent = startOpenIntent();
+    setSearchLayout((prev) => onOpenFileInLayout(prev, "search", paneVisibility().compact));
+    openLocation(
+      {
+        path,
+        rootPath,
+        startLine: line,
+        column,
+        searchMatch: { literal },
+      },
+      stillCurrent,
+    );
+  }
+
   // Handle external openFileRequest (e.g. from chat file chips, QuickOpen, WorkspaceSearch)
   createEffect(() => {
     const req = props.openFileRequest;
@@ -1061,12 +1144,16 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     untrack(() => {
       const stillCurrent = startOpenIntent(req);
       if (req.directory) {
+        setSearchLayout((prev) => onRevealDirectoryInLayout(prev));
         const roots = rootPaths();
         const resolved = resolveWorkspaceTargetPath(roots, req.path, req.rootPath);
         const targetRoot = resolved?.rootPath ?? req.rootPath ?? props.project;
         const targetRel = resolved?.relativePath ?? req.path;
         void revealDirectory(targetRoot, targetRel, stillCurrent);
       } else {
+        setSearchLayout((prev) =>
+          onOpenFileInLayout(prev, req.searchMatch ? "search" : "external", paneVisibility().compact),
+        );
         openLocation(req, stillCurrent);
       }
     });
@@ -1275,7 +1362,10 @@ export default function ProjectFiles(props: ProjectFilesProps) {
       } else {
         await callRoot(rootPath, "create_project_entry", { path: next.path, name: entryName, directory: next.directory });
         setExpanded((old) => new Set([...old, scopedKey(rootPath, next.path)]));
-        if (openCreatedFile) await open(rootPath, { path: target, rootPath }, openCreatedFile);
+        if (openCreatedFile) {
+          setSearchLayout((prev) => onOpenFileInLayout(prev, "tree", paneVisibility().compact));
+          await open(rootPath, { path: target, rootPath }, openCreatedFile);
+        }
       }
       setAction(undefined);
       void list(rootPath, next.path);
@@ -1312,19 +1402,19 @@ export default function ProjectFiles(props: ProjectFilesProps) {
     const actionTarget = { rootPath: target.rootPath, path: target.parent, directory: target.directory, name: target.name };
     const displayPath = displayRelPath(target.rootPath, target.path);
     const entries: ContextMenuEntry[] = target.directory ? [
-      { id: "new-file", label: t.newFile, icon: <FilePlus size={13} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: false }) },
-      { id: "new-folder", label: t.newFolder, icon: <FolderPlus size={13} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: true }) },
+      { id: "new-file", label: t.newFile, icon: <FilePlus size={ICON_SIZE.xs} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: false }) },
+      { id: "new-folder", label: t.newFolder, icon: <FolderPlus size={ICON_SIZE.xs} />, onSelect: () => showAction({ kind: "create", rootPath: target.rootPath, path: target.path, directory: true }) },
       { type: "divider" },
     ] : [];
     return [...entries,
-      { id: "cite", label: zh.span4, icon: <AtSign size={13} />, onSelect: () => emitCitations(citationItems({ path: target.key, directory: target.directory })) },
-      { id: "external", label: commonText.openInExternalEditor, icon: <ExternalLink size={13} />, onSelect: () => void openExternal(target.rootPath, target.path) },
-      { id: "reveal", label: commonText.revealInFileManager, icon: <FolderOpen size={13} />, onSelect: () => void revealPath(target.rootPath, target.path) },
-      { id: "copy", label: zh.title7, icon: <Copy size={13} />, onSelect: () => void copyText(displayPath).then((ok) => { if (ok) flashHint(zh.text); }) },
-      { id: "copy-full", label: zh.span5, icon: <Copy size={13} />, onSelect: () => void copyText(toFullProjectPath(target.rootPath, target.path)).then((ok) => { if (ok) flashHint(zh.text2); }) },
+      { id: "cite", label: zh.span4, icon: <AtSign size={ICON_SIZE.xs} />, onSelect: () => emitCitations(citationItems({ path: target.key, directory: target.directory })) },
+      { id: "external", label: commonText.openInExternalEditor, icon: <ExternalLink size={ICON_SIZE.xs} />, onSelect: () => void openExternal(target.rootPath, target.path) },
+      { id: "reveal", label: commonText.revealInFileManager, icon: <FolderOpen size={ICON_SIZE.xs} />, onSelect: () => void revealPath(target.rootPath, target.path) },
+      { id: "copy", label: zh.title7, icon: <Copy size={ICON_SIZE.xs} />, onSelect: () => void copyText(displayPath).then((ok) => { if (ok) flashHint(zh.text); }) },
+      { id: "copy-full", label: zh.span5, icon: <Copy size={ICON_SIZE.xs} />, onSelect: () => void copyText(toFullProjectPath(target.rootPath, target.path)).then((ok) => { if (ok) flashHint(zh.text2); }) },
       { type: "divider" },
-      { id: "rename", label: commonText.rename, icon: <Pencil size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "rename" }) },
-      { id: "delete", label: commonText.delete, tone: "danger", icon: <Trash2 size={13} />, onSelect: () => showAction({ ...actionTarget, kind: "delete" }) },
+      { id: "rename", label: commonText.rename, icon: <Pencil size={ICON_SIZE.xs} />, onSelect: () => showAction({ ...actionTarget, kind: "rename" }) },
+      { id: "delete", label: commonText.delete, tone: "danger", icon: <Trash2 size={ICON_SIZE.xs} />, onSelect: () => showAction({ ...actionTarget, kind: "delete" }) },
     ];
   });
   createEffect(() => { if (!props.visible || !props.connected) setRowMenu(null); });
@@ -1480,7 +1570,10 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       setDirectoryRevealPath(undefined);
                       if (range || additive) return;
                       if (entry.directory) toggle(rowProps.rootPath, path, isOpen());
-                      else void open(rowProps.rootPath, { path, rootPath: rowProps.rootPath }, stillCurrent);
+                      else {
+                        setSearchLayout((prev) => onOpenFileInLayout(prev, "tree", paneVisibility().compact));
+                        void open(rowProps.rootPath, { path, rootPath: rowProps.rootPath }, stillCurrent);
+                      }
                     }}
                     disabled={!entry.directory && mutating()}
                   >
@@ -1493,7 +1586,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         </>
                       }
                     >
-                      {isOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      {isOpen() ? <ChevronDown size={ICON_SIZE.xs} /> : <ChevronRight size={ICON_SIZE.xs} />}
                       <FileTypeIcon name={entry.name} directory open={isOpen()} size={15} />
                     </Show>
                     <span class="remote-name">{entry.name}</span>
@@ -1507,7 +1600,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         aria-label={t.newFile}
                         onClick={() => showAction({ kind: "create", rootPath: rowProps.rootPath, path, directory: false })}
                       >
-                        <FilePlus size={13} />
+                        <FilePlus size={ICON_SIZE.xs} />
                       </button>
                       <button
                         type="button"
@@ -1516,7 +1609,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         aria-label={t.newFolder}
                         onClick={() => showAction({ kind: "create", rootPath: rowProps.rootPath, path, directory: true })}
                       >
-                        <FolderPlus size={13} />
+                        <FolderPlus size={ICON_SIZE.xs} />
                       </button>
                     </Show>
                     <button
@@ -1526,7 +1619,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       aria-label={zh.ariaLabel(entry.name)}
                       onClick={() => emitCitations([{ path: itemKey, directory: entry.directory }])}
                     >
-                      <AtSign size={13} />
+                      <AtSign size={ICON_SIZE.xs} />
                     </button>
                     <button
                       type="button"
@@ -1535,7 +1628,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                       aria-label={zh.ariaLabel2(entry.name)}
                       onClick={(e) => openRowMenu(e, rowProps.rootPath, entry, rowProps.path, path)}
                     >
-                      <MoreHorizontal size={13} />
+                      <MoreHorizontal size={ICON_SIZE.xs} />
                     </button>
                   </div>
                 </div>
@@ -1568,36 +1661,84 @@ export default function ProjectFiles(props: ProjectFilesProps) {
 
   return (
     <div
+      ref={workbenchRef}
       class="remote-workbench"
+      classList={{
+        "is-compact": paneVisibility().compact,
+        "sidebar-search": sidebarMode() === "search",
+      }}
       style={{ "--explorer-width": `${explorerWidth()}px` }}
       hidden={!props.visible || !props.connected}
     >
-      <aside class="remote-explorer" aria-label={t.explorer}>
-        <header class="remote-toolbar">
-          <strong>{t.explorer}</strong>
-          <button
-            type="button"
-            class="remote-icon"
-            title={t.newFile}
-            aria-label={t.newFile}
-            onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: false })}
-          >
-            <FilePlus size={14} />
-          </button>
-          <button
-            type="button"
-            class="remote-icon"
-            title={t.newFolder}
-            aria-label={t.newFolder}
-            onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: true })}
-          >
-            <FolderPlus size={14} />
-          </button>
-          <button type="button" class="remote-icon" title={t.refresh} aria-label={t.refresh} onClick={refresh}>
-            <RefreshCw size={14} />
-          </button>
+      <aside
+        class="remote-explorer"
+        aria-label={sidebarMode() === "search" ? "工作区搜索" : t.explorer}
+        hidden={!paneVisibility().showSidebar}
+      >
+        <header class="remote-toolbar remote-explorer-toolbar">
+          <div class="remote-sidebar-tabs" role="tablist" aria-label="文件面板视图">
+            <button
+              type="button"
+              role="tab"
+              class="remote-sidebar-tab"
+              classList={{ active: sidebarMode() === "tree" }}
+              aria-selected={sidebarMode() === "tree"}
+              onClick={() => setSearchLayout((prev) => selectSidebarMode(prev, "tree"))}
+            >
+              <FolderTree size={ICON_SIZE.xs} />
+              <span>文件</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="remote-sidebar-tab"
+              classList={{ active: sidebarMode() === "search" }}
+              aria-selected={sidebarMode() === "search"}
+              onClick={() => setSearchLayout((prev) => selectSidebarMode(prev, "search"))}
+            >
+              <Search size={ICON_SIZE.xs} />
+              <span>搜索</span>
+            </button>
+          </div>
+          <div class="remote-explorer-actions">
+            <Show when={sidebarMode() === "tree"}>
+              <button
+                type="button"
+                class="remote-icon"
+                title={t.newFile}
+                aria-label={t.newFile}
+                onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: false })}
+              >
+                <FilePlus size={ICON_SIZE.sm} />
+              </button>
+              <button
+                type="button"
+                class="remote-icon"
+                title={t.newFolder}
+                aria-label={t.newFolder}
+                onClick={() => showAction({ kind: "create", rootPath: props.project, path: "", directory: true })}
+              >
+                <FolderPlus size={ICON_SIZE.sm} />
+              </button>
+              <button type="button" class="remote-icon" title={t.refresh} aria-label={t.refresh} onClick={refresh}>
+                <RefreshCw size={ICON_SIZE.sm} />
+              </button>
+            </Show>
+            <Show when={paneVisibility().compact && active()}>
+              <button
+                type="button"
+                class="remote-icon remote-compact-editor-btn"
+                title="查看当前打开的文件"
+                aria-label="查看当前打开的文件"
+                onClick={() => setSearchLayout((prev) => showCompactEditor(prev))}
+              >
+                <Code2 size={ICON_SIZE.sm} />
+              </button>
+            </Show>
+          </div>
         </header>
-        <div class="remote-filter">
+        <div class="remote-explorer-pane" hidden={sidebarMode() !== "tree"}>
+          <div class="remote-filter">
           <input
             type="search"
             aria-label={t.filter}
@@ -1629,11 +1770,11 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                         title={root.isPrimary ? `${root.path}（主目录）` : root.path}
                         onClick={() => toggle(root.path, "", isRootOpen())}
                       >
-                        {isRootOpen() ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <Folder size={13} class="remote-root-icon" />
+                        {isRootOpen() ? <ChevronDown size={ICON_SIZE.xs} /> : <ChevronRight size={ICON_SIZE.xs} />}
+                        <Folder size={ICON_SIZE.xs} class="remote-root-icon" />
                         <span class="remote-root-label">{root.label}</span>
                         <Show when={root.isPrimary}>
-                          <Star size={10} class="remote-root-star" />
+                          <Star size={ICON_SIZE.xs} class="remote-root-star" />
                         </Show>
                       </button>
                       <div class="remote-row-actions">
@@ -1675,15 +1816,53 @@ export default function ProjectFiles(props: ProjectFilesProps) {
             </For>
           </Show>
         </div>
+        </div>
+        <div class="remote-explorer-pane remote-explorer-search-pane" hidden={sidebarMode() !== "search"}>
+          <Show when={searchMounted()}>
+            <WorkspaceSearchPanel
+              host={props.host}
+              project={props.project}
+              roots={props.roots}
+              embedded={true}
+              visible={
+                props.visible &&
+                props.connected &&
+                sidebarMode() === "search" &&
+                paneVisibility().showSidebar
+              }
+              connected={props.connected}
+              focusNonce={searchLayout().searchFocusNonce}
+              onOpenMatch={handleSearchOpenMatch}
+            />
+          </Show>
+        </div>
       </aside>
       <ResizeHandle
         direction="horizontal"
+        hidden={!paneVisibility().showResizeHandle}
         onResize={(delta) => updateExplorerWidth(explorerWidth() + delta)}
         onReset={() => updateExplorerWidth(EXPLORER_DEFAULT_WIDTH)}
         ariaLabel={t.explorer}
       />
-      <section class="remote-editor" aria-label={t.editor}>
+      <section
+        class="remote-editor"
+        aria-label={t.editor}
+        hidden={!paneVisibility().showEditor}
+      >
         <div class="remote-toolbar remote-editor-toolbar">
+          <Show when={paneVisibility().showBackToSearch || paneVisibility().showBackToTree}>
+            <button
+              type="button"
+              class="remote-back-btn"
+              classList={{ "is-search-back": paneVisibility().showBackToSearch }}
+              title={paneVisibility().showBackToSearch ? "返回搜索结果列表" : "返回文件目录树"}
+              aria-label={paneVisibility().showBackToSearch ? "返回搜索结果" : "返回文件"}
+              onClick={() => setSearchLayout((prev) => returnToCompactSidebar(prev))}
+            >
+              <ArrowLeft size={ICON_SIZE.xs} />
+              <span>{paneVisibility().showBackToSearch ? "返回结果" : "文件"}</span>
+            </button>
+          </Show>
           <div class="remote-tabstrip" role="tablist" aria-label={t.editor}>
             <For each={tabs()}>
               {(tab) => (
@@ -1746,7 +1925,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     disabled={busy().has(tab.key) || mutating()}
                     onClick={() => void close(tab)}
                   >
-                    <Show when={dirty().has(tab)} fallback={<X size={13} />}>
+                    <Show when={dirty().has(tab)} fallback={<X size={ICON_SIZE.xs} />}>
                       <span class="remote-dirty" />
                     </Show>
                   </button>
@@ -1763,7 +1942,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 title={zh.title3}
                 onClick={() => setActiveViewMode("code")}
               >
-                <Code2 size={13} />
+                <Code2 size={ICON_SIZE.xs} />
                 <span>{zh.span}</span>
               </button>
               <button
@@ -1773,7 +1952,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 title={zh.title4}
                 onClick={() => setActiveViewMode("split")}
               >
-                <Columns2 size={13} />
+                <Columns2 size={ICON_SIZE.xs} />
                 <span>{zh.span2}</span>
               </button>
               <button
@@ -1783,7 +1962,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                 title={zh.title5}
                 onClick={() => setActiveViewMode("preview")}
               >
-                <BookOpen size={13} />
+                <BookOpen size={ICON_SIZE.xs} />
                 <span>{zh.span3}</span>
               </button>
             </div>
@@ -1825,7 +2004,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   }
                 }}
               >
-                <Globe size={13} />
+                <Globe size={ICON_SIZE.xs} />
                 <span>预览网页</span>
               </button>
             </div>
@@ -1839,7 +2018,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
               disabled={!active() || !dirty().has(active()!) || busy().has(active()!.key) || mutating()}
               onClick={save}
             >
-              <Save size={15} />
+              <Save size={ICON_SIZE.sm} />
             </button>
           </Show>
         </div>
@@ -1869,7 +2048,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   aria-label={zh.ariaLabel4}
                   onClick={citeCurrentEditorSelection}
                 >
-                  <AtSign size={13} />
+                  <AtSign size={ICON_SIZE.xs} />
                 </button>
                 <button
                   type="button"
@@ -1882,7 +2061,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     })
                   }
                 >
-                  <Copy size={13} />
+                  <Copy size={ICON_SIZE.xs} />
                 </button>
                 <button
                   type="button"
@@ -1899,7 +2078,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                     )
                   }
                 >
-                  <ExternalLink size={13} />
+                  <ExternalLink size={ICON_SIZE.xs} />
                 </button>
                 <button
                   type="button"
@@ -1908,7 +2087,7 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   aria-label={commonText.revealInFileManager}
                   onClick={() => void revealPath(tab().rootPath, tab().path)}
                 >
-                  <FolderOpen size={13} />
+                  <FolderOpen size={ICON_SIZE.xs} />
                 </button>
               </div>
             </div>
@@ -1918,14 +2097,14 @@ export default function ProjectFiles(props: ProjectFilesProps) {
           <div class="remote-error" role="alert">
             <span>{error()}</span>
             <button type="button" class="remote-icon" aria-label={commonText.close} onClick={() => setError("")}>
-              <X size={14} />
+              <X size={ICON_SIZE.sm} />
             </button>
           </div>
         </Show>
         <Show when={!active()}>
           <div class="remote-editor-empty">
             <div class="remote-editor-empty-icon">
-              <FileCode size={24} />
+              <FileCode size={ICON_SIZE.lg} />
             </div>
             <strong>{busy().size ? t.loadingEditor : t.emptyEditor}</strong>
             <span>{t.textOnly}</span>
@@ -2002,14 +2181,15 @@ export default function ProjectFiles(props: ProjectFilesProps) {
                   if (tab) void openExternal(tab.rootPath, tab.path);
                 }}
                 onOpenLightbox={props.onOpenLightbox}
-                onOpenFile={(targetPath, line, endLine) =>
+                onOpenFile={(targetPath, line, endLine) => {
+                  setSearchLayout((prev) => onOpenFileInLayout(prev, "external", paneVisibility().compact));
                   openLocation({
                     path: targetPath,
                     rootPath: active()?.rootPath,
                     startLine: line,
                     endLine,
-                  })
-                }
+                  });
+                }}
                 mermaidLabels={props.mermaidLabels}
                 onRefresh={() => {
                   const tab = active();

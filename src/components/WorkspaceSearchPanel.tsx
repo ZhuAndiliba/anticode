@@ -13,6 +13,7 @@ import {
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { askConfirm } from "./ConfirmDialog";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { ICON_SIZE } from "./ui";
 import "./WorkspaceSearchPanel.css";
 import { commonText, workspaceSearchPanelText as zh } from "../locales/zh-CN";
 import { isCompositionKey } from "../lib/composerKeyboard";
@@ -42,6 +43,8 @@ export type WorkspaceSearchPanelProps = {
   connected?: boolean;
   initialQuery?: string;
   maxResults?: number;
+  embedded?: boolean;
+  focusNonce?: number;
   onOpenMatch: (path: string, line: number, column: number, literal?: string, rootPath?: string) => void;
   onClose?: () => void;
 };
@@ -123,6 +126,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
 
   const isVisible = () => props.visible !== false;
   const isConnected = () => props.connected !== false;
+  const isEmbedded = () => Boolean(props.embedded);
   const rootEntries = createMemo(() =>
     buildWorkspaceRootEntries(props.roots && props.roots.length > 0 ? props.roots : props.project ? [props.project] : []),
   );
@@ -176,7 +180,10 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
   });
 
   createEffect(() => {
-    if (!isVisible()) return;
+    const visible = isVisible();
+    const _focusNonce = props.focusNonce;
+    void _focusNonce;
+    if (!visible) return;
     const frame = requestAnimationFrame(() => {
       if (!isVisible()) return;
       if (resultsRef) resultsRef.scrollTop = scrollTop;
@@ -377,50 +384,53 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
   return (
     <section
       class="ws-panel"
+      classList={{ "ws-panel--embedded": isEmbedded() }}
       hidden={!isVisible()}
       aria-label={zh.ariaLabel}
       aria-busy={searching() || replacing()}
     >
-      <header class="ws-header">
-        <div class="ws-title">
-          <Search size={14} />
-          <strong>{zh.strong}</strong>
-        </div>
-        <div class="ws-header-actions">
-          <Show when={groups().length > 0}>
+      <Show when={!isEmbedded()}>
+        <header class="ws-header">
+          <div class="ws-title">
+            <Search size={ICON_SIZE.sm} />
+            <strong>{zh.strong}</strong>
+          </div>
+          <div class="ws-header-actions">
+            <Show when={groups().length > 0}>
+              <button
+                type="button"
+                class="ws-icon-btn"
+                title={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
+                aria-label={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
+                onClick={toggleAllGroups}
+              >
+                {allCollapsed() ? <ChevronsUpDown size={ICON_SIZE.sm} /> : <ChevronsDownUp size={ICON_SIZE.sm} />}
+              </button>
+            </Show>
             <button
               type="button"
               class="ws-icon-btn"
-              title={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
-              aria-label={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
-              onClick={toggleAllGroups}
+              title={zh.title}
+              aria-label={zh.title}
+              disabled={searching() || replacing() || !canSearchWorkspace(searchState())}
+              onClick={() => void runSearch()}
             >
-              {allCollapsed() ? <ChevronsUpDown size={14} /> : <ChevronsDownUp size={14} />}
+              <RefreshCw size={ICON_SIZE.sm} classList={{ spin: searching() }} />
             </button>
-          </Show>
-          <button
-            type="button"
-            class="ws-icon-btn"
-            title={zh.title}
-            aria-label={zh.title}
-            disabled={searching() || replacing() || !canSearchWorkspace(searchState())}
-            onClick={() => void runSearch()}
-          >
-            <RefreshCw size={14} classList={{ spin: searching() }} />
-          </button>
-          <Show when={props.onClose}>
-            <button
-              type="button"
-              class="ws-icon-btn"
-              title={zh.title2}
-              aria-label={zh.title2}
-              onClick={() => props.onClose?.()}
-            >
-              <X size={14} />
-            </button>
-          </Show>
-        </div>
-      </header>
+            <Show when={props.onClose}>
+              <button
+                type="button"
+                class="ws-icon-btn"
+                title={zh.title2}
+                aria-label={zh.title2}
+                onClick={() => props.onClose?.()}
+              >
+                <X size={ICON_SIZE.sm} />
+              </button>
+            </Show>
+          </div>
+        </header>
+      </Show>
 
       <div class="ws-controls">
         <div class="ws-control-row">
@@ -432,7 +442,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
             aria-expanded={showReplace()}
             onClick={() => setShowReplace((prev) => !prev)}
           >
-            {showReplace() ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {showReplace() ? <ChevronDown size={ICON_SIZE.sm} /> : <ChevronRight size={ICON_SIZE.sm} />}
           </button>
 
           <div class="ws-input-box">
@@ -450,7 +460,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 if (e.key === "Enter") {
                   e.preventDefault();
                   void runSearch();
-                } else if (e.key === "Escape" && props.onClose) {
+                } else if (e.key === "Escape" && !isEmbedded() && props.onClose) {
                   e.preventDefault();
                   props.onClose();
                 }
@@ -486,7 +496,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         <Show when={showReplace()}>
           <div class="ws-control-row ws-replace-row">
             <span class="ws-replace-spacer" aria-hidden="true">
-              <Replace size={13} />
+              <Replace size={ICON_SIZE.xs} />
             </span>
             <div class="ws-input-box">
               <input
@@ -506,21 +516,41 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                 }}
               />
             </div>
-            <button
-              type="button"
-              class="ws-replace-all-btn"
-              title={
-                isRegex()
-                  ? zh.wsReplaceAllBtn
-                  : zh.wsReplaceAllBtn2
-              }
-              disabled={!replaceAllSnapshot()}
-              onClick={() => void handleReplace()}
-            >
-              <ReplaceAll size={13} />
-              <span>{zh.confirmed4}</span>
-            </button>
+            <Show when={!isEmbedded()}>
+              <button
+                type="button"
+                class="ws-replace-all-btn"
+                title={
+                  isRegex()
+                    ? zh.wsReplaceAllBtn
+                    : zh.wsReplaceAllBtn2
+                }
+                disabled={!replaceAllSnapshot()}
+                onClick={() => void handleReplace()}
+              >
+                <ReplaceAll size={ICON_SIZE.xs} />
+                <span>{zh.confirmed4}</span>
+              </button>
+            </Show>
           </div>
+          <Show when={isEmbedded()}>
+            <div class="ws-replace-actions">
+              <button
+                type="button"
+                class="ws-replace-all-btn"
+                title={
+                  isRegex()
+                    ? zh.wsReplaceAllBtn
+                    : zh.wsReplaceAllBtn2
+                }
+                disabled={!replaceAllSnapshot()}
+                onClick={() => void handleReplace()}
+              >
+                <ReplaceAll size={ICON_SIZE.xs} />
+                <span>{zh.confirmed4}</span>
+              </button>
+            </div>
+          </Show>
           <Show when={isRegex()}>
             <div class="ws-regex-note">
               {zh.wsRegexNote}<code>.*</code>{zh.wsRegexNote2}
@@ -559,7 +589,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         <div class="ws-banner error" role="alert">
           <span>{error()}</span>
           <button type="button" class="ws-icon-btn" aria-label={commonText.dismissNotice} onClick={() => setError("")}>
-            <X size={13} />
+            <X size={ICON_SIZE.xs} />
           </button>
         </div>
       </Show>
@@ -568,23 +598,50 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
         <div class="ws-banner success" role="status">
           <span>{notice()}</span>
           <button type="button" class="ws-icon-btn" aria-label={commonText.dismissNotice} onClick={() => setNotice("")}>
-            <X size={13} />
+            <X size={ICON_SIZE.xs} />
           </button>
         </div>
       </Show>
 
-      <Show when={currentResult() || searching()}>
+      <Show when={currentResult() || searching() || (isEmbedded() && canSearchWorkspace(searchState()))}>
         <div class="ws-summary">
-          <Show
-            when={!searching()}
-            fallback={<span>{zh.span}</span>}
-          >
-            <span>
-              {zh.span2}{matchCount()}{zh.span3}{groups().length}{zh.span4}
-              <Show when={matchCount() >= maxLimit()}>
-                <span class="ws-truncated">{zh.wsTruncated}{maxLimit()}{zh.wsTruncated2}</span>
+          <span class="ws-summary-text">
+            <Show
+              when={!searching()}
+              fallback={<span>{zh.span}</span>}
+            >
+              <Show when={currentResult()} fallback={<span>{zh.strong}</span>}>
+                {zh.span2}{matchCount()}{zh.span3}{groups().length}{zh.span4}
+                <Show when={matchCount() >= maxLimit()}>
+                  <span class="ws-truncated">{zh.wsTruncated}{maxLimit()}{zh.wsTruncated2}</span>
+                </Show>
               </Show>
-            </span>
+            </Show>
+          </span>
+          <Show when={isEmbedded()}>
+            <div class="ws-summary-actions">
+              <Show when={groups().length > 0}>
+                <button
+                  type="button"
+                  class="ws-icon-btn"
+                  title={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
+                  aria-label={allCollapsed() ? zh.wsIconBtn : zh.wsIconBtn2}
+                  onClick={toggleAllGroups}
+                >
+                  {allCollapsed() ? <ChevronsUpDown size={ICON_SIZE.xs} /> : <ChevronsDownUp size={ICON_SIZE.xs} />}
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="ws-icon-btn"
+                title={zh.title}
+                aria-label={zh.title}
+                disabled={searching() || replacing() || !canSearchWorkspace(searchState())}
+                onClick={() => void runSearch()}
+              >
+                <RefreshCw size={ICON_SIZE.xs} classList={{ spin: searching() }} />
+              </button>
+            </div>
           </Show>
         </div>
       </Show>
@@ -626,8 +683,8 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                         title={group.rootPath ? `${group.rootPath}/${group.path}` : group.path}
                         onClick={() => toggleGroup(group.key)}
                       >
-                        {isCollapsed() ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <FileTypeIcon name={group.name} size={15} />
+                        {isCollapsed() ? <ChevronRight size={ICON_SIZE.xs} /> : <ChevronDown size={ICON_SIZE.xs} />}
+                        <FileTypeIcon name={group.name} size={14} />
                         <Show when={isMultiRoot() && group.rootLabel}>
                           <span class="ws-group-root-badge" title={group.rootPath}>{group.rootLabel}</span>
                         </Show>
@@ -646,7 +703,7 @@ export function WorkspaceSearchPanel(props: WorkspaceSearchPanelProps): JSX.Elem
                           disabled={!replaceAllSnapshot()}
                           onClick={() => void handleReplace({ path: group.path, rootPath: group.rootPath })}
                         >
-                          <Replace size={12} />
+                          <Replace size={ICON_SIZE.xs} />
                         </button>
                       </Show>
                     </div>
