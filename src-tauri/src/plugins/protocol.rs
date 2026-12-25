@@ -79,10 +79,26 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Strips a single optional virtual reload-generation path segment (`@g<digits>/...`).
+/// This keeps relative ESM child imports scoped to the current plugin generation in browser
+/// module maps while still mapping safely onto the plugin root directory on disk.
+fn strip_generation_prefix(rel: &str) -> &str {
+    if let Some(rest) = rel.strip_prefix("@g")
+        && let Some((digits, tail)) = rest.split_once('/')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return tail;
+    }
+    rel
+}
+
 /// Parses `(plugin_id, relative_asset_path)` from an `agplugin` URI host and path.
 /// Supports:
 /// - `agplugin://localhost/<id>/<rel_path>`
+/// - `agplugin://localhost/<id>/@g<generation>/<rel_path>`
 /// - `http://agplugin.localhost/<id>/<rel_path>`
+/// - `http://agplugin.localhost/<id>/@g<generation>/<rel_path>`
 /// - `agplugin://<id>/<rel_path>`
 pub fn parse_agplugin_target(uri_host: Option<&str>, uri_path: &str) -> Option<(String, String)> {
     let clean_path = uri_path.split(['?', '#']).next().unwrap_or(uri_path);
@@ -95,13 +111,13 @@ pub fn parse_agplugin_target(uri_host: Option<&str>, uri_path: &str) -> Option<(
 
     if host_is_generic {
         let (plugin_id, rel) = trimmed.split_once('/')?;
-        Some((plugin_id.to_owned(), rel.to_owned()))
+        Some((plugin_id.to_owned(), strip_generation_prefix(rel).to_owned()))
     } else {
         let host = uri_host?;
         if trimmed.is_empty() {
             return None;
         }
-        Some((host.to_owned(), trimmed.to_owned()))
+        Some((host.to_owned(), strip_generation_prefix(trimmed).to_owned()))
     }
 }
 

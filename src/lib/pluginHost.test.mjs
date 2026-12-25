@@ -373,7 +373,7 @@ test("PluginHostEngine activates unseen canary plugin, cleans up on disable, and
     assert.ok(engine.servicesVersion() >= 1);
     assert.equal(bus.listenerCount("workspace.changed"), 1);
     assert.equal(dom.props.get("--accent"), "#12aa88");
-    assert.match(loadedUrls[0], /\?v=1$/);
+    assert.match(loadedUrls[0], /\/@g1\/dist\/index\.mjs$/);
 
     // Disable: deactivate + cleanups + theme token rollback + zero dangling registrations
     const svcVerBeforeDisable = engine.servicesVersion();
@@ -398,7 +398,16 @@ test("PluginHostEngine activates unseen canary plugin, cleans up on disable, and
     assert.equal(engine.getSlotEntries("composer.status").length, 1);
     assert.equal(engine.views().length, 1);
     assert.equal(bus.listenerCount("workspace.changed"), 1);
-    assert.match(loadedUrls[1], /\?v=2$/);
+    assert.match(loadedUrls[1], /\/@g2\/dist\/index\.mjs$/);
+    // Relative child ESM imports must resolve to distinct URLs across reload generations
+    assert.equal(
+      new URL("./settings-panel.mjs", loadedUrls[0]).href,
+      `agplugin://localhost/${canaryId}/@g1/dist/settings-panel.mjs`,
+    );
+    assert.equal(
+      new URL("./settings-panel.mjs", loadedUrls[1]).href,
+      `agplugin://localhost/${canaryId}/@g2/dist/settings-panel.mjs`,
+    );
 
     // Purge cleans up everything
     await engine.purgePlugin(canaryId);
@@ -619,7 +628,7 @@ test("PluginHostEngine reloads active plugin on permission changes and handles r
     assert.equal(v1.trusted, true);
     assert.equal(v1.version, "1.0.0");
     assert.equal(dom.props.get("--accent"), "#22cc88");
-    assert.match(loadedUrls[0], /\?v=1$/);
+    assert.match(loadedUrls[0], /\/@g1\/dist\/index\.mjs$/);
 
     // 2. Revoking theme.tokens reloads active plugin, rolls back CSS tokens, and blocks new applyTokens
     tokenErrorCaught = false;
@@ -627,9 +636,9 @@ test("PluginHostEngine reloads active plugin on permission changes and handles r
     assert.deepEqual(updated.grantedPermissions, ["storage.plugin"]);
     assert.equal(tokenErrorCaught, true);
     assert.equal(dom.props.has("--accent"), false);
-    assert.match(loadedUrls[1], /\?v=2$/);
+    assert.match(loadedUrls[1], /\/@g2\/dist\/index\.mjs$/);
 
-    // 3. Remote upgrade to v1.1.0 with theme.tokens restored reloads cleanly with ?v=3
+    // 3. Remote upgrade to v1.1.0 with theme.tokens restored reloads cleanly under @g3/
     const v2 = await engine.installRemotePlugin({
       url: "https://example.com/canary-1.1.0.agplugin",
       expectedId: "com.test.remote-canary",
@@ -640,7 +649,11 @@ test("PluginHostEngine reloads active plugin on permission changes and handles r
     });
     assert.equal(v2.version, "1.1.0");
     assert.equal(dom.props.get("--accent"), "#22cc88");
-    assert.match(loadedUrls[2], /\?v=3$/);
+    assert.match(loadedUrls[2], /\/@g3\/dist\/index\.mjs$/);
+    assert.notEqual(
+      new URL("./child.mjs", loadedUrls[0]).href,
+      new URL("./child.mjs", loadedUrls[2]).href,
+    );
   } finally {
     await engine.deactivateAll();
     clearAllCustomThemeTokensForTest();

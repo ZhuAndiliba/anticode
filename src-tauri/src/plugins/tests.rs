@@ -161,7 +161,7 @@ async fn agplugin_protocol_enforces_status_traversal_symlink_and_mime() {
     assert_eq!(info.status, PluginStatus::Enabled);
     assert_eq!(info.base_url, plugin_base_url("com.test.assets"));
 
-    // Allowed ESM asset with cache-buster query
+    // Allowed ESM asset with legacy cache-buster query
     let resp = resolve_plugin_asset(
         &host,
         Some("localhost"),
@@ -172,16 +172,32 @@ async fn agplugin_protocol_enforces_status_traversal_symlink_and_mime() {
     assert_eq!(resp.content_type, "text/javascript; charset=utf-8");
     assert!(String::from_utf8_lossy(&resp.body).contains("activate"));
 
-    // Also supports agplugin://<id>/... form
+    // Allowed ESM asset under virtual generation prefix (@g<n>/) for full relative-import cache busting
+    let resp_gen = resolve_plugin_asset(
+        &host,
+        Some("localhost"),
+        "/com.test.assets/@g2/dist/index.mjs",
+    )
+    .await;
+    assert_eq!(resp_gen.status, 200);
+    assert_eq!(resp_gen.content_type, "text/javascript; charset=utf-8");
+    assert!(String::from_utf8_lossy(&resp_gen.body).contains("activate"));
+
+    // Also supports agplugin://<id>/... form (with and without @g<n>/ prefix)
     let resp_direct = resolve_plugin_asset(&host, Some("com.test.assets"), "/dist/style.css").await;
     assert_eq!(resp_direct.status, 200);
     assert_eq!(resp_direct.content_type, "text/css; charset=utf-8");
 
-    // SVG asset allowed
+    let resp_direct_gen =
+        resolve_plugin_asset(&host, Some("com.test.assets"), "/@g3/dist/style.css").await;
+    assert_eq!(resp_direct_gen.status, 200);
+    assert_eq!(resp_direct_gen.content_type, "text/css; charset=utf-8");
+
+    // SVG asset allowed (including Windows agplugin.localhost + @g<n>/)
     let resp_svg = resolve_plugin_asset(
         &host,
         Some("agplugin.localhost"),
-        "/com.test.assets/assets/icon.svg",
+        "/com.test.assets/@g4/assets/icon.svg",
     )
     .await;
     assert_eq!(resp_svg.status, 200);
@@ -196,16 +212,29 @@ async fn agplugin_protocol_enforces_status_traversal_symlink_and_mime() {
     .await;
     assert_eq!(resp_txt.status, 403);
 
-    // Path traversal attempts -> 403
+    // Path traversal attempts -> 403 (including under @g<n>/ generation prefix)
     for attack in [
         "/com.test.assets/../secret.mjs",
         "/com.test.assets/%2e%2e/secret.mjs",
         "/com.test.assets/dist/%2e%2e/%2e%2e/secret.mjs",
         "/com.test.assets/dist\\index.mjs",
+        "/com.test.assets/@g2/../secret.mjs",
+        "/com.test.assets/@g2/%2e%2e/secret.mjs",
+        "/com.test.assets/@g2//etc/passwd",
+        "/com.test.assets/@g2/",
     ] {
         let r = resolve_plugin_asset(&host, Some("localhost"), attack).await;
         assert_eq!(r.status, 403, "expected 403 for traversal '{attack}'");
     }
+
+    // Non-numeric @g prefix is NOT stripped -> 404
+    let bad_gen = resolve_plugin_asset(
+        &host,
+        Some("localhost"),
+        "/com.test.assets/@gabc/dist/index.mjs",
+    )
+    .await;
+    assert_eq!(bad_gen.status, 404);
 
     // Symlink escaping plugin root -> 403
     #[cfg(unix)]

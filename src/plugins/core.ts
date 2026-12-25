@@ -133,8 +133,10 @@ function extractPluginEntry(mod: LoadedPluginModuleLike): PluginModule {
 function buildModuleUrl(baseUrl: string, entryFrontend: string, generation: number): string {
   const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
   const cleanEntry = entryFrontend.replace(/^\/+/, "");
-  const url = new URL(cleanEntry, normalizedBase);
-  url.searchParams.set("v", String(generation));
+  // Place the reload generation in a virtual path prefix (`@g<n>/`) rather than a query string
+  // so relative ESM imports (`./settings-panel.mjs`, `./presets.mjs`, etc.) inherit the new
+  // namespace and bypass the WebView/browser ES module map cache on hot reload / upgrade.
+  const url = new URL(`@g${generation}/${cleanEntry}`, normalizedBase);
   return url.toString();
 }
 
