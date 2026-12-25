@@ -18,4 +18,5 @@ pub mod swarm;
 pub mod terminal;
 pub mod updater;
 pub mod usage_analytics;
+pub mod window_state;
 pub mod workspaces;

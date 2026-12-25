@@ -516,10 +516,12 @@ impl PluginHost {
             std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
         let now = now_ms();
         let mut state = self.load_state_sync()?;
-        let prev_installed_at = state
-            .plugins
-            .get(&manifest.id)
-            .and_then(|e| e.installed_at_ms);
+        let prev_entry = state.plugins.get(&manifest.id);
+        let prev_installed_at = prev_entry.and_then(|e| e.installed_at_ms);
+        let next_status = match prev_entry.map(|e| e.status) {
+            Some(PluginStatus::Disabled) => PluginStatus::Disabled,
+            _ => PluginStatus::Enabled,
+        };
 
         let declared = dedup_preserve_order(&manifest.permissions);
         let granted_permissions = match options.granted_permissions {
@@ -538,7 +540,7 @@ impl PluginHost {
             id: manifest.id.clone(),
             source: PluginSource::Installed,
             trusted,
-            status: PluginStatus::Enabled,
+            status: next_status,
             root_path: canonical_target.to_string_lossy().into_owned(),
             granted_permissions,
             installed_at_ms: Some(prev_installed_at.unwrap_or(now)),

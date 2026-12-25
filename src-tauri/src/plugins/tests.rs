@@ -315,6 +315,24 @@ async fn install_enable_disable_uninstall_purge_and_zipslip_protection() {
     let reenabled = host.enable_plugin("com.test.canary-999").await.unwrap();
     assert_eq!(reenabled.status, PluginStatus::Enabled);
 
+    // Disabling then reinstalling/upgrading a package preserves Disabled status
+    let disabled_again = host.disable_plugin("com.test.canary-999").await.unwrap();
+    assert_eq!(disabled_again.status, PluginStatus::Disabled);
+    let upgraded_while_disabled = host.install_package(&pkg_zip).await.unwrap();
+    assert_eq!(upgraded_while_disabled.status, PluginStatus::Disabled);
+    let list_after_upgrade = host.list_plugins().await.unwrap();
+    assert_eq!(
+        list_after_upgrade
+            .iter()
+            .find(|p| p.id == "com.test.canary-999")
+            .map(|p| p.status),
+        Some(PluginStatus::Disabled)
+    );
+    // Uninstalling then reinstalling re-enables cleanly as a fresh install
+    host.uninstall_plugin("com.test.canary-999").await.unwrap();
+    let reinstalled = host.install_package(&pkg_zip).await.unwrap();
+    assert_eq!(reinstalled.status, PluginStatus::Enabled);
+
     // Ordinary uninstall preserves installed/<id> and data/<id>
     host.uninstall_plugin("com.test.canary-999").await.unwrap();
     let list = host.list_plugins().await.unwrap();

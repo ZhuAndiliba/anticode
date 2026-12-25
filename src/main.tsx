@@ -1963,9 +1963,19 @@ function App() {
   async function patchAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
     const optimistic = normalizeAppSettings({ ...settings(), ...patch });
     setSettings(optimistic);
+    if (typeof patch.minimizeToTray === "boolean") {
+      void localInvoke<boolean>("set_local_minimize_to_tray", {
+        enabled: patch.minimizeToTray,
+      }).catch(() => {});
+    }
     try {
       const saved = await invoke<AppSettings>("save_app_settings", { settings: optimistic });
-      const normalized = normalizeAppSettings(saved);
+      const normalized = normalizeAppSettings({
+        ...saved,
+        ...(typeof patch.minimizeToTray === "boolean"
+          ? { minimizeToTray: patch.minimizeToTray }
+          : {}),
+      });
       setSettings(normalized);
       return normalized;
     } catch (err) {
@@ -2578,6 +2588,12 @@ function App() {
             ? result.settings.keybindingsVersion
             : 0;
         const normalized = normalizeAppSettings(result.settings);
+        if (isRemoteWorkspaceConnected()) {
+          const localMinimize = await localInvoke<boolean>("get_local_minimize_to_tray").catch(
+            () => normalized.minimizeToTray,
+          );
+          normalized.minimizeToTray = localMinimize;
+        }
         setSettings(normalized);
         if (
           rawVersion < CURRENT_KEYBINDINGS_VERSION &&
@@ -8464,6 +8480,11 @@ function App() {
                     const prev = settings();
                     const normalized = normalizeAppSettings(saved);
                     setSettings(normalized);
+                    if (prev.minimizeToTray !== normalized.minimizeToTray) {
+                      void localInvoke<boolean>("set_local_minimize_to_tray", {
+                        enabled: normalized.minimizeToTray,
+                      }).catch(() => {});
+                    }
                     if (
                       prev.replySuggestionSource !== normalized.replySuggestionSource ||
                       prev.showReplySuggestions !== normalized.showReplySuggestions

@@ -6,7 +6,7 @@ use anticode::{
     chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls,
     mobile_link, plugins, pricing,
     remote::{self, Remote, latest_version},
-    remote_workspace, ssh, swarm, terminal, updater, usage_analytics, workspaces,
+    remote_workspace, ssh, swarm, terminal, updater, usage_analytics, window_state, workspaces,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -235,6 +235,7 @@ struct AppState {
     tray_ready: AtomicBool,
     close_request: CloseRequest,
     pending_update: updater::PendingUpdateStore,
+    window_state: Arc<window_state::WindowStateManager>,
 }
 
 #[derive(Serialize)]
@@ -366,6 +367,26 @@ async fn set_local_update_channel(
     updater::save_local_update_channel(&config_dir, parsed)
         .await
         .map_err(error)
+}
+
+#[tauri::command]
+async fn get_local_minimize_to_tray(state: State<'_, AppState>) -> CommandResult<bool> {
+    Ok(state.minimize_to_tray.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+async fn set_local_minimize_to_tray(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CommandResult<bool> {
+    let _guard = state.draft_storage.lock().await;
+    let mut local_settings = state.ssh.get_settings().await.unwrap_or_default();
+    local_settings.minimize_to_tray = enabled;
+    let saved = state.ssh.save_settings(local_settings).await.map_err(error)?;
+    state
+        .minimize_to_tray
+        .store(saved.minimize_to_tray, Ordering::SeqCst);
+    Ok(saved.minimize_to_tray)
 }
 
 #[tauri::command]
@@ -6261,6 +6282,45 @@ fn main() {
             let plugins_dir = config_dir.join("plugins");
             let mobile_link_mgr = mobile_link::MobileLinkManager::new(config_dir.clone());
             let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
+            let window_state_mgr = Arc::new(window_state::WindowStateManager::load(
+                config_dir.clone(),
+            ));
+            if let Some(main_win) = app.get_webview_window("main") {
+                let monitors: Vec<window_state::MonitorRect> = main_win
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let pos = m.position();
+                        let size = m.size();
+                        window_state::MonitorRect {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                        }
+                    })
+                    .collect();
+                let restored = window_state_mgr.snapshot().sanitized(&monitors);
+                window_state_mgr.set_restoring(true);
+                let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    restored.width,
+                    restored.height,
+                )));
+                if let (Some(x), Some(y)) = (restored.x, restored.y) {
+                    let _ = main_win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(x, y),
+                    ));
+                }
+                if restored.maximized {
+                    let _ = main_win.maximize();
+                }
+                let restore_guard = Arc::clone(&window_state_mgr);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    restore_guard.set_restoring(false);
+                });
+            }
             app.manage(AppState {
                 ssh: ssh_store,
                 ls: ls::LsManager::new(config_dir.clone()),
@@ -6286,6 +6346,7 @@ fn main() {
                 tray_ready: AtomicBool::new(tray_ready),
                 close_request: CloseRequest::default(),
                 pending_update: updater::PendingUpdateStore::default(),
+                window_state: window_state_mgr,
             });
             let mobile_backend = Arc::new(TauriMobileBackend {
                 app: app.handle().clone(),
@@ -6331,10 +6392,38 @@ fn main() {
                     }
                 }
             }
+            if matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_))
+                && window.label() == "main"
+                && let Some(state) = window.try_state::<AppState>()
+            {
+                let maximized = window.is_maximized().unwrap_or(false);
+                let minimized = window.is_minimized().unwrap_or(false);
+                let size = window.inner_size().ok().map(|s| (s.width, s.height));
+                let pos = window.outer_position().ok().map(|p| (p.x, p.y));
+                if let Some(generation) =
+                    state.window_state.observe(maximized, minimized, size, pos)
+                {
+                    let mgr = Arc::clone(&state.window_state);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if let Err(err) = mgr.flush_if_generation(generation) {
+                            logging::error(&format!("failed to persist window state: {err:#}"));
+                        }
+                    });
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
                 && let Some(state) = window.try_state::<AppState>()
             {
+                let maximized = window.is_maximized().unwrap_or(false);
+                let minimized = window.is_minimized().unwrap_or(false);
+                let size = window.inner_size().ok().map(|s| (s.width, s.height));
+                let pos = window.outer_position().ok().map(|p| (p.x, p.y));
+                let _ = state.window_state.observe(maximized, minimized, size, pos);
+                if let Err(err) = state.window_state.flush_now() {
+                    logging::error(&format!("failed to flush window state on close: {err:#}"));
+                }
                 let minimize_to_tray = state.minimize_to_tray.load(Ordering::SeqCst)
                     && state.tray_ready.load(Ordering::SeqCst);
                 match state.close_request.request(minimize_to_tray) {
@@ -6373,6 +6462,8 @@ fn main() {
             log_frontend_error,
             get_local_update_channel,
             set_local_update_channel,
+            get_local_minimize_to_tray,
+            set_local_minimize_to_tray,
             check_app_update,
             install_app_update,
             check_github_release_fallback,
@@ -6573,6 +6664,7 @@ fn main() {
         if let tauri::RunEvent::Exit = event {
             logging::info("app exiting: gracefully closing active language servers");
             if let Some(state) = app_handle.try_state::<AppState>() {
+                let _ = state.window_state.flush_now();
                 tauri::async_runtime::block_on(async {
                     let sessions: Vec<Arc<HostSession>> = {
                         let mut hosts = state.hosts.lock().await;
