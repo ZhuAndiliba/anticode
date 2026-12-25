@@ -1284,6 +1284,80 @@ fn normalize_step_status(step: &Value) -> String {
     }
 }
 
+fn extract_partial_tool_args(raw: &str) -> Option<Value> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut map = serde_json::Map::new();
+
+    let parse_string = |start: usize| -> Option<(String, usize)> {
+        if start >= len || bytes[start] != b'"' {
+            return None;
+        }
+        let mut idx = start + 1;
+        let mut escaped = false;
+        while idx < len {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let parsed = serde_json::from_str::<String>(&raw[start..=idx]).ok()?;
+                return Some((parsed, idx + 1));
+            }
+            idx += 1;
+        }
+        None
+    };
+
+    while i < len {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let Some((key, mut next)) = parse_string(i) else {
+                    break;
+                };
+                if depth == 1 {
+                    while next < len && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    if next < len && bytes[next] == b':' {
+                        next += 1;
+                        while next < len && bytes[next].is_ascii_whitespace() {
+                            next += 1;
+                        }
+                        if next < len && bytes[next] == b'"' {
+                            if let Some((val, after_val)) = parse_string(next) {
+                                map.insert(key, Value::String(val));
+                                i = after_val;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
 fn parse_tool_args_json(step: &Value) -> Option<Value> {
     for ptr in [
         "/metadata/toolCall/argumentsJson",
@@ -1292,10 +1366,13 @@ fn parse_tool_args_json(step: &Value) -> Option<Value> {
         "/mcpToolCall/argumentsJson",
         "/mcpTool/toolCall/argumentsJson",
     ] {
-        if let Some(raw) = step.pointer(ptr).and_then(Value::as_str)
-            && let Ok(val) = serde_json::from_str::<Value>(raw)
-        {
-            return Some(val);
+        if let Some(raw) = step.pointer(ptr).and_then(Value::as_str) {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                return Some(val);
+            }
+            if let Some(partial) = extract_partial_tool_args(raw) {
+                return Some(partial);
+            }
         }
     }
     for ptr in [
@@ -1318,7 +1395,8 @@ fn friendly_tool_activity(
     meta_summary: Option<&str>,
 ) -> Option<(String, String, String)> {
     let trimmed = tool.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let clean_name = trimmed.strip_prefix("default_api:").unwrap_or(trimmed);
+    let lower = clean_name.to_ascii_lowercase();
     if lower == "update_steps" {
         return None;
     }
@@ -1343,6 +1421,8 @@ fn friendly_tool_activity(
             v.get("Path")
                 .or_else(|| v.get("path"))
                 .or_else(|| v.get("targetFile"))
+                .or_else(|| v.get("TargetFile"))
+                .or_else(|| v.get("directoryPath"))
                 .and_then(Value::as_str)
         })
         .map(str::trim)
@@ -1351,6 +1431,7 @@ fn friendly_tool_activity(
     if lower.contains("read_file")
         || lower.contains("read_slices")
         || lower.contains("quick_outline")
+        || lower.contains("view_file")
     {
         let detail = path_arg
             .map(chat::short_path_label)
@@ -1358,13 +1439,29 @@ fn friendly_tool_activity(
             .unwrap_or_default();
         return Some(("read".into(), "读取文件".into(), detail));
     }
-    if lower.contains("edit_file") || lower.contains("write_file") || lower.contains("apply_edits")
+    if lower.contains("write_file") || lower.contains("write_to_file") {
+        let detail = path_arg
+            .map(chat::short_path_label)
+            .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
+            .unwrap_or_default();
+        return Some(("edit".into(), "写入文件".into(), detail));
+    }
+    if lower.contains("edit_file")
+        || lower.contains("apply_edits")
+        || lower.contains("replace_file")
     {
         let detail = path_arg
             .map(chat::short_path_label)
             .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
             .unwrap_or_default();
         return Some(("edit".into(), "编辑文件".into(), detail));
+    }
+    if lower == "list_dir" || lower.ends_with("_list_dir") {
+        let detail = path_arg
+            .map(chat::short_path_label)
+            .or_else(|| summary.map(|s| chat::truncate_activity(s, 80)))
+            .unwrap_or_default();
+        return Some(("list".into(), "列出目录".into(), detail));
     }
     if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
         let detail = summary
@@ -1380,8 +1477,54 @@ fn friendly_tool_activity(
             .unwrap_or_default();
         return Some(("command".into(), "运行命令".into(), detail));
     }
+    if lower.contains("invoke_subagent") {
+        let detail = args
+            .and_then(|v| {
+                v.get("Role")
+                    .or_else(|| v.get("role"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(summary)
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("agent".into(), "启动子 Agent".into(), detail));
+    }
+    if lower == "swarm" {
+        let detail = args
+            .and_then(|v| {
+                v.get("name")
+                    .or_else(|| v.get("title"))
+                    .or_else(|| v.get("action"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(summary)
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("agent".into(), "管理蜂群".into(), detail));
+    }
+    if lower == "read_board" {
+        let detail = summary
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("agent".into(), "查看蜂群看板".into(), detail));
+    }
+    if lower == "post_message" {
+        let detail = summary
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("agent".into(), "发送蜂群消息".into(), detail));
+    }
+    if lower == "swarm_wait" {
+        let detail = summary
+            .map(|s| chat::truncate_activity(s, 80))
+            .unwrap_or_default();
+        return Some(("agent".into(), "等待蜂群消息".into(), detail));
+    }
 
-    let clean_name = trimmed.strip_prefix("default_api:").unwrap_or(trimmed);
     let label = if let Some(s) = summary {
         chat::truncate_activity(s, 96)
     } else {
@@ -1489,28 +1632,87 @@ pub fn extract_live_activity_step(step_index: usize, step: &Value) -> Option<Liv
         });
     }
 
-    // Planner thinking (skip duplicating commentary already streamed into message.text).
+    // Planner streaming toolCalls & thinking (skip duplicating commentary already streamed into message.text).
     if let Some(planner) = step.get("plannerResponse") {
+        let has_response = chat::answer(step).is_some();
+
+        // 1. While the planner step is still running/generating, surface the latest in-flight toolCall
+        // (e.g. model generating large edit_file/write_file/swarm args before the tool step exists).
+        if status == "running" {
+            let tool_calls = planner
+                .get("toolCalls")
+                .or_else(|| planner.get("tool_calls"))
+                .and_then(Value::as_array);
+            if let Some(calls) = tool_calls {
+                for call in calls.iter().rev() {
+                    let Some(name) = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let raw_args = call
+                        .get("argumentsJson")
+                        .or_else(|| call.get("arguments"))
+                        .and_then(Value::as_str);
+                    let parsed_args = call
+                        .get("argumentsJson")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .or_else(|| call.get("arguments").filter(|v| v.is_object()).cloned())
+                        .or_else(|| raw_args.and_then(extract_partial_tool_args));
+                    if let Some((kind, label, detail)) =
+                        friendly_tool_activity(name, parsed_args.as_ref(), meta_summary)
+                    {
+                        return Some(LiveActivityEvent {
+                            step_id,
+                            kind,
+                            label,
+                            detail,
+                            status,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Planner thinking: only mark as "running" / "思考中" before response text has started.
+        // Once response prose starts streaming in this same plannerResponse, do not emit a stale
+        // running thinking row underneath live text.
         let thinking = planner["thinking"]
             .as_str()
             .or_else(|| planner["thought"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let has_response = chat::answer(step).is_some();
 
-        if let Some(thought) = thinking
-            && (!has_response || status == "running")
-        {
-            let label = if status == "running" {
-                "思考中"
-            } else {
-                "已思考"
-            };
+        if let Some(thought) = thinking {
+            if !has_response {
+                let label = if status == "running" {
+                    "思考中"
+                } else {
+                    "已思考"
+                };
+                return Some(LiveActivityEvent {
+                    step_id,
+                    kind: "thinking".into(),
+                    label: label.into(),
+                    detail: chat::truncate_activity(thought, 120),
+                    status,
+                });
+            }
+            return None;
+        }
+
+        // 3. Running plannerResponse with neither response, toolCalls, nor thinking text yet
+        // (e.g. TTFT or models that do not expose reasoning tokens).
+        if status == "running" && !has_response {
             return Some(LiveActivityEvent {
                 step_id,
                 kind: "thinking".into(),
-                label: label.into(),
-                detail: chat::truncate_activity(thought, 120),
+                label: "思考中".into(),
+                detail: String::new(),
                 status,
             });
         }
@@ -2983,6 +3185,133 @@ mod tests {
         assert_eq!(md_plan[1].status, "in_progress");
         assert_eq!(md_plan[2].status, "pending");
         assert_eq!(md_plan[3].status, "failed");
+    }
+
+    #[test]
+    fn extracts_running_planner_tool_calls_thinking_and_fallback() {
+        // 1. Running plannerResponse generating large edit_file args (even with partial JSON) surfaces tool activity
+        let streaming_edit_step = json!({
+            "stepId": "s-plan-edit",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_GENERATING",
+            "plannerResponse": {
+                "response": "接下来修改时间线组件。",
+                "thinking": "先定位需要改动的行",
+                "toolCalls": [
+                    {
+                        "name": "default_api:edit_file",
+                        "argumentsJson": "{\"Path\":\"/repo/src/components/AssistantTimeline.tsx\",\"Replacement\":\"partial..."
+                    }
+                ]
+            }
+        });
+        let edit_ev = extract_live_activity_step(2, &streaming_edit_step).unwrap();
+        assert_eq!(edit_ev.kind, "edit");
+        assert_eq!(edit_ev.label, "编辑文件");
+        assert_eq!(edit_ev.detail, "AssistantTimeline.tsx");
+        assert_eq!(edit_ev.status, "running");
+
+        // 2. Running plannerResponse with write_file / swarm toolCalls maps to readable Chinese labels
+        let streaming_write_step = json!({
+            "stepId": "s-plan-write",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {
+                "toolCalls": [
+                    {
+                        "name": "default_api:update_steps",
+                        "argumentsJson": "{\"steps\":[]}"
+                    },
+                    {
+                        "name": "default_api:write_file",
+                        "argumentsJson": "{\"Path\":\"/repo/src/lib/newHelper.ts\",\"Content\":\"..."
+                    }
+                ]
+            }
+        });
+        let write_ev = extract_live_activity_step(3, &streaming_write_step).unwrap();
+        assert_eq!(write_ev.kind, "edit");
+        assert_eq!(write_ev.label, "写入文件");
+        assert_eq!(write_ev.detail, "newHelper.ts");
+        assert_eq!(write_ev.status, "running");
+
+        let streaming_swarm_step = json!({
+            "stepId": "s-plan-swarm",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {
+                "toolCalls": [
+                    {
+                        "name": "default_api:swarm",
+                        "argumentsJson": "{\"action\":\"add\",\"name\":\"verifier\"}"
+                    }
+                ]
+            }
+        });
+        let swarm_ev = extract_live_activity_step(4, &streaming_swarm_step).unwrap();
+        assert_eq!(swarm_ev.kind, "agent");
+        assert_eq!(swarm_ev.label, "管理蜂群");
+        assert_eq!(swarm_ev.detail, "verifier");
+        assert_eq!(swarm_ev.status, "running");
+
+        // 3. Running plannerResponse streaming prose (has_response && no toolCalls) must NOT emit stale running thinking
+        let streaming_prose_step = json!({
+            "stepId": "s-plan-prose",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {
+                "thinking": "已完成推理准备作答",
+                "response": "这是正在流式输出的最终回答……"
+            }
+        });
+        assert_eq!(extract_live_activity_step(5, &streaming_prose_step), None);
+
+        // 4. Running plannerResponse before response starts emits running thinking
+        let active_thinking_step = json!({
+            "stepId": "s-plan-think",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {
+                "thinking": "正在梳理前后端数据流"
+            }
+        });
+        let think_ev = extract_live_activity_step(6, &active_thinking_step).unwrap();
+        assert_eq!(think_ev.kind, "thinking");
+        assert_eq!(think_ev.label, "思考中");
+        assert_eq!(think_ev.detail, "正在梳理前后端数据流");
+        assert_eq!(think_ev.status, "running");
+
+        // 5. Running plannerResponse with empty thinking/response/toolCalls (TTFT / hidden reasoning) emits fallback thinking
+        let empty_running_step = json!({
+            "stepId": "s-plan-ttft",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {}
+        });
+        let ttft_ev = extract_live_activity_step(7, &empty_running_step).unwrap();
+        assert_eq!(ttft_ev.kind, "thinking");
+        assert_eq!(ttft_ev.label, "思考中");
+        assert_eq!(ttft_ev.detail, "");
+        assert_eq!(ttft_ev.status, "running");
+
+        // 6. default_api:update_focus inside streaming plannerResponse is also recognized
+        let plan_focus_step = json!({
+            "stepId": "s-plan-focus",
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "plannerResponse": {
+                "toolCalls": [
+                    {
+                        "name": "default_api:update_focus",
+                        "argumentsJson": "{\"focus\":\"Verifying timeline status\""
+                    }
+                ]
+            }
+        });
+        let plan_focus_ev = extract_live_activity_step(8, &plan_focus_step).unwrap();
+        assert_eq!(plan_focus_ev.kind, "focus");
+        assert_eq!(plan_focus_ev.label, "Verifying timeline status");
+        assert_eq!(plan_focus_ev.status, "running");
     }
 
     #[test]

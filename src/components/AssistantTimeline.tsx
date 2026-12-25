@@ -972,11 +972,15 @@ function TaskCardRow(props: {
   );
 }
 
+const TEXT_STREAM_IDLE_MS = 1500;
+
 export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
   const [localStartedAtMs, setLocalStartedAtMs] = createSignal<number | null>(null);
   const [localEndedAtMs, setLocalEndedAtMs] = createSignal<number | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [localWorkOpen, setLocalWorkOpen] = createSignal<boolean | null>(null);
+  const [textActivelyStreaming, setTextActivelyStreaming] = createSignal(false);
+  let prevTailTextSnap = "";
 
   const labels = createMemo<Required<AssistantTimelineTurnLabels>>(() => ({
     runningElapsed: props.turnLabels?.runningElapsed ?? DEFAULT_TURN_LABELS.runningElapsed,
@@ -1029,6 +1033,40 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
     onCleanup(() => window.clearInterval(timer));
   });
 
+  const tailTextSnapshot = createMemo(() => {
+    const segs = props.segments;
+    if (segs.length === 0) return "";
+    const lastIdx = segs.length - 1;
+    const last = segs[lastIdx];
+    if (last.kind !== "text") return "";
+    if (last.text.trim().length === 0) return "";
+    return `${lastIdx}:${last.text.length}`;
+  });
+
+  // Track whether the trailing text segment has actually grown within the last 1.5s.
+  // Returns a primitive string from createMemo (including trailing whitespace length) so
+  // unrelated segment array replacements never break the debounce window or flicker the cursor.
+  createEffect(() => {
+    const streaming = Boolean(props.streaming);
+    const snap = tailTextSnapshot();
+    if (!streaming || !snap) {
+      prevTailTextSnap = snap;
+      setTextActivelyStreaming(false);
+      return;
+    }
+    const grew = snap !== prevTailTextSnap;
+    prevTailTextSnap = snap;
+    if (!grew) {
+      setTextActivelyStreaming(false);
+      return;
+    }
+    setTextActivelyStreaming(true);
+    const timer = window.setTimeout(() => {
+      setTextActivelyStreaming(false);
+    }, TEXT_STREAM_IDLE_MS);
+    onCleanup(() => window.clearTimeout(timer));
+  });
+
   const effectiveStartedAtMs = () => props.startedAtMs ?? localStartedAtMs();
   const effectiveEndedAtMs = () => props.endedAtMs ?? localEndedAtMs();
 
@@ -1037,6 +1075,7 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
       segments: props.segments,
       liveActivities: props.liveActivities,
       streaming: props.streaming,
+      textActivelyStreaming: textActivelyStreaming(),
       workspaceRoot: props.project,
       durationMs: props.durationMs,
       startedAtMs: effectiveStartedAtMs(),
@@ -1098,6 +1137,10 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
 
   const lastTextIndex = createMemo(() => {
     for (let i = props.segments.length - 1; i >= 0; i--) {
+      const seg = props.segments[i];
+      if (seg.kind === "text" && seg.text.trim().length > 0) return i;
+    }
+    for (let i = props.segments.length - 1; i >= 0; i--) {
       if (props.segments[i].kind === "text") return i;
     }
     return -1;
@@ -1110,7 +1153,24 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
         fallback={
           <>
             <Show when={showRunningElapsed()}>
-              <div class="ag-tl-elapsed-live">{runningElapsedText()}</div>
+              <div
+                class="ag-tl-elapsed-live"
+                title={
+                  turn().latestFocus
+                    ? `${runningElapsedText()} · ${turn().latestFocus}`
+                    : runningElapsedText()
+                }
+              >
+                <span class="ag-tl-elapsed-time">{runningElapsedText()}</span>
+                <Show when={turn().latestFocus}>
+                  {(focus) => (
+                    <>
+                      <span class="ag-tl-elapsed-sep" aria-hidden="true">·</span>
+                      <span class="ag-tl-elapsed-focus">{focus()}</span>
+                    </>
+                  )}
+                </Show>
+              </div>
             </Show>
             <Show when={turn().canFoldProcess}>
               <div class="ag-tl-work-fold" classList={{ "is-open": processOpen() }}>
@@ -1173,7 +1233,7 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                         host={props.host}
                         project={props.project}
                         text={textSeg().text}
-                        streaming={Boolean(props.streaming && isTailSegment())}
+                        streaming={Boolean(props.streaming && isTailSegment() && !turn().activeStep)}
                         showSuggestions={false}
                         showActions={!props.streaming && Boolean(textSeg().text) && !suppressTailActions()}
                         onOpenFile={props.onOpenFile}

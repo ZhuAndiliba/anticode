@@ -322,16 +322,70 @@ test("running turn picks the highest-priority active step for LiveActivityRow", 
   assert.equal(waiting.source, "waiting");
   assert.equal(waiting.isThinking, true);
 
-  // 3b. Streaming trailing answer text with no running tool/task hides the waiting/thinking slot
-  const streamingTextOnly = pickActiveStep({
+  // 3b. Actively streaming trailing prose with no running tool/task/thinking hides focus/waiting slot
+  const streamingProseOnly = pickActiveStep({
     streaming: true,
-    liveActivities: [{ stepId: "t1", kind: "thinking", label: "思考中", status: "running" }],
+    textActivelyStreaming: true,
+    liveActivities: [
+      { stepId: "f1", kind: "focus", label: "Auditing timeline", status: "done" },
+      { stepId: "t1", kind: "thinking", label: "已思考", status: "done" },
+    ],
     segments: [
       { kind: "tools", summary: "读取文件", items: ["读取文件：src/main.tsx"], running: false },
       { kind: "text", text: "正在流式输出正文回答……" },
     ],
   });
-  assert.equal(streamingTextOnly, null);
+  assert.equal(streamingProseOnly, null);
+
+  // 3b-2. Active running thinking after an intermediate commentary text must still show!
+  const streamingTextThenThinking = pickActiveStep({
+    streaming: true,
+    textActivelyStreaming: true,
+    liveActivities: [
+      { stepId: "t2", kind: "thinking", label: "思考中", detail: "分析折叠边界条件", status: "running" },
+    ],
+    segments: [
+      { kind: "tools", summary: "已完成 3 个步骤", items: ["读取文件：a.ts", "读取文件：b.ts", "读取文件：c.ts"] },
+      { kind: "text", text: "接下来继续排查折叠逻辑。" },
+    ],
+  });
+  assert.ok(streamingTextThenThinking);
+  assert.equal(streamingTextThenThinking.id, "t2");
+  assert.equal(streamingTextThenThinking.kind, "thinking");
+  assert.equal(streamingTextThenThinking.label, "思考中");
+  assert.equal(streamingTextThenThinking.detail, "分析折叠边界条件");
+
+  // 3b-3. Stalled trailing text (textActivelyStreaming === false) surfaces latest focus or waiting slot
+  // instead of leaving only a blinking cursor, and ignores already-done historical tool items.
+  const stalledTextWithFocus = pickActiveStep({
+    streaming: true,
+    textActivelyStreaming: false,
+    liveActivities: [
+      { stepId: "f2", kind: "focus", label: "Checking streaming pipeline", status: "done" },
+      { stepId: "r1", kind: "read", label: "读取文件", detail: "chat.rs", status: "done" },
+    ],
+    segments: [
+      { kind: "tools", summary: "已完成 3 个步骤", items: ["读取文件：chat.rs"] },
+      { kind: "text", text: "先看下流式推送逻辑。" },
+    ],
+  });
+  assert.ok(stalledTextWithFocus);
+  assert.equal(stalledTextWithFocus.id, "f2");
+  assert.equal(stalledTextWithFocus.label, "Checking streaming pipeline");
+
+  const stalledTextWithoutFocus = pickActiveStep({
+    streaming: true,
+    textActivelyStreaming: false,
+    liveActivities: [
+      { stepId: "r1", kind: "read", label: "读取文件", detail: "chat.rs", status: "done" },
+    ],
+    segments: [
+      { kind: "tools", summary: "已完成 3 个步骤", items: ["读取文件：chat.rs"] },
+      { kind: "text", text: "先看下流式推送逻辑。" },
+    ],
+  });
+  assert.ok(stalledTextWithoutFocus);
+  assert.equal(stalledTextWithoutFocus.source, "waiting");
 
   // 3c. Concrete running tool still wins even when a trailing text segment already exists
   const streamingTextWithRunningTool = pickActiveStep({
@@ -525,4 +579,94 @@ test("extended AssistantTimeline segment metadata (category, duration, running) 
   assert.equal(runningSeg.activeStep?.source, "segment");
   assert.equal(runningSeg.activeStep?.kind, "edit");
   assert.equal(runningSeg.activeStep?.filePath, "src/lib/turnFolds.ts");
+});
+
+test("finished turn with Swarm background wakeup trailing tools preserves main assistant reply outside fold", () => {
+  const result = buildTurnFolds({
+    segments: [
+      {
+        kind: "tools",
+        summary: "已完成 3 个步骤",
+        items: ["读取文件：src/lib/turnFolds.ts", "编辑文件：src/lib/turnFolds.ts", "运行命令：npm test"],
+      },
+      {
+        kind: "text",
+        text: "先说一句中间说明，接下来跑单测。",
+      },
+      {
+        kind: "tools",
+        summary: "运行命令：npm test",
+        items: ["运行命令：npm test"],
+      },
+      {
+        kind: "text",
+        text: "已完成两项修复并全部通过验证，改动摘要如下：\n1. 修复流式状态展示\n2. 修复折叠吞正文问题",
+      },
+      {
+        kind: "event",
+        label: "来自 worker 的消息",
+        detail: "后台唤醒检查看板",
+        category: "subagent",
+      },
+      {
+        kind: "tools",
+        summary: "已完成 2 个步骤",
+        items: ["调用工具：read_board", "调用工具：swarm_wait"],
+      },
+    ],
+    streaming: false,
+    startedAtMs: 1_000,
+    endedAtMs: 42_000,
+  });
+
+  // Process can fold, and the latest main reply stays visible outside the fold (never blank!)
+  assert.equal(result.canFoldProcess, true);
+  assert.equal(result.defaultProcessCollapsed, true);
+  assert.equal(result.finalAnswerBlocks.length, 1);
+  assert.equal(result.finalAnswerBlocks[0].index, 3);
+  assert.equal(result.finalAnswerBlocks[0].isFinalAnswer, true);
+  assert.ok(result.finalAnswerBlocks[0].text.includes("已完成两项修复"));
+
+  // Earlier commentary stays inside processBlocks; post-reply swarm tools fold into process steps
+  assert.equal(result.stepCount, 7);
+  assert.deepEqual(result.editedFiles, ["src/lib/turnFolds.ts"]);
+  assert.equal(result.batches.length, 3);
+  assert.equal(
+    result.processBlocks.some((b) => b.kind === "text" && b.index === 1 && !b.isFinalAnswer),
+    true,
+  );
+  assert.equal(
+    result.processBlocks.some((b) => b.kind === "text" && b.index === 3),
+    false,
+  );
+
+  // Contiguous multi-paragraph main reply followed only by swarm_wait stays intact
+  const multiPara = buildTurnFolds({
+    segments: [
+      { kind: "text", text: "第一段主回复" },
+      { kind: "text", text: "   " },
+      { kind: "text", text: "第二段主回复" },
+      { kind: "tools", summary: "调用工具：swarm_wait", items: ["调用工具：swarm_wait"] },
+    ],
+    streaming: false,
+  });
+  assert.equal(multiPara.canFoldProcess, true);
+  assert.equal(multiPara.finalAnswerBlocks.length, 2);
+  assert.deepEqual(
+    multiPara.finalAnswerBlocks.map((b) => b.text),
+    ["第一段主回复", "第二段主回复"],
+  );
+
+  // buildTurnFolds exposes latestFocus for the live elapsed header
+  const withFocus = buildTurnFolds({
+    segments: [{ kind: "tools", summary: "读取文件：chat.rs", items: ["读取文件：chat.rs"] }],
+    liveActivities: [
+      { stepId: "f1", kind: "focus", label: "Auditing stream", status: "done" },
+      { stepId: "f2", kind: "focus", label: "Fixing turnFolds", status: "done" },
+    ],
+    streaming: true,
+    startedAtMs: 1000,
+    nowMs: 5000,
+  });
+  assert.equal(withFocus.latestFocus, "Fixing turnFolds");
 });

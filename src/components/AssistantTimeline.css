@@ -38,11 +38,32 @@
 }
 
 .ag-tl-elapsed-live {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  min-width: 0;
   font-size: var(--text-md);
   line-height: 1.65;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   user-select: none;
+}
+
+.ag-tl-elapsed-time {
+  flex-shrink: 0;
+}
+
+.ag-tl-elapsed-sep {
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.ag-tl-elapsed-focus {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
 }
 
 .ag-tl-work-fold {

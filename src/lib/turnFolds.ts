@@ -140,6 +140,8 @@ export type BuildTurnFoldsInput = {
   liveActivities?: readonly TurnLiveActivity[] | null;
   toolCount?: number | null;
   streaming?: boolean;
+  /** True when the trailing text segment has grown recently (~1.5s); false when stalled waiting on the next step. */
+  textActivelyStreaming?: boolean;
   cancelled?: boolean;
   durationMs?: number | null;
   startedAtMs?: number | null;
@@ -176,6 +178,7 @@ export type TurnFoldSummary = {
   hasError: boolean;
   errorCount: number;
   activeStep: ActiveStepSummary | null;
+  latestFocus: string | null;
   workFoldKey: string;
 };
 
@@ -216,6 +219,23 @@ export function isErrorStatus(status: string | null | undefined): boolean {
   if (!status) return false;
   const norm = status.trim().toLowerCase();
   return norm === "failed" || norm === "error" || norm === "errored" || norm === "timeout";
+}
+
+function isFinishedStatus(status: string | null | undefined): boolean {
+  if (!status) return false;
+  const norm = status.trim().toLowerCase();
+  return (
+    norm === "done" ||
+    norm === "completed" ||
+    norm === "complete" ||
+    norm === "failed" ||
+    norm === "error" ||
+    norm === "errored" ||
+    norm === "timeout" ||
+    norm === "canceled" ||
+    norm === "cancelled" ||
+    norm === "skipped"
+  );
 }
 
 export function isThinkingKind(kind: string | null | undefined): boolean {
@@ -587,6 +607,7 @@ export function extractEditedFilesFromSegment(
  */
 export function pickActiveStep(input: {
   streaming?: boolean;
+  textActivelyStreaming?: boolean;
   liveActivities?: readonly TurnLiveActivity[] | null;
   segments?: readonly TurnSegment[] | null;
   workspaceRoot?: string | null;
@@ -609,10 +630,6 @@ export function pickActiveStep(input: {
       continue;
     }
 
-    if (!latestConcreteLive && item.label.trim()) {
-      latestConcreteLive = item;
-    }
-
     if (isRunningStatus(item.status)) {
       if (kindNorm === "thinking" || kindNorm === "reasoning") {
         if (!latestActiveThinking) latestActiveThinking = item;
@@ -632,6 +649,10 @@ export function pickActiveStep(input: {
         status: item.status,
         isThinking: false,
       };
+    }
+
+    if (!latestConcreteLive && !isQuietLiveActivityKind(kindNorm) && !isFinishedStatus(item.status) && item.label.trim()) {
+      latestConcreteLive = item;
     }
   }
 
@@ -696,15 +717,8 @@ export function pickActiveStep(input: {
     }
   }
 
-  // 2.5 If the turn is actively streaming final answer text (trailing non-empty text segment)
-  // and no concrete tool/task/event is running, hide the bottom live activity row so a stray
-  // "思考中 / 思考与准备下一步…" line does not sit underneath live-streaming prose.
-  const tailSeg = segments.length > 0 ? segments[segments.length - 1] : null;
-  if (Boolean(input.streaming) && tailSeg?.kind === "text" && tailSeg.text.trim().length > 0) {
-    return null;
-  }
-
-  // 3. Active thinking / focus item while running
+  // 2.2 Truly active thinking (e.g. next planning round after an intermediate commentary sentence)
+  // takes priority over hiding beneath trailing text.
   if (latestActiveThinking) {
     return {
       id: latestActiveThinking.stepId || "live:thinking",
@@ -719,6 +733,16 @@ export function pickActiveStep(input: {
 
   if (!input.streaming) return null;
 
+  // 2.5 If the turn is actively streaming trailing prose (text grew recently) and no concrete
+  // tool/task/thinking is running, hide the bottom focus/waiting slot so live prose stays clean.
+  // Once trailing text stalls (textActivelyStreaming === false), surface focus/waiting below.
+  const tailSeg = segments.length > 0 ? segments[segments.length - 1] : null;
+  const textActivelyStreaming = input.textActivelyStreaming ?? true;
+  if (textActivelyStreaming && tailSeg?.kind === "text" && tailSeg.text.trim().length > 0) {
+    return null;
+  }
+
+  // 3. Focus / non-finished concrete live activity while streaming
   if (latestFocus) {
     return {
       id: latestFocus.stepId || "live:focus",
@@ -791,26 +815,51 @@ function isEmptyTextSegment(segment: TurnSegment): boolean {
 }
 
 /**
- * Finds the index where the trailing final-answer text block starts.
- * Only contiguous non-empty text segments at the very end of the turn
- * (ignoring empty trailing text) count as the final answer so intermediate
- * commentary stays inside the collapsible turn process.
+ * Finds the inclusive [start, end] index range of the turn's primary visible
+ * text block.
+ * - Normal case: contiguous non-empty text segments at the very end of the turn
+ *   (ignoring trailing empty text) count as the final answer so intermediate
+ *   commentary stays inside the collapsible turn process.
+ * - Fallback case (finished turns ending with non-text segments, e.g. background
+ *   Swarm wakeups followed by `read_board` / `swarm_wait` with no new prose):
+ *   falls back to the latest contiguous non-empty text block (aligning with
+ *   backend `flush_assistant_turn`'s `final_text`) so collapsing the process
+ *   never swallows the entire assistant reply into a blank body.
  */
-function findFinalAnswerStart(segments: readonly TurnSegment[]): number {
+function findFinalAnswerRange(
+  segments: readonly TurnSegment[],
+  options: { allowNonTrailingFallback: boolean },
+): { start: number; end: number } | null {
   let end = segments.length - 1;
   while (end >= 0 && isEmptyTextSegment(segments[end])) end--;
-  if (end < 0 || segments[end].kind !== "text") return segments.length;
+  if (end < 0) return null;
+
+  if (segments[end].kind !== "text") {
+    if (!options.allowNonTrailingFallback) return null;
+    while (end >= 0 && (segments[end].kind !== "text" || isEmptyTextSegment(segments[end]))) {
+      end--;
+    }
+    if (end < 0) return null;
+  }
 
   let start = end;
   while (start > 0) {
     const prev = segments[start - 1];
-    if (prev.kind === "text") {
+    if (prev.kind === "text" && !isEmptyTextSegment(prev)) {
       start--;
+    } else if (isEmptyTextSegment(prev)) {
+      let probe = start - 1;
+      while (probe >= 0 && isEmptyTextSegment(segments[probe])) probe--;
+      if (probe >= 0 && segments[probe].kind === "text") {
+        start = probe;
+      } else {
+        break;
+      }
     } else {
       break;
     }
   }
-  return start;
+  return { start, end };
 }
 
 function detectStandoutReason(
@@ -859,7 +908,9 @@ export function buildTurnFolds(input: BuildTurnFoldsInput): TurnFoldSummary {
   const isRunning = Boolean(input.streaming || hasRunningSegment || hasRunningLive);
   const isCancelled = Boolean(input.cancelled);
 
-  const finalAnswerStart = findFinalAnswerStart(segments);
+  const finalAnswerRange = findFinalAnswerRange(segments, {
+    allowNonTrailingFallback: !isRunning,
+  });
 
   const blocks: TurnBlock[] = [];
   const processBlocks: TurnBlock[] = [];
@@ -1012,7 +1063,8 @@ export function buildTurnFolds(input: BuildTurnFoldsInput): TurnFoldSummary {
 
     if (seg.kind === "text") {
       flushBatch(i);
-      const isFinalAnswer = i >= finalAnswerStart;
+      const isFinalAnswer =
+        finalAnswerRange !== null && i >= finalAnswerRange.start && i <= finalAnswerRange.end;
       const textBlock: TurnTextBlock = {
         kind: "text",
         index: i,
@@ -1101,11 +1153,17 @@ export function buildTurnFolds(input: BuildTurnFoldsInput): TurnFoldSummary {
     }
   }
 
-  // Merge edited files, durations, and errors from liveActivities (during/right after streaming)
+  // Merge edited files, durations, errors, and latest focus from liveActivities (during/right after streaming)
   let liveDurationMs = 0;
+  let latestFocus: string | null = null;
   for (const item of liveActivities) {
     const kindNorm = item.kind.trim().toLowerCase();
-    if (kindNorm === "commentary" || kindNorm === "focus") continue;
+    if (kindNorm === "focus") {
+      const label = item.label.trim();
+      if (label) latestFocus = label;
+      continue;
+    }
+    if (kindNorm === "commentary") continue;
     const classified = classifyLiveKind(item, workspaceRoot);
     if (classified.editedFile) recordEditedFile(classified.editedFile);
     if (typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs > 0) {
@@ -1162,6 +1220,7 @@ export function buildTurnFolds(input: BuildTurnFoldsInput): TurnFoldSummary {
   const activeStep = isRunning
     ? pickActiveStep({
         streaming: Boolean(input.streaming),
+        textActivelyStreaming: input.textActivelyStreaming,
         liveActivities,
         segments,
         workspaceRoot,
@@ -1190,6 +1249,7 @@ export function buildTurnFolds(input: BuildTurnFoldsInput): TurnFoldSummary {
     hasError: totalErrorCount > 0,
     errorCount: totalErrorCount,
     activeStep,
+    latestFocus,
     workFoldKey: TURN_WORK_FOLD_KEY,
   };
 }
