@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod notifications;
 mod remote_dispatch;
 
 use anticode::{
@@ -5147,7 +5148,7 @@ fn confirm_force_close(
     Ok(())
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -6646,6 +6647,7 @@ fn main() {
                     .attach(remote_dispatcher, Some(rw_status_cb), Some(rw_event_cb))
                     .await;
             });
+            notifications::init_native_notifications(app.handle());
             logging::info("setup completed");
             Ok(())
         })
@@ -6909,6 +6911,13 @@ fn main() {
             remote_workspace_proxy_stream,
             remote_workspace_get_handoff_snapshot,
             remote_workspace_save_handoff_snapshot,
+            notifications::send_desktop_notification,
+            notifications::list_system_notification_sounds,
+            notifications::play_notification_sound,
+            notifications::set_app_badge_count,
+            notifications::request_window_attention,
+            notifications::is_main_window_focused,
+            notifications::update_tray_attention,
         ])
         .build(tauri::generate_context!());
     let app = match result {

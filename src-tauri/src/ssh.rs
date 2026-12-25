@@ -91,6 +91,72 @@ fn default_update_channel() -> String {
     "stable".to_owned()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_notification_when() -> String {
+    "unfocused".to_owned()
+}
+
+fn default_notification_sound() -> String {
+    "chime".to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NotificationEvents {
+    #[serde(default = "default_true")]
+    pub approval: bool,
+    #[serde(default = "default_true")]
+    pub finished: bool,
+}
+
+impl Default for NotificationEvents {
+    fn default() -> Self {
+        Self {
+            approval: true,
+            finished: true,
+        }
+    }
+}
+
+fn sanitize_notification_when(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("always") {
+        "always".to_owned()
+    } else {
+        default_notification_when()
+    }
+}
+
+fn sanitize_notification_sound(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("chime") {
+        return "chime".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("ping") {
+        return "ping".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return "none".to_owned();
+    }
+    let prefix = "system:";
+    if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        let name = trimmed[prefix.len()..].trim();
+        if !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with('.')
+            && !name.contains("..")
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.chars().any(char::is_control)
+        {
+            return format!("system:{name}");
+        }
+    }
+    default_notification_sound()
+}
+
 fn sanitize_update_channel(raw: &str) -> String {
     if raw.trim().eq_ignore_ascii_case("dev") {
         "dev".to_owned()
@@ -112,7 +178,16 @@ pub struct AppSettings {
     pub project_aliases: BTreeMap<String, BTreeMap<String, String>>,
     pub collapsed_projects: BTreeMap<String, Vec<String>>,
     pub external_editor: String,
+    #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default)]
+    pub notification_events: NotificationEvents,
+    #[serde(default = "default_notification_when")]
+    pub notification_when: String,
+    #[serde(default = "default_notification_sound")]
+    pub notification_sound: String,
+    #[serde(default = "default_true")]
+    pub notification_dock_badge: bool,
     pub minimize_to_tray: bool,
     pub cache_keepalive_enabled: bool,
     pub auto_compact_tokens: u64,
@@ -504,6 +579,8 @@ impl AppSettings {
         self.project_aliases =
             sanitize_project_aliases_map(std::mem::take(&mut self.project_aliases));
         self.external_editor = sanitize_external_editor(&self.external_editor);
+        self.notification_when = sanitize_notification_when(&self.notification_when);
+        self.notification_sound = sanitize_notification_sound(&self.notification_sound);
         self.low_quota_alert_percent = self.low_quota_alert_percent.min(100);
         let trimmed_theme = self.theme_preset.trim();
         self.theme_preset = if trimmed_theme.is_empty() {
@@ -570,6 +647,10 @@ impl Default for AppSettings {
             collapsed_projects: BTreeMap::new(),
             external_editor: "auto".to_owned(),
             notifications_enabled: true,
+            notification_events: NotificationEvents::default(),
+            notification_when: default_notification_when(),
+            notification_sound: default_notification_sound(),
+            notification_dock_badge: true,
             minimize_to_tray: false,
             cache_keepalive_enabled: false,
             auto_compact_tokens: 0,
@@ -2596,6 +2677,10 @@ mod tests {
         assert!(legacy.collapsed_projects.is_empty());
         assert_eq!(legacy.external_editor, "auto");
         assert!(legacy.notifications_enabled);
+        assert_eq!(legacy.notification_events, NotificationEvents::default());
+        assert_eq!(legacy.notification_when, "unfocused");
+        assert_eq!(legacy.notification_sound, "chime");
+        assert!(legacy.notification_dock_badge);
         assert!(!legacy.minimize_to_tray);
         assert!(!legacy.cache_keepalive_enabled);
         assert_eq!(legacy.auto_compact_tokens, 0);
@@ -2639,6 +2724,13 @@ mod tests {
             )]),
             external_editor: "cursor".into(),
             notifications_enabled: false,
+            notification_events: NotificationEvents {
+                approval: true,
+                finished: false,
+            },
+            notification_when: "always".into(),
+            notification_sound: "system:Glass".into(),
+            notification_dock_badge: false,
             minimize_to_tray: true,
             cache_keepalive_enabled: true,
             auto_compact_tokens: 120_000,
@@ -2690,6 +2782,11 @@ mod tests {
         assert_eq!(value["terminalScrollback"], 12_000);
         assert_eq!(value["externalEditor"], "cursor");
         assert_eq!(value["notificationsEnabled"], false);
+        assert_eq!(value["notificationEvents"]["approval"], true);
+        assert_eq!(value["notificationEvents"]["finished"], false);
+        assert_eq!(value["notificationWhen"], "always");
+        assert_eq!(value["notificationSound"], "system:Glass");
+        assert_eq!(value["notificationDockBadge"], false);
         assert_eq!(value["minimizeToTray"], true);
         assert_eq!(value["cacheKeepaliveEnabled"], true);
         assert_eq!(value["autoCompactTokens"], 120_000);
@@ -3226,5 +3323,55 @@ mod tests {
         };
         settings.sanitize();
         assert_eq!(settings.response_language, "Français");
+    }
+
+    #[test]
+    fn app_settings_notification_defaults_partial_events_and_sanitization() {
+        let partial: AppSettings = serde_json::from_str(
+            r#"{"notificationsEnabled":true,"notificationEvents":{"approval":false}}"#,
+        )
+        .unwrap();
+        assert!(partial.notifications_enabled);
+        assert!(!partial.notification_events.approval);
+        assert!(partial.notification_events.finished);
+        assert_eq!(partial.notification_when, "unfocused");
+        assert_eq!(partial.notification_sound, "chime");
+        assert!(partial.notification_dock_badge);
+
+        let mut s = AppSettings {
+            notification_when: "  ALWAYS ".into(),
+            notification_sound: "  PING ".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.notification_when, "always");
+        assert_eq!(s.notification_sound, "ping");
+
+        s.notification_when = "never-valid".into();
+        s.notification_sound = "SYSTEM:  Soft Bell ".into();
+        s.sanitize();
+        assert_eq!(s.notification_when, "unfocused");
+        assert_eq!(s.notification_sound, "system:Soft Bell");
+
+        for bad_sound in [
+            "",
+            "custom",
+            "system:",
+            "system:   ",
+            "system:../Glass",
+            "system:a/b",
+            r"system:a\b",
+            "system:.hidden",
+            "system:Glass\0.aiff",
+            "system:Glass\nping",
+        ] {
+            s.notification_sound = bad_sound.into();
+            s.sanitize();
+            assert_eq!(s.notification_sound, "chime", "input={bad_sound:?}");
+        }
+
+        s.notification_sound = "NONE".into();
+        s.sanitize();
+        assert_eq!(s.notification_sound, "none");
     }
 }
