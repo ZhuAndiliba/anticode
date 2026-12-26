@@ -253,6 +253,76 @@ impl BrowserSecurityGuard {
         Ok(parsed)
     }
 
+    /// Synchronous L3 guard for direct human-initiated navigation in the native browser UI.
+    ///
+    /// Preserves all hard L3 boundaries (only `http`/`https`/`about:blank`, blocks cloud
+    /// metadata / link-local / unspecified addresses and host control-plane ports such as 47600,
+    /// LS, MCP, and CDP), while permitting the user to browse their own LAN/intranet or use
+    /// proxy/TUN DNS ranges (`100.64.0.0/10`, `198.18.0.0/15`, RFC1918).
+    /// AI MCP tool navigation MUST continue calling `validate_navigation_url_with_dns`.
+    pub fn validate_user_navigation_url(&self, raw_url: &str) -> Result<Url, SecurityBlockReason> {
+        let trimmed = raw_url.trim();
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return Url::parse("about:blank").map_err(|e| SecurityBlockReason::InvalidUrl {
+                message: e.to_string(),
+            });
+        }
+        let parsed = Url::parse(trimmed).map_err(|e| SecurityBlockReason::InvalidUrl {
+            message: e.to_string(),
+        })?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return Err(SecurityBlockReason::BlockedScheme { scheme });
+        }
+        let host = parsed
+            .host_str()
+            .map(normalize_host_token)
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| SecurityBlockReason::InvalidUrl {
+                message: "URL 缺少主机名。".into(),
+            })?;
+        let port = parsed.port_or_known_default().unwrap_or(80);
+
+        if is_cloud_metadata_hostname(&host) {
+            return Err(SecurityBlockReason::BlockedCloudMetadata { target: host });
+        }
+
+        if is_loopback_hostname(&host) {
+            if self.blocked_local_ports.is_blocked(port) {
+                return Err(SecurityBlockReason::BlockedHostControlPort { port });
+            }
+            return Ok(parsed);
+        }
+
+        if let Ok(ip) = parse_host_ip(&host) {
+            let canonical = canonicalize_ip(ip);
+            match canonical {
+                IpAddr::V4(v4) => {
+                    if is_blocked_metadata_or_unspecified_v4(v4) {
+                        return Err(SecurityBlockReason::BlockedCloudMetadata {
+                            target: v4.to_string(),
+                        });
+                    }
+                    if v4.is_loopback() && self.blocked_local_ports.is_blocked(port) {
+                        return Err(SecurityBlockReason::BlockedHostControlPort { port });
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if is_blocked_metadata_or_unspecified_v6(v6) {
+                        return Err(SecurityBlockReason::BlockedCloudMetadata {
+                            target: v6.to_string(),
+                        });
+                    }
+                    if v6.is_loopback() && self.blocked_local_ports.is_blocked(port) {
+                        return Err(SecurityBlockReason::BlockedHostControlPort { port });
+                    }
+                }
+            }
+        }
+
+        Ok(parsed)
+    }
+
     /// Full L3 check including DNS resolution of every returned A/AAAA record to stop
     /// DNS rebinding and 302 redirects to internal/metadata IPs.
     pub async fn validate_navigation_url_with_dns(

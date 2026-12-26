@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { Copy, Globe, MessageSquare } from "lucide-solid";
-import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { Show, batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   Channel,
   invoke,
@@ -186,6 +186,12 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let frameCountWindow = 0;
   let fpsTimer: number | null = null;
 
+  function isTabMatchingEngine(tabId: string, mode: BrowserEngineMode): boolean {
+    if (!tabId) return false;
+    const isNative = tabId.startsWith("nat-");
+    return mode === "native" ? isNative : !isNative;
+  }
+
   function browserInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     if (engineMode() === "native") {
       return localInvoke<T>(command, args);
@@ -209,7 +215,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
       return;
     }
     const isPanelVisible = props.visible || modalOpen();
-    const hasTab = Boolean(activeTabId());
+    const hasTab = isTabMatchingEngine(activeTabId(), "native");
+    if (nativeStageEl && isPanelVisible) {
+      const sr = nativeStageEl.getBoundingClientRect();
+      const nextW = Math.round(sr.width);
+      const nextH = Math.round(sr.height);
+      if (nextW > 0 && nextH > 0) {
+        const prev = containerSize();
+        if (prev.width !== nextW || prev.height !== nextH) {
+          setContainerSize({ width: nextW, height: nextH });
+        }
+      }
+    }
     let stageRect: NativeStageRect | null = null;
     if (nativeHostEl && isPanelVisible && hasTab) {
       const r = nativeHostEl.getBoundingClientRect();
@@ -326,14 +343,21 @@ export function BrowserPanel(props: BrowserPanelProps) {
   }
 
   async function refreshTabList(ensureOne = false) {
+    const expectedMode = engineMode();
     try {
       const res = await browserInvoke<{ tabs: BrowserTabInfo[]; activeTabId?: string | null }>(
         "browser_tab_list",
       );
-      if (disposed) return;
-      const list = Array.isArray(res?.tabs) ? res.tabs : [];
+      if (disposed || engineMode() !== expectedMode) return;
+      const list = (Array.isArray(res?.tabs) ? res.tabs : []).filter((t) =>
+        isTabMatchingEngine(t.tabId, expectedMode),
+      );
       setTabs(list);
-      if (res?.activeTabId && list.some((t) => t.tabId === res.activeTabId)) {
+      if (
+        res?.activeTabId &&
+        isTabMatchingEngine(res.activeTabId, expectedMode) &&
+        list.some((t) => t.tabId === res.activeTabId)
+      ) {
         setActiveTabId(res.activeTabId);
       } else if (list.length > 0 && !list.some((t) => t.tabId === activeTabId())) {
         setActiveTabId(list[0].tabId);
@@ -358,14 +382,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
     if (engineMode() === "native") {
       pushNativeBounds(null, false);
     }
-    setTabs([]);
-    setActiveTabId("");
-    setControlMode("idle");
-    if (!preserveLog()) {
-      setConsoleEntries([]);
-      setNetworkEntries([]);
-    }
-    setEngineMode(nextMode);
+    // Synchronize backend engine mode BEFORE flipping frontend signals so effects never
+    // fetch tabs from the previous engine and cross-contaminate Chrome with `nat-*` IDs.
     try {
       const st = await localInvoke<BrowserEngineStatus>("browser_engine_set", {
         mode: nextMode,
@@ -374,9 +392,20 @@ export function BrowserPanel(props: BrowserPanelProps) {
     } catch {
       // Non-fatal if engine status refresh fails
     }
+    if (disposed) return;
+    batch(() => {
+      setTabs([]);
+      setActiveTabId("");
+      setControlMode("idle");
+      if (!preserveLog()) {
+        setConsoleEntries([]);
+        setNetworkEntries([]);
+      }
+      setEngineMode(nextMode);
+    });
     if (nextMode === "chrome") {
       await refreshRuntimeStatus();
-      if (!disposed && runtimeStatus()?.installed) {
+      if (!disposed && engineMode() === "chrome" && runtimeStatus()?.installed) {
         await refreshTabList(false);
       }
     } else {
@@ -416,9 +445,10 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   });
 
-  // Listen for AI-opened native tabs so the toolbar and native bounds stay synchronized
+  // Listen for AI-opened native tabs & security notices from the native engine
   createEffect(() => {
-    let unlistenFn: (() => void) | null = null;
+    let unlistenActivity: (() => void) | null = null;
+    let unlistenNotice: (() => void) | null = null;
     void listen("browser-native-tab-activity", () => {
       if (disposed || engineMode() !== "native") return;
       void refreshTabList(false);
@@ -427,12 +457,31 @@ export function BrowserPanel(props: BrowserPanelProps) {
         if (disposed) {
           fn();
         } else {
-          unlistenFn = fn;
+          unlistenActivity = fn;
+        }
+      })
+      .catch(() => {});
+    void listen<{ message?: string; kind?: "info" | "success" | "error" }>(
+      "browser-native-notice",
+      (event) => {
+        if (disposed) return;
+        const msg = event.payload?.message;
+        if (msg) {
+          props.onNotify?.(msg, event.payload?.kind ?? "info");
+        }
+      },
+    )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenNotice = fn;
         }
       })
       .catch(() => {});
     onCleanup(() => {
-      unlistenFn?.();
+      unlistenActivity?.();
+      unlistenNotice?.();
     });
   });
 
@@ -469,12 +518,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const ro =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => {
-            if (nativeStageEl) {
-              const sr = nativeStageEl.getBoundingClientRect();
-              if (sr.width > 0 && sr.height > 0) {
-                setContainerSize({ width: Math.round(sr.width), height: Math.round(sr.height) });
-              }
-            }
+            // Defer layout reads & state updates into rAF to prevent ResizeObserver loop errors.
             scheduleNativeBoundsSync();
           })
         : null;
@@ -608,7 +652,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const isVisible = props.visible || modalOpen();
     const ready = isWorkspaceReady();
     const tabId = activeTabId();
-    if (!isVisible || !ready || !tabId) {
+    if (!isVisible || !ready || !tabId || !isTabMatchingEngine(tabId, mode)) {
       return;
     }
 
@@ -717,7 +761,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const tabId = activeTabId();
     const installed = Boolean(runtimeStatus()?.installed);
     const isVisible = props.visible || modalOpen();
-    if (mode !== "chrome" || !tabId || !installed || !isVisible) return;
+    if (mode !== "chrome" || !tabId || !isTabMatchingEngine(tabId, "chrome") || !installed || !isVisible) return;
     const layout = viewportLayout();
     const key = `${tabId}:${layout.remoteWidth}x${layout.remoteHeight}@${layout.effectiveDpr}:${layout.mobile ? 1 : 0}`;
     if (key === lastSyncedResizeKey) return;
@@ -846,16 +890,24 @@ export function BrowserPanel(props: BrowserPanelProps) {
         pushOverlay(evt.overlay);
         break;
       case "tabUpdated":
+        if (!isTabMatchingEngine(evt.tab.tabId, engineMode())) break;
         setTabs((prev) => {
           const exists = prev.some((t) => t.tabId === evt.tab.tabId);
           if (!exists) return [...prev, evt.tab];
           return prev.map((t) => (t.tabId === evt.tab.tabId ? { ...t, ...evt.tab } : t));
         });
         break;
-      case "tabList":
-        setTabs(evt.tabs);
-        if (evt.activeTabId) setActiveTabId(evt.activeTabId);
+      case "tabList": {
+        const mode = engineMode();
+        const filtered = evt.tabs.filter((t) => isTabMatchingEngine(t.tabId, mode));
+        setTabs(filtered);
+        if (evt.activeTabId && isTabMatchingEngine(evt.activeTabId, mode)) {
+          setActiveTabId(evt.activeTabId);
+        } else if (filtered.length > 0 && !filtered.some((t) => t.tabId === activeTabId())) {
+          setActiveTabId(filtered[0].tabId);
+        }
         break;
+      }
     }
   }
 
@@ -1194,19 +1246,19 @@ export function BrowserPanel(props: BrowserPanelProps) {
     y: number;
   }) {
     const tabId = activeTabId();
-    if (!tabId) return;
+    if (!tabId || !isTabMatchingEngine(tabId, "chrome")) return;
     void invoke("browser_input_mouse", { tabId, ...payload }).catch(() => {});
   }
 
   function handleInsertText(text: string) {
     const tabId = activeTabId();
-    if (!tabId || !text) return;
+    if (!tabId || !text || !isTabMatchingEngine(tabId, "chrome")) return;
     void invoke("browser_input_ime_insert", { tabId, text }).catch(() => {});
   }
 
   function handleDispatchKey(payload: BrowserDispatchedKeyPayload) {
     const tabId = activeTabId();
-    if (!tabId) return;
+    if (!tabId || !isTabMatchingEngine(tabId, "chrome")) return;
     void invoke("browser_input_key", { tabId, ...payload }).catch(() => {});
   }
 

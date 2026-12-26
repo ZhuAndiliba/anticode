@@ -143,28 +143,41 @@ pub fn native_engine_platform_label() -> &'static str {
     }
 }
 
-/// Pure navigation guard executed inside `WebviewBuilder::on_navigation` and `on_new_window`.
+/// Pure navigation guard executed inside `WebviewBuilder::on_navigation` for live user browsing
+/// and subframes inside the OS-native child WebView.
 ///
-/// Enforces two independent layers:
+/// Enforces strict host & L3 hard boundaries without breaking normal web interactivity:
 /// 1. Hard-blocks all Tauri / AntiCode internal protocols & `.localhost` custom-protocol hosts so
-///    an external browser tab can never navigate into a `is_local_url` origin.
-/// 2. Delegates to `BrowserSecurityGuard::validate_navigation_url` for all L3 rules
-///    (file/javascript/data schemes, cloud metadata, host control-plane ports, private subnets).
+///    an external browser tab can NEVER reach an `is_local_url` origin.
+/// 2. Hard-blocks `file:`, `chrome:`, `devtools:`, `view-source:`, cloud metadata IPs/hosts, and
+///    host control-plane ports (47600, LS, MCP, CDP).
+/// 3. Allows in-page interactive & subframe schemes (`about:blank`, `about:srcdoc`, `blob:`,
+///    `data:`, `javascript:`) and user-browsed `http:`/`https:` (including intranet & proxy TUN).
+///
+/// Note: AI-initiated MCP navigation (`execute_mcp_tool`) always goes through
+/// `validate_ai_native_navigation` which enforces full `validate_navigation_url_with_dns`.
 pub fn validate_native_webview_navigation(
     security: &BrowserSecurityGuard,
     url: &Url,
 ) -> std::result::Result<(), String> {
     let raw = url.as_str();
-    if raw.eq_ignore_ascii_case("about:blank") {
+    let lower = raw.to_ascii_lowercase();
+    if lower == "about:blank" || lower == "about:srcdoc" {
         return Ok(());
     }
 
     let scheme = url.scheme().to_ascii_lowercase();
     if matches!(
         scheme.as_str(),
-        "tauri" | "ipc" | "agplugin" | "agpreview" | "asset" | "blob"
+        "tauri" | "ipc" | "agplugin" | "agpreview" | "asset"
     ) {
         return Err(format!("安全策略禁止浏览器标签页访问内部协议 '{scheme}:'。"));
+    }
+
+    // Permit benign in-page button links and embedded subframe content while still blocking
+    // `file:`, `chrome:`, `devtools:`, `view-source:` and unknown external desktop handlers.
+    if matches!(scheme.as_str(), "javascript" | "blob" | "data") {
+        return Ok(());
     }
 
     if let Some(host) = url.host_str().map(str::to_ascii_lowercase)
@@ -179,9 +192,55 @@ pub fn validate_native_webview_navigation(
     }
 
     security
-        .validate_navigation_url(raw)
+        .validate_user_navigation_url(raw)
         .map(|_| ())
         .map_err(|reason| reason.to_string())
+}
+
+/// Validates a top-level URL typed by the user in the address bar or opened via `target="_blank"`.
+/// Blocks Tauri internal origins, `file:`/`javascript:`/`data:`, cloud metadata, and host control
+/// ports, while allowing normal `http:`/`https:` (including LAN and proxy TUN DNS).
+pub fn validate_native_user_top_level_url(
+    security: &BrowserSecurityGuard,
+    raw_url: &str,
+) -> Result<Url> {
+    let parsed = security
+        .validate_user_navigation_url(raw_url)
+        .map_err(|reason| anyhow!("{reason}"))?;
+    if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase)
+        && (host == "tauri.localhost"
+            || host == "ipc.localhost"
+            || host == "agplugin.localhost"
+            || host == "agpreview.localhost"
+            || host == "asset.localhost"
+            || host.ends_with(".tauri.localhost"))
+    {
+        bail!("安全策略禁止浏览器标签页访问宿主内部地址 '{host}'。");
+    }
+    Ok(parsed)
+}
+
+/// Strict L3 + DNS-rebinding validator for AI-initiated MCP navigation (`browser_navigate` /
+/// `browser_tabs`).
+pub async fn validate_native_ai_top_level_url(
+    security: &BrowserSecurityGuard,
+    raw_url: &str,
+) -> Result<Url> {
+    let parsed = security
+        .validate_navigation_url_with_dns(raw_url, &SystemDnsResolver)
+        .await
+        .map_err(|reason| anyhow!("{reason}"))?;
+    if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase)
+        && (host == "tauri.localhost"
+            || host == "ipc.localhost"
+            || host == "agplugin.localhost"
+            || host == "agpreview.localhost"
+            || host == "asset.localhost"
+            || host.ends_with(".tauri.localhost"))
+    {
+        bail!("安全策略禁止浏览器标签页访问宿主内部地址 '{host}'。");
+    }
+    Ok(parsed)
 }
 
 /// Normalizes callback JSON returned by `Webview::eval_with_callback` across macOS WKWebView,
@@ -280,8 +339,9 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
   }
 
   function isTextMime(ct) {
-    if (!ct) return true;
+    if (!ct) return false;
     var low = String(ct).toLowerCase();
+    if (low.indexOf('event-stream') >= 0) return false;
     return low.indexOf('json') >= 0 || low.indexOf('text/') >= 0 || low.indexOf('xml') >= 0 || low.indexOf('javascript') >= 0 || low.indexOf('urlencoded') >= 0;
   }
 
@@ -367,7 +427,8 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
           encodedDataLength: Number(resHeaders['content-length'] || 0) || 0,
           failedError: null
         };
-        if (isTextMime(ct)) {
+        var contentLen = Number(resHeaders['content-length'] || 0) || 0;
+        if (resp.type !== 'opaque' && isTextMime(ct) && contentLen <= 524288) {
           try {
             resp.clone().text().then(function (txt) {
               entry.encodedDataLength = entry.encodedDataLength || txt.length;
@@ -972,22 +1033,39 @@ impl NativeWebviewManager {
     }
 
     /// Creates a new OS-native child WebView tab on the main AntiCode window.
+    ///
+    /// When `strict_ai_guard` is `true` (MCP tool calls), enforces full L3 DNS + private-network
+    /// checks. When `false` (human address-bar or link click), preserves all L3 host/metadata/port
+    /// blocks while allowing intranet & proxy TUN navigation.
     pub fn create_tab<'a>(
         self: &'a Arc<Self>,
         url: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
+        self.create_tab_with_guard(url, false)
+    }
+
+    pub fn create_tab_strict<'a>(
+        self: &'a Arc<Self>,
+        url: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
+        self.create_tab_with_guard(url, true)
+    }
+
+    fn create_tab_with_guard<'a>(
+        self: &'a Arc<Self>,
+        url: Option<&'a str>,
+        strict_ai_guard: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
         Box::pin(async move {
         let raw_url = url
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("about:blank");
-        let parsed_url = self
-            .security
-            .validate_navigation_url_with_dns(raw_url, &SystemDnsResolver)
-            .await
-            .map_err(|reason| anyhow!("{reason}"))?;
-        validate_native_webview_navigation(&self.security, &parsed_url)
-            .map_err(|msg| anyhow!("{msg}"))?;
+        let parsed_url = if strict_ai_guard {
+            validate_native_ai_top_level_url(&self.security, raw_url).await?
+        } else {
+            validate_native_user_top_level_url(&self.security, raw_url)?
+        };
 
         {
             let guard = self.tabs.read().unwrap_or_else(|e| e.into_inner());
@@ -1014,6 +1092,8 @@ impl NativeWebviewManager {
         let sec_for_nav = self.security.clone();
         let sec_for_win = self.security.clone();
         let mgr_for_new_win = Arc::clone(self);
+        let tab_id_for_new_win = tab_id.clone();
+        let app_for_new_win = app.clone();
         let mgr_for_title = Arc::clone(self);
         let tab_id_for_title = tab_id.clone();
         let mgr_for_load = Arc::clone(self);
@@ -1032,18 +1112,63 @@ impl NativeWebviewManager {
                 .data_directory(profile_dir_for_build)
                 .profile_identifier(NATIVE_BROWSER_PROFILE_UUID)
                 .enable_clipboard_access()
+                .accept_first_mouse(true)
+                .disable_drag_drop_handler()
                 .focused(should_show)
                 .initialization_script(NATIVE_PROBE_INIT_SCRIPT)
-                .on_navigation(move |nav_url| {
-                    validate_native_webview_navigation(&sec_for_nav, nav_url).is_ok()
+                .on_navigation(move |nav_url| match validate_native_webview_navigation(&sec_for_nav, nav_url) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        crate::logging::info(&format!(
+                            "native browser blocked navigation scheme={} host={:?}: {reason}",
+                            nav_url.scheme(),
+                            nav_url.host_str()
+                        ));
+                        false
+                    }
                 })
                 .on_new_window(move |target_url, _features| {
-                    if validate_native_webview_navigation(&sec_for_win, &target_url).is_ok() {
-                        let mgr = Arc::clone(&mgr_for_new_win);
-                        let url_str = target_url.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = mgr.create_tab(Some(&url_str)).await;
-                        });
+                    let url_str = target_url.to_string();
+                    if url_str.eq_ignore_ascii_case("about:blank") {
+                        return NewWindowResponse::Deny;
+                    }
+                    match validate_native_user_top_level_url(&sec_for_win, &url_str) {
+                        Ok(_) => {
+                            let mgr = Arc::clone(&mgr_for_new_win);
+                            let parent_tab = tab_id_for_new_win.clone();
+                            let app_emit = app_for_new_win.clone();
+                            tauri::async_runtime::spawn(async move {
+                                match mgr.create_tab_with_guard(Some(&url_str), false).await {
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        // Fallback when tab cap is reached: open in current tab so clicks never stall.
+                                        if let Err(nav_err) = mgr
+                                            .navigate_tab_with_guard(&parent_tab, "goto", Some(&url_str), false)
+                                            .await
+                                        {
+                                            crate::logging::info(&format!(
+                                                "native browser new_window fallback navigate failed: {nav_err:#}"
+                                            ));
+                                            let _ = app_emit.emit(
+                                                "browser-native-notice",
+                                                json!({ "message": format!("{nav_err:#}"), "kind": "error" }),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            crate::logging::info(&format!(
+                                "native browser blocked new_window scheme={} host={:?}: {err:#}",
+                                target_url.scheme(),
+                                target_url.host_str()
+                            ));
+                            let _ = app_for_new_win.emit(
+                                "browser-native-notice",
+                                json!({ "message": format!("{err:#}"), "kind": "error" }),
+                            );
+                        }
                     }
                     NewWindowResponse::Deny
                 })
@@ -1160,6 +1285,27 @@ impl NativeWebviewManager {
         action: &str,
         url: Option<&str>,
     ) -> Result<BrowserTabInfo> {
+        self.navigate_tab_with_guard(tab_id, action, url, false)
+            .await
+    }
+
+    pub async fn navigate_tab_strict(
+        &self,
+        tab_id: &str,
+        action: &str,
+        url: Option<&str>,
+    ) -> Result<BrowserTabInfo> {
+        self.navigate_tab_with_guard(tab_id, action, url, true)
+            .await
+    }
+
+    async fn navigate_tab_with_guard(
+        &self,
+        tab_id: &str,
+        action: &str,
+        url: Option<&str>,
+        strict_ai_guard: bool,
+    ) -> Result<BrowserTabInfo> {
         let wv = self.get_webview_for_tab(tab_id)?;
         let norm = action.trim().to_ascii_lowercase();
         match norm.as_str() {
@@ -1168,13 +1314,11 @@ impl NativeWebviewManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("缺少目标网址。")?;
-                let parsed = self
-                    .security
-                    .validate_navigation_url_with_dns(raw_url, &SystemDnsResolver)
-                    .await
-                    .map_err(|reason| anyhow!("{reason}"))?;
-                validate_native_webview_navigation(&self.security, &parsed)
-                    .map_err(|msg| anyhow!("{msg}"))?;
+                let parsed = if strict_ai_guard {
+                    validate_native_ai_top_level_url(&self.security, raw_url).await?
+                } else {
+                    validate_native_user_top_level_url(&self.security, raw_url)?
+                };
                 wv.navigate(parsed.clone())
                     .context("原生浏览器导航失败。")?;
                 self.update_tab_load_state(tab_id, parsed.to_string(), true);
@@ -1932,7 +2076,7 @@ impl NativeWebviewManager {
                             .get("url")
                             .and_then(Value::as_str)
                             .unwrap_or("about:blank");
-                        let tab = self.create_tab(Some(url)).await?;
+                        let tab = self.create_tab_strict(Some(url)).await?;
                         Ok(text_tool_result(json!({ "tab": tab })))
                     }
                     "select" => {
@@ -1961,7 +2105,7 @@ impl NativeWebviewManager {
             "browser_navigate" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("goto");
                 let url = args.get("url").and_then(Value::as_str);
-                let info = self.navigate_tab(tab_id, action, url).await?;
+                let info = self.navigate_tab_strict(tab_id, action, url).await?;
                 Ok(text_tool_result(json!({ "tab": info })))
             }
 
@@ -2127,21 +2271,29 @@ mod tests {
         ports.block_port(51999);
         let guard = BrowserSecurityGuard::new(ports);
 
-        let allowed = [
+        // User-facing native webview navigation allows normal web + in-page JS/iframe schemes + LAN.
+        let allowed_in_webview = [
             "about:blank",
+            "about:srcdoc",
+            "javascript:void(0)",
+            "blob:https://example.com/1234",
+            "data:text/html,<div>ok</div>",
             "https://example.com/docs",
             "http://localhost:3000/dashboard",
             "http://127.0.0.1:5173/",
+            "http://192.168.1.10:8080/",
+            "http://10.0.0.5/",
         ];
-        for raw in allowed {
+        for raw in allowed_in_webview {
             let u = Url::parse(raw).unwrap();
             assert!(
                 validate_native_webview_navigation(&guard, &u).is_ok(),
-                "expected allowed URL {raw}"
+                "expected allowed native webview URL {raw}"
             );
         }
 
-        let blocked = [
+        // Strict host & L3 hard blocks must NEVER pass even for user clicks.
+        let always_blocked = [
             "tauri://localhost/index.html",
             "agplugin://demo/index.js",
             "agpreview://item/1",
@@ -2150,20 +2302,50 @@ mod tests {
             "https://agplugin.localhost/plugin.js",
             "http://agpreview.localhost/a.html",
             "file:///etc/passwd",
-            "javascript:alert(1)",
-            "data:text/html,<h1>x</h1>",
             "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
             "http://127.0.0.1:47600/",
             "http://127.0.0.1:51999/",
-            "http://10.0.0.5/",
         ];
-        for raw in blocked {
+        for raw in always_blocked {
             let u = Url::parse(raw).unwrap();
             assert!(
                 validate_native_webview_navigation(&guard, &u).is_err(),
                 "expected blocked URL {raw}"
             );
         }
+
+        // Top-level address-bar / new-window URL still blocks javascript:/data:/file:/internal/control ports.
+        assert!(validate_native_user_top_level_url(&guard, "javascript:alert(1)").is_err());
+        assert!(validate_native_user_top_level_url(&guard, "data:text/html,<h1>x</h1>").is_err());
+        assert!(validate_native_user_top_level_url(&guard, "file:///etc/passwd").is_err());
+        assert!(validate_native_user_top_level_url(&guard, "http://127.0.0.1:47600/").is_err());
+        assert!(validate_native_user_top_level_url(&guard, "http://192.168.1.10:8080/").is_ok());
+    }
+
+    #[tokio::test]
+    async fn ai_top_level_navigation_still_enforces_strict_private_network_blocking() {
+        let guard = BrowserSecurityGuard::default();
+        assert!(
+            validate_native_ai_top_level_url(&guard, "http://10.0.0.5/")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_native_ai_top_level_url(&guard, "http://100.64.0.1/")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_native_ai_top_level_url(&guard, "javascript:alert(1)")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_native_ai_top_level_url(&guard, "http://localhost:3000/")
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

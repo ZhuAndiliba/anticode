@@ -173,13 +173,28 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
     props.registerFocusIme?.(focusImeProxy);
 
     if (stageEl && typeof ResizeObserver !== "undefined") {
+      let resizeRaf: number | null = null;
+      let lastW = 0;
+      let lastH = 0;
       const ro = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry) return;
-        props.onContainerResize(entry.contentRect.width, entry.contentRect.height);
+        const w = Math.round(entry.contentRect.width);
+        const h = Math.round(entry.contentRect.height);
+        if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+        lastW = w;
+        lastH = h;
+        if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+        resizeRaf = window.requestAnimationFrame(() => {
+          resizeRaf = null;
+          props.onContainerResize(w, h);
+        });
       });
       ro.observe(stageEl);
-      onCleanup(() => ro.disconnect());
+      onCleanup(() => {
+        if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+        ro.disconnect();
+      });
     }
 
     // Native non-passive wheel listener so preventDefault() stops outer container scroll & pinch-zoom
