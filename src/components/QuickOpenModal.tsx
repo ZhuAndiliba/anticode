@@ -235,6 +235,7 @@ export function QuickOpenModal(props: QuickOpenModalProps): JSX.Element {
       <Portal>
         <div
           class="qo-backdrop"
+          data-ag-overlay="fullscreen"
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) props.onClose();

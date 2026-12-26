@@ -183,6 +183,7 @@ export function SshHostModal(props: {
     <Show when={props.open}>
       <dialog
         class="dialog ssh-host-dialog"
+        data-ag-overlay="fullscreen"
         ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
         aria-labelledby="ssh-host-modal-title"
         onClick={(e) => {

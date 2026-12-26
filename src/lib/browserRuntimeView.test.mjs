@@ -4,6 +4,7 @@ import {
   formatBrowserPlatformLabel,
   formatInstallEta,
   formatInstallSpeed,
+  normalizeBrowserEngineMode,
   normalizeBrowserMirrorMode,
   platformBrowserExecutablePlaceholder,
   resolveBrowserSetupPhase,
@@ -17,6 +18,14 @@ test("normalizeBrowserMirrorMode and setup phase state machine", () => {
   assert.equal(normalizeBrowserMirrorMode("OFFICIAL"), "official");
   assert.equal(normalizeBrowserMirrorMode("custom"), "custom");
   assert.equal(normalizeBrowserMirrorMode("unknown"), "auto");
+
+  assert.equal(normalizeBrowserEngineMode("native"), "native");
+  assert.equal(normalizeBrowserEngineMode("chrome"), "chrome");
+  assert.equal(normalizeBrowserEngineMode("  CHROME "), "chrome");
+  assert.equal(normalizeBrowserEngineMode("invalid"), "native");
+  assert.equal(normalizeBrowserEngineMode(""), "native");
+  assert.equal(normalizeBrowserEngineMode(null), "native");
+  assert.equal(normalizeBrowserEngineMode(undefined), "native");
 
   assert.equal(
     resolveBrowserSetupPhase({ probing: true, status: null, progress: null }),

@@ -3,13 +3,17 @@ import test from "node:test";
 import {
   MAX_CITATION_CHARS,
   appendConsoleEntry,
+  doesDevtoolsEventBelongToActiveTab,
+  doesTabBelongToSession,
   filterConsoleEntries,
   filterNetworkEntries,
   formatConsoleCitation,
   formatNetworkCitation,
   formatRecentErrorsCitation,
   networkStatusTone,
+  normalizeBrowserSessionKey,
   redactSensitiveHeaders,
+  stripConsoleStyleSpecifiers,
   upsertNetworkEntry,
 } from "./browserDevtools.ts";
 
@@ -142,4 +146,99 @@ test("redactSensitiveHeaders and citation formatters redact secrets and clamp ou
   assert.ok(batch);
   assert.match(batch.label, /1 控制台 \/ 1 网络/);
   assert.equal(filterConsoleEntries([{ id: "1", seq: 1, level: "warn", text: "hello", timestampMs: 1, repeatCount: 1 }], { level: "warn", query: "hel" }).length, 1);
+});
+
+test("stripConsoleStyleSpecifiers cleans bare %c specifiers and trailing CSS arguments safely", () => {
+  // Single %c with simple CSS argument (e.g. Baidu recruitment banner)
+  assert.equal(
+    stripConsoleStyleSpecifiers(
+      "%c百度2027校园招聘简历投递：https://talent.baidu.com/jobs/list color:red",
+    ),
+    "百度2027校园招聘简历投递：https://talent.baidu.com/jobs/list",
+  );
+
+  // Multiple %c specifiers with chained badge CSS arguments
+  assert.equal(
+    stripConsoleStyleSpecifiers(
+      "%cAntiCode%c v0.4.5 background:#35495e; padding: 2px 6px; border-radius: 3px 0 0 3px; color:#fff background:#41b883; padding: 2px 6px; color:#fff;",
+    ),
+    "AntiCode v0.4.5",
+  );
+
+  // Complex CSS functions & font-family strings
+  assert.equal(
+    stripConsoleStyleSpecifiers(
+      "%cWelcome to DevTools font-family: 'PingFang SC', sans-serif; font-size: 14px; background: linear-gradient(90deg, #ff0, #0ff); color: rgba(0, 0, 0, 0.85)",
+    ),
+    "Welcome to DevTools",
+  );
+
+  // Bare %c without style arguments
+  assert.equal(stripConsoleStyleSpecifiers("%cHello %cWorld"), "Hello World");
+
+  // Logs without %c must remain untouched even if they mention CSS declarations
+  assert.equal(
+    stripConsoleStyleSpecifiers("Applied style: color:red; font-size: 12px"),
+    "Applied style: color:red; font-size: 12px",
+  );
+
+  // Escaped %%c and percent-encoded URLs must not be mangled
+  assert.equal(
+    stripConsoleStyleSpecifiers("Literal %%c stays and https://example.com/%c3%a9 stays"),
+    "Literal %%c stays and https://example.com/%c3%a9 stays",
+  );
+
+  // Non-CSS text after a CSS-looking token inside message must not be truncated
+  assert.equal(
+    stripConsoleStyleSpecifiers("%cWarning: color:red is invalid background: blue"),
+    "Warning: color:red is invalid",
+  );
+
+  // appendConsoleEntry applies stripConsoleStyleSpecifiers and folds cleaned duplicates
+  let list = [];
+  list = appendConsoleEntry(list, {
+    id: "1",
+    seq: 1,
+    level: "log",
+    text: "%c百度2027校园招聘 color:red",
+    timestampMs: 1000,
+  });
+  list = appendConsoleEntry(list, {
+    id: "2",
+    seq: 2,
+    level: "log",
+    text: "百度2027校园招聘",
+    timestampMs: 1050,
+  });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].text, "百度2027校园招聘");
+  assert.equal(list[0].repeatCount, 2);
+});
+
+test("session and active-tab isolation guards prevent cross-session and cross-tab leakage", () => {
+  assert.equal(normalizeBrowserSessionKey(""), "default");
+  assert.equal(normalizeBrowserSessionKey("   "), "default");
+  assert.equal(normalizeBrowserSessionKey(null), "default");
+  assert.equal(
+    normalizeBrowserSessionKey('  ["local","/repo","cascade-1"]  '),
+    '["local","/repo","cascade-1"]',
+  );
+
+  // Tabs carrying a sessionKey must match the active session; tabs without sessionKey stay compatible
+  assert.equal(doesTabBelongToSession({ sessionKey: "sess-a" }, "sess-a"), true);
+  assert.equal(doesTabBelongToSession({ sessionKey: " sess-a " }, "sess-a"), true);
+  assert.equal(doesTabBelongToSession({ sessionKey: "sess-b" }, "sess-a"), false);
+  assert.equal(doesTabBelongToSession({ sessionKey: undefined }, "sess-a"), true);
+  assert.equal(doesTabBelongToSession({}, "sess-a"), true);
+
+  // Empty tabList events carrying another session's sessionKey must be rejected before clearing state
+  assert.equal(doesTabBelongToSession({ sessionKey: "sess-old" }, "sess-current"), false);
+  assert.equal(doesTabBelongToSession({ sessionKey: "sess-current" }, "sess-current"), true);
+
+  // DevTools events must strictly match the currently active tabId
+  assert.equal(doesDevtoolsEventBelongToActiveTab("nat-1", "nat-1"), true);
+  assert.equal(doesDevtoolsEventBelongToActiveTab("nat-2", "nat-1"), false);
+  assert.equal(doesDevtoolsEventBelongToActiveTab("nat-1", ""), false);
+  assert.equal(doesDevtoolsEventBelongToActiveTab("", "nat-1"), false);
+  assert.equal(doesDevtoolsEventBelongToActiveTab(undefined, "nat-1"), false);
 });

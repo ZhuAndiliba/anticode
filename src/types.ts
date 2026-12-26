@@ -17,11 +17,13 @@ import {
 } from "./lib/notifications";
 import { sanitizeResponseLanguage } from "./lib/responseLanguage";
 import {
+  normalizeBrowserEngineMode,
   normalizeBrowserMirrorMode,
   type BrowserInstallProgressLike,
   type BrowserMirrorMode,
   type BrowserRuntimeStatusLike,
 } from "./lib/browserRuntimeView";
+export { normalizeBrowserEngineMode };
 import {
   normalizeHostLsProxies,
   type LsProxyConfig,
@@ -110,6 +112,7 @@ export type AppSettings = {
   terminalCursorBlink?: boolean;
   terminalScrollback?: number;
   updateChannel?: UpdateChannel | string;
+  browserEngineMode?: BrowserEngineMode | string;
   browserCustomExecutablePath?: string;
   browserMirrorMode?: BrowserMirrorMode | string;
   browserCustomMirrorBase?: string;
@@ -146,6 +149,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   customKeybindings: {},
   keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
   updateChannel: "stable",
+  browserEngineMode: "native",
   browserCustomExecutablePath: "",
   browserMirrorMode: "auto",
   browserCustomMirrorBase: "",
@@ -163,6 +167,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     responseLanguage: sanitizeResponseLanguage(raw?.responseLanguage),
     replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),
     updateChannel: normalizeUpdateChannel(raw?.updateChannel),
+    browserEngineMode: normalizeBrowserEngineMode(raw?.browserEngineMode),
     browserCustomExecutablePath: typeof raw?.browserCustomExecutablePath === "string"
       ? raw.browserCustomExecutablePath.trim()
       : "",
@@ -736,6 +741,11 @@ export type BrowserEngineStatus = {
   chromeInstalled: boolean;
 };
 
+export type BrowserEngineChangedEvent = {
+  mode: BrowserEngineMode;
+  status?: BrowserEngineStatus;
+};
+
 export type BrowserTabInfo = {
   tabId: string;
   title: string;
@@ -746,6 +756,12 @@ export type BrowserTabInfo = {
   faviconUrl?: string | null;
   active?: boolean;
   aiControlling?: boolean;
+  sessionKey?: string;
+};
+
+export type BrowserTabListView = {
+  tabs: BrowserTabInfo[];
+  activeTabId?: string | null;
 };
 
 export type BrowserControlMode = "idle" | "ai_controlling" | "human_takeover";
@@ -765,6 +781,13 @@ export type BrowserActionOverlayEvent = {
   rect?: { x: number; y: number; width: number; height: number } | null;
   label?: string | null;
   tsMs: number;
+};
+
+export type BrowserAiActivityEvent = {
+  tool: string;
+  tabId?: string;
+  sessionKey?: string;
+  shouldReveal: boolean;
 };
 
 export type BrowserPortForwardResult = {
@@ -842,6 +865,7 @@ export type BrowserDevtoolsStreamEvent =
     }
   | {
       type: "tabList";
+      sessionKey?: string;
       tabs: BrowserTabInfo[];
       activeTabId?: string | null;
     };

@@ -356,6 +356,7 @@ export function GlobalSearchModal(props: GlobalSearchModalProps): JSX.Element {
       <Portal>
         <div
           class="ag-gsearch-backdrop"
+          data-ag-overlay="fullscreen"
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) {

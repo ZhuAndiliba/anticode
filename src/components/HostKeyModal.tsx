@@ -111,6 +111,7 @@ export function HostKeyModal(props: {
         return (
           <dialog
             class="dialog host-key-dialog"
+            data-ag-overlay="fullscreen"
             classList={{ danger: isChanged() }}
             ref={(el) => {
               dialogRef = el;

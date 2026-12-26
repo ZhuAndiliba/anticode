@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-solid";
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { Channel, invoke } from "../lib/backend";
 import {
   formatBrowserPlatformLabel,
@@ -37,6 +37,7 @@ export type BrowserRuntimeSetupCardProps = {
   mirrorMode: BrowserMirrorMode;
   customMirrorBase: string;
   downloadProxy: string;
+  embedded?: boolean;
   onSaveMirrorPrefs?: (patch: {
     browserMirrorMode?: BrowserMirrorMode;
     browserCustomMirrorBase?: string;
@@ -44,7 +45,7 @@ export type BrowserRuntimeSetupCardProps = {
   }) => Promise<void> | void;
   onRefreshStatus: () => Promise<void> | void;
   onInstalled: (status: BrowserRuntimeStatus) => Promise<void> | void;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
   onSwitchToNative?: () => void;
 };
 
@@ -90,6 +91,17 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
   let disposed = false;
   onCleanup(() => {
     disposed = true;
+  });
+
+  createEffect(() => {
+    const incomingMirror = normalizeBrowserMirrorMode(props.mirrorMode);
+    const incomingBase = props.customMirrorBase ?? "";
+    const incomingProxy = props.downloadProxy ?? "";
+    if (busy() !== "install") {
+      setMirrorDraft(incomingMirror);
+      setCustomBaseDraft(incomingBase);
+      setProxyDraft(incomingProxy);
+    }
   });
 
   const mirrorValidation = createMemo(() => validateCustomMirrorBase(customBaseDraft()));
@@ -230,9 +242,9 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
     ),
   );
 
-  return (
-    <div class="brs-stage">
-      <Card variant="default" class="brs-card" aria-label={zh.setupAriaLabel}>
+  const bodyContent = () => (
+    <>
+      <Show when={!props.embedded}>
         <div class="brs-header">
           <div class="brs-icon-box" aria-hidden="true">
             <Globe size={ICON_SIZE.lg} />
@@ -253,244 +265,271 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
             </p>
           </div>
         </div>
+      </Show>
 
-        <Show when={phase() === "probing"}>
-          <div class="brs-loading" role="status" aria-live="polite">
-            <RefreshCw size={ICON_SIZE.sm} class="brs-spin" />
-            <span>
-              {props.remoteHostName
-                ? zh.setupProbingRemote(props.remoteHostName)
-                : zh.setupProbing}
-            </span>
+      <Show when={props.embedded && (props.status || props.remoteHostName)}>
+        <div class="brs-embedded-meta">
+          <Badge tone={props.remoteHostName ? "accent" : "muted"}>{targetBadgeLabel()}</Badge>
+          <span class="brs-embedded-desc">
+            {props.remoteHostName
+              ? zh.setupSubtitleRemote(props.remoteHostName)
+              : zh.setupSubtitleLocal}
+          </span>
+        </div>
+      </Show>
+
+      <Show when={phase() === "probing"}>
+        <div class="brs-loading" role="status" aria-live="polite">
+          <RefreshCw size={ICON_SIZE.sm} class="brs-spin" />
+          <span>
+            {props.remoteHostName
+              ? zh.setupProbingRemote(props.remoteHostName)
+              : zh.setupProbing}
+          </span>
+        </div>
+      </Show>
+
+      <Show when={phase() !== "probing"}>
+        <Show when={(props.status?.missingLibs?.length ?? 0) > 0}>
+          <div class="brs-warn-box" role="alert">
+            <AlertTriangle size={ICON_SIZE.sm} class="brs-warn-icon" />
+            <div class="brs-warn-body">
+              <strong>{zh.setupMissingLibsTitle}</strong>
+              <code>{props.status?.missingLibs?.join(", ")}</code>
+              <Show when={props.status?.installHint}>
+                {(hint) => <code class="brs-install-cmd">{hint()}</code>}
+              </Show>
+            </div>
           </div>
         </Show>
 
-        <Show when={phase() !== "probing"}>
-          <Show when={(props.status?.missingLibs?.length ?? 0) > 0}>
-            <div class="brs-warn-box" role="alert">
-              <AlertTriangle size={ICON_SIZE.sm} class="brs-warn-icon" />
-              <div class="brs-warn-body">
-                <strong>{zh.setupMissingLibsTitle}</strong>
-                <code>{props.status?.missingLibs?.join(", ")}</code>
-                <Show when={props.status?.installHint}>
-                  {(hint) => <code class="brs-install-cmd">{hint()}</code>}
-                </Show>
-              </div>
-            </div>
-          </Show>
-
-          <Show
-            when={phase() !== "unsupported"}
-            fallback={
-              <div class="brs-fallback-box">
-                <strong class="brs-fallback-title">{zh.setupUnsupportedTitle}</strong>
-                <p class="brs-fallback-note">
-                  {props.status?.unsupportedReason || zh.setupUnsupportedFallback}
-                </p>
-                <div class="brs-secondary-row">
-                  <Button variant="primary" size="md" onClick={props.onOpenSettings}>
+        <Show
+          when={phase() !== "unsupported"}
+          fallback={
+            <div class="brs-fallback-box">
+              <strong class="brs-fallback-title">{zh.setupUnsupportedTitle}</strong>
+              <p class="brs-fallback-note">
+                {props.status?.unsupportedReason || zh.setupUnsupportedFallback}
+              </p>
+              <div class="brs-secondary-row">
+                <Show when={!props.embedded && props.onOpenSettings}>
+                  <Button variant="primary" size="md" onClick={() => props.onOpenSettings?.()}>
                     <SlidersHorizontal size={ICON_SIZE.sm} />
                     {zh.setupCustomPathLink}
                   </Button>
-                  <Button
-                    variant="secondary"
-                    size="md"
-                    loading={busy() === "refresh"}
-                    disabled={isBusy()}
-                    onClick={() => void handleRecheck()}
-                  >
-                    <RefreshCw size={ICON_SIZE.sm} />
-                    {zh.setupRecheckBtn}
-                  </Button>
-                </div>
-              </div>
-            }
-          >
-            <div class="brs-mirror-block">
-              <span class="brs-mirror-label">{zh.setupMirrorLabel}</span>
-              <div class="brs-mirror-pills" role="radiogroup" aria-label={zh.setupMirrorLabel}>
-                <For each={MIRROR_OPTIONS}>
-                  {(opt) => (
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={mirrorDraft() === opt.value}
-                      class="brs-mirror-btn"
-                      classList={{ "is-active": mirrorDraft() === opt.value }}
-                      disabled={busy() === "install"}
-                      onClick={() => {
-                        setMirrorDraft(opt.value);
-                        if (opt.value === "custom") setAdvancedOpen(true);
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-
-            <div class="brs-advanced">
-              <button
-                type="button"
-                class="brs-advanced-toggle"
-                aria-expanded={advancedOpen()}
-                onClick={() => setAdvancedOpen((prev) => !prev)}
-              >
-                <Show when={advancedOpen()} fallback={<ChevronRight size={ICON_SIZE.xs} />}>
-                  <ChevronDown size={ICON_SIZE.xs} />
                 </Show>
-                <span>{zh.setupAdvancedToggle}</span>
-              </button>
-              <Show when={advancedOpen()}>
-                <div class="brs-advanced-fields">
-                  <Field
-                    label={zh.setupCustomMirrorLabel}
-                    hint={zh.setupCustomMirrorHint}
-                    error={
-                      !mirrorValidation().valid
-                        ? "请输入有效的 http:// 或 https:// 地址"
-                        : undefined
-                    }
-                  >
-                    <Input
-                      size="sm"
-                      placeholder={zh.setupCustomMirrorPlaceholder}
-                      value={customBaseDraft()}
-                      invalid={!mirrorValidation().valid}
-                      disabled={busy() === "install"}
-                      onInput={(e) => setCustomBaseDraft(e.currentTarget.value)}
-                    />
-                  </Field>
-                  <Field
-                    label={zh.setupProxyLabel}
-                    hint={zh.setupProxyHint}
-                    error={
-                      !proxyValidation().valid
-                        ? "仅支持 http://、https://、socks5:// 或 socks5h://"
-                        : undefined
-                    }
-                  >
-                    <Input
-                      size="sm"
-                      placeholder={zh.setupProxyPlaceholder}
-                      value={proxyDraft()}
-                      invalid={!proxyValidation().valid}
-                      disabled={busy() === "install"}
-                      onInput={(e) => setProxyDraft(e.currentTarget.value)}
-                    />
-                  </Field>
-                </div>
-              </Show>
-            </div>
-
-            <Show when={phase() !== "installing"}>
-              <div class="brs-primary-block">
                 <Button
-                  variant="primary"
-                  size="lg"
-                  block
+                  variant="secondary"
+                  size="md"
+                  loading={busy() === "refresh"}
                   disabled={isBusy()}
-                  onClick={() => void handleStartInstall()}
+                  onClick={() => void handleRecheck()}
                 >
-                  <Download size={ICON_SIZE.md} />
-                  {phase() === "error" || phase() === "cancelled"
-                    ? zh.setupRetryBtn
-                    : zh.setupDownloadBtn(props.status?.pinnedVersion)}
+                  <RefreshCw size={ICON_SIZE.sm} />
+                  {zh.setupRecheckBtn}
                 </Button>
-                <p class="brs-primary-hint">{zh.setupPrimaryHint}</p>
+              </div>
+            </div>
+          }
+        >
+          <div class="brs-mirror-block">
+            <span class="brs-mirror-label">{zh.setupMirrorLabel}</span>
+            <div class="brs-mirror-pills" role="radiogroup" aria-label={zh.setupMirrorLabel}>
+              <For each={MIRROR_OPTIONS}>
+                {(opt) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={mirrorDraft() === opt.value}
+                    class="brs-mirror-btn"
+                    classList={{ "is-active": mirrorDraft() === opt.value }}
+                    disabled={busy() === "install"}
+                    onClick={() => {
+                      setMirrorDraft(opt.value);
+                      if (opt.value === "custom") setAdvancedOpen(true);
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                )}
+              </For>
+            </div>
+          </div>
+
+          <div class="brs-advanced">
+            <button
+              type="button"
+              class="brs-advanced-toggle"
+              aria-expanded={advancedOpen()}
+              onClick={() => setAdvancedOpen((prev) => !prev)}
+            >
+              <Show when={advancedOpen()} fallback={<ChevronRight size={ICON_SIZE.xs} />}>
+                <ChevronDown size={ICON_SIZE.xs} />
+              </Show>
+              <span>{zh.setupAdvancedToggle}</span>
+            </button>
+            <Show when={advancedOpen()}>
+              <div class="brs-advanced-fields">
+                <Field
+                  label={zh.setupCustomMirrorLabel}
+                  hint={zh.setupCustomMirrorHint}
+                  error={
+                    !mirrorValidation().valid
+                      ? "请输入有效的 http:// 或 https:// 地址"
+                      : undefined
+                  }
+                >
+                  <Input
+                    size="sm"
+                    placeholder={zh.setupCustomMirrorPlaceholder}
+                    value={customBaseDraft()}
+                    invalid={!mirrorValidation().valid}
+                    disabled={busy() === "install"}
+                    onInput={(e) => setCustomBaseDraft(e.currentTarget.value)}
+                  />
+                </Field>
+                <Field
+                  label={zh.setupProxyLabel}
+                  hint={zh.setupProxyHint}
+                  error={
+                    !proxyValidation().valid
+                      ? "仅支持 http://、https://、socks5:// 或 socks5h://"
+                      : undefined
+                  }
+                >
+                  <Input
+                    size="sm"
+                    placeholder={zh.setupProxyPlaceholder}
+                    value={proxyDraft()}
+                    invalid={!proxyValidation().valid}
+                    disabled={busy() === "install"}
+                    onInput={(e) => setProxyDraft(e.currentTarget.value)}
+                  />
+                </Field>
               </div>
             </Show>
+          </div>
 
-            <Show when={progress()}>
-              {(p) => (
-                <div class="brs-progress" role="status" aria-live="polite">
-                  <div class="brs-progress-head">
-                    <div class="brs-progress-title">
-                      <strong class="brs-progress-stage">
-                        {installStageLabel(p().stage)}
-                      </strong>
-                      <Show when={p().sourceLabel}>
-                        {(src) => <Badge tone="accent">{src()}</Badge>}
-                      </Show>
-                      <Show when={(p().resumedBytes ?? 0) > 0}>
-                        <Badge tone="muted">
-                          {zh.setupResumedTag(formatBytes(p().resumedBytes!))}
-                        </Badge>
-                      </Show>
-                    </div>
-                    <span class="brs-progress-metrics">
-                      <Show when={p().downloadedBytes > 0 || p().totalBytes}>
-                        {formatBytes(p().downloadedBytes)}
-                        <Show when={p().totalBytes}>
-                          {(total) => ` / ${formatBytes(total())}`}
-                        </Show>
-                      </Show>
-                      <Show when={p().percent != null}>
-                        {` · ${Math.round(p().percent!)}%`}
-                      </Show>
-                    </span>
-                  </div>
+          <Show when={phase() !== "installing"}>
+            <div class="brs-primary-block" classList={{ "is-embedded": Boolean(props.embedded) }}>
+              <Button
+                variant="primary"
+                size={props.embedded ? "md" : "lg"}
+                block={!props.embedded}
+                disabled={isBusy()}
+                onClick={() => void handleStartInstall()}
+              >
+                <Download size={props.embedded ? ICON_SIZE.sm : ICON_SIZE.md} />
+                {phase() === "error" || phase() === "cancelled"
+                  ? zh.setupRetryBtn
+                  : zh.setupDownloadBtn(props.status?.pinnedVersion)}
+              </Button>
+              <Show when={props.embedded}>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  loading={busy() === "refresh"}
+                  disabled={isBusy()}
+                  onClick={() => void handleRecheck()}
+                >
+                  <RefreshCw size={ICON_SIZE.sm} />
+                  {zh.setupRecheckBtn}
+                </Button>
+              </Show>
+              <p class="brs-primary-hint">{zh.setupPrimaryHint}</p>
+            </div>
+          </Show>
 
-                  <div class="ag-progress-track">
-                    <div
-                      class="ag-progress-fill"
-                      classList={{
-                        indeterminate:
-                          p().percent == null &&
-                          p().stage !== "ready" &&
-                          p().stage !== "cancelled" &&
-                          p().stage !== "error",
-                      }}
-                      style={{
-                        width:
-                          p().stage === "ready"
-                            ? "100%"
-                            : p().percent != null
-                              ? `${Math.min(100, Math.max(2, p().percent!))}%`
-                              : undefined,
-                      }}
-                    />
-                  </div>
-
-                  <div class="brs-progress-foot">
-                    <span class="brs-progress-msg">
-                      {[speedLabel(), etaLabel(), p().message].filter(Boolean).join(" · ")}
-                    </span>
-                    <Show when={phase() === "installing"}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        loading={busy() === "cancel"}
-                        onClick={() => void handleCancelInstall()}
-                      >
-                        <X size={ICON_SIZE.xs} />
-                        {zh.setupCancelBtn}
-                      </Button>
+          <Show when={progress()}>
+            {(p) => (
+              <div class="brs-progress" role="status" aria-live="polite">
+                <div class="brs-progress-head">
+                  <div class="brs-progress-title">
+                    <strong class="brs-progress-stage">
+                      {installStageLabel(p().stage)}
+                    </strong>
+                    <Show when={p().sourceLabel}>
+                      {(src) => <Badge tone="accent">{src()}</Badge>}
+                    </Show>
+                    <Show when={(p().resumedBytes ?? 0) > 0}>
+                      <Badge tone="muted">
+                        {zh.setupResumedTag(formatBytes(p().resumedBytes!))}
+                      </Badge>
                     </Show>
                   </div>
+                  <span class="brs-progress-metrics">
+                    <Show when={p().downloadedBytes > 0 || p().totalBytes}>
+                      {formatBytes(p().downloadedBytes)}
+                      <Show when={p().totalBytes}>
+                        {(total) => ` / ${formatBytes(total())}`}
+                      </Show>
+                    </Show>
+                    <Show when={p().percent != null}>
+                      {` · ${Math.round(p().percent!)}%`}
+                    </Show>
+                  </span>
                 </div>
-              )}
-            </Show>
 
-            <Show when={displayError()}>
-              {(errMsg) => (
-                <div class="brs-error-note" role="alert">
-                  <span>{errMsg()}</span>
-                  <Show when={mirrorDraft() !== "npmmirror"}>
+                <div class="ag-progress-track">
+                  <div
+                    class="ag-progress-fill"
+                    classList={{
+                      indeterminate:
+                        p().percent == null &&
+                        p().stage !== "ready" &&
+                        p().stage !== "cancelled" &&
+                        p().stage !== "error",
+                    }}
+                    style={{
+                      width:
+                        p().stage === "ready"
+                          ? "100%"
+                          : p().percent != null
+                            ? `${Math.min(100, Math.max(2, p().percent!))}%`
+                            : undefined,
+                    }}
+                  />
+                </div>
+
+                <div class="brs-progress-foot">
+                  <span class="brs-progress-msg">
+                    {[speedLabel(), etaLabel(), p().message].filter(Boolean).join(" · ")}
+                  </span>
+                  <Show when={phase() === "installing"}>
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={isBusy()}
-                      onClick={() => void handleStartInstall("npmmirror")}
+                      loading={busy() === "cancel"}
+                      onClick={() => void handleCancelInstall()}
                     >
-                      {zh.setupRetryMirrorBtn}
+                      <X size={ICON_SIZE.xs} />
+                      {zh.setupCancelBtn}
                     </Button>
                   </Show>
                 </div>
-              )}
-            </Show>
+              </div>
+            )}
+          </Show>
 
+          <Show when={displayError()}>
+            {(errMsg) => (
+              <div class="brs-error-note" role="alert">
+                <span>{errMsg()}</span>
+                <Show when={mirrorDraft() !== "npmmirror"}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isBusy()}
+                    onClick={() => void handleStartInstall("npmmirror")}
+                  >
+                    {zh.setupRetryMirrorBtn}
+                  </Button>
+                </Show>
+              </div>
+            )}
+          </Show>
+
+          <Show when={!props.embedded}>
             <div class="brs-secondary-row">
               <Show when={props.onSwitchToNative}>
                 <Button
@@ -503,15 +542,17 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
                   {zh.backToNativeEngineBtn}
                 </Button>
               </Show>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy() === "install"}
-                onClick={props.onOpenSettings}
-              >
-                <SlidersHorizontal size={ICON_SIZE.xs} />
-                {zh.setupCustomPathLink}
-              </Button>
+              <Show when={props.onOpenSettings}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy() === "install"}
+                  onClick={() => props.onOpenSettings?.()}
+                >
+                  <SlidersHorizontal size={ICON_SIZE.xs} />
+                  {zh.setupCustomPathLink}
+                </Button>
+              </Show>
               <Button
                 variant="ghost"
                 size="sm"
@@ -525,7 +566,24 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
             </div>
           </Show>
         </Show>
-      </Card>
-    </div>
+      </Show>
+    </>
+  );
+
+  return (
+    <Show
+      when={!props.embedded}
+      fallback={
+        <div class="brs-embedded" aria-label={zh.setupAriaLabel}>
+          {bodyContent()}
+        </div>
+      }
+    >
+      <div class="brs-stage">
+        <Card variant="default" class="brs-card" aria-label={zh.setupAriaLabel}>
+          {bodyContent()}
+        </Card>
+      </div>
+    </Show>
   );
 }

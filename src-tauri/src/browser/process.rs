@@ -27,6 +27,16 @@ use uuid::Uuid;
 
 /// Maximum concurrent tabs allowed within the single managed Chrome process.
 pub const MAX_BROWSER_TABS: usize = 8;
+/// Default browser session key used when callers omit or pass an empty session key.
+pub const DEFAULT_BROWSER_SESSION_KEY: &str = "default";
+
+/// Normalizes an optional browser session key, trimming whitespace and falling back to `"default"`.
+pub fn normalize_session_key(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_owned(),
+        None => DEFAULT_BROWSER_SESSION_KEY.to_owned(),
+    }
+}
 /// Per-tab Console log ring buffer capacity.
 pub const CONSOLE_BUFFER_CAP: usize = 500;
 /// Per-tab Network metadata ring buffer capacity.
@@ -105,6 +115,8 @@ pub struct BrowserTabInfo {
     pub viewport_height: u32,
     pub dpr_x100: u16,
     pub mobile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +187,8 @@ pub enum DevtoolsEvent {
     },
     TabClosed {
         tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<String>,
     },
     LifecycleChanged {
         lifecycle: BrowserLifecycleState,
@@ -695,6 +709,8 @@ async fn spawn_chrome_with_transport(
 struct TabRecord {
     info: BrowserTabInfo,
     session_id: String,
+    session_key: String,
+    last_used_ms: u64,
     console_logs: VecDeque<ConsoleEntry>,
     network_entries: VecDeque<NetworkEntry>,
     network_index: HashMap<String, usize>,
@@ -889,8 +905,13 @@ struct SharedBrowserState {
     session_to_tab: StdRwLock<HashMap<String, String>>,
     target_to_tab: StdRwLock<HashMap<String, String>>,
     tab_order: StdRwLock<Vec<String>>,
+    active_session_key: StdRwLock<String>,
+    session_active_tabs: StdRwLock<HashMap<String, String>>,
     active_tab_id: StdRwLock<Option<String>>,
-    sleep_snapshot_urls: StdMutex<Vec<String>>,
+    last_activity_ts: AtomicU64,
+    /// `(session_key, url)` snapshot captured before idle sleep so wake-up restores each tab
+    /// back into its original session without leaking across sessions.
+    sleep_snapshot_urls: StdMutex<Vec<(String, String)>>,
     last_activity: StdMutex<Instant>,
     ui_visible: AtomicBool,
     in_flight_mcp: AtomicUsize,
@@ -912,7 +933,10 @@ impl SharedBrowserState {
             session_to_tab: StdRwLock::new(HashMap::new()),
             target_to_tab: StdRwLock::new(HashMap::new()),
             tab_order: StdRwLock::new(Vec::new()),
+            active_session_key: StdRwLock::new(DEFAULT_BROWSER_SESSION_KEY.to_owned()),
+            session_active_tabs: StdRwLock::new(HashMap::new()),
             active_tab_id: StdRwLock::new(None),
+            last_activity_ts: AtomicU64::new(0),
             sleep_snapshot_urls: StdMutex::new(Vec::new()),
             last_activity: StdMutex::new(Instant::now()),
             ui_visible: AtomicBool::new(false),
@@ -940,7 +964,28 @@ impl SharedBrowserState {
         *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
+    fn next_activity_ms(&self) -> u64 {
+        let now = now_epoch_ms();
+        let mut prev = self.last_activity_ts.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self.last_activity_ts.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
     fn clear_tabs_state(&self) {
+        self.tab_order
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.tabs.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.session_to_tab
             .write()
@@ -950,7 +995,7 @@ impl SharedBrowserState {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.tab_order
+        self.session_active_tabs
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1274,7 +1319,7 @@ impl ChromeProcessManager {
         let targets_res = session
             .send_cdp(None, "Target.getTargets", json!({}), DEFAULT_CDP_TIMEOUT)
             .await?;
-        let mut attached_any = false;
+        let mut attached_initial: Option<(String, String)> = None;
         if let Some(infos) = targets_res.get("targetInfos").and_then(Value::as_array) {
             for info in infos {
                 if info.get("type").and_then(Value::as_str) != Some("page") {
@@ -1286,19 +1331,21 @@ impl ChromeProcessManager {
                         .and_then(Value::as_str)
                         .unwrap_or("about:blank");
                     let title = info.get("title").and_then(Value::as_str).unwrap_or("");
-                    if self
-                        .attach_page_target(session, target_id, url, title, raw_ua, product, None)
+                    if let Ok(tab) = self
+                        .attach_page_target(
+                            session, target_id, url, title, raw_ua, product, None, None,
+                        )
                         .await
-                        .is_ok()
                     {
-                        attached_any = true;
+                        let init_session = normalize_session_key(tab.session_key.as_deref());
+                        attached_initial = Some((tab.tab_id, init_session));
                         break;
                     }
                 }
             }
         }
 
-        let snapshot_urls = {
+        let snapshot_entries = {
             let mut guard = self
                 .shared
                 .sleep_snapshot_urls
@@ -1306,24 +1353,119 @@ impl ChromeProcessManager {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if !snapshot_urls.is_empty() {
-            let mut iter = snapshot_urls.into_iter().take(MAX_BROWSER_TABS);
-            if let Some(first_url) = iter.next() {
-                if let Some(first_tab) = self.active_tab_id() {
-                    let _ = self
-                        .navigate_tab(&first_tab, "goto", Some(&first_url))
-                        .await;
-                } else {
-                    let _ = self.create_tab(Some(&first_url), None).await;
+        if !snapshot_entries.is_empty() {
+            let initial_ref = attached_initial
+                .as_ref()
+                .map(|(tid, sk)| (tid.as_str(), sk.as_str()));
+            for action in plan_sleep_restore(initial_ref, snapshot_entries) {
+                match action {
+                    SleepRestoreAction::NavigateInitial { tab_id, url } => {
+                        let _ = self.navigate_tab(&tab_id, "goto", Some(&url)).await;
+                    }
+                    SleepRestoreAction::CreateInSession { session_key, url } => {
+                        let _ = self
+                            .create_tab_for_session(Some(&url), None, Some(&session_key))
+                            .await;
+                    }
                 }
             }
-            for url in iter {
-                let _ = self.create_tab(Some(&url), None).await;
-            }
-        } else if !attached_any {
+        } else if attached_initial.is_none() {
             let _ = self.create_tab(Some("about:blank"), None).await;
         }
         Ok(())
+    }
+
+    /// Reassigns an already-attached tab to an explicit `target_session` (handling races where
+    /// `Target.attachedToTarget` auto-attached the page under the current `active_session_key`
+    /// before `attach_page_target(..., Some(target_session))` ran).
+    fn reassign_tab_session(
+        &self,
+        tab_id: &str,
+        target_session: &str,
+    ) -> Option<(BrowserTabInfo, Option<String>)> {
+        let next_session = normalize_session_key(Some(target_session));
+        let used_ms = self.shared.next_activity_ms();
+
+        let (updated_info, moved_from) = {
+            let order = self
+                .shared
+                .tab_order
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let cur_session = self
+                .shared
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .shared
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self
+                .shared
+                .active_tab_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let old_session = tabs.get(tab_id)?.session_key.clone();
+            if let Some(rec) = tabs.get_mut(tab_id) {
+                rec.session_key = next_session.clone();
+                rec.info.session_key = Some(next_session.clone());
+                rec.last_used_ms = used_ms;
+            }
+
+            let moved_from = if old_session != next_session {
+                if sess_map.get(&old_session).map(String::as_str) == Some(tab_id) {
+                    let fallback_old = order
+                        .iter()
+                        .rev()
+                        .find(|id| {
+                            id.as_str() != tab_id
+                                && tabs.get(*id).is_some_and(|r| r.session_key == old_session)
+                        })
+                        .cloned();
+                    match fallback_old {
+                        Some(id) => {
+                            sess_map.insert(old_session.clone(), id);
+                        }
+                        None => {
+                            sess_map.remove(&old_session);
+                        }
+                    }
+                }
+                if *cur_session == old_session && active.as_deref() == Some(tab_id) {
+                    *active = sess_map
+                        .get(&old_session)
+                        .filter(|id| tabs.get(*id).is_some_and(|r| r.session_key == old_session))
+                        .cloned();
+                }
+                Some(old_session)
+            } else {
+                None
+            };
+
+            sess_map.insert(next_session.clone(), tab_id.to_owned());
+            if *cur_session == next_session {
+                *active = Some(tab_id.to_owned());
+            }
+
+            let info = tabs.get(tab_id)?.info.clone();
+            (info, moved_from)
+        };
+
+        if let Some(ref old_sk) = moved_from {
+            let _ = self.shared.devtools_tx.send(DevtoolsEvent::TabClosed {
+                tab_id: tab_id.to_owned(),
+                session_key: Some(old_sk.clone()),
+            });
+            let _ = self.shared.devtools_tx.send(DevtoolsEvent::TabUpdated {
+                tab: updated_info.clone(),
+            });
+        }
+
+        Some((updated_info, moved_from))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1336,6 +1478,7 @@ impl ChromeProcessManager {
         raw_ua: &str,
         product: &str,
         viewport: Option<ViewportSpec>,
+        session_key: Option<&str>,
     ) -> Result<BrowserTabInfo> {
         let existing = {
             let existing_tab_id = self
@@ -1351,10 +1494,16 @@ impl ChromeProcessManager {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
-                    .map(|r| (r.session_id.clone(), r.info.clone()))
+                    .map(|r| (id, r.session_id.clone(), r.info.clone()))
             })
         };
-        if let Some((existing_sid, info)) = existing {
+        if let Some((existing_tab_id, existing_sid, mut info)) = existing {
+            if let Some(explicit_sk) = session_key.map(str::trim).filter(|s| !s.is_empty())
+                && let Some((reconciled, _)) =
+                    self.reassign_tab_session(&existing_tab_id, explicit_sk)
+            {
+                info = reconciled;
+            }
             // Ensure Fetch L3 interception is active and release debugger hold if newly auto-attached.
             let _ = session
                 .send_cdp(
@@ -1391,6 +1540,11 @@ impl ChromeProcessManager {
 
         let vp = viewport.unwrap_or_default();
         let tab_id = format!("tab-{}", Uuid::new_v4().simple());
+        let target_session = match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self.active_session_key(),
+        };
+        let used_ms = self.shared.next_activity_ms();
         let info = BrowserTabInfo {
             tab_id: tab_id.clone(),
             target_id: target_id.to_owned(),
@@ -1403,15 +1557,38 @@ impl ChromeProcessManager {
             viewport_height: vp.height,
             dpr_x100: vp.dpr_x100,
             mobile: vp.mobile,
+            session_key: Some(target_session.clone()),
         };
 
         {
+            let mut order = self
+                .shared
+                .tab_order
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let cur_session = self
+                .shared
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .shared
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self
+                .shared
+                .active_tab_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             tabs.insert(
                 tab_id.clone(),
                 TabRecord {
                     info: info.clone(),
                     session_id: cdp_session_id.clone(),
+                    session_key: target_session.clone(),
+                    last_used_ms: used_ms,
                     console_logs: VecDeque::with_capacity(64),
                     network_entries: VecDeque::with_capacity(64),
                     network_index: HashMap::new(),
@@ -1420,6 +1597,11 @@ impl ChromeProcessManager {
                     screencast_active: false,
                 },
             );
+            order.push(tab_id.clone());
+            sess_map.entry(target_session.clone()).or_insert_with(|| tab_id.clone());
+            if *cur_session == target_session && active.is_none() {
+                *active = Some(tab_id.clone());
+            }
         }
         self.shared
             .session_to_tab
@@ -1431,21 +1613,6 @@ impl ChromeProcessManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(target_id.to_owned(), tab_id.clone());
-        self.shared
-            .tab_order
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(tab_id.clone());
-        {
-            let mut active = self
-                .shared
-                .active_tab_id
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if active.is_none() {
-                *active = Some(tab_id.clone());
-            }
-        }
 
         // Enable essential DevTools domains, L3 Fetch interceptor, and align UA/Client Hints + viewport.
         for domain in [
@@ -1526,7 +1693,24 @@ impl ChromeProcessManager {
             .with_context(|| format!("找不到浏览器标签页：{tab_id}"))
     }
 
-    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+    pub fn active_session_key(&self) -> String {
+        self.shared
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn tab_session_key(&self, tab_id: &str) -> Option<String> {
+        self.shared
+            .tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tab_id)
+            .map(|r| r.session_key.clone())
+    }
+
+    pub fn list_all_tabs(&self) -> Vec<BrowserTabInfo> {
         let order = self
             .shared
             .tab_order
@@ -1539,12 +1723,257 @@ impl ChromeProcessManager {
             .collect()
     }
 
+    pub fn list_tabs_for_session(&self, session_key: Option<&str>) -> Vec<BrowserTabInfo> {
+        let target = match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self.active_session_key(),
+        };
+        let order = self
+            .shared
+            .tab_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tabs = self.shared.tabs.read().unwrap_or_else(|e| e.into_inner());
+        order
+            .iter()
+            .filter_map(|id| {
+                tabs.get(id)
+                    .filter(|r| r.session_key == target)
+                    .map(|r| r.info.clone())
+            })
+            .collect()
+    }
+
+    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+        self.list_tabs_for_session(None)
+    }
+
     pub fn active_tab_id(&self) -> Option<String> {
         self.shared
             .active_tab_id
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn active_tab_id_for_session(&self, session_key: &str) -> Option<String> {
+        let target = normalize_session_key(Some(session_key));
+        let order = self
+            .shared
+            .tab_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tabs = self.shared.tabs.read().unwrap_or_else(|e| e.into_inner());
+        let cur_session = self
+            .shared
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let sess_map = self
+            .shared
+            .session_active_tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = self
+            .shared
+            .active_tab_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if *cur_session == target
+            && let Some(id) = active.as_ref()
+            && tabs.get(id).is_some_and(|r| r.session_key == target)
+        {
+            return Some(id.clone());
+        }
+        if let Some(id) = sess_map.get(&target)
+            && tabs.get(id).is_some_and(|r| r.session_key == target)
+        {
+            return Some(id.clone());
+        }
+        order
+            .iter()
+            .find(|id| tabs.get(*id).is_some_and(|r| r.session_key == target))
+            .cloned()
+    }
+
+    pub fn set_active_session(&self, session_key: &str) -> (Vec<BrowserTabInfo>, Option<String>) {
+        let target = normalize_session_key(Some(session_key));
+        let used_ms = self.shared.next_activity_ms();
+        let order = self
+            .shared
+            .tab_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+        let mut cur_session = self
+            .shared
+            .active_session_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess_map = self
+            .shared
+            .session_active_tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .shared
+            .active_tab_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(prev_id) = active.as_ref()
+            && tabs
+                .get(prev_id)
+                .is_some_and(|r| r.session_key == *cur_session)
+        {
+            sess_map.insert(cur_session.clone(), prev_id.clone());
+        }
+
+        *cur_session = target.clone();
+        let next_active = sess_map
+            .get(&target)
+            .filter(|id| tabs.get(*id).is_some_and(|r| r.session_key == target))
+            .cloned()
+            .or_else(|| {
+                order
+                    .iter()
+                    .find(|id| tabs.get(*id).is_some_and(|r| r.session_key == target))
+                    .cloned()
+            });
+
+        match &next_active {
+            Some(id) => {
+                sess_map.insert(target.clone(), id.clone());
+                if let Some(rec) = tabs.get_mut(id) {
+                    rec.last_used_ms = used_ms;
+                }
+            }
+            None => {
+                sess_map.remove(&target);
+            }
+        }
+        *active = next_active.clone();
+
+        let list = order
+            .iter()
+            .filter_map(|id| {
+                tabs.get(id)
+                    .filter(|r| r.session_key == target)
+                    .map(|r| r.info.clone())
+            })
+            .collect();
+        (list, next_active)
+    }
+
+    pub fn migrate_session(
+        &self,
+        from_key: &str,
+        to_key: &str,
+    ) -> (Vec<BrowserTabInfo>, Option<String>) {
+        let from = normalize_session_key(Some(from_key));
+        let to = normalize_session_key(Some(to_key));
+        if from == to {
+            return (
+                self.list_tabs_for_session(Some(&to)),
+                self.active_tab_id_for_session(&to),
+            );
+        }
+
+        let order = self
+            .shared
+            .tab_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+        let mut cur_session = self
+            .shared
+            .active_session_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess_map = self
+            .shared
+            .session_active_tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .shared
+            .active_tab_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut first_moved: Option<String> = None;
+        for id in order.iter() {
+            if let Some(rec) = tabs.get_mut(id)
+                && rec.session_key == from
+            {
+                rec.session_key = to.clone();
+                rec.info.session_key = Some(to.clone());
+                if first_moved.is_none() {
+                    first_moved = Some(id.clone());
+                }
+            }
+        }
+
+        let was_active_from = *cur_session == from;
+        if was_active_from {
+            *cur_session = to.clone();
+        }
+
+        let moved_active = sess_map.remove(&from).or(first_moved);
+        let existing_to_valid = sess_map
+            .get(&to)
+            .is_some_and(|id| tabs.get(id).is_some_and(|r| r.session_key == to));
+
+        if let Some(ref moved_id) = moved_active
+            && (was_active_from || !existing_to_valid)
+            && tabs.get(moved_id).is_some_and(|r| r.session_key == to)
+        {
+            sess_map.insert(to.clone(), moved_id.clone());
+        }
+
+        let to_active = sess_map
+            .get(&to)
+            .filter(|id| tabs.get(*id).is_some_and(|r| r.session_key == to))
+            .cloned()
+            .or_else(|| {
+                order
+                    .iter()
+                    .find(|id| tabs.get(*id).is_some_and(|r| r.session_key == to))
+                    .cloned()
+            });
+
+        if let Some(ref id) = to_active {
+            sess_map.insert(to.clone(), id.clone());
+        } else {
+            sess_map.remove(&to);
+        }
+        if *cur_session == to {
+            *active = to_active.clone();
+        }
+
+        let list = order
+            .iter()
+            .filter_map(|id| {
+                tabs.get(id)
+                    .filter(|r| r.session_key == to)
+                    .map(|r| r.info.clone())
+            })
+            .collect();
+        drop(active);
+        drop(sess_map);
+        drop(cur_session);
+        drop(tabs);
+        drop(order);
+
+        if let Ok(mut snap) = self.shared.sleep_snapshot_urls.lock() {
+            for (sk, _) in snap.iter_mut() {
+                if *sk == from {
+                    *sk = to.clone();
+                }
+            }
+        }
+        (list, to_active)
     }
 
     pub fn get_tab_info(&self, tab_id: &str) -> Option<BrowserTabInfo> {
@@ -1556,22 +1985,160 @@ impl ChromeProcessManager {
             .map(|r| r.info.clone())
     }
 
+    fn select_cross_session_lru_victim(&self, target_session: &str) -> Option<String> {
+        let order = self
+            .shared
+            .tab_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tabs = self.shared.tabs.read().unwrap_or_else(|e| e.into_inner());
+        if tabs.len() < MAX_BROWSER_TABS {
+            return None;
+        }
+        order
+            .iter()
+            .filter_map(|id| tabs.get(id).map(|rec| (id, rec)))
+            .filter(|(_, rec)| rec.session_key != target_session)
+            .min_by_key(|(_, rec)| rec.last_used_ms)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn remove_tab_state(&self, tab_id: &str) -> Option<(TabRecord, String)> {
+        let mut order = self
+            .shared
+            .tab_order
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+        let rec = tabs.remove(tab_id)?;
+        let removed_session = rec.session_key.clone();
+        order.retain(|id| id != tab_id);
+
+        let cur_session = self
+            .shared
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess_map = self
+            .shared
+            .session_active_tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .shared
+            .active_tab_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let fallback_in_session = order
+            .iter()
+            .find(|id| tabs.get(*id).is_some_and(|r| r.session_key == removed_session))
+            .cloned();
+
+        let next_for_removed_session =
+            if sess_map.get(&removed_session).map(String::as_str) == Some(tab_id) {
+                match &fallback_in_session {
+                    Some(id) => {
+                        sess_map.insert(removed_session.clone(), id.clone());
+                        Some(id.clone())
+                    }
+                    None => {
+                        sess_map.remove(&removed_session);
+                        None
+                    }
+                }
+            } else {
+                let still_valid = sess_map.get(&removed_session).is_some_and(|id| {
+                    tabs.get(id)
+                        .is_some_and(|r| r.session_key == removed_session)
+                });
+                if still_valid {
+                    sess_map.get(&removed_session).cloned()
+                } else if let Some(id) = &fallback_in_session {
+                    sess_map.insert(removed_session.clone(), id.clone());
+                    Some(id.clone())
+                } else {
+                    sess_map.remove(&removed_session);
+                    None
+                }
+            };
+
+        if active.as_deref() == Some(tab_id) {
+            if *cur_session == removed_session {
+                *active = next_for_removed_session;
+            } else {
+                *active = sess_map
+                    .get(cur_session.as_str())
+                    .filter(|id| tabs.get(*id).is_some_and(|r| r.session_key == *cur_session))
+                    .cloned()
+                    .or_else(|| {
+                        order
+                            .iter()
+                            .find(|id| tabs.get(*id).is_some_and(|r| r.session_key == *cur_session))
+                            .cloned()
+                    });
+            }
+        }
+
+        drop(active);
+        drop(sess_map);
+        drop(cur_session);
+        drop(tabs);
+        drop(order);
+
+        self.shared
+            .session_to_tab
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rec.session_id);
+        self.shared
+            .target_to_tab
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rec.info.target_id);
+
+        Some((rec, removed_session))
+    }
+
     pub async fn create_tab(
         &self,
         url: Option<&str>,
         viewport: Option<ViewportSpec>,
     ) -> Result<BrowserTabInfo> {
+        self.create_tab_for_session(url, viewport, None).await
+    }
+
+    pub async fn create_tab_for_session(
+        &self,
+        url: Option<&str>,
+        viewport: Option<ViewportSpec>,
+        session_key: Option<&str>,
+    ) -> Result<BrowserTabInfo> {
         self.mark_activity();
-        let current_count = self
-            .shared
-            .tabs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        ensure!(
-            current_count < MAX_BROWSER_TABS,
-            "单浏览器进程最多同时打开 {MAX_BROWSER_TABS} 个标签页，请先关闭不需要的标签页。"
-        );
+        let target_session = match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self.active_session_key(),
+        };
+
+        loop {
+            let current_count = self
+                .shared
+                .tabs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if current_count < MAX_BROWSER_TABS {
+                break;
+            }
+            if let Some(victim_id) = self.select_cross_session_lru_victim(&target_session) {
+                crate::logging::info(&format!(
+                    "chrome browser LRU evicted cross-session tab={victim_id} to free quota for session={target_session}"
+                ));
+                let _ = self.close_tab(&victim_id).await;
+                continue;
+            }
+            bail!("当前会话最多同时打开 {MAX_BROWSER_TABS} 个标签页，请先关闭不需要的标签页。");
+        }
 
         let session = self.require_session().await?;
         let target_url = url
@@ -1608,52 +2175,39 @@ impl ChromeProcessManager {
                 &raw_ua,
                 &product,
                 viewport,
+                Some(&target_session),
             )
             .await?;
-        *self
-            .shared
-            .active_tab_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(info.tab_id.clone());
+        {
+            let cur_session = self
+                .shared
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .shared
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self
+                .shared
+                .active_tab_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            sess_map.insert(target_session.clone(), info.tab_id.clone());
+            if *cur_session == target_session {
+                *active = Some(info.tab_id.clone());
+            }
+        }
         Ok(info)
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
         self.mark_activity();
         let session = self.require_session().await?;
-        let removed = {
-            let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
-            tabs.remove(tab_id)
-        };
-        let Some(rec) = removed else {
+        let Some((rec, removed_session)) = self.remove_tab_state(tab_id) else {
             return Ok(());
         };
-        self.shared
-            .session_to_tab
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&rec.session_id);
-        self.shared
-            .target_to_tab
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&rec.info.target_id);
-        {
-            let mut order = self
-                .shared
-                .tab_order
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            order.retain(|id| id != tab_id);
-            let mut active = self
-                .shared
-                .active_tab_id
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if active.as_deref() == Some(tab_id) {
-                *active = order.last().cloned();
-            }
-        }
         let _ = session
             .send_cdp(
                 None,
@@ -1664,6 +2218,7 @@ impl ChromeProcessManager {
             .await;
         let _ = self.shared.devtools_tx.send(DevtoolsEvent::TabClosed {
             tab_id: tab_id.to_owned(),
+            session_key: Some(removed_session),
         });
         Ok(())
     }
@@ -1671,18 +2226,35 @@ impl ChromeProcessManager {
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabInfo> {
         self.mark_activity();
         let session = self.require_session().await?;
+        let used_ms = self.shared.next_activity_ms();
         let (target_id, info) = {
-            let tabs = self.shared.tabs.read().unwrap_or_else(|e| e.into_inner());
+            let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let cur_session = self
+                .shared
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .shared
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self
+                .shared
+                .active_tab_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let rec = tabs
-                .get(tab_id)
+                .get_mut(tab_id)
                 .with_context(|| format!("找不到浏览器标签页：{tab_id}"))?;
+            rec.last_used_ms = used_ms;
+            let tab_session = rec.session_key.clone();
+            sess_map.insert(tab_session.clone(), tab_id.to_owned());
+            if *cur_session == tab_session {
+                *active = Some(tab_id.to_owned());
+            }
             (rec.info.target_id.clone(), rec.info.clone())
         };
-        *self
-            .shared
-            .active_tab_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tab_id.to_owned());
         let _ = session
             .send_cdp(
                 None,
@@ -1774,6 +2346,15 @@ impl ChromeProcessManager {
             other => bail!("Unsupported browser navigation action '{other}'."),
         }
 
+        if let Some(rec) = self
+            .shared
+            .tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(tab_id)
+        {
+            rec.last_used_ms = self.shared.next_activity_ms();
+        }
         self.refresh_tab_nav_flags(tab_id).await;
         self.get_tab_info(tab_id)
             .with_context(|| format!("找不到浏览器标签页：{tab_id}"))
@@ -2316,19 +2897,22 @@ impl ChromeProcessManager {
         })
     }
 
+    fn collect_sleep_snapshot(&self) -> Vec<(String, String)> {
+        self.list_all_tabs()
+            .into_iter()
+            .filter(|t| !t.url.is_empty() && t.url != "about:blank")
+            .map(|t| (normalize_session_key(t.session_key.as_deref()), t.url))
+            .collect()
+    }
+
     /// Gracefully puts Chrome to sleep (`Browser.close`, 3s timeout -> kill) while snapshotting tab URLs.
     pub async fn sleep_now(&self) -> Result<()> {
-        let urls: Vec<String> = self
-            .list_tabs()
-            .into_iter()
-            .map(|t| t.url)
-            .filter(|u| !u.is_empty() && u != "about:blank")
-            .collect();
+        let snapshot = self.collect_sleep_snapshot();
         *self
             .shared
             .sleep_snapshot_urls
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = urls;
+            .unwrap_or_else(|e| e.into_inner()) = snapshot;
 
         let live = self.shared.session.lock().await.take();
         if let Some(sess) = live {
@@ -2742,6 +3326,46 @@ async fn run_cdp_incoming_loop(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SleepRestoreAction {
+    NavigateInitial { tab_id: String, url: String },
+    CreateInSession { session_key: String, url: String },
+}
+
+/// Plans how Chrome's pre-sleep `(session_key, url)` snapshot should be restored on wake-up.
+/// Only reuses the attached initial blank tab when it belongs to the exact same session as the
+/// first snapshot entry, preventing cross-session tab leakage on wake.
+fn plan_sleep_restore(
+    initial_tab: Option<(&str, &str)>,
+    snapshot: Vec<(String, String)>,
+) -> Vec<SleepRestoreAction> {
+    let mut actions = Vec::new();
+    let mut iter = snapshot.into_iter().take(MAX_BROWSER_TABS);
+    if let Some((first_sk, first_url)) = iter.next() {
+        let norm_first = normalize_session_key(Some(&first_sk));
+        if let Some((init_tab_id, init_sk)) = initial_tab
+            && normalize_session_key(Some(init_sk)) == norm_first
+        {
+            actions.push(SleepRestoreAction::NavigateInitial {
+                tab_id: init_tab_id.to_owned(),
+                url: first_url,
+            });
+        } else {
+            actions.push(SleepRestoreAction::CreateInSession {
+                session_key: norm_first,
+                url: first_url,
+            });
+        }
+    }
+    for (sk, url) in iter {
+        actions.push(SleepRestoreAction::CreateInSession {
+            session_key: normalize_session_key(Some(&sk)),
+            url,
+        });
+    }
+    actions
+}
+
 fn handle_cdp_state_event(
     shared: &Arc<SharedBrowserState>,
     session_id: Option<&str>,
@@ -2780,6 +3404,33 @@ fn handle_cdp_state_event(
         }
         let tab_id = format!("tab-{}", Uuid::new_v4().simple());
         let vp = ViewportSpec::default();
+        let inherited_session = target_info
+            .get("openerId")
+            .and_then(Value::as_str)
+            .and_then(|opener_target| {
+                shared
+                    .target_to_tab
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(opener_target)
+                    .cloned()
+            })
+            .and_then(|opener_tab_id| {
+                shared
+                    .tabs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&opener_tab_id)
+                    .map(|r| r.session_key.clone())
+            })
+            .unwrap_or_else(|| {
+                shared
+                    .active_session_key
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
+        let used_ms = shared.next_activity_ms();
         let info = BrowserTabInfo {
             tab_id: tab_id.clone(),
             target_id: target_id.to_owned(),
@@ -2800,16 +3451,30 @@ fn handle_cdp_state_event(
             viewport_height: vp.height,
             dpr_x100: vp.dpr_x100,
             mobile: vp.mobile,
+            session_key: Some(inherited_session.clone()),
         };
-        shared
-            .tabs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        {
+            let mut order = shared.tab_order.write().unwrap_or_else(|e| e.into_inner());
+            let mut tabs = shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let cur_session = shared
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = shared
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = shared
+                .active_tab_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tabs.insert(
                 tab_id.clone(),
                 TabRecord {
                     info: info.clone(),
                     session_id: new_sid.to_owned(),
+                    session_key: inherited_session.clone(),
+                    last_used_ms: used_ms,
                     console_logs: VecDeque::with_capacity(64),
                     network_entries: VecDeque::with_capacity(64),
                     network_index: HashMap::new(),
@@ -2818,6 +3483,12 @@ fn handle_cdp_state_event(
                     screencast_active: false,
                 },
             );
+            order.push(tab_id.clone());
+            sess_map.insert(inherited_session.clone(), tab_id.clone());
+            if *cur_session == inherited_session {
+                *active = Some(tab_id.clone());
+            }
+        }
         shared
             .session_to_tab
             .write()
@@ -2827,12 +3498,7 @@ fn handle_cdp_state_event(
             .target_to_tab
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(target_id.to_owned(), tab_id.clone());
-        shared
-            .tab_order
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(tab_id);
+            .insert(target_id.to_owned(), tab_id);
         let _ = shared
             .devtools_tx
             .send(DevtoolsEvent::TabUpdated { tab: info });
@@ -3340,8 +4006,11 @@ mod tests {
                 viewport_height: 800,
                 dpr_x100: 100,
                 mobile: false,
+                session_key: Some("default".into()),
             },
             session_id: "s1".into(),
+            session_key: "default".into(),
+            last_used_ms: 1,
             console_logs: VecDeque::new(),
             network_entries: VecDeque::new(),
             network_index: HashMap::new(),
@@ -3503,5 +4172,291 @@ mod tests {
             decide_fetch_request_action(&guard, &dns, "about:blank", Some("Document")).await,
             FetchInterceptDecision::Allow
         );
+    }
+
+    fn insert_mock_chrome_tab(
+        mgr: &ChromeProcessManager,
+        tab_id: &str,
+        session_key: &str,
+        last_used_ms: u64,
+    ) {
+        let sk = normalize_session_key(Some(session_key));
+        let info = BrowserTabInfo {
+            tab_id: tab_id.to_owned(),
+            target_id: format!("tgt-{tab_id}"),
+            url: format!("https://example.com/{tab_id}"),
+            title: tab_id.to_owned(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            viewport_width: 1280,
+            viewport_height: 800,
+            dpr_x100: 100,
+            mobile: false,
+            session_key: Some(sk.clone()),
+        };
+        let mut order = mgr
+            .shared
+            .tab_order
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tabs = mgr.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+        let cur = mgr
+            .shared
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess_map = mgr
+            .shared
+            .session_active_tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = mgr
+            .shared
+            .active_tab_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tabs.insert(
+            tab_id.to_owned(),
+            TabRecord {
+                info,
+                session_id: format!("sid-{tab_id}"),
+                session_key: sk.clone(),
+                last_used_ms,
+                console_logs: VecDeque::new(),
+                network_entries: VecDeque::new(),
+                network_index: HashMap::new(),
+                next_console_seq: 0,
+                next_network_seq: 0,
+                screencast_active: false,
+            },
+        );
+        order.push(tab_id.to_owned());
+        sess_map.insert(sk.clone(), tab_id.to_owned());
+        if *cur == sk {
+            *active = Some(tab_id.to_owned());
+        }
+    }
+
+    #[test]
+    fn chrome_session_isolation_switch_migrate_close_and_lru() {
+        let dir = std::env::temp_dir().join(format!("anticode-chrome-sess-{}", Uuid::new_v4()));
+        let mgr = ChromeProcessManager::new(dir);
+
+        // Normalize blank keys to "default"
+        assert_eq!(normalize_session_key(None), "default");
+        assert_eq!(normalize_session_key(Some("   ")), "default");
+        assert_eq!(normalize_session_key(Some(" sess-a ")), "sess-a");
+
+        // Create tabs in sess-a and sess-b
+        mgr.set_active_session("sess-a");
+        insert_mock_chrome_tab(&mgr, "tab-a1", "sess-a", 10);
+        insert_mock_chrome_tab(&mgr, "tab-a2", "sess-a", 20);
+        assert_eq!(mgr.list_tabs().len(), 2);
+        assert_eq!(mgr.active_tab_id().as_deref(), Some("tab-a2"));
+
+        // Switch to empty sess-b -> active_tab_id becomes None
+        let (b_tabs, b_active) = mgr.set_active_session("sess-b");
+        assert!(b_tabs.is_empty());
+        assert_eq!(b_active, None);
+        assert_eq!(mgr.active_tab_id(), None);
+
+        // Switch back to sess-a -> restores remembered tab-a2
+        let (a_tabs, a_active) = mgr.set_active_session("sess-a");
+        assert_eq!(a_tabs.len(), 2);
+        assert_eq!(a_active.as_deref(), Some("tab-a2"));
+
+        // Migrate temp draft session to real cascadeId
+        mgr.set_active_session("temp:draft-1");
+        insert_mock_chrome_tab(&mgr, "tab-tmp", "temp:draft-1", 30);
+        let (migrated_tabs, migrated_active) =
+            mgr.migrate_session("temp:draft-1", "local::/proj::cascade-99");
+        assert_eq!(migrated_tabs.len(), 1);
+        assert_eq!(migrated_tabs[0].tab_id, "tab-tmp");
+        assert_eq!(
+            migrated_tabs[0].session_key.as_deref(),
+            Some("local::/proj::cascade-99")
+        );
+        assert_eq!(migrated_active.as_deref(), Some("tab-tmp"));
+        assert_eq!(mgr.active_session_key(), "local::/proj::cascade-99");
+        assert!(mgr.list_tabs_for_session(Some("temp:draft-1")).is_empty());
+
+        // Closing the last tab in current session must set active_tab_id to None (never jump to sess-a)
+        let removed = mgr.remove_tab_state("tab-tmp");
+        assert!(removed.is_some());
+        assert_eq!(mgr.active_tab_id(), None);
+        assert!(mgr.list_tabs().is_empty());
+        assert_eq!(mgr.list_tabs_for_session(Some("sess-a")).len(), 2);
+
+        // Cross-session LRU victim picks oldest tab outside target session when at MAX_BROWSER_TABS
+        for i in 0..6 {
+            insert_mock_chrome_tab(&mgr, &format!("tab-c{i}"), "sess-c", 100 + i as u64);
+        }
+        assert_eq!(mgr.list_all_tabs().len(), MAX_BROWSER_TABS);
+        // tab-a1 has last_used_ms=10, oldest outside sess-c
+        assert_eq!(
+            mgr.select_cross_session_lru_victim("sess-c").as_deref(),
+            Some("tab-a1")
+        );
+    }
+
+    #[test]
+    fn chrome_sleep_snapshot_and_restore_preserves_session_isolation() {
+        let dir = std::env::temp_dir().join(format!("anticode-chrome-sleep-{}", Uuid::new_v4()));
+        let mgr = ChromeProcessManager::new(dir);
+
+        mgr.set_active_session("sess-a");
+        insert_mock_chrome_tab(&mgr, "tab-a1", "sess-a", 10);
+        mgr.set_active_session("temp:draft");
+        insert_mock_chrome_tab(&mgr, "tab-d1", "temp:draft", 20);
+
+        let snap = mgr.collect_sleep_snapshot();
+        assert_eq!(
+            snap,
+            vec![
+                ("sess-a".to_owned(), "https://example.com/tab-a1".to_owned()),
+                (
+                    "temp:draft".to_owned(),
+                    "https://example.com/tab-d1".to_owned()
+                ),
+            ]
+        );
+
+        // Migrating a session while asleep also migrates pending sleep snapshot entries.
+        *mgr.shared.sleep_snapshot_urls.lock().unwrap() = snap.clone();
+        mgr.migrate_session("temp:draft", "cascade-real");
+        let migrated_snap = mgr.shared.sleep_snapshot_urls.lock().unwrap().clone();
+        assert_eq!(
+            migrated_snap,
+            vec![
+                ("sess-a".to_owned(), "https://example.com/tab-a1".to_owned()),
+                (
+                    "cascade-real".to_owned(),
+                    "https://example.com/tab-d1".to_owned()
+                ),
+            ]
+        );
+
+        // Waking while active in empty sess-b must NOT reuse sess-b's initial tab for sess-a's URL.
+        let cross_plan = plan_sleep_restore(Some(("tab-init-b", "sess-b")), migrated_snap.clone());
+        assert_eq!(
+            cross_plan,
+            vec![
+                SleepRestoreAction::CreateInSession {
+                    session_key: "sess-a".to_owned(),
+                    url: "https://example.com/tab-a1".to_owned(),
+                },
+                SleepRestoreAction::CreateInSession {
+                    session_key: "cascade-real".to_owned(),
+                    url: "https://example.com/tab-d1".to_owned(),
+                },
+            ]
+        );
+
+        // Waking in sess-a reuses the same-session initial tab for the first entry only.
+        let same_plan = plan_sleep_restore(Some(("tab-init-a", "sess-a")), migrated_snap);
+        assert_eq!(
+            same_plan,
+            vec![
+                SleepRestoreAction::NavigateInitial {
+                    tab_id: "tab-init-a".to_owned(),
+                    url: "https://example.com/tab-a1".to_owned(),
+                },
+                SleepRestoreAction::CreateInSession {
+                    session_key: "cascade-real".to_owned(),
+                    url: "https://example.com/tab-d1".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_attach_existing_target_reconciles_explicit_session_key() {
+        let dir = std::env::temp_dir().join(format!("anticode-chrome-race-{}", Uuid::new_v4()));
+        let mgr = ChromeProcessManager::new(dir);
+
+        // User already has a tab in sess-b and is currently viewing sess-b.
+        mgr.set_active_session("sess-b");
+        insert_mock_chrome_tab(&mgr, "tab-b-orig", "sess-b", 10);
+        assert_eq!(mgr.active_tab_id().as_deref(), Some("tab-b-orig"));
+
+        // Simulate Target.attachedToTarget racing ahead of attach_page_target(..., Some("sess-a")):
+        // without openerId, it temporarily binds target "tgt-race" to active session "sess-b".
+        handle_cdp_state_event(
+            &mgr.shared,
+            None,
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "cdp-sid-race",
+                "targetInfo": {
+                    "type": "page",
+                    "targetId": "tgt-race",
+                    "url": "https://a.example",
+                    "title": "A"
+                }
+            }),
+        );
+
+        let raced_tab_id = mgr
+            .shared
+            .target_to_tab
+            .read()
+            .unwrap()
+            .get("tgt-race")
+            .cloned()
+            .expect("target should be registered");
+        assert_eq!(mgr.tab_session_key(&raced_tab_id).as_deref(), Some("sess-b"));
+        assert_eq!(mgr.active_tab_id().as_deref(), Some(raced_tab_id.as_str()));
+
+        // attach_page_target's existing-target path reconciles explicit session_key = "sess-a".
+        let (reconciled, moved_from) = mgr
+            .reassign_tab_session(&raced_tab_id, "sess-a")
+            .expect("tab must exist");
+        assert_eq!(moved_from.as_deref(), Some("sess-b"));
+        assert_eq!(reconciled.session_key.as_deref(), Some("sess-a"));
+        assert_eq!(mgr.tab_session_key(&raced_tab_id).as_deref(), Some("sess-a"));
+        assert_eq!(
+            mgr.active_tab_id_for_session("sess-a").as_deref(),
+            Some(raced_tab_id.as_str())
+        );
+
+        // sess-b must cleanly restore its original tab and no longer contain the raced tab.
+        assert_eq!(mgr.active_tab_id().as_deref(), Some("tab-b-orig"));
+        assert_eq!(
+            mgr.active_tab_id_for_session("sess-b").as_deref(),
+            Some("tab-b-orig")
+        );
+        let b_tabs = mgr.list_tabs_for_session(Some("sess-b"));
+        assert_eq!(b_tabs.len(), 1);
+        assert_eq!(b_tabs[0].tab_id, "tab-b-orig");
+
+        // Also verify reconciling when old session was otherwise empty restores active_tab_id = None.
+        mgr.set_active_session("sess-empty");
+        handle_cdp_state_event(
+            &mgr.shared,
+            None,
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "cdp-sid-race-2",
+                "targetInfo": {
+                    "type": "page",
+                    "targetId": "tgt-race-2",
+                    "url": "https://a2.example",
+                    "title": "A2"
+                }
+            }),
+        );
+        let raced_tab_2 = mgr
+            .shared
+            .target_to_tab
+            .read()
+            .unwrap()
+            .get("tgt-race-2")
+            .cloned()
+            .unwrap();
+        let (reconciled_2, _) = mgr.reassign_tab_session(&raced_tab_2, "sess-a").unwrap();
+        assert_eq!(reconciled_2.session_key.as_deref(), Some("sess-a"));
+        assert_eq!(mgr.active_tab_id(), None);
+        assert!(mgr.list_tabs_for_session(Some("sess-empty")).is_empty());
     }
 }

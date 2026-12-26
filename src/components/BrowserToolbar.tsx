@@ -20,6 +20,7 @@ import {
   Plus,
   RotateCw,
   Server,
+  SlidersHorizontal,
   Smartphone,
   SmartphoneNfc,
   Unplug,
@@ -84,7 +85,7 @@ export type BrowserToolbarProps = {
   onToggleScaleMode: () => void;
   onToggleDevtools: () => void;
   onOpenNativeInspector?: () => void;
-  onChangeEngineMode: (mode: BrowserEngineMode) => void;
+  onOpenBrowserSettings: () => void;
   onToggleExpanded: () => void;
   onToggleModal: () => void;
   onReturnFocusToCanvas?: () => void;
@@ -132,6 +133,26 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
   const metricsTip = createMemo(() =>
     zh.hostMetricsTip(props.fps, props.rttMs, props.degraded),
   );
+
+  const channelBtnLabel = createMemo(() => {
+    const isRemote = Boolean(props.remoteWorkspaceHostName);
+    if (props.engineMode === "native") {
+      return isRemote ? zh.channelNativeRemoteShort : zh.channelNativeShort;
+    }
+    return isRemote ? zh.channelChromeRemoteShort : zh.channelChromeShort;
+  });
+
+  const channelBtnTip = createMemo(() => {
+    const detail =
+      props.engineMode === "native"
+        ? props.remoteWorkspaceHostName
+          ? zh.hostBadgeNativeRemote(props.remoteWorkspaceHostName)
+          : props.nativeEngineLabel || zh.engineNativeTip
+        : props.remoteWorkspaceHostName
+          ? `${zh.hostBadgeRemote(props.remoteWorkspaceHostName)} · ${metricsTip()}`
+          : `${zh.engineChromeShort} · ${metricsTip()}`;
+    return zh.channelSettingsTip(detail);
+  });
 
   function submitUrl() {
     const normalized = normalizeBrowserUrlInput(urlDraft());
@@ -203,40 +224,17 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               {zh.degradedBanner}
             </Pill>
           </Show>
-          <div class="brw-engine-seg" role="group" aria-label={zh.engineSwitcherAria}>
-            <button
-              type="button"
-              class="brw-engine-btn"
-              classList={{ "is-active": props.engineMode === "native" }}
-              title={props.nativeEngineLabel ? `${props.nativeEngineLabel} · ${zh.engineNativeTip}` : zh.engineNativeTip}
-              aria-pressed={props.engineMode === "native"}
-              onClick={() => props.onChangeEngineMode("native")}
-            >
-              {zh.engineNativeShort}
-            </button>
-            <button
-              type="button"
-              class="brw-engine-btn"
-              classList={{ "is-active": props.engineMode === "chrome" }}
-              title={zh.engineChromeTip}
-              aria-pressed={props.engineMode === "chrome"}
-              onClick={() => props.onChangeEngineMode("chrome")}
-            >
-              {zh.engineChromeShort}
-            </button>
-          </div>
-          <Pill
-            tone={props.remoteWorkspaceHostName ? "accent" : "muted"}
-            title={props.engineMode === "native" ? (props.nativeEngineLabel || zh.engineNativeTip) : metricsTip()}
+          <button
+            type="button"
+            class="brw-channel-btn"
+            classList={{ "is-remote": Boolean(props.remoteWorkspaceHostName) }}
+            title={channelBtnTip()}
+            aria-label={channelBtnTip()}
+            onClick={props.onOpenBrowserSettings}
           >
-            {props.engineMode === "native"
-              ? (props.remoteWorkspaceHostName
-                  ? zh.hostBadgeNativeRemote(props.remoteWorkspaceHostName)
-                  : zh.hostBadgeNativeLocal)
-              : (props.remoteWorkspaceHostName
-                  ? zh.hostBadgeRemote(props.remoteWorkspaceHostName)
-                  : zh.hostBadgeLocal)}
-          </Pill>
+            <SlidersHorizontal size={ICON_SIZE.xs} />
+            <span>{channelBtnLabel()}</span>
+          </button>
         </div>
       </div>
 
@@ -247,7 +245,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
             size="sm"
             variant="ghost"
             label={zh.back}
-            disabled={!props.canGoBack}
+            disabled={!props.activeTabId || !props.canGoBack}
             onClick={props.onBack}
           >
             <ArrowLeft size={ICON_SIZE.sm} />
@@ -256,7 +254,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
             size="sm"
             variant="ghost"
             label={zh.forward}
-            disabled={!props.canGoForward}
+            disabled={!props.activeTabId || !props.canGoForward}
             onClick={props.onForward}
           >
             <ArrowRight size={ICON_SIZE.sm} />
@@ -268,6 +266,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
                 size="sm"
                 variant="ghost"
                 label={zh.stopLoading}
+                disabled={!props.activeTabId}
                 onClick={props.onStopLoading}
               >
                 <X size={ICON_SIZE.sm} />
@@ -278,6 +277,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               size="sm"
               variant="ghost"
               label={zh.reload}
+              disabled={!props.activeTabId}
               onClick={(e) => props.onReload(e.shiftKey)}
             >
               <RotateCw size={ICON_SIZE.sm} />
@@ -432,6 +432,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               size="sm"
               variant="ghost"
               active={props.viewportPreset === "fit"}
+              disabled={!props.activeTabId}
               label={zh.viewportFit}
               onClick={() => props.onChangeViewportPreset("fit")}
             >
@@ -441,6 +442,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               size="sm"
               variant="ghost"
               active={props.viewportPreset === "desktop"}
+              disabled={!props.activeTabId}
               label={zh.viewportDesktop}
               onClick={() => props.onChangeViewportPreset("desktop")}
             >
@@ -450,6 +452,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               size="sm"
               variant="ghost"
               active={props.viewportPreset === "mobile"}
+              disabled={!props.activeTabId}
               label={zh.viewportMobile}
               onClick={() => props.onChangeViewportPreset("mobile")}
             >
@@ -462,6 +465,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               size="sm"
               variant="ghost"
               active={props.mobileRotated}
+              disabled={!props.activeTabId}
               label={zh.viewportRotate}
               onClick={props.onToggleMobileRotate}
             >
@@ -473,6 +477,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
             <button
               type="button"
               class="brw-zoom-pill"
+              disabled={!props.activeTabId}
               title={
                 props.scaleMode === "contain"
                   ? zh.viewportScaleActual
@@ -499,7 +504,10 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
           <button
             type="button"
             class="ag-icon-btn ag-icon-btn--sm ag-icon-btn--ghost brw-devtools-btn"
-            classList={{ "is-active": props.devtoolsOpen }}
+            classList={{
+              "is-active": props.devtoolsOpen,
+              "has-errors": props.devtoolsErrorCount > 0,
+            }}
             aria-label={zh.devtoolsToggle}
             title={zh.devtoolsToggle}
             aria-pressed={props.devtoolsOpen}
@@ -507,7 +515,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
           >
             <Bug size={ICON_SIZE.sm} />
             <Show when={props.devtoolsErrorCount > 0}>
-              <span class="brw-btn-badge">
+              <span class="brw-devtools-count">
                 {props.devtoolsErrorCount > 99 ? "99+" : props.devtoolsErrorCount}
               </span>
             </Show>
@@ -560,6 +568,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
                 type="button"
                 class="brw-overflow-item"
                 classList={{ "is-active": props.viewportPreset === "fit" }}
+                disabled={!props.activeTabId}
                 onClick={() => {
                   props.onChangeViewportPreset("fit");
                   setOverflowOpen(false);
@@ -572,6 +581,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
                 type="button"
                 class="brw-overflow-item"
                 classList={{ "is-active": props.viewportPreset === "desktop" }}
+                disabled={!props.activeTabId}
                 onClick={() => {
                   props.onChangeViewportPreset("desktop");
                   setOverflowOpen(false);
@@ -584,6 +594,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
                 type="button"
                 class="brw-overflow-item"
                 classList={{ "is-active": props.viewportPreset === "mobile" }}
+                disabled={!props.activeTabId}
                 onClick={() => {
                   props.onChangeViewportPreset("mobile");
                   setOverflowOpen(false);
@@ -618,6 +629,11 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
               >
                 <Bug size={ICON_SIZE.xs} />
                 <span>{zh.devtoolsToggle}</span>
+                <Show when={props.devtoolsErrorCount > 0}>
+                  <Badge tone="danger" class="brw-overflow-badge">
+                    {props.devtoolsErrorCount > 99 ? "99+" : props.devtoolsErrorCount}
+                  </Badge>
+                </Show>
               </button>
               <Show when={!props.isModal}>
                 <button

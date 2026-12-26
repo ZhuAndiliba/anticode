@@ -47,6 +47,8 @@ export type BrowserDebugCitation = {
   markdownBody: string;
 };
 
+export const DEFAULT_BROWSER_SESSION_KEY = "default";
+
 const SENSITIVE_HEADER_KEYS: ReadonlySet<string> = new Set([
   "authorization",
   "proxy-authorization",
@@ -60,6 +62,389 @@ const SENSITIVE_HEADER_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const BEARER_TOKEN_RE = /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+
+const CONSOLE_CSS_PROPS: ReadonlySet<string> = new Set([
+  "color",
+  "background",
+  "background-color",
+  "background-image",
+  "background-position",
+  "background-repeat",
+  "background-size",
+  "background-clip",
+  "font",
+  "font-size",
+  "font-weight",
+  "font-family",
+  "font-style",
+  "font-variant",
+  "line-height",
+  "letter-spacing",
+  "word-spacing",
+  "text-align",
+  "text-decoration",
+  "text-transform",
+  "text-shadow",
+  "text-indent",
+  "text-overflow",
+  "white-space",
+  "vertical-align",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "border",
+  "border-top",
+  "border-right",
+  "border-bottom",
+  "border-left",
+  "border-width",
+  "border-style",
+  "border-color",
+  "border-radius",
+  "outline",
+  "outline-offset",
+  "display",
+  "visibility",
+  "opacity",
+  "width",
+  "min-width",
+  "max-width",
+  "height",
+  "min-height",
+  "max-height",
+  "box-shadow",
+  "box-sizing",
+  "overflow",
+  "overflow-x",
+  "overflow-y",
+  "position",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "z-index",
+  "float",
+  "clear",
+  "cursor",
+  "content",
+  "transform",
+  "filter",
+  "transition",
+  "animation",
+  "align-items",
+  "justify-content",
+  "gap",
+]);
+
+const CSS_VALUE_KEYWORDS: ReadonlySet<string> = new Set([
+  "transparent",
+  "currentcolor",
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "none",
+  "auto",
+  "normal",
+  "bold",
+  "bolder",
+  "lighter",
+  "italic",
+  "oblique",
+  "underline",
+  "overline",
+  "line-through",
+  "solid",
+  "dashed",
+  "dotted",
+  "double",
+  "groove",
+  "ridge",
+  "inset",
+  "outset",
+  "hidden",
+  "visible",
+  "scroll",
+  "clip",
+  "ellipsis",
+  "block",
+  "inline",
+  "inline-block",
+  "flex",
+  "inline-flex",
+  "grid",
+  "center",
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "middle",
+  "baseline",
+  "justify",
+  "start",
+  "end",
+  "nowrap",
+  "pre",
+  "pre-wrap",
+  "pre-line",
+  "break-word",
+  "break-all",
+  "pointer",
+  "default",
+  "text",
+  "move",
+  "not-allowed",
+  "relative",
+  "absolute",
+  "fixed",
+  "sticky",
+  "static",
+  "cover",
+  "contain",
+  "repeat",
+  "no-repeat",
+  "repeat-x",
+  "repeat-y",
+  "border-box",
+  "content-box",
+  "padding-box",
+  "sans-serif",
+  "serif",
+  "monospace",
+  "cursive",
+  "fantasy",
+  "system-ui",
+  "ui-sans-serif",
+  "ui-monospace",
+  "uppercase",
+  "lowercase",
+  "capitalize",
+  "antialiased",
+  "collapse",
+  "separate",
+  "row",
+  "column",
+  "wrap",
+  "space-between",
+  "space-around",
+  "space-evenly",
+  "stretch",
+  "both",
+  "red",
+  "blue",
+  "green",
+  "orange",
+  "yellow",
+  "purple",
+  "pink",
+  "black",
+  "white",
+  "gray",
+  "grey",
+  "cyan",
+  "magenta",
+  "brown",
+  "gold",
+  "silver",
+  "navy",
+  "teal",
+  "maroon",
+  "olive",
+  "lime",
+  "aqua",
+  "fuchsia",
+  "coral",
+  "crimson",
+  "indigo",
+  "violet",
+  "tomato",
+  "salmon",
+  "skyblue",
+  "dodgerblue",
+  "royalblue",
+  "limegreen",
+  "forestgreen",
+  "seagreen",
+  "darkgreen",
+  "darkred",
+  "darkblue",
+  "darkgray",
+  "darkgrey",
+  "lightgray",
+  "lightgrey",
+  "dimgray",
+  "dimgrey",
+  "slategray",
+  "slategrey",
+  "steelblue",
+  "orangered",
+  "deeppink",
+  "hotpink",
+  "turquoise",
+  "rebeccapurple",
+  "whitesmoke",
+  "ivory",
+  "beige",
+  "tan",
+  "khaki",
+  "plum",
+  "orchid",
+  "chocolate",
+  "peru",
+  "sienna",
+  "snow",
+]);
+
+const CSS_NUMERIC_TOKEN_RE =
+  /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|%|vh|vw|vmin|vmax|pt|pc|cm|mm|in|ch|ex|deg|rad|grad|turn|s|ms|fr)?$/i;
+const CSS_HEX_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+const URL_SEGMENT_RE = /(https?:\/\/\S+)/gi;
+
+function isConsoleCssProp(prop: string): boolean {
+  const lower = prop.toLowerCase();
+  if (CONSOLE_CSS_PROPS.has(lower)) return true;
+  if (lower.startsWith("-webkit-") || lower.startsWith("-moz-")) return true;
+  return false;
+}
+
+function stripQuotedAndFunctionalCssParts(raw: string): string {
+  // Remove quoted strings and balanced CSS function calls like rgb(...), linear-gradient(...), url(...)
+  let out = raw.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, " ");
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = out.replace(
+      /\b(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color-mix|var|calc|min|max|clamp|url|linear-gradient|radial-gradient|conic-gradient|repeating-linear-gradient|translate|translatex|translatey|scale|rotate|skew|cubic-bezier|drop-shadow)\([^()]*\)/gi,
+      " ",
+    );
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function isValidConsoleCssValue(prop: string, rawVal: string): boolean {
+  const cleaned = rawVal.replace(/;+\s*$/, "").trim();
+  if (!cleaned) return true;
+  if (/!important\b/i.test(cleaned)) {
+    return isValidConsoleCssValue(prop, cleaned.replace(/!important\b/gi, "").trim());
+  }
+
+  const lowerProp = prop.toLowerCase();
+  if (lowerProp === "font-family" || lowerProp === "font") {
+    const noQuoted = stripQuotedAndFunctionalCssParts(cleaned);
+    // Reject obvious non-CSS prose sentences containing colons or URLs
+    if (/:\/\//.test(noQuoted) || /[。！？]/.test(noQuoted)) return false;
+    const tokens = noQuoted.split(/[\s,/]+/).filter(Boolean);
+    return tokens.every(
+      (tok) =>
+        CSS_NUMERIC_TOKEN_RE.test(tok) ||
+        CSS_VALUE_KEYWORDS.has(tok.toLowerCase()) ||
+        /^-?[a-z][a-z0-9-]{0,30}$/i.test(tok),
+    );
+  }
+
+  const stripped = stripQuotedAndFunctionalCssParts(cleaned);
+  if (/:\/\//.test(stripped)) return false;
+  // Unmatched parentheses indicate truncated/non-CSS text
+  if (stripped.includes("(") || stripped.includes(")")) return false;
+
+  const tokens = stripped.split(/[\s,/]+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every((tok) => {
+    const lower = tok.toLowerCase();
+    return (
+      CSS_NUMERIC_TOKEN_RE.test(tok) ||
+      CSS_HEX_COLOR_RE.test(tok) ||
+      CSS_VALUE_KEYWORDS.has(lower)
+    );
+  });
+}
+
+/**
+ * Gently strips bare `%c` console styling specifiers and any trailing orphan CSS
+ * style argument text (e.g. `"%c百度2027... color:red"` -> `"百度2027..."`).
+ * Text without `%c` specifiers is returned verbatim to avoid touching normal logs.
+ */
+export function stripConsoleStyleSpecifiers(text: string): string {
+  if (!text || !text.includes("%c")) return text;
+
+  // Strip `%c` only outside http(s) URLs and never touch escaped `%%c` or percent-encoded UTF-8 sequences like `%c3%a9`
+  let specifierCount = 0;
+  const parts = text.split(URL_SEGMENT_RE);
+  const withoutSpecifiers = parts
+    .map((segment, index) => {
+      if (index % 2 === 1) return segment;
+      return segment.replace(/(%?)%c(?![0-9a-fA-F]%[0-9a-fA-F]{2})/g, (match, escaped: string) => {
+        if (escaped === "%") return match;
+        specifierCount += 1;
+        return "";
+      });
+    })
+    .join("");
+
+  if (specifierCount === 0) return text;
+
+  // Locate candidate CSS property anchors (`prop:`) at start-of-string or after whitespace/semicolon
+  const anchors: { prop: string; start: number; valStart: number }[] = [];
+  const anchorRe = /(?:^|[\s;])(-?[a-z][a-z-]{1,30})\s*:/gi;
+  for (const m of withoutSpecifiers.matchAll(anchorRe)) {
+    const prop = m[1];
+    if (!isConsoleCssProp(prop)) continue;
+    const matchIndex = m.index ?? 0;
+    const propOffset = m[0].indexOf(prop);
+    anchors.push({
+      prop,
+      start: matchIndex + propOffset,
+      valStart: matchIndex + m[0].length,
+    });
+  }
+
+  // Walk backwards from the end of the string and peel off contiguous valid CSS declarations
+  let cutIndex = withoutSpecifiers.length;
+  for (let i = anchors.length - 1; i >= 0; i -= 1) {
+    const anchor = anchors[i];
+    if (anchor.valStart > cutIndex) continue;
+    const valueSlice = withoutSpecifiers.slice(anchor.valStart, cutIndex);
+    if (!isValidConsoleCssValue(anchor.prop, valueSlice)) {
+      break;
+    }
+    cutIndex = anchor.start;
+  }
+
+  let result = withoutSpecifiers.slice(0, cutIndex);
+  // Also strip trailing leftover semicolons/spaces right before stripped CSS tail
+  if (cutIndex < withoutSpecifiers.length) {
+    result = result.replace(/[\s;]+$/, "");
+  }
+  return result.trim();
+}
+
+export function normalizeBrowserSessionKey(sessionKey?: string | null): string {
+  const trimmed = (sessionKey ?? "").trim();
+  return trimmed || DEFAULT_BROWSER_SESSION_KEY;
+}
+
+export function doesTabBelongToSession(
+  tab: { sessionKey?: string | null } | null | undefined,
+  expectedSessionKey: string,
+): boolean {
+  if (!tab?.sessionKey) return true;
+  return normalizeBrowserSessionKey(tab.sessionKey) === normalizeBrowserSessionKey(expectedSessionKey);
+}
+
+export function doesDevtoolsEventBelongToActiveTab(
+  eventTabId: string | null | undefined,
+  activeTabId: string,
+): boolean {
+  if (!activeTabId || !eventTabId) return false;
+  return eventTabId === activeTabId;
+}
 
 export function redactSensitiveText(raw: string): string {
   return raw.replace(BEARER_TOKEN_RE, "$1[REDACTED]");
@@ -86,13 +471,14 @@ export function appendConsoleEntry(
   limit = CONSOLE_BUFFER_LIMIT,
 ): BrowserConsoleEntry[] {
   const safeLimit = Math.max(1, Math.floor(limit));
+  const cleanedText = stripConsoleStyleSpecifiers(incoming.text);
   const last = list.length > 0 ? list[list.length - 1] : undefined;
   const repeatInc = incoming.repeatCount && incoming.repeatCount > 0 ? incoming.repeatCount : 1;
 
   if (
     last &&
     last.level === incoming.level &&
-    last.text === incoming.text &&
+    last.text === cleanedText &&
     (last.sourceUrl ?? "") === (incoming.sourceUrl ?? "") &&
     (last.lineNumber ?? null) === (incoming.lineNumber ?? null)
   ) {
@@ -109,6 +495,7 @@ export function appendConsoleEntry(
     ...list,
     {
       ...incoming,
+      text: cleanedText,
       repeatCount: repeatInc,
     },
   ];

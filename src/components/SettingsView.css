@@ -2712,6 +2712,10 @@
   padding-bottom: 2px;
 }
 
+.ext-row.is-disabled {
+  opacity: 0.78;
+}
+
 .ext-row-main {
   min-width: 0;
   flex: 1;
@@ -2766,6 +2770,13 @@
   margin: 4px 0 0;
   font-size: var(--text-xs);
   color: var(--text-secondary);
+}
+
+.ext-row-reason {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-xs);
+  color: var(--warn);
+  line-height: 1.45;
 }
 
 .ext-row-path {
@@ -3399,7 +3410,69 @@
   transition: none;
 }
 
-/* Built-in browser custom executable path & profile controls */
+/* Built-in browser settings tab & controls */
+.settings-browser-installed-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.settings-browser-installed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.settings-browser-installed-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+
+.settings-browser-installed-meta strong {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+
+.settings-browser-installed-icon {
+  color: var(--success);
+  flex-shrink: 0;
+}
+
+.settings-browser-exe-path {
+  display: block;
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-browser-mirror-fold {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.settings-browser-mirror-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .settings-browser-row {
   flex-direction: column;
   align-items: stretch;

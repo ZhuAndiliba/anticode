@@ -1,4 +1,4 @@
-import { invoke } from "../lib/backend";
+import { invoke, localInvoke } from "../lib/backend";
 import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
@@ -1991,7 +1991,19 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
           </Match>
           <Match when={node.type === "link" && node}>
             {(n) => (
-              <a class="md-link" href={n().href} target="_blank" rel="noopener noreferrer">
+              <a
+                class="md-link"
+                href={n().href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  const href = n().href;
+                  if (/^https?:\/\//i.test(href)) {
+                    e.preventDefault();
+                    void localInvoke("open_external_url", { url: href }).catch(() => {});
+                  }
+                }}
+              >
                 {renderInlineNodes(n().children, handlers)}
               </a>
             )}

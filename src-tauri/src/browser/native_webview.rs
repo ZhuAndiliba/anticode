@@ -12,9 +12,10 @@
 use crate::{
     browser::{
         process::{
-            BrowserTabInfo, CONSOLE_BUFFER_CAP, ConsoleEntry, DevtoolsEvent, MAX_BROWSER_TABS,
-            MAX_RESPONSE_BODY_BYTES, NETWORK_BUFFER_CAP, NetworkBodyResult, NetworkEntry,
-            ProfileClearMode, ProfileClearResult,
+            BrowserTabInfo, CONSOLE_BUFFER_CAP, ConsoleEntry, DEFAULT_BROWSER_SESSION_KEY,
+            DevtoolsEvent, MAX_BROWSER_TABS, MAX_RESPONSE_BODY_BYTES, NETWORK_BUFFER_CAP,
+            NetworkBodyResult, NetworkEntry, ProfileClearMode, ProfileClearResult,
+            normalize_session_key,
         },
         security::{
             BrowserControlLock, BrowserSecurityGuard, SystemDnsResolver, redact_headers,
@@ -140,6 +141,21 @@ pub fn native_engine_platform_label() -> &'static str {
         "WebView2 Chromium 原生引擎 (Windows)"
     } else {
         "WebKitGTK 原生引擎 (Linux)"
+    }
+}
+
+/// Standard desktop browser User-Agent for WebKit-based native child WebViews.
+///
+/// macOS WKWebView and Linux WebKitGTK omit `Version/... Safari/...` by default, which causes
+/// sites like Baidu, Cloudflare, and OAuth login pages to serve broken legacy/HTTP-downgrade
+/// fallback pages. Windows WebView2 already sends a full Edge/Chromium UA so we leave it intact.
+pub fn native_webview_user_agent() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
+    } else if cfg!(target_os = "linux") {
+        Some("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
+    } else {
+        None
     }
 }
 
@@ -345,15 +361,59 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
     return low.indexOf('json') >= 0 || low.indexOf('text/') >= 0 || low.indexOf('xml') >= 0 || low.indexOf('javascript') >= 0 || low.indexOf('urlencoded') >= 0;
   }
 
+  function formatConsoleArgs(args) {
+    if (!args || args.length === 0) return '';
+    var first = args[0];
+    if (typeof first === 'string' && first.indexOf('%c') >= 0) {
+      var out = '';
+      var argIdx = 1;
+      for (var i = 0; i < first.length; i++) {
+        if (first.charAt(i) === '%' && i + 1 < first.length) {
+          var spec = first.charAt(i + 1);
+          if (spec === '%') {
+            out += '%';
+            i += 1;
+            continue;
+          }
+          if (spec === 'c') {
+            if (argIdx < args.length) argIdx += 1;
+            i += 1;
+            continue;
+          }
+          if (spec === 's' || spec === 'd' || spec === 'i' || spec === 'f' || spec === 'o' || spec === 'O') {
+            if (argIdx < args.length) {
+              out += safeFormatArg(args[argIdx]);
+              argIdx += 1;
+              i += 1;
+              continue;
+            }
+          }
+        }
+        out += first.charAt(i);
+      }
+      var rest = [];
+      if (out.length > 0) rest.push(out);
+      for (var k = argIdx; k < args.length; k++) {
+        rest.push(safeFormatArg(args[k]));
+      }
+      return rest.join(' ');
+    }
+    var parts = [];
+    for (var j = 0; j < args.length; j++) parts.push(safeFormatArg(args[j]));
+    return parts.join(' ');
+  }
+
   // 1. Hook console methods
   ['log', 'info', 'warn', 'error', 'debug'].forEach(function (lvl) {
     var orig = console[lvl];
     if (typeof orig !== 'function') return;
     console[lvl] = function () {
       try {
-        var parts = [];
-        for (var i = 0; i < arguments.length; i++) parts.push(safeFormatArg(arguments[i]));
-        pushConsole(lvl, parts.join(' '), null, null, null);
+        var hasStyleFmt = arguments.length > 0 && typeof arguments[0] === 'string' && arguments[0].indexOf('%c') >= 0;
+        var formatted = formatConsoleArgs(arguments);
+        if (!hasStyleFmt || formatted.trim().length > 0) {
+          pushConsole(lvl, formatted, null, null, null);
+        }
       } catch (_) {}
       return orig.apply(this, arguments);
     };
@@ -871,6 +931,8 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
 struct NativeTabRecord {
     tab_id: String,
     label: String,
+    session_key: String,
+    last_used_ms: u64,
     url: String,
     title: String,
     loading: bool,
@@ -900,23 +962,57 @@ impl NativeTabRecord {
             viewport_height: self.viewport_height,
             dpr_x100: 100,
             mobile: false,
+            session_key: Some(self.session_key.clone()),
         }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NativeQuotaDecision {
+    HasSpace,
+    EvictCrossSession { tab_id: String, session_key: String },
+    CurrentSessionFull,
+}
+
+fn decide_native_tab_quota(
+    tabs: &[NativeTabRecord],
+    target_session: &str,
+) -> NativeQuotaDecision {
+    if tabs.len() < MAX_BROWSER_TABS {
+        return NativeQuotaDecision::HasSpace;
+    }
+    if let Some(victim) = tabs
+        .iter()
+        .filter(|t| t.session_key != target_session)
+        .min_by_key(|t| t.last_used_ms)
+    {
+        return NativeQuotaDecision::EvictCrossSession {
+            tab_id: victim.tab_id.clone(),
+            session_key: victim.session_key.clone(),
+        };
+    }
+    NativeQuotaDecision::CurrentSessionFull
+}
+
 /// Manages Tauri 2 OS-native child WebViews mounted onto the main AntiCode window.
+///
+/// Lock order when acquiring multiple locks simultaneously:
+/// `tabs` -> `active_session_key` -> `session_active_tabs` -> `active_tab_id`.
 pub struct NativeWebviewManager {
     app: StdRwLock<Option<AppHandle>>,
     profile_dir: PathBuf,
     security: BrowserSecurityGuard,
     control_lock: BrowserControlLock,
     tabs: StdRwLock<Vec<NativeTabRecord>>,
+    active_session_key: StdRwLock<String>,
+    session_active_tabs: StdRwLock<HashMap<String, String>>,
     active_tab_id: StdRwLock<Option<String>>,
     bounds: StdRwLock<NativeBounds>,
     visible: AtomicBool,
     devtools_tx: broadcast::Sender<DevtoolsEvent>,
     next_console_seq: AtomicU64,
     next_network_seq: AtomicU64,
+    last_activity_ts: AtomicU64,
     poller_started: AtomicBool,
 }
 
@@ -933,14 +1029,42 @@ impl NativeWebviewManager {
             security,
             control_lock,
             tabs: StdRwLock::new(Vec::new()),
+            active_session_key: StdRwLock::new(DEFAULT_BROWSER_SESSION_KEY.to_owned()),
+            session_active_tabs: StdRwLock::new(HashMap::new()),
             active_tab_id: StdRwLock::new(None),
             bounds: StdRwLock::new(NativeBounds::default()),
             visible: AtomicBool::new(false),
             devtools_tx,
             next_console_seq: AtomicU64::new(1),
             next_network_seq: AtomicU64::new(1),
+            last_activity_ts: AtomicU64::new(0),
             poller_started: AtomicBool::new(false),
         })
+    }
+
+    fn next_activity_ms(&self) -> u64 {
+        let now = now_epoch_ms();
+        let mut prev = self.last_activity_ts.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self.last_activity_ts.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn touch_tab_last_used(&self, tab_id: &str) {
+        let now = self.next_activity_ms();
+        let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(tab) = guard.iter_mut().find(|t| t.tab_id == tab_id) {
+            tab.last_used_ms = now;
+        }
     }
 
     pub fn attach_app_handle(&self, app: AppHandle) {
@@ -987,7 +1111,23 @@ impl NativeWebviewManager {
             .with_context(|| format!("原生浏览器视图已关闭：{tab_id}"))
     }
 
-    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+    pub fn active_session_key(&self) -> String {
+        self.active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn tab_session_key(&self, tab_id: &str) -> Option<String> {
+        self.tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|t| t.tab_id == tab_id)
+            .map(|t| t.session_key.clone())
+    }
+
+    pub fn list_all_tabs(&self) -> Vec<BrowserTabInfo> {
         self.tabs
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -996,11 +1136,206 @@ impl NativeWebviewManager {
             .collect()
     }
 
+    pub fn list_tabs_for_session(&self, session_key: Option<&str>) -> Vec<BrowserTabInfo> {
+        let target = match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self.active_session_key(),
+        };
+        self.tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|t| t.session_key == target)
+            .map(NativeTabRecord::to_tab_info)
+            .collect()
+    }
+
+    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+        self.list_tabs_for_session(None)
+    }
+
     pub fn active_tab_id(&self) -> Option<String> {
         self.active_tab_id
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn active_tab_id_for_session(&self, session_key: &str) -> Option<String> {
+        let target = normalize_session_key(Some(session_key));
+        let tabs = self.tabs.read().unwrap_or_else(|e| e.into_inner());
+        let cur_session = self
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let sess_map = self
+            .session_active_tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = self.active_tab_id.read().unwrap_or_else(|e| e.into_inner());
+
+        if *cur_session == target
+            && let Some(id) = active.as_ref()
+            && tabs.iter().any(|t| t.tab_id == *id && t.session_key == target)
+        {
+            return Some(id.clone());
+        }
+        if let Some(id) = sess_map.get(&target)
+            && tabs.iter().any(|t| t.tab_id == *id && t.session_key == target)
+        {
+            return Some(id.clone());
+        }
+        tabs.iter()
+            .find(|t| t.session_key == target)
+            .map(|t| t.tab_id.clone())
+    }
+
+    /// Switches the active chat session, restoring its last selected tab (or `None` for an empty
+    /// session) and immediately applying native WebView show/hide visibility without destroying
+    /// background sessions' WebViews.
+    pub fn set_active_session(&self, session_key: &str) -> (Vec<BrowserTabInfo>, Option<String>) {
+        let target = normalize_session_key(Some(session_key));
+        let now = self.next_activity_ms();
+        let result = {
+            let mut tabs = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let mut cur_session = self
+                .active_session_key
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
+
+            if let Some(prev_id) = active.as_ref()
+                && tabs
+                    .iter()
+                    .any(|t| t.tab_id == *prev_id && t.session_key == *cur_session)
+            {
+                sess_map.insert(cur_session.clone(), prev_id.clone());
+            }
+
+            *cur_session = target.clone();
+            let next_active = sess_map
+                .get(&target)
+                .filter(|id| tabs.iter().any(|t| t.tab_id == **id && t.session_key == target))
+                .cloned()
+                .or_else(|| {
+                    tabs.iter()
+                        .find(|t| t.session_key == target)
+                        .map(|t| t.tab_id.clone())
+                });
+
+            match &next_active {
+                Some(id) => {
+                    sess_map.insert(target.clone(), id.clone());
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.tab_id == *id) {
+                        tab.last_used_ms = now;
+                    }
+                }
+                None => {
+                    sess_map.remove(&target);
+                }
+            }
+            *active = next_active.clone();
+
+            let list = tabs
+                .iter()
+                .filter(|t| t.session_key == target)
+                .map(NativeTabRecord::to_tab_info)
+                .collect();
+            (list, next_active)
+        };
+        self.apply_visibility_and_bounds();
+        result
+    }
+
+    /// Migrates all tabs and remembered active tab ownership from `from_key` to `to_key`
+    /// (used when a temporary draft chat promotes to a real `cascadeId`).
+    pub fn migrate_session(
+        &self,
+        from_key: &str,
+        to_key: &str,
+    ) -> (Vec<BrowserTabInfo>, Option<String>) {
+        let from = normalize_session_key(Some(from_key));
+        let to = normalize_session_key(Some(to_key));
+        if from == to {
+            return (
+                self.list_tabs_for_session(Some(&to)),
+                self.active_tab_id_for_session(&to),
+            );
+        }
+
+        let result = {
+            let mut tabs = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let mut cur_session = self
+                .active_session_key
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
+
+            let mut first_moved: Option<String> = None;
+            for tab in tabs.iter_mut() {
+                if tab.session_key == from {
+                    tab.session_key = to.clone();
+                    if first_moved.is_none() {
+                        first_moved = Some(tab.tab_id.clone());
+                    }
+                }
+            }
+
+            let was_active_from = *cur_session == from;
+            if was_active_from {
+                *cur_session = to.clone();
+            }
+
+            let moved_active = sess_map.remove(&from).or(first_moved);
+            let existing_to_valid = sess_map
+                .get(&to)
+                .is_some_and(|id| tabs.iter().any(|t| t.tab_id == *id && t.session_key == to));
+
+            if let Some(ref moved_id) = moved_active
+                && (was_active_from || !existing_to_valid)
+                && tabs
+                    .iter()
+                    .any(|t| t.tab_id == *moved_id && t.session_key == to)
+            {
+                sess_map.insert(to.clone(), moved_id.clone());
+            }
+
+            let to_active = sess_map
+                .get(&to)
+                .filter(|id| tabs.iter().any(|t| t.tab_id == **id && t.session_key == to))
+                .cloned()
+                .or_else(|| {
+                    tabs.iter()
+                        .find(|t| t.session_key == to)
+                        .map(|t| t.tab_id.clone())
+                });
+
+            if let Some(ref id) = to_active {
+                sess_map.insert(to.clone(), id.clone());
+            } else {
+                sess_map.remove(&to);
+            }
+            if *cur_session == to {
+                *active = to_active.clone();
+            }
+
+            let list = tabs
+                .iter()
+                .filter(|t| t.session_key == to)
+                .map(NativeTabRecord::to_tab_info)
+                .collect();
+            (list, to_active)
+        };
+        self.apply_visibility_and_bounds();
+        result
     }
 
     pub fn get_tab_info(&self, tab_id: &str) -> Option<BrowserTabInfo> {
@@ -1041,19 +1376,36 @@ impl NativeWebviewManager {
         self: &'a Arc<Self>,
         url: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
-        self.create_tab_with_guard(url, false)
+        self.create_tab_with_guard(url, None, false)
+    }
+
+    pub fn create_tab_for_session<'a>(
+        self: &'a Arc<Self>,
+        url: Option<&'a str>,
+        session_key: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
+        self.create_tab_with_guard(url, session_key, false)
     }
 
     pub fn create_tab_strict<'a>(
         self: &'a Arc<Self>,
         url: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
-        self.create_tab_with_guard(url, true)
+        self.create_tab_with_guard(url, None, true)
+    }
+
+    pub fn create_tab_strict_for_session<'a>(
+        self: &'a Arc<Self>,
+        url: Option<&'a str>,
+        session_key: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
+        self.create_tab_with_guard(url, session_key, true)
     }
 
     fn create_tab_with_guard<'a>(
         self: &'a Arc<Self>,
         url: Option<&'a str>,
+        session_key: Option<&'a str>,
         strict_ai_guard: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BrowserTabInfo>> + Send + 'a>> {
         Box::pin(async move {
@@ -1067,10 +1419,31 @@ impl NativeWebviewManager {
             validate_native_user_top_level_url(&self.security, raw_url)?
         };
 
-        {
-            let guard = self.tabs.read().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= MAX_BROWSER_TABS {
-                bail!("原生浏览器最多同时打开 {MAX_BROWSER_TABS} 个标签页，请先关闭部分标签页。");
+        let target_session = match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => self.active_session_key(),
+        };
+
+        loop {
+            let decision = {
+                let guard = self.tabs.read().unwrap_or_else(|e| e.into_inner());
+                decide_native_tab_quota(&guard, &target_session)
+            };
+            match decision {
+                NativeQuotaDecision::HasSpace => break,
+                NativeQuotaDecision::CurrentSessionFull => {
+                    bail!("当前会话最多同时打开 {MAX_BROWSER_TABS} 个原生浏览器标签页，请先关闭部分标签页。");
+                }
+                NativeQuotaDecision::EvictCrossSession {
+                    tab_id: victim_id,
+                    session_key: victim_session,
+                } => {
+                    crate::logging::info(&format!(
+                        "native browser LRU evicted cross-session tab={victim_id} (session={victim_session}) for session={target_session}"
+                    ));
+                    self.control_lock.remove_tab(&victim_id);
+                    let _ = self.close_tab(&victim_id).await;
+                }
             }
         }
 
@@ -1084,7 +1457,9 @@ impl NativeWebviewManager {
         let label = format!("{NATIVE_WEBVIEW_LABEL_PREFIX}{}", &short_id[..10]);
 
         let bounds = *self.bounds.read().unwrap_or_else(|e| e.into_inner());
-        let should_show = self.visible.load(Ordering::SeqCst) && bounds.is_renderable();
+        let is_current_session = self.active_session_key() == target_session;
+        let should_show =
+            is_current_session && self.visible.load(Ordering::SeqCst) && bounds.is_renderable();
         let initial_rect = bounds.to_tauri_rect();
 
         let _ = std::fs::create_dir_all(&self.profile_dir);
@@ -1108,7 +1483,7 @@ impl NativeWebviewManager {
         let pos = initial_rect.position;
         let size = initial_rect.size;
         let created_wv = tokio::task::spawn_blocking(move || {
-            let builder = WebviewBuilder::new(&label_for_build, WebviewUrl::External(url_for_build))
+            let mut builder = WebviewBuilder::new(&label_for_build, WebviewUrl::External(url_for_build))
                 .data_directory(profile_dir_for_build)
                 .profile_identifier(NATIVE_BROWSER_PROFILE_UUID)
                 .enable_clipboard_access()
@@ -1138,7 +1513,15 @@ impl NativeWebviewManager {
                             let parent_tab = tab_id_for_new_win.clone();
                             let app_emit = app_for_new_win.clone();
                             tauri::async_runtime::spawn(async move {
-                                match mgr.create_tab_with_guard(Some(&url_str), false).await {
+                                let parent_session = mgr.tab_session_key(&parent_tab);
+                                match mgr
+                                    .create_tab_with_guard(
+                                        Some(&url_str),
+                                        parent_session.as_deref(),
+                                        false,
+                                    )
+                                    .await
+                                {
                                     Ok(_) => {}
                                     Err(_) => {
                                         // Fallback when tab cap is reached: open in current tab so clicks never stall.
@@ -1183,14 +1566,20 @@ impl NativeWebviewManager {
                         loading,
                     );
                 });
+            if let Some(ua) = native_webview_user_agent() {
+                builder = builder.user_agent(ua);
+            }
             main_window.add_child(builder, pos, size)
         })
         .await
         .context("Native webview creation task cancelled")??;
 
+        let used_ms = self.next_activity_ms();
         let record = NativeTabRecord {
             tab_id: tab_id.clone(),
             label: label.clone(),
+            session_key: target_session.clone(),
+            last_used_ms: used_ms,
             url: parsed_url.to_string(),
             title: String::new(),
             loading: parsed_url.as_str() != "about:blank",
@@ -1209,11 +1598,20 @@ impl NativeWebviewManager {
 
         {
             let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
-            guard.push(record);
-        }
-        {
+            let cur_session = self
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
-            *active = Some(tab_id.clone());
+            guard.push(record);
+            sess_map.insert(target_session.clone(), tab_id.clone());
+            if *cur_session == target_session {
+                *active = Some(tab_id.clone());
+            }
         }
 
         if !should_show {
@@ -1224,32 +1622,125 @@ impl NativeWebviewManager {
         self.emit_devtools(DevtoolsEvent::TabUpdated { tab: view.clone() });
         let _ = app.emit(
             "browser-native-tab-activity",
-            json!({ "tabId": view.tab_id, "url": view.url }),
+            json!({
+                "tabId": view.tab_id,
+                "url": view.url,
+                "sessionKey": view.session_key,
+            }),
         );
         Ok(view)
         })
     }
 
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabInfo> {
-        let info = self
-            .get_tab_info(tab_id)
-            .with_context(|| format!("找不到原生浏览器标签页：{tab_id}"))?;
-        {
+        let now = self.next_activity_ms();
+        let info = {
+            let mut tabs = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let cur_session = self
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
-            *active = Some(tab_id.to_owned());
-        }
+
+            let tab = tabs
+                .iter_mut()
+                .find(|t| t.tab_id == tab_id)
+                .with_context(|| format!("找不到原生浏览器标签页：{tab_id}"))?;
+            tab.last_used_ms = now;
+            let tab_session = tab.session_key.clone();
+            sess_map.insert(tab_session.clone(), tab_id.to_owned());
+            if *cur_session == tab_session {
+                *active = Some(tab_id.to_owned());
+            }
+            tab.to_tab_info()
+        };
         self.apply_visibility_and_bounds();
         self.emit_devtools(DevtoolsEvent::TabUpdated { tab: info.clone() });
         Ok(info)
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
-        let removed_label = {
-            let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
-            let Some(pos) = guard.iter().position(|t| t.tab_id == tab_id) else {
+        let (removed_label, removed_session, next_active_in_current_session) = {
+            let mut tabs = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = tabs.iter().position(|t| t.tab_id == tab_id) else {
                 return Ok(());
             };
-            guard.remove(pos).label
+            let removed = tabs.remove(pos);
+            let removed_label = removed.label;
+            let removed_session = removed.session_key;
+
+            let cur_session = self
+                .active_session_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
+
+            let fallback_in_session = tabs
+                .iter()
+                .find(|t| t.session_key == removed_session)
+                .map(|t| t.tab_id.clone());
+
+            let sess_next =
+                if sess_map.get(&removed_session).map(String::as_str) == Some(tab_id) {
+                    match &fallback_in_session {
+                        Some(id) => {
+                            sess_map.insert(removed_session.clone(), id.clone());
+                            Some(id.clone())
+                        }
+                        None => {
+                            sess_map.remove(&removed_session);
+                            None
+                        }
+                    }
+                } else {
+                    let still_valid = sess_map.get(&removed_session).is_some_and(|id| {
+                        tabs.iter()
+                            .any(|t| t.tab_id == *id && t.session_key == removed_session)
+                    });
+                    if still_valid {
+                        sess_map.get(&removed_session).cloned()
+                    } else if let Some(id) = &fallback_in_session {
+                        sess_map.insert(removed_session.clone(), id.clone());
+                        Some(id.clone())
+                    } else {
+                        sess_map.remove(&removed_session);
+                        None
+                    }
+                };
+
+            if active.as_deref() == Some(tab_id) {
+                if *cur_session == removed_session {
+                    *active = sess_next.clone();
+                } else {
+                    *active = sess_map
+                        .get(cur_session.as_str())
+                        .filter(|id| {
+                            tabs.iter()
+                                .any(|t| t.tab_id == **id && t.session_key == *cur_session)
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            tabs.iter()
+                                .find(|t| t.session_key == *cur_session)
+                                .map(|t| t.tab_id.clone())
+                        });
+                }
+            }
+
+            let next_for_emit = if *cur_session == removed_session {
+                sess_next
+            } else {
+                None
+            };
+            (removed_label, removed_session, next_for_emit)
         };
 
         if let Ok(app) = self.app_handle()
@@ -1258,20 +1749,12 @@ impl NativeWebviewManager {
             let _ = wv.close();
         }
 
-        let next_active = {
-            let guard = self.tabs.read().unwrap_or_else(|e| e.into_inner());
-            let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
-            if active.as_deref() == Some(tab_id) {
-                *active = guard.first().map(|t| t.tab_id.clone());
-            }
-            active.clone()
-        };
-
         self.apply_visibility_and_bounds();
         self.emit_devtools(DevtoolsEvent::TabClosed {
             tab_id: tab_id.to_owned(),
+            session_key: Some(removed_session),
         });
-        if let Some(next_id) = next_active
+        if let Some(next_id) = next_active_in_current_session
             && let Some(info) = self.get_tab_info(&next_id)
         {
             self.emit_devtools(DevtoolsEvent::TabUpdated { tab: info });
@@ -1339,6 +1822,7 @@ impl NativeWebviewManager {
             }
             other => bail!("不支持的导航动作：'{other}'"),
         }
+        self.touch_tab_last_used(tab_id);
         self.get_tab_info(tab_id)
             .with_context(|| format!("找不到原生浏览器标签页：{tab_id}"))
     }
@@ -1360,15 +1844,39 @@ impl NativeWebviewManager {
         self.apply_visibility_and_bounds();
     }
 
+    /// Computes which single native tab ID (if any) should be shown on screen right now.
+    /// Returns `None` whenever the panel is hidden, bounds are unrenderable, or the active session
+    /// has no active tab — guaranteeing all native child WebViews are hidden.
+    fn compute_visible_tab_id(&self) -> Option<String> {
+        let visible = self.visible.load(Ordering::SeqCst);
+        let bounds = *self.bounds.read().unwrap_or_else(|e| e.into_inner());
+        if !visible || !bounds.is_renderable() {
+            return None;
+        }
+        let tabs = self.tabs.read().unwrap_or_else(|e| e.into_inner());
+        let cur_session = self
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = self.active_tab_id.read().unwrap_or_else(|e| e.into_inner());
+        let active_id = active.as_deref()?;
+        if tabs
+            .iter()
+            .any(|t| t.tab_id == active_id && t.session_key == *cur_session)
+        {
+            Some(active_id.to_owned())
+        } else {
+            None
+        }
+    }
+
     fn apply_visibility_and_bounds(&self) {
         let Ok(app) = self.app_handle() else {
             return;
         };
-        let visible = self.visible.load(Ordering::SeqCst);
         let bounds = *self.bounds.read().unwrap_or_else(|e| e.into_inner());
-        let active_id = self.active_tab_id();
+        let visible_tab_id = self.compute_visible_tab_id();
         let rect = bounds.to_tauri_rect();
-        let show_active = visible && bounds.is_renderable();
 
         let entries: Vec<(String, String)> = {
             let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
@@ -1388,7 +1896,7 @@ impl NativeWebviewManager {
             let Some(wv) = app.get_webview(&label) else {
                 continue;
             };
-            if show_active && active_id.as_deref() == Some(tid.as_str()) {
+            if visible_tab_id.as_deref() == Some(tid.as_str()) {
                 let _ = wv.set_bounds(rect);
                 let _ = wv.show();
             } else {
@@ -1410,7 +1918,69 @@ impl NativeWebviewManager {
         Ok(())
     }
 
+    fn clear_cache_dirs_on_disk(&self) -> (u64, u64) {
+        if !self.profile_dir.exists() {
+            return (0, 0);
+        }
+        let before = dir_size_bytes(&self.profile_dir);
+        for rel in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "WebKitCache",
+            "Default/Cache",
+            "Default/Code Cache",
+            "Default/GPUCache",
+            "EBWebView/Default/Cache",
+            "EBWebView/Default/Code Cache",
+            "EBWebView/Default/GPUCache",
+        ] {
+            let candidate = self.profile_dir.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && let Err(err) = std::fs::remove_dir_all(&candidate)
+            {
+                crate::logging::info(&format!(
+                    "native browser cache subdir cleanup skipped ({}): {err:#}",
+                    candidate.display()
+                ));
+            }
+        }
+        let after = dir_size_bytes(&self.profile_dir);
+        (before.saturating_sub(after), after)
+    }
+
+    fn clear_profile_dir_on_disk(&self) -> (u64, u64) {
+        if !self.profile_dir.exists() {
+            return (0, 0);
+        }
+        let before = dir_size_bytes(&self.profile_dir);
+        if let Err(err) = std::fs::remove_dir_all(&self.profile_dir) {
+            crate::logging::info(&format!(
+                "native browser profile dir reset skipped ({}): {err:#}",
+                self.profile_dir.display()
+            ));
+        }
+        let _ = std::fs::create_dir_all(&self.profile_dir);
+        let after = dir_size_bytes(&self.profile_dir);
+        (before.saturating_sub(after), after)
+    }
+
     pub async fn clear_browsing_data(&self, mode: ProfileClearMode) -> Result<ProfileClearResult> {
+        // `ProfileClearMode::Cache` promises to preserve login state (Cookies / localStorage /
+        // IndexedDB). Because `Webview::clear_all_browsing_data()` wipes ALL site data including
+        // cookies on macOS WKWebView / WebView2 / WebKitGTK, we NEVER invoke it in `Cache` mode
+        // and instead prune only pure on-disk cache subdirectories.
+        if !should_clear_all_native_webview_data(mode) {
+            let (cleared_bytes, remaining_bytes) = self.clear_cache_dirs_on_disk();
+            return Ok(ProfileClearResult {
+                mode,
+                cleared_bytes,
+                remaining_bytes,
+            });
+        }
+
         let labels: Vec<String> = self
             .tabs
             .read()
@@ -1418,28 +1988,96 @@ impl NativeWebviewManager {
             .iter()
             .map(|t| t.label.clone())
             .collect();
-        if let Ok(app) = self.app_handle() {
-            for label in labels {
-                if let Some(wv) = app.get_webview(&label) {
-                    let _ = wv.clear_all_browsing_data();
+        if !labels.is_empty() {
+            if let Ok(app) = self.app_handle() {
+                for label in labels {
+                    if let Some(wv) = app.get_webview(&label) {
+                        let _ = wv.clear_all_browsing_data();
+                    }
                 }
             }
+            return Ok(ProfileClearResult {
+                mode,
+                cleared_bytes: 0,
+                remaining_bytes: dir_size_bytes(&self.profile_dir),
+            });
         }
+
+        // Full reset with zero active native tabs: spin up a short-lived hidden child WebView
+        // sharing the exact same `profile_dir` + `NATIVE_BROWSER_PROFILE_UUID` so macOS
+        // WKWebsiteDataStore / WebView2 / WebKitGTK cookies, storage, and caches are flushed even
+        // when no tabs are currently open.
+        if let Ok(app) = self.app_handle()
+            && let Some(main_window) = app.get_window("main")
+        {
+            let profile_dir = self.profile_dir.clone();
+            let temp_label = format!(
+                "{NATIVE_WEBVIEW_LABEL_PREFIX}clear-{}",
+                &Uuid::new_v4().simple().to_string()[..10]
+            );
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&profile_dir);
+                let Ok(blank_url) = Url::parse("about:blank") else {
+                    return;
+                };
+                let builder = WebviewBuilder::new(&temp_label, WebviewUrl::External(blank_url))
+                    .data_directory(profile_dir)
+                    .profile_identifier(NATIVE_BROWSER_PROFILE_UUID)
+                    .focused(false);
+                let pos: tauri::Position = LogicalPosition::new(0.0, 0.0).into();
+                let size: tauri::Size = LogicalSize::new(40.0, 40.0).into();
+                match main_window.add_child(builder, pos, size) {
+                    Ok(wv) => {
+                        let _ = wv.hide();
+                        if let Err(err) = wv.clear_all_browsing_data() {
+                            crate::logging::info(&format!(
+                                "native browser zero-tab clear_all_browsing_data failed: {err:#}"
+                            ));
+                        }
+                        let _ = wv.close();
+                    }
+                    Err(err) => {
+                        crate::logging::info(&format!(
+                            "native browser zero-tab transient webview creation failed: {err:#}"
+                        ));
+                    }
+                }
+            })
+            .await;
+        }
+
+        // On full reset with zero open native tabs (re-checked to avoid racing with newly opened
+        // tabs), also wipe and recreate the on-disk profile directory cleanly.
+        let (cleared_bytes, remaining_bytes) = if self
+            .tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            self.clear_profile_dir_on_disk()
+        } else {
+            (0, dir_size_bytes(&self.profile_dir))
+        };
+
         Ok(ProfileClearResult {
             mode,
-            cleared_bytes: 0,
-            remaining_bytes: 0,
+            cleared_bytes,
+            remaining_bytes,
         })
     }
 
     pub fn shutdown_all(&self) {
         let labels: Vec<String> = {
             let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let mut sess_map = self
+                .session_active_tabs
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
+            sess_map.clear();
+            *active = None;
             guard.drain(..).map(|t| t.label).collect()
         };
-        if let Ok(mut active) = self.active_tab_id.write() {
-            *active = None;
-        }
         if let Ok(app) = self.app_handle() {
             for label in labels {
                 if let Some(wv) = app.get_webview(&label) {
@@ -1576,6 +2214,7 @@ impl NativeWebviewManager {
                 && hms > tab.last_human_ms
             {
                 tab.last_human_ms = hms;
+                tab.last_used_ms = self.next_activity_ms();
                 human_interacted = true;
             }
 
@@ -1816,22 +2455,25 @@ impl NativeWebviewManager {
         self: &Arc<Self>,
         requested_tab_id: Option<&str>,
     ) -> Result<String> {
-        let tabs = self.list_tabs();
         if let Some(id) = requested_tab_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if tabs.iter().any(|t| t.tab_id == id) {
+            let all_tabs = self.list_all_tabs();
+            if all_tabs.iter().any(|t| t.tab_id == id) {
                 return Ok(id.to_owned());
             }
             bail!("找不到指定的原生浏览器标签页：'{id}'");
         }
+        let session_tabs = self.list_tabs_for_session(None);
         if let Some(active) = self.active_tab_id()
-            && tabs.iter().any(|t| t.tab_id == active)
+            && session_tabs.iter().any(|t| t.tab_id == active)
         {
             return Ok(active);
         }
-        if let Some(first) = tabs.first() {
+        if let Some(first) = session_tabs.first() {
             return Ok(first.tab_id.clone());
         }
-        let created = self.create_tab(Some("about:blank")).await?;
+        let created = self
+            .create_tab_for_session(Some("about:blank"), None)
+            .await?;
         Ok(created.tab_id)
     }
 
@@ -1844,12 +2486,14 @@ impl NativeWebviewManager {
         let _ = self.poll_tab_probe(tab_id).await;
         match tool_name {
             "browser_state" => {
-                let tabs = self.list_tabs();
+                let session_key = self.active_session_key();
+                let tabs = self.list_tabs_for_session(Some(&session_key));
                 let active_tab_id = self.active_tab_id();
                 let current = self.get_tab_info(tab_id);
                 Ok(text_tool_result(json!({
                     "engine": "native",
                     "engineLabel": native_engine_platform_label(),
+                    "sessionKey": session_key,
                     "activeTabId": active_tab_id,
                     "currentTab": current,
                     "tabs": tabs,
@@ -2248,6 +2892,30 @@ fn text_tool_result(val: Value) -> Value {
     })
 }
 
+fn should_clear_all_native_webview_data(mode: ProfileClearMode) -> bool {
+    mode == ProfileClearMode::All
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        total = total.saturating_add(dir_size_bytes(&entry.path()));
+    }
+    total
+}
+
 fn extract_string_map(val: Option<&Value>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(obj) = val.and_then(Value::as_object) {
@@ -2421,5 +3089,334 @@ mod tests {
         assert!(!NATIVE_PROBE_INIT_SCRIPT.contains("__TAURI__"));
         assert!(!NATIVE_PROBE_INIT_SCRIPT.contains("__TAURI_INTERNALS__"));
         assert!(!NATIVE_PROBE_INIT_SCRIPT.contains("ipc.localhost"));
+    }
+
+    #[test]
+    fn native_user_agent_matches_desktop_safari_on_webkit_platforms() {
+        let ua = native_webview_user_agent();
+        if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+            let text = ua.expect("WebKit platforms should set an explicit desktop Safari UA");
+            assert!(text.contains("Version/"));
+            assert!(text.contains("Safari/605.1.15"));
+        } else {
+            assert!(ua.is_none());
+        }
+    }
+
+    fn make_test_native_manager() -> Arc<NativeWebviewManager> {
+        let dir = std::env::temp_dir().join(format!("anticode-nat-test-{}", Uuid::new_v4()));
+        NativeWebviewManager::new(dir, BrowserSecurityGuard::default(), BrowserControlLock::new())
+    }
+
+    fn insert_test_native_tab(
+        mgr: &NativeWebviewManager,
+        tab_id: &str,
+        session_key: &str,
+        last_used_ms: u64,
+    ) {
+        let sk = normalize_session_key(Some(session_key));
+        let mut tabs = mgr.tabs.write().unwrap_or_else(|e| e.into_inner());
+        let cur = mgr
+            .active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess_map = mgr
+            .session_active_tabs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = mgr.active_tab_id.write().unwrap_or_else(|e| e.into_inner());
+        tabs.push(NativeTabRecord {
+            tab_id: tab_id.to_owned(),
+            label: format!("{NATIVE_WEBVIEW_LABEL_PREFIX}{tab_id}"),
+            session_key: sk.clone(),
+            last_used_ms,
+            url: format!("https://example.com/{tab_id}"),
+            title: tab_id.to_owned(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            viewport_width: 1024,
+            viewport_height: 768,
+            console: VecDeque::new(),
+            network: VecDeque::new(),
+            network_bodies: HashMap::new(),
+            last_probe_console_seq: 0,
+            last_probe_net_seq: 0,
+            last_human_ms: 0,
+        });
+        sess_map.insert(sk.clone(), tab_id.to_owned());
+        if *cur == sk {
+            *active = Some(tab_id.to_owned());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_session_switch_hides_empty_session_and_restores_previous() {
+        let mgr = make_test_native_manager();
+        mgr.sync_bounds(
+            NativeBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 900.0,
+                height: 600.0,
+            },
+            true,
+        );
+
+        mgr.set_active_session("sess-a");
+        insert_test_native_tab(&mgr, "nat-a1", "sess-a", 100);
+        insert_test_native_tab(&mgr, "nat-a2", "sess-a", 200);
+        assert_eq!(mgr.compute_visible_tab_id().as_deref(), Some("nat-a2"));
+
+        // Switch to a brand new empty session -> active_tab_id becomes None & all native WebViews hide
+        let (b_tabs, b_active) = mgr.set_active_session("sess-b");
+        assert!(b_tabs.is_empty());
+        assert_eq!(b_active, None);
+        assert_eq!(mgr.active_tab_id(), None);
+        assert_eq!(mgr.compute_visible_tab_id(), None);
+
+        // Switching back to sess-a restores nat-a2 without destroying tabs
+        let (a_tabs, a_active) = mgr.set_active_session("sess-a");
+        assert_eq!(a_tabs.len(), 2);
+        assert_eq!(a_active.as_deref(), Some("nat-a2"));
+        assert_eq!(mgr.compute_visible_tab_id().as_deref(), Some("nat-a2"));
+
+        // Activate nat-a1, switch away, switch back -> remembers nat-a1
+        mgr.activate_tab("nat-a1").await.unwrap();
+        mgr.set_active_session("sess-b");
+        assert_eq!(mgr.compute_visible_tab_id(), None);
+        let (_, restored) = mgr.set_active_session("sess-a");
+        assert_eq!(restored.as_deref(), Some("nat-a1"));
+        assert_eq!(mgr.compute_visible_tab_id().as_deref(), Some("nat-a1"));
+    }
+
+    #[test]
+    fn native_session_migration_transfers_tabs_and_preserves_parent_inheritance() {
+        let mgr = make_test_native_manager();
+        mgr.set_active_session("temp:new-1");
+        insert_test_native_tab(&mgr, "nat-draft1", "temp:new-1", 10);
+        insert_test_native_tab(&mgr, "nat-draft2", "temp:new-1", 20);
+
+        let (tabs, active) = mgr.migrate_session("temp:new-1", "local::/app::cascade-42");
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs
+            .iter()
+            .all(|t| t.session_key.as_deref() == Some("local::/app::cascade-42")));
+        assert_eq!(active.as_deref(), Some("nat-draft2"));
+        assert_eq!(mgr.active_session_key(), "local::/app::cascade-42");
+        assert!(mgr.list_tabs_for_session(Some("temp:new-1")).is_empty());
+
+        // Dynamic parent lookup (used by on_new_window target="_blank") sees the migrated session
+        assert_eq!(
+            mgr.tab_session_key("nat-draft1").as_deref(),
+            Some("local::/app::cascade-42")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_close_tab_never_leaks_into_another_session() {
+        let mgr = make_test_native_manager();
+        mgr.sync_bounds(
+            NativeBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 900.0,
+                height: 600.0,
+            },
+            true,
+        );
+
+        mgr.set_active_session("sess-a");
+        insert_test_native_tab(&mgr, "nat-a1", "sess-a", 10);
+
+        mgr.set_active_session("sess-b");
+        insert_test_native_tab(&mgr, "nat-b1", "sess-b", 20);
+        insert_test_native_tab(&mgr, "nat-b2", "sess-b", 30);
+
+        // Close nat-b2 -> switches to nat-b1 within sess-b
+        mgr.close_tab("nat-b2").await.unwrap();
+        assert_eq!(mgr.active_tab_id().as_deref(), Some("nat-b1"));
+
+        // Close last tab nat-b1 in sess-b -> MUST become None and hide all WebViews, NEVER jump to nat-a1
+        mgr.close_tab("nat-b1").await.unwrap();
+        assert_eq!(mgr.active_tab_id(), None);
+        assert_eq!(mgr.compute_visible_tab_id(), None);
+        assert!(mgr.list_tabs().is_empty());
+        // sess-a tab remains intact
+        assert_eq!(mgr.list_tabs_for_session(Some("sess-a")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_cross_session_lru_eviction_and_current_session_cap() {
+        let mgr = make_test_native_manager();
+        mgr.set_active_session("sess-old");
+        insert_test_native_tab(&mgr, "nat-old-1", "sess-old", 100);
+        insert_test_native_tab(&mgr, "nat-old-2", "sess-old", 50); // oldest across sessions
+
+        mgr.set_active_session("sess-cur");
+        for i in 0..6 {
+            insert_test_native_tab(&mgr, &format!("nat-cur-{i}"), "sess-cur", 200 + i as u64);
+        }
+        assert_eq!(mgr.list_all_tabs().len(), MAX_BROWSER_TABS);
+
+        // At cap with cross-session tabs present -> evicts oldest non-current tab (nat-old-2)
+        {
+            let guard = mgr.tabs.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                decide_native_tab_quota(&guard, "sess-cur"),
+                NativeQuotaDecision::EvictCrossSession {
+                    tab_id: "nat-old-2".to_owned(),
+                    session_key: "sess-old".to_owned(),
+                }
+            );
+        }
+
+        // After activating nat-old-2 its last_used_ms updates, so nat-old-1 becomes oldest
+        mgr.activate_tab("nat-old-2").await.unwrap();
+        {
+            let guard = mgr.tabs.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                decide_native_tab_quota(&guard, "sess-cur"),
+                NativeQuotaDecision::EvictCrossSession {
+                    tab_id: "nat-old-1".to_owned(),
+                    session_key: "sess-old".to_owned(),
+                }
+            );
+        }
+
+        // Close both old tabs and fill sess-cur itself to MAX_BROWSER_TABS -> CurrentSessionFull
+        mgr.close_tab("nat-old-1").await.unwrap();
+        mgr.close_tab("nat-old-2").await.unwrap();
+        insert_test_native_tab(&mgr, "nat-cur-6", "sess-cur", 300);
+        insert_test_native_tab(&mgr, "nat-cur-7", "sess-cur", 301);
+        {
+            let guard = mgr.tabs.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                decide_native_tab_quota(&guard, "sess-cur"),
+                NativeQuotaDecision::CurrentSessionFull
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_resolve_or_create_tab_stays_scoped_to_active_session() {
+        let mgr = make_test_native_manager();
+        mgr.set_active_session("sess-a");
+        insert_test_native_tab(&mgr, "nat-a1", "sess-a", 10);
+
+        mgr.set_active_session("sess-b");
+        insert_test_native_tab(&mgr, "nat-b1", "sess-b", 20);
+
+        // Default resolution picks sess-b tab, not sess-a
+        assert_eq!(mgr.resolve_or_create_tab(None).await.unwrap(), "nat-b1");
+
+        // Switch to empty sess-c: must NOT return nat-a1 or nat-b1; attempts creation in sess-c
+        // (fails here only because no Tauri AppHandle is attached in unit tests)
+        mgr.set_active_session("sess-c");
+        let err = mgr.resolve_or_create_tab(None).await.unwrap_err();
+        assert!(err.to_string().contains("尚未初始化"));
+    }
+
+    #[test]
+    fn native_probe_strips_percent_c_css_formatting_specifiers() {
+        assert!(NATIVE_PROBE_INIT_SCRIPT.contains("function formatConsoleArgs"));
+        assert!(NATIVE_PROBE_INIT_SCRIPT.contains("spec === 'c'"));
+
+        // If Node.js is available in the build environment, execute the real probe script in a
+        // minimal DOM stub to verify `%c` stripping end-to-end.
+        let harness = format!(
+            r#"
+const listeners = {{}};
+globalThis.window = globalThis;
+globalThis.location = {{ href: 'https://example.com/' }};
+globalThis.document = {{ title: 'Test', readyState: 'complete' }};
+globalThis.history = {{ length: 1 }};
+globalThis.innerWidth = 800;
+globalThis.innerHeight = 600;
+globalThis.addEventListener = function(k, fn) {{ listeners[k] = fn; }};
+globalThis.console = {{
+  log() {{}}, info() {{}}, warn() {{}}, error() {{}}, debug() {{}}
+}};
+{NATIVE_PROBE_INIT_SCRIPT}
+console.log('%c百度2027校园招聘', 'color:red;font-size:14px');
+console.log('%c[App]%c ready=%d', 'color:green', 'color:gray', 7, 'extra');
+console.log('%c   ', 'background:url(x);padding:20px');
+console.log('100%%c literal', 'keep');
+console.log('plain', 123);
+const drained = JSON.parse(window.__agNativeProbe.drain(0, 0));
+process.stdout.write(JSON.stringify(drained.console.map(c => c.text)));
+"#
+        );
+        if let Ok(out) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            && out.status.success()
+        {
+            let texts: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                texts,
+                vec![
+                    "百度2027校园招聘",
+                    "[App] ready=7 extra",
+                    "100%c literal keep",
+                    "plain 123",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_clear_browsing_data_resets_profile_dir_only_when_zero_tabs_and_all_mode() {
+        assert!(!should_clear_all_native_webview_data(
+            ProfileClearMode::Cache
+        ));
+        assert!(should_clear_all_native_webview_data(ProfileClearMode::All));
+
+        let mgr = make_test_native_manager();
+        let profile = mgr.profile_dir().to_path_buf();
+        std::fs::create_dir_all(profile.join("Default").join("Cache")).unwrap();
+        std::fs::create_dir_all(profile.join("WebKitCache")).unwrap();
+        let cookies = profile.join("Default").join("Cookies");
+        let cache_blob = profile.join("Default").join("Cache").join("entry.bin");
+        let webkit_blob = profile.join("WebKitCache").join("tile.bin");
+        std::fs::write(&cookies, vec![7u8; 2048]).unwrap();
+        std::fs::write(&cache_blob, vec![3u8; 4096]).unwrap();
+        std::fs::write(&webkit_blob, vec![5u8; 1024]).unwrap();
+
+        // Cache mode must preserve login state (Cookies) and ONLY prune pure cache subdirs.
+        let cache_res = mgr
+            .clear_browsing_data(ProfileClearMode::Cache)
+            .await
+            .unwrap();
+        assert_eq!(cache_res.mode, ProfileClearMode::Cache);
+        assert!(cookies.is_file());
+        assert!(!cache_blob.exists());
+        assert!(!webkit_blob.exists());
+        assert!(cache_res.cleared_bytes >= 5120);
+        assert!(cache_res.remaining_bytes >= 2048);
+
+        // All mode with an active open tab must NOT delete the on-disk profile directory.
+        insert_test_native_tab(&mgr, "nat-live", "default", 10);
+        let active_res = mgr
+            .clear_browsing_data(ProfileClearMode::All)
+            .await
+            .unwrap();
+        assert_eq!(active_res.mode, ProfileClearMode::All);
+        assert!(cookies.is_file());
+
+        // Close the tab so 0 active tabs remain -> All mode wipes and recreates empty profile_dir.
+        mgr.close_tab("nat-live").await.unwrap();
+        let wiped_res = mgr
+            .clear_browsing_data(ProfileClearMode::All)
+            .await
+            .unwrap();
+        assert_eq!(wiped_res.mode, ProfileClearMode::All);
+        assert!(wiped_res.cleared_bytes >= 2048);
+        assert_eq!(wiped_res.remaining_bytes, 0);
+        assert!(profile.is_dir());
+        assert!(!cookies.exists());
+
+        let _ = std::fs::remove_dir_all(&profile);
     }
 }

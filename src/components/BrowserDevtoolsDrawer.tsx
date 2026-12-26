@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-solid";
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { copyText } from "../lib/clipboard";
 import {
   filterConsoleEntries,
@@ -111,6 +111,20 @@ export function BrowserDevtoolsDrawer(props: BrowserDevtoolsDrawerProps) {
     const id = selectedReqId();
     if (!id) return null;
     return props.networkEntries.find((e) => e.requestId === id) ?? null;
+  });
+
+  createEffect(() => {
+    if (props.consoleEntries.length === 0 && expandedConsoleIds().size > 0) {
+      setExpandedConsoleIds(new Set<string>());
+    }
+  });
+
+  createEffect(() => {
+    const id = selectedReqId();
+    if (id && !props.networkEntries.some((e) => e.requestId === id)) {
+      setSelectedReqId(null);
+      if (loadingBodyId() === id) setLoadingBodyId(null);
+    }
   });
 
   function toggleConsoleExpand(id: string) {

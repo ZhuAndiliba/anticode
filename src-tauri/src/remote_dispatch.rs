@@ -782,17 +782,47 @@ async fn dispatch_inner(
         }
         // Remote workspace clients always stream headless Chrome tabs from the host rather than
         // opening OS-native child WebViews on the host's physical display.
-        "browser_tab_list" => Ok(serde_json::to_value(
-            state
-                .browser
-                .list_tabs_for_engine(crate::browser::BrowserEngineMode::Chrome),
-        )?),
+        "browser_session_set" => {
+            let session_key: String = arg(args, "sessionKey")?;
+            Ok(serde_json::to_value(
+                state.browser.set_active_session_for_engine(
+                    crate::browser::BrowserEngineMode::Chrome,
+                    &session_key,
+                ),
+            )?)
+        }
+        "browser_session_migrate" => {
+            let from_session_key: String = arg(args, "fromSessionKey")?;
+            let to_session_key: String = arg(args, "toSessionKey")?;
+            Ok(serde_json::to_value(
+                state.browser.migrate_session_for_engine(
+                    crate::browser::BrowserEngineMode::Chrome,
+                    &from_session_key,
+                    &to_session_key,
+                ),
+            )?)
+        }
+        "browser_tab_list" => {
+            let session_key: Option<String> = opt_arg(args, "sessionKey")?;
+            Ok(serde_json::to_value(
+                state.browser.list_tabs_for_engine(
+                    crate::browser::BrowserEngineMode::Chrome,
+                    session_key.as_deref(),
+                ),
+            )?)
+        }
         "browser_tab_create" => {
             let url: Option<String> = opt_arg(args, "url")?;
             let viewport: Option<crate::browser::TabViewportInput> = opt_arg(args, "viewport")?;
+            let session_key: Option<String> = opt_arg(args, "sessionKey")?;
             let tab = state
                 .browser
-                .create_tab_for_engine(crate::browser::BrowserEngineMode::Chrome, url, viewport)
+                .create_tab_for_engine(
+                    crate::browser::BrowserEngineMode::Chrome,
+                    url,
+                    viewport,
+                    session_key,
+                )
                 .await?;
             register_browser_mcp_for_connected_hosts(&state).await;
             Ok(serde_json::to_value(tab)?)
@@ -984,6 +1014,8 @@ mod tests {
             "set_conversation_approval_policy",
             "browser_runtime_status",
             "browser_runtime_install",
+            "browser_session_set",
+            "browser_session_migrate",
             "browser_tab_list",
             "browser_tab_create",
             "browser_tab_navigate",

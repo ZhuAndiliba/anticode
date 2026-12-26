@@ -370,6 +370,17 @@ fn default_update_channel() -> String {
     "stable".to_owned()
 }
 
+fn default_browser_engine_mode() -> String {
+    "native".to_owned()
+}
+
+pub fn sanitize_browser_engine_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" => "chrome".to_owned(),
+        _ => default_browser_engine_mode(),
+    }
+}
+
 fn default_browser_mirror_mode() -> String {
     "auto".to_owned()
 }
@@ -523,6 +534,8 @@ pub struct AppSettings {
     pub terminal_scrollback: u32,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    #[serde(default = "default_browser_engine_mode")]
+    pub browser_engine_mode: String,
     #[serde(default)]
     pub browser_custom_executable_path: String,
     #[serde(default = "default_browser_mirror_mode")]
@@ -970,6 +983,7 @@ impl AppSettings {
         self.terminal_cursor_style = sanitize_terminal_cursor_style(&self.terminal_cursor_style);
         self.terminal_scrollback = self.terminal_scrollback.clamp(500, 50_000);
         self.update_channel = sanitize_update_channel(&self.update_channel);
+        self.browser_engine_mode = sanitize_browser_engine_mode(&self.browser_engine_mode);
         self.browser_custom_executable_path =
             sanitize_single_line_setting(&self.browser_custom_executable_path, 1024);
         self.browser_mirror_mode = sanitize_browser_mirror_mode(&self.browser_mirror_mode);
@@ -1026,6 +1040,7 @@ impl Default for AppSettings {
             terminal_cursor_blink: true,
             terminal_scrollback: 5000,
             update_channel: default_update_channel(),
+            browser_engine_mode: default_browser_engine_mode(),
             browser_custom_executable_path: String::new(),
             browser_mirror_mode: default_browser_mirror_mode(),
             browser_custom_mirror_base: String::new(),
@@ -3219,6 +3234,7 @@ mod tests {
             terminal_cursor_blink: false,
             terminal_scrollback: 12_000,
             update_channel: "dev".into(),
+            browser_engine_mode: "chrome".into(),
             browser_custom_executable_path: String::new(),
             browser_mirror_mode: "auto".into(),
             browser_custom_mirror_base: String::new(),
@@ -3980,6 +3996,49 @@ mod tests {
         let cleaned = store.get_settings().await.unwrap();
         assert_eq!(cleaned.default_target, LOCAL_ALIAS);
         assert!(!cleaned.host_ls_proxies.contains_key("new-box"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn app_settings_browser_engine_mode_defaults_sanitizes_and_roundtrips() {
+        // Legacy settings JSON without `browserEngineMode` falls back to `"native"`.
+        let legacy: AppSettings = serde_json::from_str(r#"{"autoConnect":true}"#).unwrap();
+        assert_eq!(legacy.browser_engine_mode, "native");
+
+        // Sanitization allows only `"native"` or `"chrome"`, normalizing case/whitespace.
+        assert_eq!(sanitize_browser_engine_mode("  CHROME "), "chrome");
+        assert_eq!(sanitize_browser_engine_mode("native"), "native");
+        assert_eq!(sanitize_browser_engine_mode("cdp"), "native");
+        assert_eq!(sanitize_browser_engine_mode(""), "native");
+        assert_eq!(sanitize_browser_engine_mode("invalid-engine"), "native");
+
+        let dir = std::env::temp_dir().join(format!("agd-brw-mode-{}", Uuid::new_v4()));
+        let store = SshStore::new(dir.clone());
+
+        let saved_chrome = store
+            .save_settings(AppSettings {
+                browser_engine_mode: "  Chrome  ".into(),
+                ..AppSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved_chrome.browser_engine_mode, "chrome");
+        let reloaded = store.get_settings().await.unwrap();
+        assert_eq!(reloaded.browser_engine_mode, "chrome");
+
+        let saved_invalid = store
+            .save_settings(AppSettings {
+                browser_engine_mode: "webkit-custom".into(),
+                ..reloaded
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved_invalid.browser_engine_mode, "native");
+        assert_eq!(
+            store.get_settings().await.unwrap().browser_engine_mode,
+            "native"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

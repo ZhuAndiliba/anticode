@@ -11,6 +11,7 @@
 use crate::{
     approval_policy::BROWSER_MCP_SERVER_NAME,
     diagnostics,
+    files::run_remote_shell,
     remote::Remote,
     ssh::{self, ResolvedTarget, TargetTransport, hidden_command},
 };
@@ -390,6 +391,251 @@ pub fn merge_managed_browser_mcp_json(
     Ok(formatted)
 }
 
+/// Managed Antigravity plugin directory name used to inject lightweight browser routing rules
+/// while AntiCode is connected (cleaned up automatically on exit / last-lease disconnect).
+pub const MANAGED_BROWSER_ROUTING_PLUGIN_NAME: &str = "anticode-browser-routing";
+const MANAGED_GEMINI_CONFIG_REL_PATH: &str = "~/.gemini/config/config.json";
+const MANAGED_ROUTING_PLUGIN_MANIFEST_REL_PATH: &str =
+    "~/.gemini/config/plugins/anticode-browser-routing/plugin.json";
+const MANAGED_ROUTING_PLUGIN_RULES_REL_PATH: &str =
+    "~/.gemini/config/plugins/anticode-browser-routing/rules/AGENTS.md";
+
+const MANAGED_ROUTING_PLUGIN_MANIFEST_JSON: &str = r#"{
+  "name": "anticode-browser-routing",
+  "displayName": "AntiCode Browser Routing (Managed)",
+  "version": "0.1.0",
+  "description": "Managed by AntiCode desktop while running: routes web preview and debugging tasks to the embedded anticode-browser MCP server."
+}
+"#;
+
+const MANAGED_ROUTING_PLUGIN_RULES_MD: &str = r#"# AntiCode Embedded Browser Routing
+
+> **Activation guard**: This rule applies **ONLY when the `anticode-browser` MCP server is mounted in your active tool list**. If `anticode-browser` tools are not mounted in this session, ignore this rule completely and fall back to your default browser tools.
+
+When `anticode-browser` is available:
+- Always prefer `anticode-browser` tools (`browser_navigate`, `browser_state`, `browser_snapshot`, `browser_dom_query`, `browser_console`, `browser_network`, `browser_click`, `browser_type`, `browser_scroll`, `browser_wait`, `browser_screenshot`, `browser_eval`, `browser_tabs`) whenever opening or previewing `localhost` or web pages, inspecting Console errors or Network traffic, querying DOM, or interactively debugging pages.
+- `anticode-browser` renders live inside the user's right-hand Browser tab in AntiCode (isolated per chat session). Do **not** delegate to the built-in `browser` subagent to launch a separate standalone Chrome window unless the user explicitly requests an external Chrome window or `anticode-browser` is unavailable.
+"#;
+
+const REMOTE_REMOVE_MANAGED_ROUTING_PLUGIN_SCRIPT: &str = r#"
+set -e
+dir="$HOME/.gemini/config/plugins/anticode-browser-routing"
+if [ -L "$dir" ]; then
+  rm -f -- "$dir"
+elif [ -d "$dir" ]; then
+  rm -rf -- "$dir"
+fi
+"#;
+
+/// Losslessly enables or disables `"anticode-browser-routing"` inside `~/.gemini/config/config.json`,
+/// preserving all other plugins, sidecars, userSettings, and arbitrary keys.
+/// Refuses to overwrite malformed JSON.
+pub fn merge_managed_browser_plugin_config_json(raw_json: &str, enabled: bool) -> Result<String> {
+    let mut root: Value = if raw_json.trim().is_empty() {
+        json!({ "plugins": {} })
+    } else {
+        serde_json::from_str(raw_json).context("Invalid existing ~/.gemini/config/config.json")?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .context("~/.gemini/config/config.json root must be a JSON object")?;
+    let plugins = root_obj
+        .entry("plugins".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("plugins field in ~/.gemini/config/config.json must be a JSON object")?;
+
+    match plugins.get_mut(MANAGED_BROWSER_ROUTING_PLUGIN_NAME) {
+        Some(Value::Object(entry)) => {
+            entry.insert("enabled".to_owned(), Value::Bool(enabled));
+        }
+        _ => {
+            plugins.insert(
+                MANAGED_BROWSER_ROUTING_PLUGIN_NAME.to_owned(),
+                json!({ "enabled": enabled }),
+            );
+        }
+    }
+
+    let mut formatted = serde_json::to_string_pretty(&root)?;
+    formatted.push('\n');
+    Ok(formatted)
+}
+
+/// Losslessly removes `"anticode-browser-routing"` from `~/.gemini/config/config.json`,
+/// preserving all other plugins, sidecars, userSettings, and arbitrary keys.
+/// Returns `Ok(None)` when the file is empty or does not contain the entry; returns `Err` on
+/// malformed JSON so corrupted user configs are never overwritten.
+pub fn remove_managed_browser_plugin_config_json(raw_json: &str) -> Result<Option<String>> {
+    if raw_json.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut root: Value =
+        serde_json::from_str(raw_json).context("Invalid ~/.gemini/config/config.json")?;
+    let Some(plugins) = root.get_mut("plugins").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    if plugins.remove(MANAGED_BROWSER_ROUTING_PLUGIN_NAME).is_none() {
+        return Ok(None);
+    }
+    let mut formatted = serde_json::to_string_pretty(&root)?;
+    formatted.push('\n');
+    Ok(Some(formatted))
+}
+
+#[cfg(unix)]
+fn is_lease_pid_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn is_lease_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Installs the managed `anticode-browser-routing` plugin and enables it in `config.json`
+/// inside the provided `home` directory (never touches `GEMINI.md` or any project files).
+pub async fn install_managed_routing_plugin_in_home(home: &Path) -> Result<()> {
+    let config_root = home.join(".gemini").join("config");
+    let plugin_dir = config_root
+        .join("plugins")
+        .join(MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+    let rules_dir = plugin_dir.join("rules");
+    fs::create_dir_all(&rules_dir).await?;
+
+    write_local_atomic(&plugin_dir.join("plugin.json"), MANAGED_ROUTING_PLUGIN_MANIFEST_JSON)
+        .await?;
+    write_local_atomic(&rules_dir.join("AGENTS.md"), MANAGED_ROUTING_PLUGIN_RULES_MD).await?;
+
+    let config_path = config_root.join("config.json");
+    let raw = match fs::read_to_string(&config_path).await {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Reading {}", config_path.display()));
+        }
+    };
+    let merged = merge_managed_browser_plugin_config_json(&raw, true)?;
+    write_local_atomic(&config_path, &merged).await?;
+    Ok(())
+}
+
+/// Removes `anticode-browser-routing` from `config.json` (losslessly) and deletes the managed
+/// plugin directory inside `home` (never touches `GEMINI.md` or other plugins).
+pub async fn remove_managed_routing_plugin_in_home(home: &Path) -> Result<()> {
+    let config_root = home.join(".gemini").join("config");
+    let config_path = config_root.join("config.json");
+    match fs::read_to_string(&config_path).await {
+        Ok(raw) => {
+            if let Some(cleaned) = remove_managed_browser_plugin_config_json(&raw)? {
+                write_local_atomic(&config_path, &cleaned).await?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Reading {}", config_path.display()));
+        }
+    }
+
+    let plugin_dir = config_root
+        .join("plugins")
+        .join(MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&plugin_dir).await {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            let _ = fs::remove_file(&plugin_dir).await;
+        } else if meta.is_dir() {
+            let _ = fs::remove_dir_all(&plugin_dir).await;
+        }
+    }
+    Ok(())
+}
+
+async fn install_managed_routing_plugin_for_target(
+    target: &ResolvedTarget,
+    data_dir: &str,
+) -> Result<()> {
+    if matches!(target.transport, TargetTransport::Local) {
+        let home = std::env::home_dir().context("Could not find home directory")?;
+        return install_managed_routing_plugin_in_home(&home).await;
+    }
+
+    diagnostics::write_customization_file(
+        target,
+        data_dir,
+        MANAGED_ROUTING_PLUGIN_MANIFEST_REL_PATH,
+        MANAGED_ROUTING_PLUGIN_MANIFEST_JSON,
+    )
+    .await?;
+    diagnostics::write_customization_file(
+        target,
+        data_dir,
+        MANAGED_ROUTING_PLUGIN_RULES_REL_PATH,
+        MANAGED_ROUTING_PLUGIN_RULES_MD,
+    )
+    .await?;
+
+    let raw_config = match diagnostics::read_customization_file(
+        target,
+        data_dir,
+        MANAGED_GEMINI_CONFIG_REL_PATH,
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(err) if err.to_string().contains("does not exist") => String::new(),
+        Err(err) => return Err(err),
+    };
+    let merged = merge_managed_browser_plugin_config_json(&raw_config, true)?;
+    diagnostics::write_customization_file(target, data_dir, MANAGED_GEMINI_CONFIG_REL_PATH, &merged)
+        .await?;
+    Ok(())
+}
+
+async fn remove_managed_routing_plugin_for_target(
+    target: &ResolvedTarget,
+    data_dir: &str,
+) -> Result<()> {
+    if matches!(target.transport, TargetTransport::Local) {
+        let home = std::env::home_dir().context("Could not find home directory")?;
+        return remove_managed_routing_plugin_in_home(&home).await;
+    }
+
+    match diagnostics::read_customization_file(target, data_dir, MANAGED_GEMINI_CONFIG_REL_PATH)
+        .await
+    {
+        Ok(raw) => {
+            if let Some(cleaned) = remove_managed_browser_plugin_config_json(&raw)? {
+                let _ = diagnostics::write_customization_file(
+                    target,
+                    data_dir,
+                    MANAGED_GEMINI_CONFIG_REL_PATH,
+                    &cleaned,
+                )
+                .await;
+            }
+        }
+        Err(err) if err.to_string().contains("does not exist") => {}
+        Err(err) => return Err(err),
+    }
+
+    let _ = run_remote_shell(
+        &target.transport,
+        REMOTE_REMOVE_MANAGED_ROUTING_PLUGIN_SCRIPT,
+        &[],
+        None,
+        Duration::from_secs(6),
+    )
+    .await;
+    Ok(())
+}
+
 /// Removes `"anticode-browser"` from `mcp_config.json` ONLY when its Bearer token matches
 /// `expected_token` (or `expected_token_hash`), preventing concurrent clients on the same
 /// SSH server from clobbering each other's active browser MCP session.
@@ -443,10 +689,23 @@ async fn probe_wsl_mirrored_loopback(distro: &str, local_port: u16) -> bool {
     .is_ok_and(|res| res.is_ok_and(|st| st.success()))
 }
 
+fn upsert_managed_lease(leases: &mut Vec<ManagedMcpLease>, lease: ManagedMcpLease) {
+    leases.retain(|l| !(l.host == lease.host && l.pid == lease.pid));
+    leases.push(lease);
+}
+
+fn remove_managed_lease(leases: &mut Vec<ManagedMcpLease>, host: &str, pid: u32) {
+    leases.retain(|l| !(l.host == host && l.pid == pid));
+}
+
 /// Manages MCP registration/hot-reload/cleanup leases plus SSH & WSL2 bidirectional tunnels.
 pub struct BrowserTunnelManager {
     config_dir: PathBuf,
     forwarded_port_hook: Option<ForwardedPortHook>,
+    /// Serializes `register_mcp_for_host` / `unregister_mcp_for_host` / `unregister_all_mcp`
+    /// so concurrent callers (e.g. background auto-registration vs `browser_tab_create` or
+    /// immediate `disconnect`) cannot open duplicate reverse tunnels or leave orphan bindings.
+    mcp_op_lock: Mutex<()>,
     bindings: Mutex<HashMap<String, ActiveMcpBinding>>,
     ssh_forwards: Mutex<HashMap<(String, u16), ActiveSshForward>>,
 }
@@ -456,6 +715,7 @@ impl BrowserTunnelManager {
         Self {
             config_dir,
             forwarded_port_hook: None,
+            mcp_op_lock: Mutex::new(()),
             bindings: Mutex::new(HashMap::new()),
             ssh_forwards: Mutex::new(HashMap::new()),
         }
@@ -468,6 +728,7 @@ impl BrowserTunnelManager {
         Self {
             config_dir,
             forwarded_port_hook: Some(hook),
+            mcp_op_lock: Mutex::new(()),
             bindings: Mutex::new(HashMap::new()),
             ssh_forwards: Mutex::new(HashMap::new()),
         }
@@ -507,16 +768,31 @@ impl BrowserTunnelManager {
     /// Cleans up stale local `anticode-browser` MCP leases left behind if a previous
     /// AntiCode process was killed abruptly (`SIGKILL` / power loss).
     pub async fn reap_stale_local_leases(&self) {
+        self.reap_stale_local_leases_with_home(std::env::home_dir().as_deref(), is_lease_pid_alive)
+            .await;
+    }
+
+    async fn reap_stale_local_leases_with_home(
+        &self,
+        home_dir: Option<&Path>,
+        pid_alive: impl Fn(u32) -> bool,
+    ) {
+        let _op_guard = self.mcp_op_lock.lock().await;
         let mut lease_file = self.read_leases().await;
         if lease_file.leases.is_empty() {
             return;
         }
         let current_pid = std::process::id();
         let mut retained = Vec::new();
+        let mut cleaned_stale_local_mcp = false;
         for lease in lease_file.leases.drain(..) {
             if lease.host == ssh::LOCAL_ALIAS && lease.pid != current_pid {
+                if pid_alive(lease.pid) {
+                    retained.push(lease);
+                    continue;
+                }
                 let expanded = if let Some(rest) = lease.config_path.strip_prefix("~/") {
-                    std::env::home_dir().map(|h| h.join(rest))
+                    home_dir.map(|h| h.join(rest))
                 } else {
                     Some(PathBuf::from(&lease.config_path))
                 };
@@ -529,10 +805,21 @@ impl BrowserTunnelManager {
                     )
                 {
                     let _ = write_local_mcp_0600(&path, &next).await;
+                    cleaned_stale_local_mcp = true;
                 }
             } else if lease.pid == current_pid {
                 retained.push(lease);
             }
+        }
+        let has_live_local_lease = retained.iter().any(|l| l.host == ssh::LOCAL_ALIAS);
+        if cleaned_stale_local_mcp
+            && !has_live_local_lease
+            && let Some(home) = home_dir
+            && let Err(err) = remove_managed_routing_plugin_in_home(home).await
+        {
+            crate::logging::info(&format!(
+                "stale managed browser routing plugin cleanup skipped: {err:#}"
+            ));
         }
         lease_file.leases = retained;
         self.write_leases(&lease_file).await;
@@ -548,6 +835,7 @@ impl BrowserTunnelManager {
         local_mcp_port: u16,
         session_token: &str,
     ) -> Result<()> {
+        let _op_guard = self.mcp_op_lock.lock().await;
         let host_alias = target.host.alias.clone();
         // Skip redundant re-registration if already bound to the same token.
         {
@@ -558,8 +846,9 @@ impl BrowserTunnelManager {
                 return Ok(());
             }
         }
-        // Tear down any previous binding for this host first.
-        self.unregister_mcp_for_host(&host_alias, Some(remote)).await;
+        // Tear down any previous binding for this host first (already holding `mcp_op_lock`).
+        self.unregister_mcp_for_host_locked(&host_alias, Some(remote))
+            .await;
 
         let mut ssh_reverse = None;
         let mut wsl_bridge = None;
@@ -661,6 +950,14 @@ impl BrowserTunnelManager {
             let _ = fs::set_permissions(&written_path, std::fs::Permissions::from_mode(0o600)).await;
         }
 
+        // Install the lightweight managed routing rule plugin (`anticode-browser-routing`) before
+        // `RefreshMcpServers` so LS discovers both the MCP server and routing rule together.
+        if let Err(err) = install_managed_routing_plugin_for_target(target, &data_dir).await {
+            crate::logging::info(&format!(
+                "managed browser routing plugin install skipped for host={host_alias}: {err:#}"
+            ));
+        }
+
         // Trigger zero-restart hot reload (verified in Phase 0).
         let _ = remote
             .unary_with_timeout("RefreshMcpServers", json!({}), Duration::from_secs(6))
@@ -671,14 +968,16 @@ impl BrowserTunnelManager {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let mut lease_file = self.read_leases().await;
-        lease_file.leases.retain(|l| l.host != host_alias);
-        lease_file.leases.push(ManagedMcpLease {
-            host: host_alias.clone(),
-            config_path: config_rel_path.clone(),
-            token_hash: sha256_hex(session_token),
-            pid: std::process::id(),
-            created_at_ms: now_ms,
-        });
+        upsert_managed_lease(
+            &mut lease_file.leases,
+            ManagedMcpLease {
+                host: host_alias.clone(),
+                config_path: config_rel_path.clone(),
+                token_hash: sha256_hex(session_token),
+                pid: std::process::id(),
+                created_at_ms: now_ms,
+            },
+        );
         self.write_leases(&lease_file).await;
 
         self.bindings.lock().await.insert(
@@ -700,6 +999,12 @@ impl BrowserTunnelManager {
     /// Precisely removes only our session's `"anticode-browser"` MCP entry (token-matched),
     /// cancels any SSH reverse forward / WSL bridge, and triggers `RefreshMcpServers`.
     pub async fn unregister_mcp_for_host(&self, host_alias: &str, remote: Option<&Remote>) {
+        let _op_guard = self.mcp_op_lock.lock().await;
+        self.unregister_mcp_for_host_locked(host_alias, remote)
+            .await;
+    }
+
+    async fn unregister_mcp_for_host_locked(&self, host_alias: &str, remote: Option<&Remote>) {
         let Some(binding) = self.bindings.lock().await.remove(host_alias) else {
             return;
         };
@@ -720,6 +1025,15 @@ impl BrowserTunnelManager {
                 &cleaned,
             )
             .await;
+            // Only remove the managed routing plugin when our token matched (confirming no newer
+            // concurrent AntiCode window took over the `anticode-browser` MCP entry).
+            if let Err(err) =
+                remove_managed_routing_plugin_for_target(&binding.target, &binding.data_dir).await
+            {
+                crate::logging::info(&format!(
+                    "managed browser routing plugin cleanup skipped for host={host_alias}: {err:#}"
+                ));
+            }
             if let Some(r) = remote {
                 let _ = r
                     .unary_with_timeout("RefreshMcpServers", json!({}), Duration::from_secs(3))
@@ -741,14 +1055,17 @@ impl BrowserTunnelManager {
         }
 
         let mut lease_file = self.read_leases().await;
-        lease_file.leases.retain(|l| l.host != binding.host_alias);
+        remove_managed_lease(&mut lease_file.leases, &binding.host_alias, std::process::id());
         self.write_leases(&lease_file).await;
     }
 
     pub async fn unregister_all_mcp(&self) {
-        let hosts: Vec<String> = self.bindings.lock().await.keys().cloned().collect();
-        for host in hosts {
-            self.unregister_mcp_for_host(&host, None).await;
+        {
+            let _op_guard = self.mcp_op_lock.lock().await;
+            let hosts: Vec<String> = self.bindings.lock().await.keys().cloned().collect();
+            for host in hosts {
+                self.unregister_mcp_for_host_locked(&host, None).await;
+            }
         }
         self.stop_all_ssh_forwards().await;
     }
@@ -885,7 +1202,20 @@ impl BrowserTunnelManager {
     }
 }
 
+async fn write_local_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let tmp = path.with_extension(format!("agd-tmp-{}", Uuid::new_v4()));
+    fs::write(&tmp, content.as_bytes()).await?;
+    fs::rename(&tmp, path).await?;
+    Ok(())
+}
+
 async fn write_local_mcp_0600(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
     let tmp = path.with_extension(format!("agd-tmp-{}", Uuid::new_v4()));
     fs::write(&tmp, content.as_bytes()).await?;
     #[cfg(unix)]
@@ -970,5 +1300,211 @@ mod tests {
                 .expect("should clean matching token hash");
         let parsed3: Value = serde_json::from_str(&cleaned_by_hash).unwrap();
         assert!(parsed3["mcpServers"]["anticode-browser"].is_null());
+    }
+
+    #[test]
+    fn lossless_managed_plugin_config_merge_and_remove_preserve_all_fields() {
+        let initial = r#"{
+  "plugins": {
+    "agy-fast": { "enabled": true },
+    "agy-max": { "enabled": true },
+    "swarm": { "enabled": true }
+  },
+  "sidecars": {
+    "swarm/swarm_board": { "projectId": "abc", "schemaVersion": 1 }
+  },
+  "userSettings": {
+    "themeMode": "THEME_MODE_INHERIT"
+  }
+}"#;
+        let merged = merge_managed_browser_plugin_config_json(initial, true).unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            parsed["plugins"][MANAGED_BROWSER_ROUTING_PLUGIN_NAME]["enabled"],
+            true
+        );
+        assert_eq!(parsed["plugins"]["agy-fast"]["enabled"], true);
+        assert_eq!(parsed["plugins"]["agy-max"]["enabled"], true);
+        assert_eq!(parsed["plugins"]["swarm"]["enabled"], true);
+        assert_eq!(parsed["sidecars"]["swarm/swarm_board"]["projectId"], "abc");
+        assert_eq!(parsed["userSettings"]["themeMode"], "THEME_MODE_INHERIT");
+
+        // Removal cleans only anticode-browser-routing and keeps every other key untouched.
+        let cleaned = remove_managed_browser_plugin_config_json(&merged)
+            .unwrap()
+            .expect("should remove managed plugin");
+        let parsed2: Value = serde_json::from_str(&cleaned).unwrap();
+        assert!(parsed2["plugins"][MANAGED_BROWSER_ROUTING_PLUGIN_NAME].is_null());
+        assert_eq!(parsed2["plugins"]["agy-fast"]["enabled"], true);
+        assert_eq!(parsed2["plugins"]["agy-max"]["enabled"], true);
+        assert_eq!(parsed2["plugins"]["swarm"]["enabled"], true);
+        assert_eq!(parsed2["sidecars"]["swarm/swarm_board"]["projectId"], "abc");
+        assert_eq!(parsed2["userSettings"]["themeMode"], "THEME_MODE_INHERIT");
+
+        // Second removal is a no-op (returns Ok(None)).
+        assert!(
+            remove_managed_browser_plugin_config_json(&cleaned)
+                .unwrap()
+                .is_none()
+        );
+
+        // Missing/empty config creates minimal valid JSON safely.
+        let created = merge_managed_browser_plugin_config_json("", true).unwrap();
+        let parsed_created: Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(
+            parsed_created["plugins"][MANAGED_BROWSER_ROUTING_PLUGIN_NAME]["enabled"],
+            true
+        );
+
+        // Malformed JSON MUST error rather than clobbering user config.
+        assert!(merge_managed_browser_plugin_config_json("{broken json", true).is_err());
+        assert!(remove_managed_browser_plugin_config_json("{broken json").is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_routing_plugin_disk_lifecycle_is_clean_and_never_touches_gemini_md() {
+        let home = std::env::temp_dir().join(format!("anticode-plugin-home-{}", Uuid::new_v4()));
+        let gemini_dir = home.join(".gemini");
+        let config_dir = gemini_dir.join("config");
+        fs::create_dir_all(&config_dir).await.unwrap();
+
+        let user_gemini_md = gemini_dir.join("GEMINI.md");
+        fs::write(&user_gemini_md, "# User personal rules\n")
+            .await
+            .unwrap();
+        let config_path = config_dir.join("config.json");
+        fs::write(
+            &config_path,
+            r#"{"plugins":{"agy-fast":{"enabled":true}},"userSettings":{"keep":1}}"#,
+        )
+        .await
+        .unwrap();
+
+        install_managed_routing_plugin_in_home(&home).await.unwrap();
+
+        let plugin_dir = config_dir
+            .join("plugins")
+            .join(MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+        let manifest_raw = fs::read_to_string(plugin_dir.join("plugin.json"))
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["name"], MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+        assert_eq!(manifest["version"], "0.1.0");
+
+        let rules_raw = fs::read_to_string(plugin_dir.join("rules").join("AGENTS.md"))
+            .await
+            .unwrap();
+        assert!(rules_raw.contains("anticode-browser"));
+        assert!(rules_raw.contains("browser_navigate"));
+        assert!(rules_raw.contains("ONLY when"));
+
+        let cfg_after_install: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).await.unwrap()).unwrap();
+        assert_eq!(
+            cfg_after_install["plugins"][MANAGED_BROWSER_ROUTING_PLUGIN_NAME]["enabled"],
+            true
+        );
+        assert_eq!(cfg_after_install["plugins"]["agy-fast"]["enabled"], true);
+        assert_eq!(cfg_after_install["userSettings"]["keep"], 1);
+
+        // User's GEMINI.md must remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(&user_gemini_md).await.unwrap(),
+            "# User personal rules\n"
+        );
+
+        // Cleanup removes both the config entry and the plugin directory completely.
+        remove_managed_routing_plugin_in_home(&home).await.unwrap();
+        assert!(!plugin_dir.exists());
+        let cfg_after_remove: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).await.unwrap()).unwrap();
+        assert!(cfg_after_remove["plugins"][MANAGED_BROWSER_ROUTING_PLUGIN_NAME].is_null());
+        assert_eq!(cfg_after_remove["plugins"]["agy-fast"]["enabled"], true);
+        assert_eq!(cfg_after_remove["userSettings"]["keep"], 1);
+        assert_eq!(
+            fs::read_to_string(&user_gemini_md).await.unwrap(),
+            "# User personal rules\n"
+        );
+
+        let _ = fs::remove_dir_all(&home).await;
+    }
+
+    #[tokio::test]
+    async fn multi_pid_leases_preserve_live_sibling_and_reap_only_dead_pid() {
+        let config_dir =
+            std::env::temp_dir().join(format!("anticode-lease-cfg-{}", Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("anticode-lease-home-{}", Uuid::new_v4()));
+        let gemini_cfg = home.join(".gemini").join("config");
+        fs::create_dir_all(&gemini_cfg).await.unwrap();
+
+        let live_sibling_pid = 424_242u32;
+        let dead_sibling_pid = 424_243u32;
+
+        // Upserting leases for two PIDs on the same `local` host must NOT erase each other.
+        let mut leases = Vec::new();
+        upsert_managed_lease(
+            &mut leases,
+            ManagedMcpLease {
+                host: ssh::LOCAL_ALIAS.to_owned(),
+                config_path: "~/.gemini/config/mcp_config.json".to_owned(),
+                token_hash: sha256_hex("tok-live"),
+                pid: live_sibling_pid,
+                created_at_ms: 1,
+            },
+        );
+        upsert_managed_lease(
+            &mut leases,
+            ManagedMcpLease {
+                host: ssh::LOCAL_ALIAS.to_owned(),
+                config_path: "~/.gemini/config/mcp_config.json".to_owned(),
+                token_hash: sha256_hex("tok-dead"),
+                pid: dead_sibling_pid,
+                created_at_ms: 2,
+            },
+        );
+        assert_eq!(leases.len(), 2);
+
+        // Install managed plugin + mcp_config containing the crashed dead sibling's token.
+        install_managed_routing_plugin_in_home(&home).await.unwrap();
+        let mcp_path = gemini_cfg.join("mcp_config.json");
+        let mcp_json = merge_managed_browser_mcp_json("", 55111, "tok-dead").unwrap();
+        fs::write(&mcp_path, mcp_json).await.unwrap();
+
+        let mgr = BrowserTunnelManager::new(config_dir.clone());
+        mgr.write_leases(&ManagedMcpLeaseFile { leases }).await;
+
+        // Reap when `live_sibling_pid` is still alive and `dead_sibling_pid` is dead:
+        // dead sibling's MCP entry is cleaned, live sibling's lease is retained, AND the
+        // managed routing plugin MUST remain intact for the live sibling!
+        mgr.reap_stale_local_leases_with_home(Some(&home), |pid| pid == live_sibling_pid)
+            .await;
+
+        let remaining = mgr.read_leases().await;
+        assert_eq!(remaining.leases.len(), 1);
+        assert_eq!(remaining.leases[0].pid, live_sibling_pid);
+        let plugin_dir = gemini_cfg
+            .join("plugins")
+            .join(MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+        assert!(
+            plugin_dir.exists(),
+            "live sibling window's managed routing plugin must not be deleted"
+        );
+
+        // Now simulate the last sibling crashing as well (re-seeding its token in mcp_config.json):
+        let mcp_json_live = merge_managed_browser_mcp_json("", 55112, "tok-live").unwrap();
+        fs::write(&mcp_path, mcp_json_live).await.unwrap();
+        mgr.reap_stale_local_leases_with_home(Some(&home), |_| false)
+            .await;
+
+        let remaining2 = mgr.read_leases().await;
+        assert!(remaining2.leases.is_empty());
+        assert!(
+            !plugin_dir.exists(),
+            "managed routing plugin must be cleaned up once no live local leases remain"
+        );
+
+        let _ = fs::remove_dir_all(&config_dir).await;
+        let _ = fs::remove_dir_all(&home).await;
     }
 }

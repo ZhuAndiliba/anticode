@@ -15,7 +15,8 @@ use crate::{
     browser::{
         native_webview::{BrowserEngineMode, NativeWebviewManager, is_native_tab_id},
         process::{
-            ChromeProcessManager, KeyDispatchInput, MouseDispatchInput, ViewportSpec,
+            ChromeProcessManager, DEFAULT_BROWSER_SESSION_KEY, KeyDispatchInput,
+            MouseDispatchInput, ViewportSpec,
         },
         security::{
             BrowserControlLock, BrowserSecurityGuard, ERR_HUMAN_TAKEOVER, SystemDnsResolver,
@@ -26,6 +27,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -48,6 +50,46 @@ const MAX_MCP_HEADER_BYTES: usize = 32 * 1024;
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_EVAL_RESULT_BYTES: usize = 16 * 1024;
 const DEFAULT_NETWORK_DETAIL_BYTES: usize = 32 * 1024;
+
+/// High-signal routing instructions returned in MCP `initialize.result.instructions` so the AI
+/// prefers AntiCode's live embedded browser over spawning a separate external Chrome window.
+pub const BROWSER_MCP_SERVER_INSTRUCTIONS: &str = "\
+anticode-browser is the user's live embedded browser inside the AntiCode desktop app (visible directly in the user's right-hand Browser tab, isolated per chat session).\n\
+Routing policy:\n\
+- Whenever opening or previewing localhost or any web page, checking Console errors, Network requests, or DOM, or interactively debugging a page, ALWAYS prefer anticode-browser tools (browser_navigate, browser_state, browser_snapshot, browser_dom_query, browser_console, browser_network, browser_click, browser_type, browser_scroll, browser_wait, browser_screenshot, browser_eval, browser_tabs).\n\
+- Do NOT invoke the external `browser` subagent to launch a separate standalone Chrome window when anticode-browser can handle the task.\n\
+- Only fall back to an external/system Chrome browser when the user explicitly requests a standalone external Chrome window.";
+
+/// Payload emitted to the frontend via Tauri event `"browser-ai-activity"` after a successful
+/// AI MCP browser tool call across either the Native or Chrome engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAiActivityEvent {
+    pub tool: String,
+    pub tab_id: String,
+    pub session_key: String,
+    pub should_reveal: bool,
+}
+
+pub type AiActivityCallback = Arc<dyn Fn(BrowserAiActivityEvent) + Send + Sync>;
+
+/// Pure classifier deciding whether a successful MCP tool call should gently reveal the
+/// right-hand Browser tab in the AntiCode UI.
+pub fn should_reveal_browser_for_mcp_tool(tool_name: &str, args: &Value) -> bool {
+    match tool_name.trim() {
+        "browser_navigate"
+        | "browser_click"
+        | "browser_type"
+        | "browser_scroll"
+        | "browser_screenshot" => true,
+        "browser_tabs" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("new") || a.eq_ignore_ascii_case("select")),
+        _ => false,
+    }
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -106,6 +148,63 @@ pub struct LiveMcpBrowserExecutor {
     pub security: BrowserSecurityGuard,
     pub refs: Arc<SnapshotRefStore>,
     pub ensure_browser: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
+    pub on_ai_activity: Option<AiActivityCallback>,
+}
+
+fn build_ai_activity_event(
+    is_native: bool,
+    native: Option<&NativeWebviewManager>,
+    process: &ChromeProcessManager,
+    fallback_tab_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> BrowserAiActivityEvent {
+    let tab_id = if tool_name == "browser_tabs" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if action.eq_ignore_ascii_case("new") {
+            let active = if is_native {
+                native.and_then(NativeWebviewManager::active_tab_id)
+            } else {
+                process.active_tab_id()
+            };
+            active.unwrap_or_else(|| fallback_tab_id.to_owned())
+        } else if action.eq_ignore_ascii_case("select") {
+            args.get("tabId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| fallback_tab_id.to_owned())
+        } else {
+            fallback_tab_id.to_owned()
+        }
+    } else {
+        fallback_tab_id.to_owned()
+    };
+
+    let session_key = if is_native {
+        native
+            .map(|n| {
+                n.tab_session_key(&tab_id)
+                    .unwrap_or_else(|| n.active_session_key())
+            })
+            .unwrap_or_else(|| DEFAULT_BROWSER_SESSION_KEY.to_owned())
+    } else {
+        process
+            .tab_session_key(&tab_id)
+            .unwrap_or_else(|| process.active_session_key())
+    };
+
+    BrowserAiActivityEvent {
+        tool: tool_name.to_owned(),
+        tab_id,
+        session_key,
+        should_reveal: should_reveal_browser_for_mcp_tool(tool_name, args),
+    }
 }
 
 impl LiveMcpBrowserExecutor {
@@ -176,11 +275,26 @@ impl McpBrowserExecutor for LiveMcpBrowserExecutor {
         tool_name: String,
         arguments: Value,
     ) -> BoxFuture<'_, Result<Value>> {
+        let on_ai_activity = self.on_ai_activity.clone();
         if is_native_tab_id(&tab_id)
             && let Some(native) = self.native.clone()
         {
+            let process = self.process.clone();
             return Box::pin(async move {
-                native.execute_mcp_tool(&tab_id, &tool_name, &arguments).await
+                let res = native
+                    .execute_mcp_tool(&tab_id, &tool_name, &arguments)
+                    .await?;
+                if let Some(cb) = on_ai_activity {
+                    cb(build_ai_activity_event(
+                        true,
+                        Some(&native),
+                        &process,
+                        &tab_id,
+                        &tool_name,
+                        &arguments,
+                    ));
+                }
+                Ok(res)
             });
         }
         let process = self.process.clone();
@@ -188,8 +302,26 @@ impl McpBrowserExecutor for LiveMcpBrowserExecutor {
         let refs = Arc::clone(&self.refs);
         Box::pin(async move {
             let _mcp_guard = process.begin_mcp_call();
-            execute_live_browser_tool(&process, &security, &refs, &tab_id, &tool_name, &arguments)
-                .await
+            let res = execute_live_browser_tool(
+                &process,
+                &security,
+                &refs,
+                &tab_id,
+                &tool_name,
+                &arguments,
+            )
+            .await?;
+            if let Some(cb) = on_ai_activity {
+                cb(build_ai_activity_event(
+                    false,
+                    None,
+                    &process,
+                    &tab_id,
+                    &tool_name,
+                    &arguments,
+                ));
+            }
+            Ok(res)
         })
     }
 }
@@ -964,7 +1096,8 @@ async fn handle_mcp_jsonrpc(
                     "serverInfo": {
                         "name": BROWSER_MCP_SERVER_NAME,
                         "version": env!("CARGO_PKG_VERSION"),
-                    }
+                    },
+                    "instructions": BROWSER_MCP_SERVER_INSTRUCTIONS,
                 }
             })
         }
@@ -2007,6 +2140,12 @@ mod tests {
             .to_owned();
         let init_json: Value = r_init.json().await.unwrap();
         assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+        let instructions = init_json["result"]["instructions"]
+            .as_str()
+            .expect("initialize result must include routing instructions");
+        assert!(instructions.contains("anticode-browser"));
+        assert!(instructions.contains("browser_navigate"));
+        assert!(instructions.contains("subagent"));
 
         let r_get = client
             .get(&url)
@@ -2141,11 +2280,114 @@ mod tests {
             security,
             refs,
             ensure_browser: Arc::new(|| Box::pin(async { Ok(()) })),
+            on_ai_activity: None,
         };
         let err = executor
             .resolve_target_tab(Some("forged-nonexistent-tab"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("forged-nonexistent-tab"));
+    }
+
+    #[test]
+    fn should_reveal_browser_for_mcp_tool_classifies_all_13_tools() {
+        // Reveal-worthy visual/navigation/interaction tools
+        for tool in [
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_screenshot",
+        ] {
+            assert!(
+                should_reveal_browser_for_mcp_tool(tool, &json!({})),
+                "expected shouldReveal=true for {tool}"
+            );
+        }
+        assert!(should_reveal_browser_for_mcp_tool(
+            "browser_tabs",
+            &json!({ "action": "new", "url": "http://localhost:5173" })
+        ));
+        assert!(should_reveal_browser_for_mcp_tool(
+            "browser_tabs",
+            &json!({ "action": "select", "tabId": "nat-1" })
+        ));
+
+        // Silent read/inspect/wait/eval/close tools must NOT auto-reveal
+        for tool in [
+            "browser_state",
+            "browser_console",
+            "browser_network",
+            "browser_dom_query",
+            "browser_snapshot",
+            "browser_wait",
+            "browser_eval",
+        ] {
+            assert!(
+                !should_reveal_browser_for_mcp_tool(tool, &json!({})),
+                "expected shouldReveal=false for {tool}"
+            );
+        }
+        assert!(!should_reveal_browser_for_mcp_tool(
+            "browser_tabs",
+            &json!({ "action": "close", "tabId": "nat-1" })
+        ));
+        assert!(!should_reveal_browser_for_mcp_tool("browser_tabs", &json!({})));
+        assert!(!should_reveal_browser_for_mcp_tool("unknown_tool", &json!({})));
+
+        // Verify JSON serialization contract matches frontend BrowserAiActivityEvent
+        let payload = BrowserAiActivityEvent {
+            tool: "browser_navigate".to_owned(),
+            tab_id: "nat-abc".to_owned(),
+            session_key: "local::/repo::c1".to_owned(),
+            should_reveal: true,
+        };
+        let serialized = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "tool": "browser_navigate",
+                "tabId": "nat-abc",
+                "sessionKey": "local::/repo::c1",
+                "shouldReveal": true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn live_executor_emits_ai_activity_event_with_session_key_on_success() {
+        let tmp = std::env::temp_dir().join(format!("anticode-mcp-act-{}", Uuid::new_v4()));
+        let process = ChromeProcessManager::new(tmp.clone());
+        process.set_active_session("local::/demo::cascade-7");
+
+        let received = Arc::new(StdMutex::new(Vec::<BrowserAiActivityEvent>::new()));
+        let received_clone = Arc::clone(&received);
+        let executor = LiveMcpBrowserExecutor {
+            process,
+            native: None,
+            engine_mode: Arc::new(StdRwLock::new(BrowserEngineMode::Chrome)),
+            security: BrowserSecurityGuard::default(),
+            refs: Arc::new(SnapshotRefStore::default()),
+            ensure_browser: Arc::new(|| Box::pin(async { Ok(()) })),
+            on_ai_activity: Some(Arc::new(move |ev| {
+                received_clone.lock().unwrap().push(ev);
+            })),
+        };
+
+        // `browser_state` executes cleanly without needing a live Chrome binary and must emit
+        // a non-revealing AI activity event scoped to the active session.
+        let res = executor
+            .execute_tool("tab-demo".to_owned(), "browser_state".to_owned(), json!({}))
+            .await;
+        assert!(res.is_ok());
+
+        let events = received.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].tool, "browser_state");
+        assert_eq!(events[0].tab_id, "tab-demo");
+        assert_eq!(events[0].session_key, "local::/demo::cascade-7");
+        assert!(!events[0].should_reveal);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -93,6 +93,7 @@ export function ConfirmDialogHost(): JSX.Element {
         return (
           <dialog
             class="ag-modal ag-modal--sm ag-confirm-dialog"
+            data-ag-overlay="fullscreen"
             classList={{
               "is-danger": tone === "danger",
               "is-warn": tone === "warn",

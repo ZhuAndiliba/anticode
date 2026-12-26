@@ -1,6 +1,7 @@
 import type { HostPlatform } from "./hotkeys";
 
 export type BrowserMirrorMode = "auto" | "npmmirror" | "official" | "custom";
+export type BrowserEngineModeValue = "native" | "chrome";
 
 export type BrowserInstallStage =
   | "probing"
@@ -54,6 +55,10 @@ export function normalizeBrowserMirrorMode(raw?: string | null): BrowserMirrorMo
     return norm;
   }
   return "auto";
+}
+
+export function normalizeBrowserEngineMode(raw?: string | null): BrowserEngineModeValue {
+  return (raw ?? "").trim().toLowerCase() === "chrome" ? "chrome" : "native";
 }
 
 export function resolveBrowserSetupPhase(params: {

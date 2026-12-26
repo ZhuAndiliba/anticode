@@ -219,7 +219,7 @@ struct AppState {
     mobile_link: Arc<mobile_link::MobileLinkManager>,
     remote_workspace: Arc<remote_workspace::RemoteWorkspaceManager>,
     browser: Arc<browser::BrowserManager>,
-    hosts: Mutex<HashMap<String, Connection>>,
+    hosts: Arc<Mutex<HashMap<String, Connection>>>,
     workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
     conversations: Mutex<ConversationCache>,
@@ -617,6 +617,32 @@ async fn stop_subscription_for_host(state: &AppState, host: &str) {
     }
 }
 
+async fn is_host_session_still_current(
+    hosts: &Mutex<HashMap<String, Connection>>,
+    host: &str,
+    expected: &Arc<HostSession>,
+) -> bool {
+    if expected.remote.closed() {
+        return false;
+    }
+    let guard = hosts.lock().await;
+    matches!(
+        guard.get(host).map(|c| &c.phase),
+        Some(ConnectionPhase::Open(cur)) if Arc::ptr_eq(cur, expected)
+    )
+}
+
+async fn is_host_currently_open(
+    hosts: &Mutex<HashMap<String, Connection>>,
+    host: &str,
+) -> bool {
+    let guard = hosts.lock().await;
+    matches!(
+        guard.get(host).map(|c| &c.phase),
+        Some(ConnectionPhase::Open(cur)) if !cur.remote.closed()
+    )
+}
+
 async fn disconnect_host_internal(
     state: &AppState,
     host: &str,
@@ -739,11 +765,22 @@ async fn save_app_settings(
     state: State<'_, AppState>,
     settings: ssh::AppSettings,
 ) -> CommandResult<ssh::AppSettings> {
-    let _guard = state.draft_storage.lock().await;
-    let saved = state.ssh.save_settings(settings).await.map_err(error)?;
+    let saved = {
+        let _guard = state.draft_storage.lock().await;
+        state.ssh.save_settings(settings).await.map_err(error)?
+    };
     state
         .minimize_to_tray
         .store(saved.minimize_to_tray, Ordering::SeqCst);
+    let next_mode = browser::BrowserEngineMode::from_str_lossy(&saved.browser_engine_mode);
+    if state.browser.engine_mode() != next_mode {
+        state.browser.set_engine_mode(next_mode);
+        let status = state.browser.engine_status().await;
+        state.browser.emit_engine_changed(&status);
+        if status.native_supported || status.chrome_installed {
+            register_browser_mcp_for_connected_hosts(&state).await;
+        }
+    }
     Ok(saved)
 }
 
@@ -1072,13 +1109,47 @@ async fn switch_connected_version(
 
     match result {
         Ok(remote) => {
-            let mut hosts = state.hosts.lock().await;
-            let connection = hosts
-                .get_mut(host)
-                .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
-                .context("Host settings changed during the language server switch.")?;
-            connection.phase =
-                ConnectionPhase::Open(Arc::new(HostSession::new(remote, was_authorized)));
+            let prev_ls_port = previous.remote.local_ls_port();
+            let next_ls_port = remote.local_ls_port();
+            let new_session = Arc::new(HostSession::new(remote, was_authorized));
+            {
+                let mut hosts = state.hosts.lock().await;
+                let connection = hosts
+                    .get_mut(host)
+                    .filter(|connection| Arc::ptr_eq(&endpoint, &connection.endpoint))
+                    .context("Host settings changed during the language server switch.")?;
+                connection.phase = ConnectionPhase::Open(Arc::clone(&new_session));
+            }
+            if let Some(old_port) = prev_ls_port {
+                state.browser.unblock_local_port(old_port);
+            }
+            if let Some(new_port) = next_ls_port {
+                state.browser.block_local_port(new_port);
+            }
+            let browser_mgr = Arc::clone(&state.browser);
+            let hosts_ref = Arc::clone(&state.hosts);
+            let host_owned = host.to_owned();
+            tokio::spawn(async move {
+                if !is_host_session_still_current(&hosts_ref, &host_owned, &new_session).await {
+                    return;
+                }
+                if !browser_mgr.is_runtime_available().await {
+                    return;
+                }
+                if let Err(err) = browser_mgr
+                    .reregister_mcp_for_host(&target, &new_session.remote)
+                    .await
+                {
+                    logging::info(&format!(
+                        "browser MCP auto-registration after LS switch skipped/failed for host={host_owned}: {err:#}"
+                    ));
+                } else if !is_host_session_still_current(&hosts_ref, &host_owned, &new_session)
+                    .await
+                    && !is_host_currently_open(&hosts_ref, &host_owned).await
+                {
+                    browser_mgr.cleanup_host(&host_owned, None).await;
+                }
+            });
             Ok(())
         }
         Err(err) => {
@@ -1586,15 +1657,36 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         state.browser.block_local_port(ls_port);
     }
     let browser_mgr = Arc::clone(&state.browser);
+    let hosts_ref = Arc::clone(&state.hosts);
     let host_owned = host.to_owned();
     tokio::spawn(async move {
-        if let Err(err) = browser_mgr
+        if !is_host_session_still_current(&hosts_ref, &host_owned, &opened_session).await {
+            return;
+        }
+        if !browser_mgr.is_runtime_available().await {
+            return;
+        }
+        match browser_mgr
             .maybe_register_mcp_for_host(&target_for_browser, &opened_session.remote)
             .await
         {
-            logging::info(&format!(
-                "browser MCP lazy registration skipped/failed for host={host_owned}: {err:#}"
-            ));
+            Ok(true) => {
+                if !is_host_session_still_current(&hosts_ref, &host_owned, &opened_session).await
+                    && !is_host_currently_open(&hosts_ref, &host_owned).await
+                {
+                    browser_mgr.cleanup_host(&host_owned, None).await;
+                } else {
+                    logging::info(&format!(
+                        "browser MCP auto-registered for host={host_owned}"
+                    ));
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                logging::info(&format!(
+                    "browser MCP auto-registration skipped/failed for host={host_owned}: {err:#}"
+                ));
+            }
         }
     });
     Ok(())
@@ -6828,7 +6920,23 @@ async fn browser_engine_set(
 ) -> CommandResult<browser::BrowserEngineStatus> {
     let parsed = browser::BrowserEngineMode::from_str_lossy(&mode);
     state.browser.set_engine_mode(parsed);
+    {
+        let _guard = state.draft_storage.lock().await;
+        if let Ok(mut settings) = state.ssh.get_settings().await {
+            let normalized = parsed.as_str().to_owned();
+            if settings.browser_engine_mode != normalized {
+                settings.browser_engine_mode = normalized;
+                if let Err(err) = state.ssh.save_settings(settings).await {
+                    logging::info(&format!(
+                        "failed persisting browser_engine_mode={}: {err:#}",
+                        parsed.as_str()
+                    ));
+                }
+            }
+        }
+    }
     let status = state.browser.engine_status().await;
+    state.browser.emit_engine_changed(&status);
     if status.native_supported || status.chrome_installed {
         register_browser_mcp_for_connected_hosts(&state).await;
     }
@@ -6923,10 +7031,30 @@ async fn browser_profile_clear(
 }
 
 #[tauri::command]
+async fn browser_session_set(
+    state: State<'_, AppState>,
+    session_key: String,
+) -> CommandResult<browser::BrowserTabListView> {
+    Ok(state.browser.set_active_session(&session_key))
+}
+
+#[tauri::command]
+async fn browser_session_migrate(
+    state: State<'_, AppState>,
+    from_session_key: String,
+    to_session_key: String,
+) -> CommandResult<browser::BrowserTabListView> {
+    Ok(state
+        .browser
+        .migrate_session(&from_session_key, &to_session_key))
+}
+
+#[tauri::command]
 async fn browser_tab_list(
     state: State<'_, AppState>,
+    session_key: Option<String>,
 ) -> CommandResult<browser::BrowserTabListView> {
-    Ok(state.browser.list_tabs())
+    Ok(state.browser.list_tabs_for_session(session_key.as_deref()))
 }
 
 #[tauri::command]
@@ -6934,10 +7062,11 @@ async fn browser_tab_create(
     state: State<'_, AppState>,
     url: Option<String>,
     viewport: Option<browser::TabViewportInput>,
+    session_key: Option<String>,
 ) -> CommandResult<browser::BrowserTabView> {
     let tab = state
         .browser
-        .create_tab(url, viewport)
+        .create_tab_for_session(url, viewport, session_key)
         .await
         .map_err(error)?;
     register_browser_mcp_for_connected_hosts(&state).await;
@@ -7295,7 +7424,13 @@ fn main() {
     logging::init();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        // Disable opener's global JS click interceptor so embedded native browser child WebViews
+        // handle `<a target="_blank">` clicks natively via `on_new_window` instead of failing ACL.
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -7361,6 +7496,9 @@ fn main() {
             let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
             let browser_mgr = browser::BrowserManager::new(config_dir.clone(), ssh_store.clone());
             browser_mgr.attach_app_handle(app.handle().clone());
+            browser_mgr.set_engine_mode(browser::BrowserEngineMode::from_str_lossy(
+                &initial_settings.browser_engine_mode,
+            ));
             let window_state_mgr = Arc::new(window_state::WindowStateManager::load(
                 config_dir.clone(),
             ));
@@ -7408,7 +7546,7 @@ fn main() {
                 mobile_link: Arc::clone(&mobile_link_mgr),
                 remote_workspace: Arc::clone(&remote_ws_mgr),
                 browser: Arc::clone(&browser_mgr),
-                hosts: Mutex::new(HashMap::new()),
+                hosts: Arc::new(Mutex::new(HashMap::new())),
                 workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
                 conversations: Mutex::new(conversations),
@@ -7759,6 +7897,8 @@ fn main() {
             browser_runtime_cancel_install,
             browser_runtime_set_custom_path,
             browser_profile_clear,
+            browser_session_set,
+            browser_session_migrate,
             browser_tab_list,
             browser_tab_create,
             browser_tab_close,

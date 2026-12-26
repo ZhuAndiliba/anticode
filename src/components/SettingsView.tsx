@@ -1,4 +1,5 @@
-import { Channel, invoke } from "../lib/backend";
+import { listen } from "@tauri-apps/api/event";
+import { Channel, invoke, localInvoke, remoteSession } from "../lib/backend";
 import { macDragRegion } from "../lib/platform";
 import {
   AlertTriangle,
@@ -20,6 +21,7 @@ import {
   Flame,
   FolderInput,
   FolderOpen,
+  Globe,
   HardDrive,
   Keyboard,
   KeyRound,
@@ -89,8 +91,8 @@ import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
 import { SettingsNotificationsTab } from "./SettingsNotificationsTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
 import { SettingsRemoteWorkspaceTab } from "./SettingsRemoteWorkspaceTab";
-import { remoteSession } from "../lib/backend";
 import { SettingsShortcutsDataTab } from "./SettingsShortcutsDataTab";
+import { BrowserRuntimeSetupCard } from "./BrowserRuntimeSetupCard";
 import { pluginHost } from "../plugins/host";
 import { SlotHost } from "../plugins/SlotHost";
 import {
@@ -98,15 +100,26 @@ import {
   selectInactiveAppearancePlugins,
 } from "../lib/appearancePlugins";
 import { ThemeToggle } from "./ThemeToggle";
-import { Button, Badge, ICON_SIZE, Input } from "./ui";
+import { Button, Badge, Field, ICON_SIZE, Input } from "./ui";
 import { detectHostPlatform } from "../lib/hotkeys";
 import {
+  formatBrowserPlatformLabel,
+  normalizeBrowserEngineMode,
+  normalizeBrowserMirrorMode,
   platformBrowserExecutablePlaceholder,
   validateCustomBrowserPathDraft,
+  validateCustomMirrorBase,
+  validateDownloadProxy,
+  type BrowserMirrorMode,
 } from "../lib/browserRuntimeView";
-import type { BrowserRuntimeStatus } from "../types";
+import type {
+  BrowserEngineChangedEvent,
+  BrowserEngineMode,
+  BrowserEngineStatus,
+  BrowserRuntimeStatus,
+} from "../types";
 import "./SettingsView.css";
-import { settingsViewText as zh } from "../locales/zh-CN";
+import { browserPanelText as browserZh, settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
 import { isCompositionKey } from "../lib/composerKeyboard";
 import { hostKey } from "../lib/hostKey";
@@ -155,6 +168,7 @@ export type SettingsTab =
   | "plugins"
   | "mobile_link"
   | "remote_workspace"
+  | "browser"
   | "diagnostics"
   | "desktop_update"
   | "shortcuts_data";
@@ -183,9 +197,9 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "desktop-plugins", tab: "plugins", title: zh.settingsSearchIndexTitlePlugins, keywords: zh.settingsSearchIndexKeywordsPlugins },
   { id: "mobile-link", tab: "mobile_link", title: zh.settingsSearchIndexTitleMobileLink, keywords: zh.settingsSearchIndexKeywordsMobileLink },
   { id: "remote-workspace", tab: "remote_workspace", title: zh.settingsSearchIndexTitleRemoteWorkspace, keywords: zh.settingsSearchIndexKeywordsRemoteWorkspace },
+  { id: "browser-settings", tab: "browser", title: zh.settingsSearchIndexTitleBrowser, keywords: zh.settingsSearchIndexKeywordsBrowser },
   { id: "diagnostics", tab: "diagnostics", title: zh.settingsSearchIndexTitleDiagnostics, keywords: zh.settingsSearchIndexKeywordsDiagnostics },
   { id: "desktop-editor", tab: "desktop_update", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
-  { id: "desktop-browser", tab: "desktop_update", title: zh.settingsSearchIndexTitleBrowser, keywords: zh.settingsSearchIndexKeywordsBrowser },
   { id: "desktop-hidden", tab: "desktop_update", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
@@ -566,26 +580,165 @@ export function SettingsView(props: SettingsViewProps) {
   const [customResponseLangDraft, setCustomResponseLangDraft] = createSignal("");
   let customResponseLangInputRef: HTMLInputElement | undefined;
 
-  // Built-in browser custom executable path & cache maintenance
+  // Built-in browser engine, Chrome runtime, custom executable path & cache maintenance
+  const [browserEngineStatus, setBrowserEngineStatus] = createSignal<BrowserEngineStatus | null>(null);
+  const [browserStatus, setBrowserStatus] = createSignal<BrowserRuntimeStatus | null>(null);
+  const [browserProbing, setBrowserProbing] = createSignal(false);
+  const [browserRuntimeErr, setBrowserRuntimeErr] = createSignal<string | null>(null);
   const [browserPathDraft, setBrowserPathDraft] = createSignal(
     props.settings.browserCustomExecutablePath ?? "",
   );
-  const [browserStatus, setBrowserStatus] = createSignal<BrowserRuntimeStatus | null>(null);
-  const [browserBusy, setBrowserBusy] = createSignal<"save" | "browse" | "cache" | "reset" | null>(null);
+  const [browserMirrorDraft, setBrowserMirrorDraft] = createSignal<BrowserMirrorMode>(
+    normalizeBrowserMirrorMode(props.settings.browserMirrorMode),
+  );
+  const [browserCustomMirrorDraft, setBrowserCustomMirrorDraft] = createSignal(
+    props.settings.browserCustomMirrorBase ?? "",
+  );
+  const [browserDownloadProxyDraft, setBrowserDownloadProxyDraft] = createSignal(
+    props.settings.browserDownloadProxy ?? "",
+  );
+  const [browserMirrorFoldOpen, setBrowserMirrorFoldOpen] = createSignal(false);
+  const [browserBusy, setBrowserBusy] = createSignal<
+    "engine" | "save" | "browse" | "mirror" | "cache" | "reset" | "recheck" | null
+  >(null);
+  const [browserEngineFeedback, setBrowserEngineFeedback] = createSignal<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
   const [browserPathErr, setBrowserPathErr] = createSignal("");
   const [browserPathNotice, setBrowserPathNotice] = createSignal("");
+  const [browserDataErr, setBrowserDataErr] = createSignal("");
+  const [browserDataNotice, setBrowserDataNotice] = createSignal("");
   const hostPlatform = detectHostPlatform();
+
+  const effectiveBrowserEngineMode = createMemo<BrowserEngineMode>(() => {
+    const st = browserEngineStatus();
+    if (st) return st.mode;
+    return normalizeBrowserEngineMode(props.settings.browserEngineMode);
+  });
+
+  const browserMirrorValidation = createMemo(() =>
+    validateCustomMirrorBase(browserCustomMirrorDraft()),
+  );
+  const browserProxyValidation = createMemo(() =>
+    validateDownloadProxy(browserDownloadProxyDraft()),
+  );
 
   createEffect(() => {
     setBrowserPathDraft(props.settings.browserCustomExecutablePath ?? "");
+    setBrowserMirrorDraft(normalizeBrowserMirrorMode(props.settings.browserMirrorMode));
+    setBrowserCustomMirrorDraft(props.settings.browserCustomMirrorBase ?? "");
+    setBrowserDownloadProxyDraft(props.settings.browserDownloadProxy ?? "");
+  });
+
+  async function refreshBrowserSettingsStatus() {
+    setBrowserProbing(true);
+    setBrowserRuntimeErr(null);
+    const [engineRes, runtimeRes] = await Promise.allSettled([
+      localInvoke<BrowserEngineStatus>("browser_engine_status"),
+      invoke<BrowserRuntimeStatus>("browser_runtime_status"),
+    ]);
+    if (engineRes.status === "fulfilled") {
+      setBrowserEngineStatus(engineRes.value);
+    }
+    if (runtimeRes.status === "fulfilled") {
+      setBrowserStatus(runtimeRes.value);
+    } else {
+      setBrowserRuntimeErr(
+        runtimeRes.reason instanceof Error ? runtimeRes.reason.message : String(runtimeRes.reason),
+      );
+    }
+    setBrowserProbing(false);
+  }
+
+  createEffect(() => {
+    if (activeTab() !== "browser") return;
+    // Also re-probe when remote workspace connection changes while on the browser tab
+    remoteSession();
+    void refreshBrowserSettingsStatus();
   });
 
   createEffect(() => {
-    if (activeTab() !== "desktop_update") return;
-    void invoke<BrowserRuntimeStatus>("browser_runtime_status")
-      .then((st) => setBrowserStatus(st))
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<BrowserEngineChangedEvent>("browser-engine-changed", (event) => {
+      if (disposed || !event.payload) return;
+      if (event.payload.status) {
+        setBrowserEngineStatus(event.payload.status);
+      } else {
+        setBrowserEngineStatus((prev) =>
+          prev ? { ...prev, mode: normalizeBrowserEngineMode(event.payload.mode) } : prev,
+        );
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
       .catch(() => {});
+    onCleanup(() => {
+      disposed = true;
+      unlisten?.();
+    });
   });
+
+  async function handleSwitchBrowserEngine(nextMode: BrowserEngineMode) {
+    if (browserBusy() || savingSettings()) return;
+    if (nextMode === "native" && browserEngineStatus()?.nativeSupported === false) return;
+    if (nextMode === effectiveBrowserEngineMode()) return;
+    setBrowserBusy("engine");
+    setBrowserEngineFeedback(null);
+    try {
+      const updated = await localInvoke<BrowserEngineStatus>("browser_engine_set", {
+        mode: nextMode,
+      });
+      setBrowserEngineStatus(updated);
+      await updateSettings({ browserEngineMode: updated.mode });
+      setBrowserEngineFeedback({
+        kind: "success",
+        text: zh.browserEngineSwitched(updated.mode),
+      });
+    } catch (err) {
+      setBrowserEngineFeedback({
+        kind: "error",
+        text: zh.browserEngineSwitchErr(err instanceof Error ? err.message : String(err)),
+      });
+    } finally {
+      setBrowserBusy(null);
+    }
+  }
+
+  async function handleSaveBrowserMirrorPrefs(patch?: {
+    browserMirrorMode?: BrowserMirrorMode;
+    browserCustomMirrorBase?: string;
+    browserDownloadProxy?: string;
+  }) {
+    if (patch) {
+      await updateSettings(patch);
+      return;
+    }
+    if (browserBusy() || savingSettings()) return;
+    const baseCheck = validateCustomMirrorBase(browserCustomMirrorDraft());
+    const proxyCheck = validateDownloadProxy(browserDownloadProxyDraft());
+    if (!baseCheck.valid || !proxyCheck.valid) return;
+    setBrowserBusy("mirror");
+    setBrowserPathErr("");
+    setBrowserPathNotice("");
+    try {
+      await updateSettings({
+        browserMirrorMode: browserMirrorDraft(),
+        browserCustomMirrorBase: baseCheck.trimmed,
+        browserDownloadProxy: proxyCheck.trimmed,
+      });
+      setBrowserPathNotice(zh.browserRuntimePrefsSaved);
+    } catch (err) {
+      setBrowserPathErr(
+        zh.browserRuntimePrefsSaveErr(err instanceof Error ? err.message : String(err)),
+      );
+    } finally {
+      setBrowserBusy(null);
+    }
+  }
 
   async function handleBrowseCustomBrowserPath() {
     if (!nativeDialogAvailable || remoteSession()?.connected || browserBusy()) return;
@@ -621,6 +774,9 @@ export function SettingsView(props: SettingsViewProps) {
       });
       await updateSettings({ browserCustomExecutablePath: validation.trimmed });
       setBrowserStatus(updatedStatus);
+      void localInvoke<BrowserEngineStatus>("browser_engine_status")
+        .then((st) => setBrowserEngineStatus(st))
+        .catch(() => {});
       setBrowserPathNotice(
         validation.trimmed ? zh.browserCustomPathSaved : zh.browserCustomPathCleared,
       );
@@ -643,15 +799,18 @@ export function SettingsView(props: SettingsViewProps) {
       if (!ok) return;
     }
     setBrowserBusy(mode === "cache" ? "cache" : "reset");
-    setBrowserPathErr("");
-    setBrowserPathNotice("");
+    setBrowserDataErr("");
+    setBrowserDataNotice("");
     try {
-      await invoke("browser_profile_clear", { mode });
-      setBrowserPathNotice(
+      await localInvoke("browser_profile_clear", { mode });
+      if (remoteSession()?.connected) {
+        await invoke("browser_profile_clear", { mode });
+      }
+      setBrowserDataNotice(
         mode === "cache" ? zh.browserClearCacheDone : zh.browserResetProfileDone,
       );
     } catch (err) {
-      setBrowserPathErr(zh.browserProfileClearErr(err instanceof Error ? err.message : String(err)));
+      setBrowserDataErr(zh.browserProfileClearErr(err instanceof Error ? err.message : String(err)));
     } finally {
       setBrowserBusy(null);
     }
@@ -1697,6 +1856,16 @@ export function SettingsView(props: SettingsViewProps) {
             <Show when={remoteSession()?.connected}>
               <span class="settings-nav-count">连</span>
             </Show>
+          </button>
+          <button
+            type="button"
+            class="settings-nav-item"
+            classList={{ active: activeTab() === "browser" }}
+            aria-current={activeTab() === "browser" ? "page" : undefined}
+            onClick={() => setActiveTab("browser")}
+          >
+            <Globe size={ICON_SIZE.sm} />
+            <span>{zh.spanBrowser}</span>
           </button>
           <button
             type="button"
@@ -4108,6 +4277,444 @@ export function SettingsView(props: SettingsViewProps) {
             />
           </Show>
 
+          {/* TAB 8: 内置浏览器 */}
+          <Show when={activeTab() === "browser"}>
+            <section class="settings-section">
+              <div class="settings-section-head">
+                <div>
+                  <h2>{zh.spanBrowser}</h2>
+                  <p>{zh.browserSettingsDesc}</p>
+                </div>
+                <Show when={settingsSavedHint()}>
+                  <span class="saved-indicator">
+                    <Check size={ICON_SIZE.sm} />
+                    {settingsSavedHint()}
+                  </span>
+                </Show>
+              </div>
+
+              <Show when={settingsError()}>
+                <div class="settings-banner error" role="alert">
+                  <span>{settingsError()}</span>
+                </div>
+              </Show>
+
+              {/* 分区 1：浏览引擎（原生 vs Chrome 切换） */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Globe size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.browserEngineSectionTitle}</h3>
+                      <p>{zh.browserEngineSectionDesc}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="data-dir-options" role="radiogroup" aria-label={zh.browserEngineRadioAria}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveBrowserEngineMode() === "native"}
+                    class="data-dir-option"
+                    classList={{ active: effectiveBrowserEngineMode() === "native" }}
+                    disabled={
+                      savingSettings() ||
+                      browserBusy() === "engine" ||
+                      browserEngineStatus()?.nativeSupported === false
+                    }
+                    onClick={() => void handleSwitchBrowserEngine("native")}
+                  >
+                    <div class="data-dir-option-head">
+                      <strong>{zh.browserEngineNativeTitle}</strong>
+                      <Show
+                        when={browserEngineStatus()?.nativeSupported !== false}
+                        fallback={<Badge tone="warn">{zh.browserEngineNativeUnsupportedBadge}</Badge>}
+                      >
+                        <Badge tone={effectiveBrowserEngineMode() === "native" ? "success" : "muted"}>
+                          {zh.browserEngineNativeReady(
+                            browserEngineStatus()?.nativeEngineLabel || browserZh.engineNativeShort,
+                          )}
+                        </Badge>
+                      </Show>
+                    </div>
+                    <span>
+                      {browserEngineStatus()?.nativeSupported === false
+                        ? zh.browserEngineNativeUnsupported
+                        : zh.browserEngineNativeDesc}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveBrowserEngineMode() === "chrome"}
+                    class="data-dir-option"
+                    classList={{ active: effectiveBrowserEngineMode() === "chrome" }}
+                    disabled={savingSettings() || browserBusy() === "engine"}
+                    onClick={() => void handleSwitchBrowserEngine("chrome")}
+                  >
+                    <div class="data-dir-option-head">
+                      <strong>{zh.browserEngineChromeTitle}</strong>
+                      <Show
+                        when={browserStatus()?.installed || browserEngineStatus()?.chromeInstalled}
+                        fallback={<Badge tone="muted">{zh.browserEngineChromeMissingBadge}</Badge>}
+                      >
+                        <Badge tone="success">
+                          {zh.browserEngineChromeInstalledBadge(browserStatus()?.version)}
+                        </Badge>
+                      </Show>
+                    </div>
+                    <span>{zh.browserEngineChromeDesc}</span>
+                  </button>
+                </div>
+
+                <Show when={browserEngineFeedback()}>
+                  {(fb) => (
+                    <p
+                      class="settings-browser-feedback"
+                      classList={{
+                        "is-success": fb().kind === "success",
+                        "is-error": fb().kind === "error",
+                      }}
+                      role={fb().kind === "error" ? "alert" : "status"}
+                    >
+                      {fb().text}
+                    </p>
+                  )}
+                </Show>
+              </div>
+
+              {/* 分区 2：Chrome 调试内核（下载、镜像源与自定义路径） */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <Download size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.browserRuntimeSectionTitle}</h3>
+                      <p>{zh.browserRuntimeSectionDesc}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <Show
+                  when={browserStatus()?.installed}
+                  fallback={
+                    <BrowserRuntimeSetupCard
+                      embedded={true}
+                      status={browserStatus()}
+                      probing={browserProbing()}
+                      error={browserRuntimeErr()}
+                      remoteHostName={remoteSession()?.connected ? remoteSession()!.hostName : null}
+                      mirrorMode={normalizeBrowserMirrorMode(props.settings.browserMirrorMode)}
+                      customMirrorBase={props.settings.browserCustomMirrorBase ?? ""}
+                      downloadProxy={props.settings.browserDownloadProxy ?? ""}
+                      onSaveMirrorPrefs={(patch) => void handleSaveBrowserMirrorPrefs(patch)}
+                      onRefreshStatus={refreshBrowserSettingsStatus}
+                      onInstalled={async (updated) => {
+                        setBrowserStatus(updated);
+                        await refreshBrowserSettingsStatus();
+                      }}
+                    />
+                  }
+                >
+                  <div class="settings-browser-installed-card">
+                    <div class="settings-browser-installed-head">
+                      <div class="settings-browser-installed-meta">
+                        <CheckCircle2 size={ICON_SIZE.sm} class="settings-browser-installed-icon" />
+                        <strong>{zh.browserRuntimeInstalledTitle}</strong>
+                        <Show when={browserStatus()?.version}>
+                          {(ver) => <Badge tone="success">v{ver()}</Badge>}
+                        </Show>
+                        <Badge tone="muted">
+                          {browserStatus()?.source === "custom"
+                            ? zh.browserRuntimeSourceCustom
+                            : zh.browserRuntimeSourceManaged}
+                        </Badge>
+                        <Show when={browserStatus()?.sizeBytes}>
+                          {(sz) => <Badge tone="muted">{formatBytes(sz())}</Badge>}
+                        </Show>
+                        <Show when={browserStatus()?.platform}>
+                          {(plat) => <Badge tone="muted">{formatBrowserPlatformLabel(plat())}</Badge>}
+                        </Show>
+                        <Show when={remoteSession()?.connected}>
+                          <Badge tone="accent">
+                            {zh.browserCustomPathRemoteScope(remoteSession()!.hostName)}
+                          </Badge>
+                        </Show>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={browserProbing()}
+                        disabled={browserProbing() || browserBusy() !== null}
+                        onClick={() => void refreshBrowserSettingsStatus()}
+                      >
+                        <RefreshCw size={ICON_SIZE.xs} />
+                        {browserZh.setupRecheckBtn}
+                      </Button>
+                    </div>
+                    <Show when={browserStatus()?.executablePath}>
+                      {(exePath) => (
+                        <code class="settings-browser-exe-path" title={exePath()}>
+                          {exePath()}
+                        </code>
+                      )}
+                    </Show>
+
+                    <div class="settings-browser-mirror-fold">
+                      <button
+                        type="button"
+                        class="brs-advanced-toggle"
+                        aria-expanded={browserMirrorFoldOpen()}
+                        onClick={() => setBrowserMirrorFoldOpen((v) => !v)}
+                      >
+                        <Show when={browserMirrorFoldOpen()} fallback={<ChevronRight size={ICON_SIZE.xs} />}>
+                          <ChevronDown size={ICON_SIZE.xs} />
+                        </Show>
+                        <span>{zh.browserRuntimeMirrorToggle}</span>
+                      </button>
+                      <Show when={browserMirrorFoldOpen()}>
+                        <div class="brs-advanced-fields">
+                          <div class="brs-mirror-block">
+                            <span class="brs-mirror-label">{browserZh.setupMirrorLabel}</span>
+                            <div
+                              class="brs-mirror-pills"
+                              role="radiogroup"
+                              aria-label={browserZh.setupMirrorLabel}
+                            >
+                              <For
+                                each={[
+                                  { value: "auto" as const, label: browserZh.setupMirrorAuto },
+                                  { value: "npmmirror" as const, label: browserZh.setupMirrorNpmmirror },
+                                  { value: "official" as const, label: browserZh.setupMirrorOfficial },
+                                  { value: "custom" as const, label: browserZh.setupMirrorCustom },
+                                ]}
+                              >
+                                {(opt) => (
+                                  <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={browserMirrorDraft() === opt.value}
+                                    class="brs-mirror-btn"
+                                    classList={{ "is-active": browserMirrorDraft() === opt.value }}
+                                    disabled={savingSettings() || browserBusy() !== null}
+                                    onClick={() => setBrowserMirrorDraft(opt.value)}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                )}
+                              </For>
+                            </div>
+                          </div>
+                          <Field
+                            label={browserZh.setupCustomMirrorLabel}
+                            hint={browserZh.setupCustomMirrorHint}
+                            error={
+                              !browserMirrorValidation().valid
+                                ? "请输入有效的 http:// 或 https:// 地址"
+                                : undefined
+                            }
+                          >
+                            <Input
+                              size="sm"
+                              placeholder={browserZh.setupCustomMirrorPlaceholder}
+                              value={browserCustomMirrorDraft()}
+                              invalid={!browserMirrorValidation().valid}
+                              disabled={savingSettings() || browserBusy() !== null}
+                              onInput={(e) => setBrowserCustomMirrorDraft(e.currentTarget.value)}
+                            />
+                          </Field>
+                          <Field
+                            label={browserZh.setupProxyLabel}
+                            hint={browserZh.setupProxyHint}
+                            error={
+                              !browserProxyValidation().valid
+                                ? "仅支持 http://、https://、socks5:// 或 socks5h://"
+                                : undefined
+                            }
+                          >
+                            <Input
+                              size="sm"
+                              placeholder={browserZh.setupProxyPlaceholder}
+                              value={browserDownloadProxyDraft()}
+                              invalid={!browserProxyValidation().valid}
+                              disabled={savingSettings() || browserBusy() !== null}
+                              onInput={(e) => setBrowserDownloadProxyDraft(e.currentTarget.value)}
+                            />
+                          </Field>
+                          <div class="settings-browser-mirror-actions">
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={browserBusy() === "mirror"}
+                              disabled={
+                                savingSettings() ||
+                                browserBusy() !== null ||
+                                !browserMirrorValidation().valid ||
+                                !browserProxyValidation().valid
+                              }
+                              onClick={() => void handleSaveBrowserMirrorPrefs()}
+                            >
+                              {commonText.save}
+                            </Button>
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
+                  </div>
+                </Show>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row settings-browser-row" id="settings-browser-custom-path">
+                  <div class="general-setting-info">
+                    <div class="settings-browser-heading">
+                      <strong>{zh.browserCustomPathLabel}</strong>
+                      <Show
+                        when={(props.settings.browserCustomExecutablePath ?? "").trim()}
+                        fallback={
+                          <Badge tone="muted">{zh.browserCustomPathBadgeDefault}</Badge>
+                        }
+                      >
+                        <Badge
+                          tone={
+                            browserStatus()?.customPathValid === false ? "danger" : "success"
+                          }
+                        >
+                          {browserStatus()?.customPathValid === false
+                            ? zh.browserCustomPathBadgeInvalid
+                            : zh.browserCustomPathBadgeCustom}
+                        </Badge>
+                      </Show>
+                      <Show when={remoteSession()?.connected}>
+                        <Badge tone="accent">
+                          {zh.browserCustomPathRemoteScope(remoteSession()!.hostName)}
+                        </Badge>
+                      </Show>
+                    </div>
+                    <p>{zh.browserCustomPathDesc}</p>
+                    <Show when={browserPathErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-error" role="alert">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                    <Show when={browserPathNotice() && !browserPathErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-success" role="status">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="settings-browser-path-controls">
+                    <Input
+                      size="md"
+                      class="settings-browser-path-input"
+                      aria-label={zh.browserCustomPathLabel}
+                      placeholder={platformBrowserExecutablePlaceholder(hostPlatform)}
+                      value={browserPathDraft()}
+                      disabled={savingSettings() || browserBusy() !== null}
+                      onInput={(e) => {
+                        setBrowserPathDraft(e.currentTarget.value);
+                        if (browserPathErr()) setBrowserPathErr("");
+                      }}
+                    />
+                    <Show when={!remoteSession()?.connected}>
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                        disabled={!nativeDialogAvailable || browserBusy() !== null}
+                        loading={browserBusy() === "browse"}
+                        onClick={() => void handleBrowseCustomBrowserPath()}
+                      >
+                        <FolderOpen size={ICON_SIZE.sm} />
+                        {commonText.browse}
+                      </Button>
+                    </Show>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      loading={browserBusy() === "save"}
+                      disabled={savingSettings() || browserBusy() !== null}
+                      onClick={() => void handleSaveCustomBrowserPath(browserPathDraft())}
+                    >
+                      {commonText.save}
+                    </Button>
+                    <Show when={(props.settings.browserCustomExecutablePath ?? "").trim()}>
+                      <Button
+                        variant="ghost"
+                        size="md"
+                        disabled={savingSettings() || browserBusy() !== null}
+                        onClick={() => void handleSaveCustomBrowserPath(null)}
+                      >
+                        {commonText.clear}
+                      </Button>
+                    </Show>
+                  </div>
+                </div>
+              </div>
+
+              {/* 分区 3：缓存与浏览数据 */}
+              <div class="settings-card">
+                <div class="settings-card-head">
+                  <div class="settings-card-title">
+                    <HardDrive size={ICON_SIZE.md} />
+                    <div>
+                      <h3>{zh.browserDataSectionTitle}</h3>
+                      <p>{zh.browserDataSectionDesc}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.browserDataLabel}</strong>
+                    <p>{zh.browserDataDesc}</p>
+                    <Show when={browserDataErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-error" role="alert">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                    <Show when={browserDataNotice() && !browserDataErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-success" role="status">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="settings-browser-data-actions">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={browserBusy() === "cache"}
+                      disabled={browserBusy() !== null}
+                      onClick={() => void handleBrowserProfileClear("cache")}
+                    >
+                      {zh.browserClearCacheBtn}
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      loading={browserBusy() === "reset"}
+                      disabled={browserBusy() !== null}
+                      onClick={() => void handleBrowserProfileClear("all")}
+                    >
+                      <Trash2 size={ICON_SIZE.xs} />
+                      {zh.browserResetProfileBtn}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </Show>
+
           {/* TAB 8: 运行诊断 */}
           <Show when={activeTab() === "diagnostics"}>
             <section class="settings-section settings-section-wide">
@@ -4230,128 +4837,6 @@ export function SettingsView(props: SettingsViewProps) {
                     />
                     <span class="switch-slider" />
                   </label>
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-row settings-browser-row" id="settings-browser-custom-path">
-                  <div class="general-setting-info">
-                    <div class="settings-browser-heading">
-                      <strong>{zh.browserCustomPathLabel}</strong>
-                      <Show
-                        when={(props.settings.browserCustomExecutablePath ?? "").trim()}
-                        fallback={
-                          <Badge tone="muted">{zh.browserCustomPathBadgeDefault}</Badge>
-                        }
-                      >
-                        <Badge
-                          tone={
-                            browserStatus()?.customPathValid === false ? "danger" : "success"
-                          }
-                        >
-                          {browserStatus()?.customPathValid === false
-                            ? zh.browserCustomPathBadgeInvalid
-                            : zh.browserCustomPathBadgeCustom}
-                        </Badge>
-                      </Show>
-                      <Show when={remoteSession()?.connected}>
-                        <Badge tone="accent">
-                          {zh.browserCustomPathRemoteScope(remoteSession()!.hostName)}
-                        </Badge>
-                      </Show>
-                    </div>
-                    <p>{zh.browserCustomPathDesc}</p>
-                    <Show when={browserPathErr()}>
-                      {(msg) => (
-                        <p class="settings-browser-feedback is-error" role="alert">
-                          {msg()}
-                        </p>
-                      )}
-                    </Show>
-                    <Show when={browserPathNotice() && !browserPathErr()}>
-                      {(msg) => (
-                        <p class="settings-browser-feedback is-success" role="status">
-                          {msg()}
-                        </p>
-                      )}
-                    </Show>
-                  </div>
-                  <div class="settings-browser-path-controls">
-                    <Input
-                      size="md"
-                      class="settings-browser-path-input"
-                      aria-label={zh.browserCustomPathLabel}
-                      placeholder={platformBrowserExecutablePlaceholder(hostPlatform)}
-                      value={browserPathDraft()}
-                      disabled={savingSettings() || browserBusy() !== null}
-                      onInput={(e) => {
-                        setBrowserPathDraft(e.currentTarget.value);
-                        if (browserPathErr()) setBrowserPathErr("");
-                      }}
-                    />
-                    <Show when={!remoteSession()?.connected}>
-                      <Button
-                        variant="secondary"
-                        size="md"
-                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
-                        disabled={!nativeDialogAvailable || browserBusy() !== null}
-                        loading={browserBusy() === "browse"}
-                        onClick={() => void handleBrowseCustomBrowserPath()}
-                      >
-                        <FolderOpen size={ICON_SIZE.sm} />
-                        {commonText.browse}
-                      </Button>
-                    </Show>
-                    <Button
-                      variant="primary"
-                      size="md"
-                      loading={browserBusy() === "save"}
-                      disabled={savingSettings() || browserBusy() !== null}
-                      onClick={() => void handleSaveCustomBrowserPath(browserPathDraft())}
-                    >
-                      {commonText.save}
-                    </Button>
-                    <Show when={(props.settings.browserCustomExecutablePath ?? "").trim()}>
-                      <Button
-                        variant="ghost"
-                        size="md"
-                        disabled={savingSettings() || browserBusy() !== null}
-                        onClick={() => void handleSaveCustomBrowserPath(null)}
-                      >
-                        {commonText.clear}
-                      </Button>
-                    </Show>
-                  </div>
-                </div>
-
-                <div class="general-divider" />
-
-                <div class="general-setting-row">
-                  <div class="general-setting-info">
-                    <strong>{zh.browserDataLabel}</strong>
-                    <p>{zh.browserDataDesc}</p>
-                  </div>
-                  <div class="settings-browser-data-actions">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={browserBusy() === "cache"}
-                      disabled={browserBusy() !== null}
-                      onClick={() => void handleBrowserProfileClear("cache")}
-                    >
-                      {zh.browserClearCacheBtn}
-                    </Button>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      loading={browserBusy() === "reset"}
-                      disabled={browserBusy() !== null}
-                      onClick={() => void handleBrowserProfileClear("all")}
-                    >
-                      <Trash2 size={ICON_SIZE.xs} />
-                      {zh.browserResetProfileBtn}
-                    </Button>
-                  </div>
                 </div>
               </div>
 

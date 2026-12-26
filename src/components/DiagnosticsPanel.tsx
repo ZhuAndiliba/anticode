@@ -1507,6 +1507,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       >
         <div
           class="diag-modal-backdrop"
+          data-ag-overlay="fullscreen"
           role="dialog"
           aria-modal="true"
           aria-label={zh.strong}

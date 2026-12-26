@@ -413,6 +413,7 @@ export function AppUpdater(
         </button>
         <dialog
           class="dialog"
+          data-ag-overlay="fullscreen"
           ref={dialog}
           onClose={() => {
             const trigger = dialogTrigger;

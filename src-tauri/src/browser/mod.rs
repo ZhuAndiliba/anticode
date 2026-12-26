@@ -40,17 +40,22 @@ use std::{
     },
     time::Duration,
 };
+use tauri::Emitter as _;
 use tokio::{sync::Mutex, task::AbortHandle};
 
-pub use mcp_server::{BrowserMcpServer, LiveMcpBrowserExecutor, SnapshotRefStore};
+pub use mcp_server::{
+    BROWSER_MCP_SERVER_INSTRUCTIONS, BrowserAiActivityEvent, BrowserMcpServer,
+    LiveMcpBrowserExecutor, SnapshotRefStore, should_reveal_browser_for_mcp_tool,
+};
 pub use native_webview::{
     BrowserEngineMode, BrowserEngineStatus, NativeBounds, NativeWebviewManager, is_native_tab_id,
     native_engine_platform_label,
 };
 pub use process::{
-    BrowserLifecycleState, BrowserTabInfo, ChromeProcessManager, ConsoleEntry, DevtoolsEvent,
-    KeyDispatchInput, MouseDispatchInput, NetworkBodyResult, NetworkEntry, ProfileClearMode,
-    ProfileClearResult, RawScreencastFrame, ViewportSpec,
+    BrowserLifecycleState, BrowserTabInfo, ChromeProcessManager, ConsoleEntry,
+    DEFAULT_BROWSER_SESSION_KEY, DevtoolsEvent, KeyDispatchInput, MouseDispatchInput,
+    NetworkBodyResult, NetworkEntry, ProfileClearMode, ProfileClearResult, RawScreencastFrame,
+    ViewportSpec, normalize_session_key,
 };
 pub use runtime::{
     BrowserInstallProgress, BrowserMirrorMode, BrowserRuntimeManager, BrowserRuntimeOptions,
@@ -84,6 +89,8 @@ pub struct BrowserTabView {
     pub mobile: bool,
     pub active: bool,
     pub ai_controlling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,11 +226,13 @@ pub fn parse_quality_preset(raw: Option<&str>) -> StreamQualityPreset {
 /// Strictly lazy at startup: creating `BrowserManager` spawns zero Chrome processes, binds zero
 /// MCP ports, and touches zero `mcp_config.json` files.
 pub struct BrowserManager {
+    app: Arc<StdRwLock<Option<tauri::AppHandle>>>,
     ssh: SshStore,
     runtime: Arc<BrowserRuntimeManager>,
     process: ChromeProcessManager,
     native: Arc<NativeWebviewManager>,
     engine_mode: Arc<StdRwLock<BrowserEngineMode>>,
+    active_session_key: StdRwLock<String>,
     screencast: Arc<BrowserScreencastHub>,
     security: BrowserSecurityGuard,
     blocked_ports: BlockedLocalPorts,
@@ -261,6 +270,7 @@ impl BrowserManager {
         );
         let engine_mode = Arc::new(StdRwLock::new(BrowserEngineMode::Native));
         let refs = Arc::new(SnapshotRefStore::default());
+        let app_handle: Arc<StdRwLock<Option<tauri::AppHandle>>> = Arc::new(StdRwLock::new(None));
 
         // Wire CDP screencast frames directly into the drop-oldest multi-subscriber hub.
         {
@@ -304,6 +314,15 @@ impl BrowserManager {
             })
         });
 
+        let app_for_activity = Arc::clone(&app_handle);
+        let on_ai_activity: mcp_server::AiActivityCallback = Arc::new(move |ev| {
+            if let Ok(guard) = app_for_activity.read()
+                && let Some(app) = guard.as_ref()
+            {
+                let _ = app.emit("browser-ai-activity", &ev);
+            }
+        });
+
         let executor = Arc::new(LiveMcpBrowserExecutor {
             process: process.clone(),
             native: Some(Arc::clone(&native)),
@@ -311,6 +330,7 @@ impl BrowserManager {
             security: security.clone(),
             refs: Arc::clone(&refs),
             ensure_browser,
+            on_ai_activity: Some(on_ai_activity),
         });
         let mcp_server = Arc::new(BrowserMcpServer::new(executor, control_lock.clone()));
         let mcp_for_tunnel = Arc::clone(&mcp_server);
@@ -326,11 +346,13 @@ impl BrowserManager {
         ));
 
         Arc::new(Self {
+            app: app_handle,
             ssh,
             runtime,
             process,
             native,
             engine_mode,
+            active_session_key: StdRwLock::new(DEFAULT_BROWSER_SESSION_KEY.to_owned()),
             screencast,
             security,
             blocked_ports,
@@ -348,6 +370,9 @@ impl BrowserManager {
     }
 
     pub fn attach_app_handle(&self, app: tauri::AppHandle) {
+        if let Ok(mut g) = self.app.write() {
+            *g = Some(app.clone());
+        }
         self.native.attach_app_handle(app);
     }
 
@@ -376,6 +401,20 @@ impl BrowserManager {
             native_supported: self.native.is_supported(),
             native_engine_label: native_engine_platform_label().to_owned(),
             chrome_installed: self.is_chrome_runtime_available().await,
+        }
+    }
+
+    pub fn emit_engine_changed(&self, status: &BrowserEngineStatus) {
+        if let Ok(guard) = self.app.read()
+            && let Some(app) = guard.as_ref()
+        {
+            let _ = app.emit(
+                "browser-engine-changed",
+                json!({
+                    "mode": status.mode.as_str(),
+                    "status": status,
+                }),
+            );
         }
     }
 
@@ -468,8 +507,12 @@ impl BrowserManager {
 
     pub async fn profile_clear(&self, mode: &str) -> Result<ProfileClearResult> {
         let parsed = ProfileClearMode::from_str_strict(mode)?;
-        let _ = self.native.clear_browsing_data(parsed).await;
-        let res = self.process.clear_profile(parsed).await?;
+        let native_res = self.native.clear_browsing_data(parsed).await.ok();
+        let mut res = self.process.clear_profile(parsed).await?;
+        if let Some(nat) = native_res {
+            res.cleared_bytes = res.cleared_bytes.saturating_add(nat.cleared_bytes);
+            res.remaining_bytes = res.remaining_bytes.saturating_add(nat.remaining_bytes);
+        }
         self.clear_tracked_cdp_port().await;
         Ok(res)
     }
@@ -545,6 +588,19 @@ impl BrowserManager {
         Ok(true)
     }
 
+    /// Re-registers the built-in browser HTTP MCP into a freshly restarted/switched host LS
+    /// without tearing down unrelated user SSH forward tunnels.
+    pub async fn reregister_mcp_for_host(
+        &self,
+        target: &ResolvedTarget,
+        remote: &Remote,
+    ) -> Result<bool> {
+        self.tunnel
+            .unregister_mcp_for_host(&target.host.alias, None)
+            .await;
+        self.maybe_register_mcp_for_host(target, remote).await
+    }
+
     /// Unregisters MCP binding and tears down any SSH forward tunnels for a disconnecting host.
     pub async fn cleanup_host(&self, host_alias: &str, remote: Option<&Remote>) {
         self.tunnel.unregister_mcp_for_host(host_alias, remote).await;
@@ -587,16 +643,127 @@ impl BrowserManager {
             mobile: info.mobile,
             active,
             ai_controlling,
+            session_key: info.session_key,
         }
     }
 
-    /// Returns currently open tabs for a specific engine without waking Chrome.
-    pub fn list_tabs_for_engine(&self, engine: BrowserEngineMode) -> BrowserTabListView {
+    pub fn active_session_key(&self) -> String {
+        self.active_session_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn tab_session_key(&self, tab_id: &str) -> Option<String> {
+        if is_native_tab_id(tab_id) {
+            self.native.tab_session_key(tab_id)
+        } else {
+            self.process.tab_session_key(tab_id)
+        }
+    }
+
+    /// Switches the active chat session across both engines (hiding/restoring native child
+    /// WebViews immediately) and returns the active engine's tab list for that session.
+    pub fn set_active_session(&self, session_key: &str) -> BrowserTabListView {
+        let key = normalize_session_key(Some(session_key));
+        {
+            let mut g = self
+                .active_session_key
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *g = key.clone();
+        }
+        let _ = self.native.set_active_session(&key);
+        let _ = self.process.set_active_session(&key);
+        self.list_tabs_for_session(Some(&key))
+    }
+
+    pub fn set_active_session_for_engine(
+        &self,
+        engine: BrowserEngineMode,
+        session_key: &str,
+    ) -> BrowserTabListView {
+        let key = normalize_session_key(Some(session_key));
+        if engine == BrowserEngineMode::Native {
+            {
+                let mut g = self
+                    .active_session_key
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = key.clone();
+            }
+            let _ = self.native.set_active_session(&key);
+            let _ = self.process.set_active_session(&key);
+        } else {
+            let _ = self.process.set_active_session(&key);
+            if self.engine_mode() == BrowserEngineMode::Chrome {
+                let mut g = self
+                    .active_session_key
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = key.clone();
+            }
+        }
+        self.list_tabs_for_engine(engine, Some(&key))
+    }
+
+    /// Migrates tabs and remembered active tab ownership from a temporary draft session key
+    /// to a promoted real `cascadeId` session key across both engines.
+    pub fn migrate_session(&self, from_key: &str, to_key: &str) -> BrowserTabListView {
+        let from = normalize_session_key(Some(from_key));
+        let to = normalize_session_key(Some(to_key));
+        {
+            let mut g = self
+                .active_session_key
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *g == from {
+                *g = to.clone();
+            }
+        }
+        let _ = self.native.migrate_session(&from, &to);
+        let _ = self.process.migrate_session(&from, &to);
+        self.list_tabs_for_session(Some(&to))
+    }
+
+    pub fn migrate_session_for_engine(
+        &self,
+        engine: BrowserEngineMode,
+        from_key: &str,
+        to_key: &str,
+    ) -> BrowserTabListView {
+        let from = normalize_session_key(Some(from_key));
+        let to = normalize_session_key(Some(to_key));
+        if engine == BrowserEngineMode::Native {
+            let _ = self.migrate_session(&from, &to);
+        } else {
+            let _ = self.process.migrate_session(&from, &to);
+            if self.engine_mode() == BrowserEngineMode::Chrome {
+                let mut g = self
+                    .active_session_key
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *g == from {
+                    *g = to.clone();
+                }
+            }
+        }
+        self.list_tabs_for_engine(engine, Some(&to))
+    }
+
+    /// Returns currently open tabs for a specific engine and session without waking Chrome.
+    pub fn list_tabs_for_engine(
+        &self,
+        engine: BrowserEngineMode,
+        session_key: Option<&str>,
+    ) -> BrowserTabListView {
+        let requested = session_key.map(|s| normalize_session_key(Some(s)));
         if engine == BrowserEngineMode::Native && self.native.is_supported() {
-            let active_id = self.native.active_tab_id();
+            let target_session = requested.unwrap_or_else(|| self.native.active_session_key());
+            let active_id = self.native.active_tab_id_for_session(&target_session);
             let tabs = self
                 .native
-                .list_tabs()
+                .list_tabs_for_session(Some(&target_session))
                 .into_iter()
                 .map(|info| self.build_tab_view(info, active_id.as_deref()))
                 .collect();
@@ -605,10 +772,11 @@ impl BrowserManager {
                 active_tab_id: active_id,
             };
         }
-        let active_id = self.process.active_tab_id();
+        let target_session = requested.unwrap_or_else(|| self.process.active_session_key());
+        let active_id = self.process.active_tab_id_for_session(&target_session);
         let tabs = self
             .process
-            .list_tabs()
+            .list_tabs_for_session(Some(&target_session))
             .into_iter()
             .map(|info| self.build_tab_view(info, active_id.as_deref()))
             .collect();
@@ -618,9 +786,14 @@ impl BrowserManager {
         }
     }
 
+    /// Returns currently open tabs for the active browser engine in the requested (or active) session.
+    pub fn list_tabs_for_session(&self, session_key: Option<&str>) -> BrowserTabListView {
+        self.list_tabs_for_engine(self.engine_mode(), session_key)
+    }
+
     /// Returns currently open tabs for the active browser engine without waking Chrome.
     pub fn list_tabs(&self) -> BrowserTabListView {
-        self.list_tabs_for_engine(self.engine_mode())
+        self.list_tabs_for_session(None)
     }
 
     pub async fn create_tab_for_engine(
@@ -628,16 +801,25 @@ impl BrowserManager {
         engine: BrowserEngineMode,
         url: Option<String>,
         viewport: Option<TabViewportInput>,
+        session_key: Option<String>,
     ) -> Result<BrowserTabView> {
         let target_url = url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("about:blank");
+        let resolved_session = session_key.as_deref().map(|s| normalize_session_key(Some(s)));
 
         if engine == BrowserEngineMode::Native && self.native.is_supported() {
-            let info = self.native.create_tab(Some(target_url)).await?;
-            let active_id = self.native.active_tab_id();
+            let info = self
+                .native
+                .create_tab_for_session(Some(target_url), resolved_session.as_deref())
+                .await?;
+            let active_id = info
+                .session_key
+                .as_deref()
+                .and_then(|sk| self.native.active_tab_id_for_session(sk))
+                .or_else(|| self.native.active_tab_id());
             return Ok(self.build_tab_view(info, active_id.as_deref()));
         }
 
@@ -651,10 +833,24 @@ impl BrowserManager {
         let vp = viewport.map(TabViewportInput::into_spec);
         let info = self
             .process
-            .create_tab(Some(validated.as_str()), vp)
+            .create_tab_for_session(Some(validated.as_str()), vp, resolved_session.as_deref())
             .await?;
-        let active_id = self.process.active_tab_id();
+        let active_id = info
+            .session_key
+            .as_deref()
+            .and_then(|sk| self.process.active_tab_id_for_session(sk))
+            .or_else(|| self.process.active_tab_id());
         Ok(self.build_tab_view(info, active_id.as_deref()))
+    }
+
+    pub async fn create_tab_for_session(
+        &self,
+        url: Option<String>,
+        viewport: Option<TabViewportInput>,
+        session_key: Option<String>,
+    ) -> Result<BrowserTabView> {
+        self.create_tab_for_engine(self.engine_mode(), url, viewport, session_key)
+            .await
     }
 
     pub async fn create_tab(
@@ -662,18 +858,25 @@ impl BrowserManager {
         url: Option<String>,
         viewport: Option<TabViewportInput>,
     ) -> Result<BrowserTabView> {
-        self.create_tab_for_engine(self.engine_mode(), url, viewport)
-            .await
+        self.create_tab_for_session(url, viewport, None).await
     }
 
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabView> {
         if is_native_tab_id(tab_id) {
             let info = self.native.activate_tab(tab_id).await?;
-            let active_id = self.native.active_tab_id();
+            let active_id = info
+                .session_key
+                .as_deref()
+                .and_then(|sk| self.native.active_tab_id_for_session(sk))
+                .or_else(|| self.native.active_tab_id());
             return Ok(self.build_tab_view(info, active_id.as_deref()));
         }
         let info = self.process.activate_tab(tab_id).await?;
-        let active_id = self.process.active_tab_id();
+        let active_id = info
+            .session_key
+            .as_deref()
+            .and_then(|sk| self.process.active_tab_id_for_session(sk))
+            .or_else(|| self.process.active_tab_id());
         Ok(self.build_tab_view(info, active_id.as_deref()))
     }
 
@@ -1109,9 +1312,32 @@ impl BrowserManager {
     /// a freshly attached `browser_devtools_subscribe` channel.
     pub fn build_devtools_backlog(&self, tab_id: &str) -> Vec<Value> {
         let mut events = Vec::new();
-        let tab_list = self.list_tabs();
+        let is_native = is_native_tab_id(tab_id);
+        let target_session = self.tab_session_key(tab_id).unwrap_or_else(|| {
+            if is_native {
+                self.native.active_session_key()
+            } else {
+                self.process.active_session_key()
+            }
+        });
+        let tab_list = if is_native {
+            let active_id = self.native.active_tab_id_for_session(&target_session);
+            let tabs = self
+                .native
+                .list_tabs_for_session(Some(&target_session))
+                .into_iter()
+                .map(|info| self.build_tab_view(info, active_id.as_deref()))
+                .collect();
+            BrowserTabListView {
+                tabs,
+                active_tab_id: active_id,
+            }
+        } else {
+            self.list_tabs_for_engine(BrowserEngineMode::Chrome, Some(&target_session))
+        };
         events.push(json!({
             "type": "tabList",
+            "sessionKey": target_session,
             "tabs": tab_list.tabs,
             "activeTabId": tab_list.active_tab_id,
         }));
@@ -1121,7 +1347,7 @@ impl BrowserManager {
             "tabId": tab_id,
             "state": ctrl,
         }));
-        let console_items = if is_native_tab_id(tab_id) {
+        let console_items = if is_native {
             self.native.console_entries(tab_id, None, 0, 200)
         } else {
             self.process.console_entries(tab_id, None, 0, 200)
@@ -1129,7 +1355,7 @@ impl BrowserManager {
         for entry in console_items {
             events.push(format_console_devtools_event(&entry));
         }
-        let network_items = if is_native_tab_id(tab_id) {
+        let network_items = if is_native {
             self.native.network_entries(tab_id, None, None, 200)
         } else {
             self.process.network_entries(tab_id, None, None, 200)
@@ -1141,6 +1367,14 @@ impl BrowserManager {
     }
 
     pub fn map_devtools_event(&self, filter_tab_id: &str, ev: DevtoolsEvent) -> Vec<Value> {
+        let filter_is_native = is_native_tab_id(filter_tab_id);
+        let expected_session = self.tab_session_key(filter_tab_id).unwrap_or_else(|| {
+            if filter_is_native {
+                self.native.active_session_key()
+            } else {
+                self.process.active_session_key()
+            }
+        });
         match ev {
             DevtoolsEvent::Console { entry } => {
                 if entry.tab_id == filter_tab_id {
@@ -1157,10 +1391,18 @@ impl BrowserManager {
                 }
             }
             DevtoolsEvent::TabUpdated { tab } => {
-                let active_id = if is_native_tab_id(&tab.tab_id) {
-                    self.native.active_tab_id()
+                if is_native_tab_id(&tab.tab_id) != filter_is_native {
+                    return Vec::new();
+                }
+                if let Some(ref sk) = tab.session_key
+                    && sk != &expected_session
+                {
+                    return Vec::new();
+                }
+                let active_id = if filter_is_native {
+                    self.native.active_tab_id_for_session(&expected_session)
                 } else {
-                    self.process.active_tab_id()
+                    self.process.active_tab_id_for_session(&expected_session)
                 };
                 let view = self.build_tab_view(tab, active_id.as_deref());
                 vec![json!({
@@ -1168,10 +1410,36 @@ impl BrowserManager {
                     "tab": view,
                 })]
             }
-            DevtoolsEvent::TabClosed { .. } => {
-                let list = self.list_tabs();
+            DevtoolsEvent::TabClosed {
+                tab_id,
+                session_key,
+            } => {
+                if is_native_tab_id(&tab_id) != filter_is_native {
+                    return Vec::new();
+                }
+                if let Some(ref sk) = session_key
+                    && sk != &expected_session
+                {
+                    return Vec::new();
+                }
+                let list = if filter_is_native {
+                    let active_id = self.native.active_tab_id_for_session(&expected_session);
+                    let tabs = self
+                        .native
+                        .list_tabs_for_session(Some(&expected_session))
+                        .into_iter()
+                        .map(|info| self.build_tab_view(info, active_id.as_deref()))
+                        .collect();
+                    BrowserTabListView {
+                        tabs,
+                        active_tab_id: active_id,
+                    }
+                } else {
+                    self.list_tabs_for_engine(BrowserEngineMode::Chrome, Some(&expected_session))
+                };
                 vec![json!({
                     "type": "tabList",
+                    "sessionKey": expected_session,
                     "tabs": list.tabs,
                     "activeTabId": list.active_tab_id,
                 })]
@@ -1871,5 +2139,104 @@ mod tests {
         });
         assert_eq!(human.mode, "human_takeover");
         assert_eq!(human.since_ms, Some(456));
+    }
+
+    #[test]
+    fn map_devtools_event_filters_cross_session_tab_updates_and_closes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwmgr-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let mgr = BrowserManager::new(tmp.clone(), ssh);
+        mgr.set_active_session("sess-a");
+
+        // TabUpdated belonging to sess-b must be filtered out when subscriber is in sess-a
+        let foreign_update = DevtoolsEvent::TabUpdated {
+            tab: BrowserTabInfo {
+                tab_id: "nat-foreign".into(),
+                target_id: "browser-native-foreign".into(),
+                url: "https://other.example".into(),
+                title: "Other".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                viewport_width: 800,
+                viewport_height: 600,
+                dpr_x100: 100,
+                mobile: false,
+                session_key: Some("sess-b".into()),
+            },
+        };
+        assert!(mgr.map_devtools_event("nat-sub-a", foreign_update).is_empty());
+
+        // TabUpdated belonging to sess-a passes through with sessionKey serialized as camelCase
+        let local_update = DevtoolsEvent::TabUpdated {
+            tab: BrowserTabInfo {
+                tab_id: "nat-local".into(),
+                target_id: "browser-native-local".into(),
+                url: "https://local.example".into(),
+                title: "Local".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                viewport_width: 800,
+                viewport_height: 600,
+                dpr_x100: 100,
+                mobile: false,
+                session_key: Some("sess-a".into()),
+            },
+        };
+        let mapped = mgr.map_devtools_event("nat-sub-a", local_update);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0]["type"], "tabUpdated");
+        assert_eq!(mapped[0]["tab"]["sessionKey"], "sess-a");
+
+        // TabClosed from sess-b (e.g. LRU eviction) must NOT emit tabList to sess-a subscriber
+        let foreign_close = DevtoolsEvent::TabClosed {
+            tab_id: "nat-foreign".into(),
+            session_key: Some("sess-b".into()),
+        };
+        assert!(mgr.map_devtools_event("nat-sub-a", foreign_close).is_empty());
+
+        // TabClosed from sess-a emits tabList scoped strictly to sess-a
+        let local_close = DevtoolsEvent::TabClosed {
+            tab_id: "nat-local".into(),
+            session_key: Some("sess-a".into()),
+        };
+        let closed_mapped = mgr.map_devtools_event("nat-sub-a", local_close);
+        assert_eq!(closed_mapped.len(), 1);
+        assert_eq!(closed_mapped[0]["type"], "tabList");
+        assert_eq!(closed_mapped[0]["sessionKey"], "sess-a");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn browser_manager_applies_persisted_engine_mode_consistently() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwengine-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let saved = ssh
+            .save_settings(crate::ssh::AppSettings {
+                browser_engine_mode: "chrome".into(),
+                ..crate::ssh::AppSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.browser_engine_mode, "chrome");
+
+        let mgr = BrowserManager::new(tmp.clone(), ssh.clone());
+        assert_eq!(mgr.engine_mode(), BrowserEngineMode::Native);
+
+        let loaded = ssh.get_settings().await.unwrap();
+        let restored_mode = BrowserEngineMode::from_str_lossy(&loaded.browser_engine_mode);
+        assert_eq!(mgr.set_engine_mode(restored_mode), BrowserEngineMode::Chrome);
+        assert_eq!(mgr.engine_mode(), BrowserEngineMode::Chrome);
+        assert_eq!(mgr.engine_status().await.mode, BrowserEngineMode::Chrome);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

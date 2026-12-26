@@ -363,7 +363,19 @@ import {
   MAX_BROWSER_INSPECTOR_WIDTH,
   resolveInspectorWidthBounds,
 } from "./lib/browserLayout";
-import type { BrowserDebugCitation } from "./lib/browserDevtools";
+import {
+  normalizeBrowserSessionKey,
+  type BrowserDebugCitation,
+} from "./lib/browserDevtools";
+import {
+  recordUserDismissedBrowserPanel,
+  resolveBrowserAutoReveal,
+} from "./lib/browserAutoReveal";
+import {
+  normalizeBrowserEngineMode,
+  type BrowserAiActivityEvent,
+  type BrowserTabListView,
+} from "./types";
 import type { BrowserWorkbenchBadgeState } from "./components/BrowserPanel";
 // Heavy panels are split out of the startup bundle and loaded on first use.
 const BrowserPanel = lazy(() => import("./components/BrowserPanel").then((m) => ({ default: m.BrowserPanel })));
@@ -1269,6 +1281,52 @@ function App() {
     aiControlling: false,
     unreadErrors: 0,
   });
+  const [browserActivated, setBrowserActivated] = createSignal(false);
+  const [browserAiActivitySeq, setBrowserAiActivitySeq] = createSignal(0);
+  let userDismissedBrowserRevealSession: string | null = null;
+  let hasAutoRevealedBrowserSession: string | null = null;
+  const pendingBrowserMigrations = new Map<string, Promise<void>>();
+  let browserSessionMigrationTail: Promise<void> = Promise.resolve();
+
+  function migrateBrowserSessionKey(fromSessionKey: string, toSessionKey: string) {
+    const fromKey = normalizeBrowserSessionKey(fromSessionKey);
+    const toKey = normalizeBrowserSessionKey(toSessionKey);
+    if (!fromSessionKey || !toSessionKey || fromKey === toKey) return;
+    const pairKey = `${fromKey}\u0000${toKey}`;
+    const nextPromise = browserSessionMigrationTail.then(async () => {
+      await localInvoke<BrowserTabListView>("browser_session_migrate", {
+        fromSessionKey: fromKey,
+        toSessionKey: toKey,
+      }).catch(() => {});
+      if (isRemoteWorkspaceConnected()) {
+        await invoke<BrowserTabListView>("browser_session_migrate", {
+          fromSessionKey: fromKey,
+          toSessionKey: toKey,
+        }).catch(() => {});
+      }
+    });
+    browserSessionMigrationTail = nextPromise;
+    pendingBrowserMigrations.set(pairKey, nextPromise);
+    void nextPromise.finally(() => {
+      if (pendingBrowserMigrations.get(pairKey) === nextPromise) {
+        pendingBrowserMigrations.delete(pairKey);
+      }
+    });
+  }
+
+  function consumeBrowserSessionMigration(
+    fromSessionKey: string,
+    toSessionKey: string,
+  ): Promise<void> | null {
+    const pairKey = `${normalizeBrowserSessionKey(fromSessionKey)}\u0000${normalizeBrowserSessionKey(toSessionKey)}`;
+    const pending = pendingBrowserMigrations.get(pairKey) ?? null;
+    if (pending) pendingBrowserMigrations.delete(pairKey);
+    return pending;
+  }
+
+  function waitForBrowserSessionMigration(): Promise<void> {
+    return browserSessionMigrationTail;
+  }
   const [ideChatWidth, setIdeChatWidth] = createSignal<number>(
     readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 380, 680),
   );
@@ -1765,7 +1823,13 @@ function App() {
     const currentCascade = selectedCascade();
     const cascadeId = currentCascade || ensureTempCascade(host, project, false);
     if (!cascadeId) return;
-    if (!currentCascade) selectCascade(cascadeId);
+    if (!currentCascade) {
+      migrateBrowserSessionKey(
+        makeChatKey(host, project, ""),
+        makeChatKey(host, project, cascadeId),
+      );
+      selectCascade(cascadeId);
+    }
     updateConversationApprovalOverrides((prev) =>
       setConversationApprovalOverride(prev, host, cascadeId, nextOverride),
     );
@@ -1843,6 +1907,47 @@ function App() {
   const activePersistedCascade = () => persistedCascadeId(selectedCascade());
   const chatKey = () => makeChatKey(selectedHost(), selectedPath(), selectedCascade());
   createEffect(on(chatKey, closeCompactRail, { defer: true }));
+  createEffect(
+    on(
+      chatKey,
+      () => {
+        userDismissedBrowserRevealSession = null;
+        hasAutoRevealedBrowserSession = null;
+      },
+      { defer: true },
+    ),
+  );
+  createEffect(() => {
+    if (tab() === "Browser" || browserBadge().tabCount > 0 || browserBadge().aiControlling) {
+      setBrowserActivated(true);
+    }
+  });
+  let idleBrowserSessionSyncSeq = 0;
+  createEffect(() => {
+    const key = normalizeBrowserSessionKey(chatKey());
+    const host = selectedHost();
+    if (!host || browserActivated()) return;
+    const seq = ++idleBrowserSessionSyncSeq;
+    void (async () => {
+      await waitForBrowserSessionMigration();
+      if (seq !== idleBrowserSessionSyncSeq || browserActivated()) return;
+      try {
+        const res = await localInvoke<BrowserTabListView>("browser_session_set", {
+          sessionKey: key,
+        });
+        if (isRemoteWorkspaceConnected()) {
+          void invoke<BrowserTabListView>("browser_session_set", { sessionKey: key }).catch(() => {});
+        }
+        if (seq !== idleBrowserSessionSyncSeq || browserActivated()) return;
+        const count = Array.isArray(res?.tabs) ? res.tabs.length : 0;
+        if (count > 0 || browserBadge().tabCount > 0) {
+          setBrowserBadge((prev) => ({ ...prev, tabCount: count }));
+        }
+      } catch {
+        // Ignore when browser manager is not yet ready during early startup
+      }
+    })();
+  });
 
   function isTempChatEmpty(host: string, project: string, tempId: string): boolean {
     const key = makeChatKey(host, project, tempId);
@@ -2342,8 +2447,21 @@ function App() {
     }
   }
 
-  function selectPanel(name: WorkbenchTab) {
+  function noteManualBrowserPanelChange(nextTab: WorkbenchTab, nextPanelOpen: boolean) {
+    userDismissedBrowserRevealSession = recordUserDismissedBrowserPanel({
+      currentSessionKey: chatKey(),
+      wasBrowserVisible: panelOpen() && tab() === "Browser",
+      nextTab,
+      nextPanelOpen,
+      prevDismissedSessionKey: userDismissedBrowserRevealSession,
+    });
+  }
+
+  function selectPanel(name: WorkbenchTab, options?: { auto?: boolean }) {
     const normalized = normalizeWorkbenchTab(name, workspaceMode());
+    if (!options?.auto) {
+      noteManualBrowserPanelChange(normalized, true);
+    }
     if (normalized !== "Browser" && browserExpanded()) {
       setBrowserWideExpanded(false);
     }
@@ -3336,14 +3454,19 @@ function App() {
       if (matchesShortcutCombo(event, "Ctrl+`")) {
         event.preventDefault();
         if (view() !== "workspace") {
+          noteManualBrowserPanelChange("Terminal", true);
           setView("workspace");
           setTab("Terminal");
           setInspector(true);
         } else if (workspaceMode() === "ide") {
-          setTab(tab() === "Terminal" ? "Files" : "Terminal");
+          const nextTab: WorkbenchTab = tab() === "Terminal" ? "Files" : "Terminal";
+          noteManualBrowserPanelChange(nextTab, true);
+          setTab(nextTab);
         } else if (inspector() && tab() === "Terminal") {
+          noteManualBrowserPanelChange("Terminal", false);
           setInspector(false);
         } else {
+          noteManualBrowserPanelChange("Terminal", true);
           setTab("Terminal");
           setInspector(true);
         }
@@ -3411,6 +3534,7 @@ function App() {
     let unlistenDragDrop: UnlistenFn | undefined;
     let unlistenNotificationClick: UnlistenFn | undefined;
     let unlistenWindowFocus: UnlistenFn | undefined;
+    let unlistenBrowserAiActivity: UnlistenFn | undefined;
     let mounted = true;
 
     let checkCloseAgain = false;
@@ -3512,6 +3636,36 @@ function App() {
     })
       .then((fn) => {
         if (mounted) unlistenAccountAuth = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void listen<BrowserAiActivityEvent>("browser-ai-activity", (event) => {
+      if (!mounted || !event.payload) return;
+      const decision = resolveBrowserAutoReveal({
+        event: event.payload,
+        currentSessionKey: chatKey(),
+        isBrowserTabActive: tab() === "Browser",
+        panelOpen: panelOpen(),
+        userDismissedSessionKey: userDismissedBrowserRevealSession,
+        hasAutoRevealedSessionKey: hasAutoRevealedBrowserSession,
+      });
+      userDismissedBrowserRevealSession = decision.nextUserDismissedSessionKey;
+      hasAutoRevealedBrowserSession = decision.nextHasAutoRevealedSessionKey;
+      if (!decision.shouldReveal && !decision.shouldRefresh) return;
+      batch(() => {
+        setBrowserActivated(true);
+        if (decision.shouldReveal) {
+          panelAutoCollapsed = false;
+          selectPanel("Browser", { auto: true });
+        }
+        if (decision.shouldRefresh) {
+          setBrowserAiActivitySeq((n) => n + 1);
+        }
+      });
+    })
+      .then((fn) => {
+        if (mounted) unlistenBrowserAiActivity = fn;
         else fn();
       })
       .catch(() => {});
@@ -3801,6 +3955,7 @@ function App() {
       unlistenDragDrop?.();
       unlistenNotificationClick?.();
       unlistenWindowFocus?.();
+      unlistenBrowserAiActivity?.();
     });
   });
 
@@ -3880,8 +4035,10 @@ function App() {
             : activeProject;
         const finalKey = makeChatKey(host, resolvedProject, event.cascadeId);
         if (event.type === "snapshot" && !activeProject && resolvedProject) {
+          const prevEmptyProjectKey = makeChatKey(host, "", event.cascadeId);
           activeProject = resolvedProject;
           if (selectedHost() === host && selectedCascade() === event.cascadeId) {
+            migrateBrowserSessionKey(prevEmptyProjectKey, finalKey);
             selectPath(resolvedProject);
           }
         }
@@ -4585,6 +4742,7 @@ function App() {
           const oldKey = makeChatKey(host, oldPrimary, currentCascade);
           const newKey = makeChatKey(host, fresh.primaryPath, currentCascade);
           if (oldKey !== newKey) {
+            migrateBrowserSessionKey(oldKey, newKey);
             if (chats[oldKey]) {
               setChats(newKey, { ...chats[oldKey] });
             }
@@ -5058,6 +5216,9 @@ function App() {
       if (selectedHost() === host && selectedCascade() === conv.cascadeId) {
         const oldKey = makeChatKey(host, selectedPath(), conv.cascadeId);
         const newKey = makeChatKey(host, targetProjectPath, conv.cascadeId);
+        if (oldKey !== newKey) {
+          migrateBrowserSessionKey(oldKey, newKey);
+        }
         batch(() => {
           if (oldKey !== newKey && chats[oldKey]) {
             setChats(newKey, { ...chats[oldKey] });
@@ -5481,8 +5642,7 @@ function App() {
       items.some((item) => item.host === host && item.project === project) ? items : [...items, { host, project }],
     );
     setView("workspace");
-    setTab("Files");
-    setInspector(true);
+    selectPanel("Files");
     setOpenFileRequest({
       host,
       project,
@@ -5772,6 +5932,7 @@ function App() {
 
     const fromChatKey = makeChatKey(host, project, fromCascade);
     const toChatKey = makeChatKey(host, project, toCascade);
+    migrateBrowserSessionKey(fromChatKey, toChatKey);
     const pendingDraft = readComposerDraft(fromChatKey);
     if (hasComposerDraftContent(pendingDraft) && !hasComposerDraftContent(readComposerDraft(toChatKey))) {
       writeComposerDraft(toChatKey, pendingDraft);
@@ -7112,6 +7273,10 @@ function App() {
         const restoredTemp = findRestoredTemporaryCascadeId(Object.keys(stored), host, project);
         if (restoredTemp && restoredTemp !== current) {
           migrateConversationApproval(host, current, restoredTemp);
+          migrateBrowserSessionKey(
+            makeChatKey(host, project, current),
+            makeChatKey(host, project, restoredTemp),
+          );
           activeTempByProject.set(makeProjectScopeKey(host, project), restoredTemp);
           selectCascade(restoredTemp);
           if (current) {
@@ -8925,7 +9090,7 @@ function App() {
           </div>
         </aside>
         <Show when={view() === "workspace" && compactRailOpen()}>
-          <div class="compact-rail-scrim" onClick={closeCompactRail} />
+          <div class="compact-rail-scrim" data-ag-overlay="fullscreen" onClick={closeCompactRail} />
         </Show>
         <div class="rail-handle">
           <ResizeHandle
@@ -9230,8 +9395,10 @@ function App() {
                     aria-label={inspector() ? ui("hideDetails") : ui("showDetails")}
                     aria-expanded={inspector()}
                     onClick={() => {
+                      const nextOpen = !inspector();
+                      noteManualBrowserPanelChange(tab(), nextOpen);
                       panelAutoCollapsed = false;
-                      setInspector(!inspector());
+                      setInspector(nextOpen);
                     }}
                   >
                     {inspector() ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
@@ -10550,7 +10717,14 @@ function App() {
               >
                 <div class="inspector-inner">
                 <Show when={workspaceMode() === "agent"}>
-                  <button type="button" class="panel-back-chat" onClick={() => setInspector(false)}>
+                  <button
+                    type="button"
+                    class="panel-back-chat"
+                    onClick={() => {
+                      noteManualBrowserPanelChange(tab(), false);
+                      setInspector(false);
+                    }}
+                  >
                     <ChevronLeft size={14} />
                     <span>
                       {awaitingApproval()
@@ -10646,27 +10820,21 @@ function App() {
                   />
                 </Show>
 
-                {/* Built-in Browser Workbench (lazy loaded on first activation) */}
-                <Show when={tab() === "Browser" || browserBadge().tabCount > 0 || browserBadge().aiControlling}>
+                {/* Built-in Browser Workbench (lazy loaded on first activation; stays mounted to sync per-session browser state) */}
+                <Show when={browserActivated() || tab() === "Browser" || browserBadge().tabCount > 0 || browserBadge().aiControlling}>
                   <BrowserPanel
                     visible={panelOpen() && tab() === "Browser"}
+                    sessionKey={chatKey()}
                     host={selectedHost()}
                     hostKind={current()?.kind}
-                    mirrorMode={settings().browserMirrorMode}
-                    customMirrorBase={settings().browserCustomMirrorBase}
-                    downloadProxy={settings().browserDownloadProxy}
+                    preferredEngineMode={normalizeBrowserEngineMode(settings().browserEngineMode)}
                     expanded={browserExpanded()}
                     closeActiveTabSeq={closeBrowserTabSeq()}
+                    aiActivitySeq={browserAiActivitySeq()}
+                    consumeSessionMigration={consumeBrowserSessionMigration}
+                    waitForSessionMigration={waitForBrowserSessionMigration}
                     onToggleExpanded={() => setBrowserWideExpanded(!browserExpanded())}
-                    onSaveMirrorPrefs={(patch) => void patchAppSettings(patch)}
-                    onOpenBrowserSettings={() => {
-                      openSettings("", "desktop_update");
-                      requestAnimationFrame(() => {
-                        const row = document.getElementById("settings-browser-custom-path");
-                        row?.scrollIntoView({ behavior: "smooth", block: "center" });
-                        row?.querySelector<HTMLInputElement>("input")?.focus();
-                      });
-                    }}
+                    onOpenBrowserSettings={() => openSettings("", "browser")}
                     onCiteDebugContext={(citation) => appendBrowserDebugCitation(citation)}
                     onOpenSourceLocation={(sourceUrl, line, col) => {
                       if (!isConfiguredProject()) return;
