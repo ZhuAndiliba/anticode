@@ -128,6 +128,11 @@ impl LinkPeerHandle {
         inspect_connection_path(&self.conn)
     }
 
+    /// Opens an outbound unidirectional QUIC stream for Phase 4 raw `MediaFrame` streaming.
+    pub async fn open_uni(&self) -> Result<SendStream> {
+        Ok(self.conn.open_uni().await?)
+    }
+
     pub fn close(&self) {
         self.conn.close(VarInt::from_u32(0), b"closed");
     }

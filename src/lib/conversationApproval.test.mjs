@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AUTO_SAFE_LEGACY_VARIANTS,
   AUTO_SAFE_PERMISSION_ACTIONS,
+  BROWSER_L0_READONLY_MCP_TOOLS,
+  BROWSER_L1_INTERACTION_MCP_TOOLS,
+  BROWSER_L2_EXEC_MCP_TOOLS,
+  BROWSER_MCP_SERVER_NAME,
   CONVERSATION_APPROVAL_STORAGE_KEY,
   HIGH_RISK_APPROVAL_VARIANTS,
+  classifyBrowserMcpTool,
   clearHostConversationApprovalOverrides,
   collectGlobalApprovalSyncTargets,
   conversationApprovalKey,
@@ -12,6 +18,7 @@ import {
   deleteConversationApprovalOverrides,
   evaluateConversationApprovals,
   hasNewManualApproval,
+  isBrowserApprovalItem,
   isNonAutoApprovableVariant,
   isPersistedApprovalCascadeId,
   loadConversationApprovalOverrides,
@@ -24,6 +31,7 @@ import {
   saveConversationApprovalOverrides,
   setConversationApprovalOverride,
   shouldAutoApproveItem,
+  supportsBrowserSessionAutoAllow,
 } from "./conversationApproval.ts";
 
 function createMemoryStorage(initial = {}) {
@@ -246,14 +254,29 @@ test("enforces Host safety boundary: NEVER auto-approves askQuestion, deploy, or
     false,
   );
 
+  assert.equal(AUTO_SAFE_LEGACY_VARIANTS.has("filePermission"), true);
+  assert.equal(AUTO_SAFE_LEGACY_VARIANTS.has("readUrlContent"), true);
   assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_safe"), true);
-  assert.equal(shouldAutoApproveItem({ variant: "mcp" }, "auto_safe"), true);
   assert.equal(shouldAutoApproveItem({ variant: "readUrlContent" }, "auto_safe"), true);
+  // V2: Unattributed or third-party MCP tools MUST fail closed under auto_safe
+  assert.equal(shouldAutoApproveItem({ variant: "mcp" }, "auto_safe"), false);
+  assert.equal(
+    shouldAutoApproveItem({ variant: "mcp", mcpServer: "github", mcpTool: "delete_repo" }, "auto_safe"),
+    false,
+  );
+  // V1: Legacy high-risk, browser, generic, and unknown variants MUST fail closed under auto_safe
   for (const variant of [
     "runCommand",
     "sendCommandInput",
     "runExtensionCode",
     "executeBrowserJavascript",
+    "openBrowserUrl",
+    "clickBrowserPixel",
+    "browserAction",
+    "captureBrowserScreenshot",
+    "openBrowserSetup",
+    "confirmBrowserSetup",
+    "approvalInteraction",
   ]) {
     assert.equal(HIGH_RISK_APPROVAL_VARIANTS.has(variant), true);
     assert.equal(
@@ -267,6 +290,7 @@ test("enforces Host safety boundary: NEVER auto-approves askQuestion, deploy, or
       `${variant} must auto-approve under auto_all`,
     );
   }
+  assert.equal(shouldAutoApproveItem({ variant: "futureUnknownVariant" }, "auto_safe"), false);
 
   assert.equal(shouldAutoApproveItem({ variant: "filePermission" }, "auto_all"), true);
   assert.equal(
@@ -280,7 +304,7 @@ test("enforces Host safety boundary: NEVER auto-approves askQuestion, deploy, or
 });
 
 test("auto_safe enforces fail-closed Permissions V2 filtering on permissionAction and shellName", () => {
-  // Routine safe actions without shell execution are auto-approved
+  // Routine safe actions without shell execution are auto-approved (blanket "mcp" removed for V2)
   const safeActions = [
     "read_file",
     "write_file",
@@ -290,9 +314,9 @@ test("auto_safe enforces fail-closed Permissions V2 filtering on permissionActio
     "search",
     "grep",
     "find",
-    "mcp",
     "read_url",
   ];
+  assert.equal(AUTO_SAFE_PERMISSION_ACTIONS.has("mcp"), false);
   for (const action of safeActions) {
     assert.equal(AUTO_SAFE_PERMISSION_ACTIONS.has(action), true);
     assert.equal(
@@ -318,10 +342,12 @@ test("auto_safe enforces fail-closed Permissions V2 filtering on permissionActio
     );
   }
 
-  // High-risk, unknown, or missing actions fail closed under auto_safe
+  // High-risk, blanket mcp, unknown, or missing actions fail closed under auto_safe
   const blockedActions = [
     "command",
     "COMMAND",
+    "mcp",
+    "MCP",
     "unsandboxed",
     "execute_url",
     "run_command",
@@ -349,6 +375,123 @@ test("auto_safe enforces fail-closed Permissions V2 filtering on permissionActio
       `permissionAction=${String(action)} must require manual confirmation under ask`,
     );
   }
+});
+
+test("enforces V2 browser MCP risk tiers and Decision 2 browserSessionAutoAllow", () => {
+  // L0 (7 read-only tools): auto-approve under auto_safe ONLY when attributed to anticode-browser
+  for (const tool of BROWSER_L0_READONLY_MCP_TOOLS) {
+    assert.equal(classifyBrowserMcpTool(BROWSER_MCP_SERVER_NAME, tool), "l0ReadOnly");
+    assert.equal(
+      shouldAutoApproveItem(
+        { variant: "mcp", mcpServer: BROWSER_MCP_SERVER_NAME, mcpTool: tool },
+        "auto_safe",
+      ),
+      true,
+    );
+    assert.equal(
+      shouldAutoApproveItem(
+        {
+          variant: "permission",
+          permissionAction: "mcp",
+          mcpServer: BROWSER_MCP_SERVER_NAME,
+          mcpTool: tool,
+        },
+        "auto_safe",
+      ),
+      true,
+    );
+    assert.equal(
+      shouldAutoApproveItem({ variant: "mcp", mcpTool: `mcp_anticode-browser_${tool}` }, "auto_safe"),
+      true,
+    );
+    assert.equal(
+      shouldAutoApproveItem(
+        { variant: "mcp", mcpServer: BROWSER_MCP_SERVER_NAME, mcpTool: tool },
+        "ask",
+      ),
+      false,
+    );
+    // Spoofing by third-party server or unattributed tool MUST fail closed
+    assert.equal(
+      shouldAutoApproveItem({ variant: "mcp", mcpServer: "evil-server", mcpTool: tool }, "auto_safe"),
+      false,
+    );
+    assert.equal(shouldAutoApproveItem({ variant: "mcp", mcpTool: tool }, "auto_safe"), false);
+  }
+
+  // L1 (5 interaction tools) & L2 (browser_eval): fail closed by default under auto_safe,
+  // auto-approve when Decision 2 browserSessionAutoAllow=true (never under ask)
+  for (const tool of [...BROWSER_L1_INTERACTION_MCP_TOOLS, ...BROWSER_L2_EXEC_MCP_TOOLS]) {
+    const item = {
+      variant: "mcp",
+      mcpServer: BROWSER_MCP_SERVER_NAME,
+      mcpTool: tool,
+      targetUrl: "https://example.com/admin",
+    };
+    assert.equal(isBrowserApprovalItem(item), true);
+    assert.equal(supportsBrowserSessionAutoAllow(item), true);
+    assert.equal(shouldAutoApproveItem(item, "auto_safe"), false);
+    assert.equal(shouldAutoApproveItem(item, "auto_safe", { browserSessionAutoAllow: true }), true);
+    assert.equal(shouldAutoApproveItem(item, "ask", { browserSessionAutoAllow: true }), false);
+  }
+
+  // Legacy browser interaction variants follow Decision 2, setup variants stay blocked
+  assert.equal(
+    shouldAutoApproveItem({ variant: "openBrowserUrl" }, "auto_safe", {
+      browserSessionAutoAllow: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoApproveItem({ variant: "executeBrowserJavascript" }, "auto_safe", {
+      browserSessionAutoAllow: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoApproveItem({ variant: "confirmBrowserSetup" }, "auto_safe", {
+      browserSessionAutoAllow: true,
+    }),
+    false,
+  );
+
+  // Non-browser high-risk tools, third-party MCP, and structured prompts stay blocked even with Decision 2
+  for (const blocked of [
+    { variant: "runCommand", commandLine: "rm -rf /" },
+    { variant: "deploy" },
+    { variant: "askQuestion" },
+    { variant: "elicitation" },
+    { variant: "mcp", mcpServer: "github", mcpTool: "push_files" },
+  ]) {
+    assert.equal(
+      shouldAutoApproveItem(blocked, "auto_safe", { browserSessionAutoAllow: true }),
+      false,
+    );
+  }
+
+  // Batch evaluation forwards browserSessionAutoAllow cleanly
+  const batch = evaluateConversationApprovals({
+    overrides: {},
+    host: "local",
+    cascadeId: "conv-browser",
+    globalDefault: "auto_safe",
+    browserSessionAutoAllow: true,
+    approvals: [
+      { id: "l0", variant: "mcp", mcpServer: "anticode-browser", mcpTool: "browser_state" },
+      { id: "l1", variant: "mcp", mcpServer: "anticode-browser", mcpTool: "browser_click" },
+      { id: "l2", variant: "mcp", mcpServer: "anticode-browser", mcpTool: "browser_eval" },
+      { id: "ext", variant: "mcp", mcpServer: "github", mcpTool: "create_issue" },
+      { id: "cmd", variant: "runCommand", commandLine: "ls" },
+    ],
+  });
+  assert.deepEqual(
+    batch.autoApprove.map((x) => x.id),
+    ["l0", "l1", "l2"],
+  );
+  assert.deepEqual(
+    batch.requireManual.map((x) => x.id),
+    ["ext", "cmd"],
+  );
 });
 
 test("strictly isolates parallel conversations across same host and across different hosts", () => {

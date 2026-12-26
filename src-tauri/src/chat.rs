@@ -4919,6 +4919,12 @@ pub struct PendingApproval {
     pub permission_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
 }
 
 fn parse_ask_questions(spec: &Value, step: &Value) -> Option<Vec<AskQuestionEntry>> {
@@ -4987,6 +4993,38 @@ fn parse_ask_questions(spec: &Value, step: &Value) -> Option<Vec<AskQuestionEntr
     (!entries.is_empty()).then_some(entries)
 }
 
+fn extract_url_from_json_value(val: &Value) -> Option<String> {
+    if let Some(s) = string(val).map(str::trim)
+        && !s.is_empty()
+    {
+        return Some(s.to_owned());
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["url", "targetUrl", "uri", "href"] {
+            if let Some(s) = obj.get(key).and_then(string).map(str::trim)
+                && !s.is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_url_from_args_json(raw: Option<&str>) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw?.trim()).ok()?;
+    extract_url_from_json_value(&parsed)
+}
+
+fn looks_like_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("chrome://")
+        || lower.starts_with("about:")
+}
+
 pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option<PendingApproval> {
     let interaction = step["requestedInteraction"].as_object()?;
     if interaction.len() != 1 {
@@ -5002,6 +5040,49 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
     let mut questions = None;
     let mut permission_action = None;
     let mut shell_name = None;
+    let mut mcp_server: Option<String> = None;
+    let mut mcp_tool: Option<String> = None;
+    let mut target_url: Option<String> = None;
+
+    let extract_mcp_meta = |spec: &Value, step: &Value| -> (Option<String>, Option<String>, Option<String>) {
+        let mut srv = string(&step["mcpTool"]["serverName"])
+            .or_else(|| string(&step["mcpToolCall"]["serverName"]))
+            .or_else(|| string(&spec["serverName"]))
+            .or_else(|| string(&spec["mcpServer"]))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut tool = string(&step["mcpTool"]["toolCall"]["name"])
+            .or_else(|| string(&step["mcpToolCall"]["toolName"]))
+            .or_else(|| string(&step["mcpTool"]["toolName"]))
+            .or_else(|| string(&spec["toolName"]))
+            .or_else(|| string(&spec["mcpTool"]))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if srv.is_none() || tool.is_none() {
+            let candidate = tool
+                .as_deref()
+                .or_else(|| string(&spec["resource"]["target"]));
+            if let Some(raw) = candidate {
+                let (parsed_srv, parsed_tool) = crate::approval_policy::split_qualified_mcp_target(raw);
+                if srv.is_none() {
+                    srv = parsed_srv;
+                }
+                if tool.is_none() || (srv.is_some() && parsed_tool.is_some()) {
+                    tool = parsed_tool;
+                }
+            }
+        }
+
+        let url = extract_url_from_json_value(&step["mcpTool"]["toolCall"]["arguments"])
+            .or_else(|| extract_url_from_args_json(string(&step["mcpTool"]["toolCall"]["argumentsJson"])))
+            .or_else(|| extract_url_from_args_json(string(&step["mcpToolCall"]["argumentsJson"])))
+            .or_else(|| extract_url_from_json_value(&step["mcpToolCall"]["arguments"]))
+            .or_else(|| extract_url_from_json_value(spec));
+
+        (srv, tool, url)
+    };
+
     let detail = match variant.as_str() {
         "runCommand" => {
             let command = &step["runCommand"];
@@ -5024,19 +5105,46 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
             shell_name = string(&spec["shellName"])
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if permission_action.is_some_and(|a| a.eq_ignore_ascii_case("mcp")) {
+                let (srv, tool, url) = extract_mcp_meta(spec, step);
+                mcp_server = srv;
+                mcp_tool = tool;
+                target_url = url;
+            } else if let Some(target) = string(&spec["resource"]["target"])
+                && looks_like_url(target)
+            {
+                target_url = Some(target.trim().to_owned());
+            } else {
+                target_url = extract_url_from_json_value(spec);
+            }
             string(&spec["resource"]["target"])
                 .or_else(|| string(&spec["actionDescription"]))
                 .or_else(|| string(&spec["reason"]))
         }
-        "mcp" => string(&step["mcpTool"]["toolCall"]["name"])
-            .or_else(|| string(&step["mcpTool"]["serverName"])),
+        "mcp" => {
+            let (srv, tool, url) = extract_mcp_meta(spec, step);
+            mcp_server = srv;
+            mcp_tool = tool;
+            target_url = url;
+            string(&step["mcpTool"]["toolCall"]["name"])
+                .or_else(|| string(&step["mcpToolCall"]["toolName"]))
+                .or_else(|| string(&step["mcpTool"]["serverName"]))
+        }
         "elicitation" => string(&spec["message"]),
         "askQuestion" => {
             questions = parse_ask_questions(spec, step);
             string(&step["metadata"]["toolSummary"])
         }
         "deploy" => string(&step["metadata"]["toolSummary"]),
-        variant if CONFIRM_VARIANTS.contains(&variant) => string(&step["metadata"]["toolSummary"]),
+        variant if CONFIRM_VARIANTS.contains(&variant) => {
+            target_url = extract_url_from_json_value(spec)
+                .or_else(|| extract_url_from_json_value(&step[variant]))
+                .or_else(|| extract_url_from_json_value(&step["openBrowserUrl"]))
+                .or_else(|| extract_url_from_json_value(&step["browserAction"]))
+                .or_else(|| extract_url_from_json_value(&step["executeBrowserJavascript"]))
+                .or_else(|| extract_url_from_json_value(&step["metadata"]));
+            string(&step["metadata"]["toolSummary"])
+        }
         _ => return None,
     };
     Some(PendingApproval {
@@ -5051,6 +5159,9 @@ pub fn pending_approval(trajectory_id: &str, index: u32, step: &Value) -> Option
         questions,
         permission_action: permission_action.map(str::to_owned),
         shell_name: shell_name.map(str::to_owned),
+        mcp_server,
+        mcp_tool,
+        target_url,
     })
 }
 
@@ -6997,6 +7108,9 @@ mod tests {
                     questions: None,
                     permission_action: None,
                     shell_name: None,
+                    mcp_server: None,
+                    mcp_tool: (variant == "mcp").then(|| "read_example".to_owned()),
+                    target_url: None,
                 })
             );
             let from_snapshot = approvals.clone();
@@ -9150,6 +9264,60 @@ mod tests {
         let minimal_json = serde_json::to_value(&minimal).unwrap();
         assert!(minimal_json.get("permissionAction").is_none());
         assert!(minimal_json.get("shellName").is_none());
+        assert!(minimal_json.get("mcpServer").is_none());
+        assert!(minimal_json.get("mcpTool").is_none());
+        assert!(minimal_json.get("targetUrl").is_none());
+    }
+
+    #[test]
+    fn extracts_mcp_server_tool_and_target_url_for_browser_and_mcp_approvals() {
+        let mcp_step = json!({
+            "requestedInteraction": { "mcp": {} },
+            "mcpTool": {
+                "serverName": "anticode-browser",
+                "toolCall": {
+                    "name": "browser_navigate",
+                    "argumentsJson": "{\"url\":\"https://example.com/app\"}"
+                }
+            }
+        });
+        let mcp_approval = pending_approval("traj-mcp", 3, &mcp_step).unwrap();
+        assert_eq!(mcp_approval.mcp_server.as_deref(), Some("anticode-browser"));
+        assert_eq!(mcp_approval.mcp_tool.as_deref(), Some("browser_navigate"));
+        assert_eq!(
+            mcp_approval.target_url.as_deref(),
+            Some("https://example.com/app")
+        );
+        let encoded = serde_json::to_value(&mcp_approval).unwrap();
+        assert_eq!(encoded["mcpServer"], "anticode-browser");
+        assert_eq!(encoded["mcpTool"], "browser_navigate");
+        assert_eq!(encoded["targetUrl"], "https://example.com/app");
+
+        let v2_mcp_step = json!({
+            "requestedInteraction": {
+                "permission": {
+                    "resource": {
+                        "action": "mcp",
+                        "target": "anticode-browser:browser_state"
+                    }
+                }
+            }
+        });
+        let v2_approval = pending_approval("traj-mcp2", 4, &v2_mcp_step).unwrap();
+        assert_eq!(v2_approval.mcp_server.as_deref(), Some("anticode-browser"));
+        assert_eq!(v2_approval.mcp_tool.as_deref(), Some("browser_state"));
+
+        let legacy_browser = json!({
+            "requestedInteraction": {
+                "openBrowserUrl": { "url": "http://localhost:5173/" }
+            },
+            "metadata": { "toolSummary": "Open local dev server" }
+        });
+        let browser_approval = pending_approval("traj-br", 5, &legacy_browser).unwrap();
+        assert_eq!(
+            browser_approval.target_url.as_deref(),
+            Some("http://localhost:5173/")
+        );
     }
 
     #[test]

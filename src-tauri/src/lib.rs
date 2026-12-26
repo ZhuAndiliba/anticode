@@ -1,3 +1,5 @@
+pub mod approval_policy;
+pub mod browser;
 pub mod chat;
 pub mod chat_ops;
 pub mod conversation_index;
@@ -11,6 +13,7 @@ pub mod ls;
 pub mod mobile_link;
 pub mod plugins;
 pub mod pricing;
+pub mod process_job;
 pub mod remote;
 pub mod remote_workspace;
 pub mod ssh;

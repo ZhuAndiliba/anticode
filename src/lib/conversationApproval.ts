@@ -17,18 +17,34 @@ export type ResolvedConversationApproval = {
   overridePolicy: ApprovalPolicy | null;
 };
 
+export type BrowserToolRiskTier = "l0ReadOnly" | "l1Interact" | "l2CodeExec";
+
 export type ApprovalDecisionItem = {
   variant: string;
   commandLine?: string | null;
   pathUri?: string | null;
   permissionAction?: string | null;
   shellName?: string | null;
+  mcpServer?: string | null;
+  mcpTool?: string | null;
+  targetUrl?: string | null;
+  detail?: string | null;
+};
+
+export type ApprovalDecisionOptions = {
+  /**
+   * Decision 2: under `auto_safe`, when the user opts into "本会话浏览器全自动放行",
+   * built-in browser L1 interaction & L2 `browser_eval` actions auto-approve for the
+   * current conversation across both `localhost` and external sites.
+   */
+  browserSessionAutoAllow?: boolean;
 };
 
 export type ApprovalStorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 export const CONVERSATION_APPROVAL_STORAGE_KEY = "ag.conversationApprovalPolicies.v1";
 export const MAX_STORED_CONVERSATION_APPROVAL_OVERRIDES = 500;
+export const BROWSER_MCP_SERVER_NAME = "anticode-browser";
 
 /**
  * Core Host safety boundary: these structured user-interaction approval variants
@@ -41,6 +57,57 @@ export const NON_AUTO_APPROVABLE_VARIANTS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Built-in `anticode-browser` L0 pure read-only MCP tools (7 tools).
+ * Auto-approved under `auto_safe` (still gated by host HumanTakeover lock).
+ */
+export const BROWSER_L0_READONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "browser_state",
+  "browser_snapshot",
+  "browser_dom_query",
+  "browser_wait",
+  "browser_screenshot",
+  "browser_console",
+  "browser_network",
+]);
+
+/**
+ * Built-in `anticode-browser` L1 page-interaction MCP tools (5 tools).
+ */
+export const BROWSER_L1_INTERACTION_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "browser_tabs",
+  "browser_navigate",
+  "browser_click",
+  "browser_type",
+  "browser_scroll",
+]);
+
+/**
+ * Built-in `anticode-browser` L2 script-execution MCP tools (1 tool).
+ */
+export const BROWSER_L2_EXEC_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "browser_eval",
+]);
+
+/**
+ * Legacy LS browser variants gated under `auto_safe` unless `browserSessionAutoAllow` is enabled.
+ */
+export const LEGACY_BROWSER_INTERACTION_VARIANTS: ReadonlySet<string> = new Set([
+  "openBrowserUrl",
+  "executeBrowserJavascript",
+  "captureBrowserScreenshot",
+  "clickBrowserPixel",
+  "browserAction",
+]);
+
+/**
+ * Legacy LS browser setup variants that always require confirmation under `auto_safe`.
+ */
+export const LEGACY_BROWSER_SETUP_VARIANTS: ReadonlySet<string> = new Set([
+  "openBrowserSetup",
+  "confirmBrowserSetup",
+]);
+
+/**
  * High-risk legacy approval variants that require manual confirmation under `auto_safe`.
  */
 export const HIGH_RISK_APPROVAL_VARIANTS: ReadonlySet<string> = new Set([
@@ -48,12 +115,27 @@ export const HIGH_RISK_APPROVAL_VARIANTS: ReadonlySet<string> = new Set([
   "sendCommandInput",
   "runExtensionCode",
   "executeBrowserJavascript",
+  "openBrowserUrl",
+  "clickBrowserPixel",
+  "browserAction",
+  "captureBrowserScreenshot",
+  "openBrowserSetup",
+  "confirmBrowserSetup",
+  "approvalInteraction",
+]);
+
+/**
+ * Explicit fail-closed allowlist of non-MCP legacy variants allowed under `auto_safe`.
+ */
+export const AUTO_SAFE_LEGACY_VARIANTS: ReadonlySet<string> = new Set([
+  "filePermission",
+  "readUrlContent",
 ]);
 
 /**
  * Permissions V2 (`variant === "permission"`) resource actions explicitly allowed
- * under `auto_safe` when no shell execution is involved. Missing or unknown actions
- * fail closed to manual confirmation.
+ * under `auto_safe` when no shell execution is involved. Blanket `"mcp"` is excluded
+ * so only verified `anticode-browser` L0 read-only tools auto-approve by default.
  */
 export const AUTO_SAFE_PERMISSION_ACTIONS: ReadonlySet<string> = new Set([
   "read_file",
@@ -64,7 +146,6 @@ export const AUTO_SAFE_PERMISSION_ACTIONS: ReadonlySet<string> = new Set([
   "search",
   "grep",
   "find",
-  "mcp",
   "read_url",
 ]);
 
@@ -397,25 +478,142 @@ export function isNonAutoApprovableVariant(variant: string): boolean {
   return NON_AUTO_APPROVABLE_VARIANTS.has(variant);
 }
 
+const BUILTIN_BROWSER_TOOL_PREFIXES = [
+  "mcp_anticode-browser_",
+  "mcp_anticode_browser_",
+  "anticode-browser:",
+  "anticode-browser/",
+  "anticode-browser.",
+  "anticode_browser:",
+  "anticode_browser/",
+  "anticode_browser.",
+] as const;
+
+function isBuiltinBrowserMcpServer(server: string): boolean {
+  const norm = server.trim().toLowerCase();
+  return norm === BROWSER_MCP_SERVER_NAME || norm === "anticode_browser";
+}
+
+function stripBuiltinBrowserToolPrefix(rawTool: string): {
+  hasBuiltinPrefix: boolean;
+  toolName: string;
+} {
+  const lower = rawTool.trim().toLowerCase();
+  for (const prefix of BUILTIN_BROWSER_TOOL_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return { hasBuiltinPrefix: true, toolName: lower.slice(prefix.length) };
+    }
+  }
+  return { hasBuiltinPrefix: false, toolName: lower };
+}
+
+/**
+ * Classifies an MCP tool strictly belonging to the built-in `anticode-browser` MCP server.
+ * Prevents third-party MCP servers from spoofing L0 read-only tool names.
+ */
+export function classifyBrowserMcpTool(
+  server?: string | null,
+  tool?: string | null,
+): BrowserToolRiskTier | null {
+  if (typeof tool !== "string") return null;
+  const trimmedTool = tool.trim();
+  if (!trimmedTool) return null;
+
+  const { hasBuiltinPrefix, toolName } = stripBuiltinBrowserToolPrefix(trimmedTool);
+  if (!toolName) return null;
+
+  const trimmedServer = typeof server === "string" ? server.trim() : "";
+  if (trimmedServer.length > 0) {
+    if (!isBuiltinBrowserMcpServer(trimmedServer)) return null;
+  } else if (!hasBuiltinPrefix) {
+    return null;
+  }
+
+  if (BROWSER_L0_READONLY_MCP_TOOLS.has(toolName)) return "l0ReadOnly";
+  if (BROWSER_L1_INTERACTION_MCP_TOOLS.has(toolName)) return "l1Interact";
+  if (BROWSER_L2_EXEC_MCP_TOOLS.has(toolName)) return "l2CodeExec";
+  return null;
+}
+
+export function classifyApprovalBrowserTier(item: ApprovalDecisionItem): BrowserToolRiskTier | null {
+  const isV2Mcp =
+    item.variant === "permission" &&
+    (item.permissionAction ?? "").trim().toLowerCase() === "mcp";
+
+  if (item.variant === "mcp" || isV2Mcp) {
+    const toolCandidate = item.mcpTool ?? item.detail ?? null;
+    return classifyBrowserMcpTool(item.mcpServer, toolCandidate);
+  }
+
+  if (item.variant === "executeBrowserJavascript") return "l2CodeExec";
+  if (LEGACY_BROWSER_INTERACTION_VARIANTS.has(item.variant)) return "l1Interact";
+  return null;
+}
+
+/**
+ * Returns `true` if the approval item is a browser action eligible for the Decision 2
+ * "本会话浏览器全自动放行" toggle under `auto_safe`.
+ */
+export function isBrowserApprovalItem(item: ApprovalDecisionItem): boolean {
+  return classifyApprovalBrowserTier(item) !== null;
+}
+
+export function supportsBrowserSessionAutoAllow(item: ApprovalDecisionItem): boolean {
+  const tier = classifyApprovalBrowserTier(item);
+  return tier === "l1Interact" || tier === "l2CodeExec";
+}
+
 /**
  * Pure Host enforcement predicate for a single approval request under an effective policy.
- * Strictly blocks `askQuestion`, `deploy`, and `elicitation` regardless of policy.
+ * Must stay 100% isomorphic with Rust `src-tauri/src/approval_policy.rs`.
+ * Strictly blocks `askQuestion`, `deploy`, and `elicitation` regardless of policy, and
+ * enforces strict fail-closed allowlisting under `auto_safe`.
  */
-export function shouldAutoApproveItem(item: ApprovalDecisionItem, policy: ApprovalPolicy): boolean {
+export function shouldAutoApproveItem(
+  item: ApprovalDecisionItem,
+  policy: ApprovalPolicy,
+  options?: ApprovalDecisionOptions,
+): boolean {
   if (isNonAutoApprovableVariant(item.variant)) return false;
   if (policy === "ask") return false;
-  if (policy === "auto_safe") {
-    if (HIGH_RISK_APPROVAL_VARIANTS.has(item.variant)) return false;
-    if (item.variant === "permission") {
-      if (typeof item.shellName === "string" && item.shellName.trim().length > 0) {
-        return false;
-      }
-      const action = (item.permissionAction ?? "").trim().toLowerCase();
-      return AUTO_SAFE_PERMISSION_ACTIONS.has(action);
+  if (policy === "auto_all") return true;
+  if (policy !== "auto_safe") return false;
+
+  const browserSessionAutoAllow = options?.browserSessionAutoAllow === true;
+  const browserTier = classifyApprovalBrowserTier(item);
+
+  if (item.variant === "permission") {
+    if (typeof item.shellName === "string" && item.shellName.trim().length > 0) {
+      return false;
     }
-    return true;
+    const action = (item.permissionAction ?? "").trim().toLowerCase();
+    if (action === "mcp") {
+      if (browserTier === "l0ReadOnly") return true;
+      if (browserTier === "l1Interact" || browserTier === "l2CodeExec") {
+        return browserSessionAutoAllow;
+      }
+      return false;
+    }
+    return AUTO_SAFE_PERMISSION_ACTIONS.has(action);
   }
-  return policy === "auto_all";
+
+  if (item.variant === "mcp") {
+    if (browserTier === "l0ReadOnly") return true;
+    if (browserTier === "l1Interact" || browserTier === "l2CodeExec") {
+      return browserSessionAutoAllow;
+    }
+    return false;
+  }
+
+  if (LEGACY_BROWSER_INTERACTION_VARIANTS.has(item.variant)) {
+    return browserSessionAutoAllow;
+  }
+
+  if (LEGACY_BROWSER_SETUP_VARIANTS.has(item.variant)) {
+    return false;
+  }
+
+  return AUTO_SAFE_LEGACY_VARIANTS.has(item.variant);
 }
 
 /**
@@ -428,6 +626,7 @@ export function evaluateConversationApprovals<T extends ApprovalDecisionItem>(pa
   cascadeId: string;
   globalDefault?: ApprovalPolicy | string | null;
   approvals: readonly T[];
+  browserSessionAutoAllow?: boolean;
 }): {
   effectivePolicy: ApprovalPolicy;
   isOverridden: boolean;
@@ -440,10 +639,13 @@ export function evaluateConversationApprovals<T extends ApprovalDecisionItem>(pa
     params.cascadeId,
     params.globalDefault,
   );
+  const options: ApprovalDecisionOptions = {
+    browserSessionAutoAllow: params.browserSessionAutoAllow === true,
+  };
   const autoApprove: T[] = [];
   const requireManual: T[] = [];
   for (const item of params.approvals) {
-    if (shouldAutoApproveItem(item, effectivePolicy)) {
+    if (shouldAutoApproveItem(item, effectivePolicy, options)) {
       autoApprove.push(item);
     } else {
       requireManual.push(item);

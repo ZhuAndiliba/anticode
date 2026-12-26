@@ -17,6 +17,7 @@ const ALLOWED_SLOTS = new Set([
   "sidebar.section",
   "composer.status",
   "settings.panel",
+  "browser.panel",
 ]);
 
 const SKIPPED_BASENAMES = new Set([".DS_Store", "Thumbs.db"]);

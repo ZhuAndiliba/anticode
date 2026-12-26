@@ -4,8 +4,8 @@ mod notifications;
 mod remote_dispatch;
 
 use anticode::{
-    chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates, files, git_ops, logging, ls,
-    mobile_link, plugins, pricing,
+    browser, chat, chat_ops, conversation_index, diagnostics, draft_storage, file_candidates,
+    files, git_ops, logging, ls, mobile_link, plugins, pricing,
     remote::{self, Remote, latest_version},
     remote_workspace, ssh, swarm, terminal, updater, usage_analytics, window_state, workspaces,
 };
@@ -218,6 +218,7 @@ struct AppState {
     pricing: pricing::PricingStore,
     mobile_link: Arc<mobile_link::MobileLinkManager>,
     remote_workspace: Arc<remote_workspace::RemoteWorkspaceManager>,
+    browser: Arc<browser::BrowserManager>,
     hosts: Mutex<HashMap<String, Connection>>,
     workspaces: Mutex<workspaces::WorkspaceStore>,
     file_candidates: file_candidates::FileCandidateCache,
@@ -638,7 +639,16 @@ async fn disconnect_host_internal(
         ..
     }) = session
     {
+        state
+            .browser
+            .cleanup_host(host, Some(&session.remote))
+            .await;
+        if let Some(ls_port) = session.remote.local_ls_port() {
+            state.browser.unblock_local_port(ls_port);
+        }
         session.remote.close().await?;
+    } else {
+        state.browser.cleanup_host(host, None).await;
     }
     Ok(())
 }
@@ -656,7 +666,15 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
                     ..
                 }) = connections.remove(alias)
                 {
+                    let browser_mgr = Arc::clone(&state.browser);
+                    let alias_owned = alias.clone();
                     tauri::async_runtime::spawn(async move {
+                        browser_mgr
+                            .cleanup_host(&alias_owned, Some(&session.remote))
+                            .await;
+                        if let Some(ls_port) = session.remote.local_ls_port() {
+                            browser_mgr.unblock_local_port(ls_port);
+                        }
                         let _ = session.remote.close().await;
                     });
                 }
@@ -1487,35 +1505,55 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         (target, endpoint)
     };
     let custom_path = state.ls.custom_path(host).await.ok().flatten();
+    let target_for_browser = target.clone();
     let result = Remote::connect_target(target, &state.ls, custom_path.as_deref(), mode).await;
-    let mut hosts = state.hosts.lock().await;
-    if !hosts
-        .get(host)
-        .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
-    {
-        bail!("Host settings changed during connection. Reconnect to start a new session.");
+    let opened_session = {
+        let mut hosts = state.hosts.lock().await;
+        if !hosts
+            .get(host)
+            .is_some_and(|connection| Arc::ptr_eq(&connection.endpoint, &endpoint))
+        {
+            bail!("Host settings changed during connection. Reconnect to start a new session.");
+        }
+        match result {
+            Ok(remote) => {
+                logging::info(&format!(
+                    "connect ok host={host} ls_version={} mode={:?}",
+                    remote.version(),
+                    remote.data_dir_mode()
+                ));
+                let sess = Arc::new(HostSession::new(remote, false));
+                hosts.insert(
+                    host.to_owned(),
+                    Connection {
+                        endpoint,
+                        phase: ConnectionPhase::Open(Arc::clone(&sess)),
+                    },
+                );
+                sess
+            }
+            Err(err) => {
+                hosts.remove(host);
+                return Err(err);
+            }
+        }
+    };
+    if let Some(ls_port) = opened_session.remote.local_ls_port() {
+        state.browser.block_local_port(ls_port);
     }
-    match result {
-        Ok(remote) => {
+    let browser_mgr = Arc::clone(&state.browser);
+    let host_owned = host.to_owned();
+    tokio::spawn(async move {
+        if let Err(err) = browser_mgr
+            .maybe_register_mcp_for_host(&target_for_browser, &opened_session.remote)
+            .await
+        {
             logging::info(&format!(
-                "connect ok host={host} ls_version={} mode={:?}",
-                remote.version(),
-                remote.data_dir_mode()
+                "browser MCP lazy registration skipped/failed for host={host_owned}: {err:#}"
             ));
-            hosts.insert(
-                host.to_owned(),
-                Connection {
-                    endpoint,
-                    phase: ConnectionPhase::Open(Arc::new(HostSession::new(remote, false))),
-                },
-            );
-            Ok(())
         }
-        Err(err) => {
-            hosts.remove(host);
-            Err(err)
-        }
-    }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -4655,11 +4693,20 @@ async fn clear_composer_drafts(
 }
 
 #[tauri::command]
-async fn get_storage_stats(app: AppHandle) -> CommandResult<diagnostics::StorageStats> {
+async fn get_storage_stats(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<diagnostics::StorageStats> {
     Box::pin(async {
         let app_data_dir = app.path().app_data_dir()?;
         let log_path = logging::log_path();
-        diagnostics::get_storage_stats(&app_data_dir, log_path.as_deref()).await
+        let browser_root = state.browser.browser_root_dir();
+        diagnostics::get_storage_stats_with_browser(
+            &app_data_dir,
+            log_path.as_deref(),
+            browser_root.as_deref(),
+        )
+        .await
     })
     .await
     .map_err(error)
@@ -5125,6 +5172,10 @@ async fn plugin_invoke_capability(
                     .plugins
                     .read_telemetry_summary(active_streams, connected_host_count);
                 Ok(serde_json::to_value(summary)?)
+            }
+            plugins::CAPABILITY_BROWSER_OBSERVE => {
+                let snap = state.browser.observe_snapshot().await;
+                plugins::handle_browser_observe(snap)
             }
             other => bail!("Unsupported plugin capability '{other}'."),
         }
@@ -6235,6 +6286,40 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             Ok(Some((mime.to_owned(), bytes)))
         })
     }
+
+    fn browser_screen_status(&self) -> mobile_link::bridge::BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            Ok(state.browser.mobile_screen_status().await)
+        })
+    }
+
+    fn browser_screen_subscribe(
+        &self,
+        tab_id: Option<String>,
+        max_width: u16,
+        max_fps: u8,
+        quality: u8,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<Option<mobile_link::bridge::MobileScreenStreamHandle>>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            state
+                .browser
+                .mobile_screen_subscribe(tab_id, max_width, max_fps, quality)
+                .await
+        })
+    }
+
+    fn browser_screen_input(
+        &self,
+        payload: serde_json::Value,
+    ) -> mobile_link::bridge::BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            state.browser.mobile_screen_input(payload).await
+        })
+    }
 }
 
 fn parse_skill_md_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
@@ -6398,11 +6483,15 @@ async fn remote_workspace_update_host_config(
     state: State<'_, AppState>,
     config: remote_workspace::store::RemoteHostConfig,
 ) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
-    state
+    let status = state
         .remote_workspace
         .update_host_config(config)
         .await
-        .map_err(error)
+        .map_err(error)?;
+    if status.listen_port > 0 {
+        state.browser.block_local_port(status.listen_port);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -6490,6 +6579,17 @@ async fn remote_workspace_proxy_invoke(
     command: String,
     args: serde_json::Value,
 ) -> CommandResult<serde_json::Value> {
+    if command == "browser_stream_unsubscribe"
+        && let Some(stream_id) = args
+            .get("streamId")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    {
+        state
+            .remote_workspace
+            .unregister_remote_media_stream(stream_id)
+            .await;
+    }
     state
         .remote_workspace
         .invoke_remote(command, args, None)
@@ -6540,6 +6640,539 @@ async fn remote_workspace_save_handoff_snapshot(
         .save_handoff_snapshot(snapshot)
         .await
         .map_err(error)
+}
+
+#[tauri::command]
+async fn open_external_url(app: AppHandle, url: String) -> CommandResult<()> {
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|err| format!("无效的外部链接：{err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("安全策略仅允许打开 http:// 或 https:// 链接（拒绝 '{}://'）。", parsed.scheme()));
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|err| error(anyhow::Error::from(err)))
+}
+
+#[tauri::command]
+async fn remote_workspace_proxy_binary_stream(
+    state: State<'_, AppState>,
+    command: String,
+    args: serde_json::Value,
+    on_frame: Channel<tauri::ipc::InvokeResponseBody>,
+) -> CommandResult<serde_json::Value> {
+    let res = state
+        .remote_workspace
+        .invoke_remote(command, args, None)
+        .await
+        .map_err(error)?;
+    if let Some(stream_id) = res
+        .get("streamId")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        let slot = state
+            .remote_workspace
+            .register_remote_media_stream(stream_id)
+            .await
+            .map_err(error)?;
+        let rw = Arc::clone(&state.remote_workspace);
+        tokio::spawn(async move {
+            while let Some(raw) = slot.take_next().await {
+                if on_frame.send(tauri::ipc::InvokeResponseBody::Raw(raw)).is_err() {
+                    break;
+                }
+            }
+            rw.unregister_remote_media_stream(stream_id).await;
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn remote_workspace_send_binary(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> CommandResult<()> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("remote_workspace_send_binary requires raw binary payload".to_owned());
+        }
+    };
+    state
+        .remote_workspace
+        .send_remote_binary_raw(raw)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_tcp_forward_open(
+    state: State<'_, AppState>,
+    remote_port: u16,
+) -> CommandResult<remote_workspace::RemoteTcpForwardView> {
+    state
+        .remote_workspace
+        .open_tcp_forward(remote_port)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn remote_workspace_tcp_forward_stop(
+    state: State<'_, AppState>,
+    remote_port: u16,
+) -> CommandResult<()> {
+    state
+        .remote_workspace
+        .stop_tcp_forward(remote_port)
+        .await
+        .map_err(error)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Browser Subsystem Commands
+// ---------------------------------------------------------------------------
+
+async fn register_browser_mcp_for_connected_hosts(state: &AppState) {
+    if !state.browser.is_runtime_available().await {
+        return;
+    }
+    let connected: Vec<(String, Arc<HostSession>)> = {
+        let hosts = state.hosts.lock().await;
+        hosts
+            .iter()
+            .filter_map(|(alias, conn)| match &conn.phase {
+                ConnectionPhase::Open(sess) if !sess.remote.closed() => {
+                    Some((alias.clone(), Arc::clone(sess)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for (alias, sess) in connected {
+        if let Ok(target) = state.ssh.resolve_target(&alias).await
+            && let Err(err) = state
+                .browser
+                .maybe_register_mcp_for_host(&target, &sess.remote)
+                .await
+        {
+            logging::info(&format!(
+                "browser MCP registration failed after runtime activation for host={alias}: {err:#}"
+            ));
+        }
+    }
+}
+
+#[tauri::command]
+async fn browser_runtime_status(
+    state: State<'_, AppState>,
+) -> CommandResult<browser::BrowserRuntimeStatus> {
+    state.browser.runtime_status().await.map_err(error)
+}
+
+#[tauri::command]
+async fn browser_runtime_install(
+    state: State<'_, AppState>,
+    mirror_mode: Option<String>,
+    on_progress: Channel<browser::BrowserInstallProgress>,
+) -> CommandResult<browser::BrowserRuntimeStatus> {
+    let status = state
+        .browser
+        .runtime_install(mirror_mode, move |progress| {
+            let _ = on_progress.send(progress);
+        })
+        .await
+        .map_err(error)?;
+    if status.installed {
+        register_browser_mcp_for_connected_hosts(&state).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn browser_runtime_cancel_install(state: State<'_, AppState>) -> CommandResult<bool> {
+    Ok(state.browser.runtime_cancel_install())
+}
+
+#[tauri::command]
+async fn browser_runtime_set_custom_path(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> CommandResult<browser::BrowserRuntimeStatus> {
+    let status = state
+        .browser
+        .runtime_set_custom_path(path)
+        .await
+        .map_err(error)?;
+    if status.installed {
+        register_browser_mcp_for_connected_hosts(&state).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn browser_profile_clear(
+    state: State<'_, AppState>,
+    mode: String,
+) -> CommandResult<browser::ProfileClearResult> {
+    state.browser.profile_clear(&mode).await.map_err(error)
+}
+
+#[tauri::command]
+async fn browser_tab_list(
+    state: State<'_, AppState>,
+) -> CommandResult<browser::BrowserTabListView> {
+    Ok(state.browser.list_tabs())
+}
+
+#[tauri::command]
+async fn browser_tab_create(
+    state: State<'_, AppState>,
+    url: Option<String>,
+    viewport: Option<browser::TabViewportInput>,
+) -> CommandResult<browser::BrowserTabView> {
+    let tab = state
+        .browser
+        .create_tab(url, viewport)
+        .await
+        .map_err(error)?;
+    register_browser_mcp_for_connected_hosts(&state).await;
+    Ok(tab)
+}
+
+#[tauri::command]
+async fn browser_tab_close(state: State<'_, AppState>, tab_id: String) -> CommandResult<()> {
+    state.browser.close_tab(&tab_id).await.map_err(error)
+}
+
+#[tauri::command]
+async fn browser_tab_activate(
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> CommandResult<browser::BrowserTabView> {
+    state.browser.activate_tab(&tab_id).await.map_err(error)
+}
+
+#[tauri::command]
+async fn browser_tab_navigate(
+    state: State<'_, AppState>,
+    tab_id: String,
+    action: String,
+    url: Option<String>,
+) -> CommandResult<browser::BrowserTabView> {
+    state
+        .browser
+        .navigate_tab(&tab_id, &action, url, "local-desktop")
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_tab_resize(
+    state: State<'_, AppState>,
+    tab_id: String,
+    width: u32,
+    height: u32,
+    dpr: f64,
+    mobile: Option<bool>,
+) -> CommandResult<browser::BrowserTabView> {
+    state
+        .browser
+        .resize_tab(&tab_id, width, height, dpr, mobile.unwrap_or(false))
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_stream_subscribe(
+    state: State<'_, AppState>,
+    tab_id: String,
+    quality_preset: Option<String>,
+    on_frame: Channel<tauri::ipc::InvokeResponseBody>,
+) -> CommandResult<browser::BrowserStreamSubscribeResult> {
+    let (info, slot) = state
+        .browser
+        .subscribe_local_stream(&tab_id, quality_preset.as_deref())
+        .await
+        .map_err(error)?;
+    let stream_id = info.stream_id;
+    let browser_mgr = Arc::clone(&state.browser);
+    tokio::spawn(async move {
+        while let Some(pkt) = slot.take_next().await {
+            if on_frame
+                .send(tauri::ipc::InvokeResponseBody::Raw(pkt.encode()))
+                .is_err()
+            {
+                break;
+            }
+        }
+        browser_mgr.unsubscribe_stream(stream_id).await;
+    });
+    Ok(browser::BrowserStreamSubscribeResult { stream_id })
+}
+
+#[tauri::command]
+async fn browser_stream_unsubscribe(
+    state: State<'_, AppState>,
+    stream_id: u32,
+) -> CommandResult<()> {
+    state.browser.unsubscribe_stream(stream_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_binary_input(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> CommandResult<()> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("browser_binary_input requires raw binary payload".to_owned());
+        }
+    };
+    state
+        .browser
+        .handle_local_binary_input(raw)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn browser_input_mouse(
+    state: State<'_, AppState>,
+    tab_id: String,
+    event_type: String,
+    button: String,
+    _buttons: Option<u8>,
+    click_count: Option<i32>,
+    modifiers: Option<i32>,
+    x: f64,
+    y: f64,
+) -> CommandResult<()> {
+    state
+        .browser
+        .dispatch_mouse_input(
+            &tab_id,
+            "local-desktop",
+            browser::MouseDispatchInput {
+                event_type,
+                x,
+                y,
+                button,
+                click_count: click_count.unwrap_or(1),
+                modifiers: modifiers.unwrap_or(0),
+            },
+        )
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn browser_input_key(
+    state: State<'_, AppState>,
+    tab_id: String,
+    event_type: String,
+    key: String,
+    code: String,
+    windows_virtual_key_code: Option<i32>,
+    modifiers: Option<i32>,
+    text: Option<String>,
+    semantic_command: Option<String>,
+) -> CommandResult<()> {
+    state
+        .browser
+        .dispatch_key_input(
+            &tab_id,
+            "local-desktop",
+            browser::KeyDispatchInput {
+                event_type,
+                key,
+                code,
+                text,
+                windows_virtual_key_code,
+                modifiers: modifiers.unwrap_or(0),
+                semantic_command,
+            },
+        )
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_input_ime_insert(
+    state: State<'_, AppState>,
+    tab_id: String,
+    text: String,
+) -> CommandResult<()> {
+    state
+        .browser
+        .insert_ime_text(&tab_id, "local-desktop", &text)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_input_clipboard(
+    state: State<'_, AppState>,
+    tab_id: String,
+    op: String,
+    text: Option<String>,
+) -> CommandResult<browser::BrowserClipboardResult> {
+    state
+        .browser
+        .clipboard_action(&tab_id, "local-desktop", &op, text.as_deref())
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_devtools_subscribe(
+    state: State<'_, AppState>,
+    tab_id: String,
+    on_event: Channel<serde_json::Value>,
+) -> CommandResult<browser::BrowserDevtoolsSubscribeResult> {
+    for ev in state.browser.build_devtools_backlog(&tab_id) {
+        if on_event.send(ev).is_err() {
+            return Ok(browser::BrowserDevtoolsSubscribeResult { subscription_id: 0 });
+        }
+    }
+    let subscription_id = state.browser.allocate_devtools_subscription_id();
+    let mut devtools_rx = state.browser.process_manager().subscribe_devtools();
+    let mut control_rx = state.browser.control_lock().subscribe_events();
+    let browser_mgr = Arc::clone(&state.browser);
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = devtools_rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            for mapped in browser_mgr.map_devtools_event(&tab_id, ev) {
+                                if on_event.send(mapped).is_err() {
+                                    browser_mgr.remove_devtools_subscription_entry(subscription_id).await;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                res = control_rx.recv() => {
+                    match res {
+                        Ok(view) => {
+                            if view.tab_id == tab_id {
+                                let mapped = browser::BrowserControlStateView::from_status_view(&view);
+                                if on_event.send(json!({
+                                    "type": "controlState",
+                                    "tabId": tab_id,
+                                    "state": mapped,
+                                })).is_err() {
+                                    browser_mgr.remove_devtools_subscription_entry(subscription_id).await;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        browser_mgr
+            .remove_devtools_subscription_entry(subscription_id)
+            .await;
+    });
+    state
+        .browser
+        .register_devtools_subscription(subscription_id, handle.abort_handle())
+        .await;
+    Ok(browser::BrowserDevtoolsSubscribeResult { subscription_id })
+}
+
+#[tauri::command]
+async fn browser_devtools_unsubscribe(
+    state: State<'_, AppState>,
+    subscription_id: u32,
+) -> CommandResult<bool> {
+    Ok(state.browser.unsubscribe_devtools(subscription_id).await)
+}
+
+#[tauri::command]
+async fn browser_network_body(
+    state: State<'_, AppState>,
+    tab_id: String,
+    request_id: String,
+) -> CommandResult<browser::BrowserNetworkBodyView> {
+    state
+        .browser
+        .get_network_body(&tab_id, &request_id)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_control_takeover(
+    state: State<'_, AppState>,
+    tab_id: String,
+    reason: Option<String>,
+) -> CommandResult<browser::BrowserControlStateView> {
+    Ok(state
+        .browser
+        .control_takeover(&tab_id, "local-desktop", reason))
+}
+
+#[tauri::command]
+async fn browser_control_release(
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> CommandResult<browser::BrowserControlStateView> {
+    Ok(state.browser.control_release(&tab_id))
+}
+
+#[tauri::command]
+async fn browser_control_status(
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> CommandResult<browser::BrowserControlStateView> {
+    Ok(state.browser.control_status(&tab_id))
+}
+
+#[tauri::command]
+async fn browser_ssh_forward_open(
+    state: State<'_, AppState>,
+    host: String,
+    remote_port: u16,
+) -> CommandResult<browser::BrowserPortForwardResult> {
+    Box::pin(async {
+        let sess = {
+            let hosts = state.hosts.lock().await;
+            match hosts.get(&host).map(|c| &c.phase) {
+                Some(ConnectionPhase::Open(s)) if !s.remote.closed() => Arc::clone(s),
+                _ => bail!("主机 '{host}' 当前未连接，无法建立 SSH 端口转发。"),
+            }
+        };
+        state
+            .browser
+            .open_ssh_forward(&host, &sess.remote, remote_port)
+            .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn browser_ssh_forward_stop(
+    state: State<'_, AppState>,
+    host: String,
+    remote_port: u16,
+) -> CommandResult<bool> {
+    Ok(state.browser.stop_ssh_forward(&host, remote_port).await)
 }
 
 fn main() {
@@ -6610,6 +7243,7 @@ fn main() {
             let plugins_dir = config_dir.join("plugins");
             let mobile_link_mgr = mobile_link::MobileLinkManager::new(config_dir.clone());
             let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
+            let browser_mgr = browser::BrowserManager::new(config_dir.clone(), ssh_store.clone());
             let window_state_mgr = Arc::new(window_state::WindowStateManager::load(
                 config_dir.clone(),
             ));
@@ -6656,6 +7290,7 @@ fn main() {
                 pricing: pricing::PricingStore::new(config_dir),
                 mobile_link: Arc::clone(&mobile_link_mgr),
                 remote_workspace: Arc::clone(&remote_ws_mgr),
+                browser: Arc::clone(&browser_mgr),
                 hosts: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(workspaces_store),
                 file_candidates: file_candidates::FileCandidateCache::default(),
@@ -6700,10 +7335,29 @@ fn main() {
             let rw_event_cb = Arc::new(move |ev: String, payload: serde_json::Value| {
                 let _ = rw_event_app.emit(&ev, payload);
             });
+            let browser_for_rw = Arc::clone(&browser_mgr);
             tauri::async_runtime::spawn(async move {
+                remote_ws_mgr
+                    .set_binary_handler(Some(
+                        Arc::clone(&browser_for_rw)
+                            as Arc<dyn remote_workspace::RemoteBinaryHandler>,
+                    ))
+                    .await;
+                remote_ws_mgr
+                    .set_blocked_port_checker(Some(browser_for_rw.blocked_port_checker()))
+                    .await;
                 remote_ws_mgr
                     .attach(remote_dispatcher, Some(rw_status_cb), Some(rw_event_cb))
                     .await;
+                if let Ok(st) = remote_ws_mgr.status().await
+                    && st.listen_port > 0
+                {
+                    browser_for_rw.block_local_port(st.listen_port);
+                }
+            });
+            let browser_for_reap = Arc::clone(&browser_mgr);
+            tauri::async_runtime::spawn(async move {
+                browser_for_reap.reap_stale_local_leases().await;
             });
             notifications::init_native_notifications(
                 app.handle(),
@@ -6972,8 +7626,39 @@ fn main() {
             remote_workspace_update_startup_prefs,
             remote_workspace_proxy_invoke,
             remote_workspace_proxy_stream,
+            remote_workspace_proxy_binary_stream,
+            remote_workspace_send_binary,
+            remote_workspace_tcp_forward_open,
+            remote_workspace_tcp_forward_stop,
             remote_workspace_get_handoff_snapshot,
             remote_workspace_save_handoff_snapshot,
+            open_external_url,
+            browser_runtime_status,
+            browser_runtime_install,
+            browser_runtime_cancel_install,
+            browser_runtime_set_custom_path,
+            browser_profile_clear,
+            browser_tab_list,
+            browser_tab_create,
+            browser_tab_close,
+            browser_tab_activate,
+            browser_tab_navigate,
+            browser_tab_resize,
+            browser_stream_subscribe,
+            browser_stream_unsubscribe,
+            browser_binary_input,
+            browser_input_mouse,
+            browser_input_key,
+            browser_input_ime_insert,
+            browser_input_clipboard,
+            browser_devtools_subscribe,
+            browser_devtools_unsubscribe,
+            browser_network_body,
+            browser_control_takeover,
+            browser_control_release,
+            browser_control_status,
+            browser_ssh_forward_open,
+            browser_ssh_forward_stop,
             notifications::send_desktop_notification,
             notifications::list_system_notification_sounds,
             notifications::play_notification_sound,
@@ -7003,10 +7688,11 @@ fn main() {
         }
 
         if let tauri::RunEvent::Exit = event {
-            logging::info("app exiting: gracefully closing active language servers");
+            logging::info("app exiting: gracefully closing browser subsystem and language servers");
             if let Some(state) = app_handle.try_state::<AppState>() {
                 let _ = state.window_state.flush_now();
                 tauri::async_runtime::block_on(async {
+                    state.browser.shutdown_all(Duration::from_millis(1200)).await;
                     let sessions: Vec<Arc<HostSession>> = {
                         let mut hosts = state.hosts.lock().await;
                         hosts

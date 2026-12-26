@@ -1,4 +1,8 @@
 export type {
+  BrowserObserveConsoleError,
+  BrowserObserveControlState,
+  BrowserObserveSnapshot,
+  BrowserObserveTab,
   CleanupFn,
   Disposable,
   InstalledPluginInfo,
@@ -69,6 +73,7 @@ export const ALLOWED_PLUGIN_SLOTS: readonly PluginSlotId[] = [
   "sidebar.section",
   "composer.status",
   "settings.panel",
+  "browser.panel",
 ] as const;
 
 export interface RegisteredSlotEntry {

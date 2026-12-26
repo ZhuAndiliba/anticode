@@ -18,7 +18,8 @@ export type PluginSlotId =
   | "wallpaper"
   | "sidebar.section"
   | "composer.status"
-  | "settings.panel";
+  | "settings.panel"
+  | "browser.panel";
 
 export type PluginNoticeLevel = "info" | "success" | "warn" | "error";
 
@@ -356,6 +357,39 @@ export interface TelemetryReadSummary {
   readonly days: readonly TelemetryDayBucket[];
   readonly activeStreams: number;
   readonly connectedHostCount: number;
+  readonly updatedAtMs: number;
+}
+
+export type BrowserObserveControlState = "idle" | "aiControlling" | "humanTakeover";
+
+export interface BrowserObserveTab {
+  readonly tabId: string;
+  readonly title: string;
+  /** Sanitized URL (`scheme://host[:port]/path`, with userinfo/query/fragment stripped). */
+  readonly url: string;
+  readonly active: boolean;
+  readonly loading: boolean;
+  readonly controlState: BrowserObserveControlState;
+}
+
+export interface BrowserObserveConsoleError {
+  readonly seq: number;
+  readonly level: string;
+  readonly message: string;
+  readonly tsMs: number;
+}
+
+/**
+ * Narrow read-only, sanitized browser observation snapshot returned by
+ * `ctx.bridge.call("browser.observe")`. Never exposes CDP WS URLs, MCP Bearer tokens,
+ * cookies, or raw page DOM content.
+ */
+export interface BrowserObserveSnapshot {
+  readonly available: boolean;
+  readonly running: boolean;
+  readonly activeTabId?: string | null;
+  readonly tabs: readonly BrowserObserveTab[];
+  readonly recentConsoleErrors: readonly BrowserObserveConsoleError[];
   readonly updatedAtMs: number;
 }
 

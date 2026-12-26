@@ -704,7 +704,7 @@ async fn dispatch_inner(
         "clear_composer_drafts" => {
             to_json(clear_composer_drafts(app.clone(), state, arg(args, "expectedRevision")?).await)
         }
-        "get_storage_stats" => to_json(get_storage_stats(app.clone()).await),
+        "get_storage_stats" => to_json(get_storage_stats(app.clone(), state).await),
         "clear_app_caches" => to_json(
             clear_app_caches(
                 app.clone(),
@@ -762,6 +762,130 @@ async fn dispatch_inner(
                 .await?;
             Ok(Value::Null)
         }
+
+        // Built-in Browser subsystem (remote media frames bypass JSON control_rx via WSS BinaryPacket)
+        "browser_runtime_status" => to_json(browser_runtime_status(state).await),
+        "browser_runtime_install" => to_json(
+            browser_runtime_install(
+                state,
+                opt_arg(args, "mirrorMode")?,
+                stream_channel(stream_tx),
+            )
+            .await,
+        ),
+        "browser_runtime_cancel_install" => to_json(browser_runtime_cancel_install(state).await),
+        "browser_runtime_set_custom_path" => {
+            to_json(browser_runtime_set_custom_path(state, opt_arg(args, "path")?).await)
+        }
+        "browser_profile_clear" => {
+            to_json(browser_profile_clear(state, arg(args, "mode")?).await)
+        }
+        "browser_tab_list" => to_json(browser_tab_list(state).await),
+        "browser_tab_create" => to_json(
+            browser_tab_create(state, opt_arg(args, "url")?, opt_arg(args, "viewport")?).await,
+        ),
+        "browser_tab_close" => to_json(browser_tab_close(state, arg(args, "tabId")?).await),
+        "browser_tab_activate" => to_json(browser_tab_activate(state, arg(args, "tabId")?).await),
+        "browser_tab_navigate" => to_json(
+            browser_tab_navigate(
+                state,
+                arg(args, "tabId")?,
+                arg(args, "action")?,
+                opt_arg(args, "url")?,
+            )
+            .await,
+        ),
+        "browser_tab_resize" => to_json(
+            browser_tab_resize(
+                state,
+                arg(args, "tabId")?,
+                arg(args, "width")?,
+                arg(args, "height")?,
+                arg(args, "dpr")?,
+                opt_arg(args, "mobile")?,
+            )
+            .await,
+        ),
+        "browser_stream_subscribe" => {
+            let tab_id: String = arg(args, "tabId")?;
+            let quality_preset: Option<String> = opt_arg(args, "qualityPreset")?;
+            let info = state
+                .browser
+                .subscribe_remote_stream(
+                    &tab_id,
+                    quality_preset.as_deref(),
+                    Arc::clone(&state.remote_workspace),
+                )
+                .await?;
+            Ok(json!({ "streamId": info.stream_id }))
+        }
+        "browser_stream_unsubscribe" => {
+            to_json(browser_stream_unsubscribe(state, arg(args, "streamId")?).await)
+        }
+        "browser_input_mouse" => to_json(
+            browser_input_mouse(
+                state,
+                arg(args, "tabId")?,
+                arg(args, "eventType")?,
+                arg(args, "button")?,
+                opt_arg(args, "buttons")?,
+                opt_arg(args, "clickCount")?,
+                opt_arg(args, "modifiers")?,
+                arg(args, "x")?,
+                arg(args, "y")?,
+            )
+            .await,
+        ),
+        "browser_input_key" => to_json(
+            browser_input_key(
+                state,
+                arg(args, "tabId")?,
+                arg(args, "eventType")?,
+                arg(args, "key")?,
+                arg(args, "code")?,
+                opt_arg(args, "windowsVirtualKeyCode")?,
+                opt_arg(args, "modifiers")?,
+                opt_arg(args, "text")?,
+                opt_arg(args, "semanticCommand")?,
+            )
+            .await,
+        ),
+        "browser_input_ime_insert" => {
+            to_json(browser_input_ime_insert(state, arg(args, "tabId")?, arg(args, "text")?).await)
+        }
+        "browser_input_clipboard" => to_json(
+            browser_input_clipboard(
+                state,
+                arg(args, "tabId")?,
+                arg(args, "op")?,
+                opt_arg(args, "text")?,
+            )
+            .await,
+        ),
+        "browser_devtools_subscribe" => to_json(
+            browser_devtools_subscribe(state, arg(args, "tabId")?, stream_channel(stream_tx)).await,
+        ),
+        "browser_devtools_unsubscribe" => {
+            to_json(browser_devtools_unsubscribe(state, arg(args, "subscriptionId")?).await)
+        }
+        "browser_network_body" => to_json(
+            browser_network_body(state, arg(args, "tabId")?, arg(args, "requestId")?).await,
+        ),
+        "browser_control_takeover" => to_json(
+            browser_control_takeover(state, arg(args, "tabId")?, opt_arg(args, "reason")?).await,
+        ),
+        "browser_control_release" => {
+            to_json(browser_control_release(state, arg(args, "tabId")?).await)
+        }
+        "browser_control_status" => {
+            to_json(browser_control_status(state, arg(args, "tabId")?).await)
+        }
+        "browser_ssh_forward_open" => to_json(
+            browser_ssh_forward_open(state, arg(args, "host")?, arg(args, "remotePort")?).await,
+        ),
+        "browser_ssh_forward_stop" => to_json(
+            browser_ssh_forward_stop(state, arg(args, "host")?, arg(args, "remotePort")?).await,
+        ),
         other => bail!("远程宿主机不支持命令：{other}"),
     }
 }
@@ -845,6 +969,18 @@ mod tests {
             "ls_fetch_official_releases",
             "read_project_file_binary",
             "set_conversation_approval_policy",
+            "browser_runtime_status",
+            "browser_runtime_install",
+            "browser_tab_list",
+            "browser_tab_create",
+            "browser_tab_navigate",
+            "browser_stream_subscribe",
+            "browser_stream_unsubscribe",
+            "browser_devtools_subscribe",
+            "browser_devtools_unsubscribe",
+            "browser_control_takeover",
+            "browser_control_release",
+            "browser_ssh_forward_open",
         ] {
             assert!(
                 seen.contains(required),

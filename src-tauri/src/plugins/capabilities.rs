@@ -10,6 +10,11 @@ use std::path::Path;
 
 pub const MAX_KV_FILE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_KV_KEY_LEN: usize = 256;
+pub const CAPABILITY_BROWSER_OBSERVE: &str = "browser.observe";
+pub const MAX_BROWSER_OBSERVE_CONSOLE_ERRORS: usize = 20;
+const MAX_OBSERVE_URL_CHARS: usize = 512;
+const MAX_OBSERVE_TITLE_CHARS: usize = 256;
+const MAX_OBSERVE_CONSOLE_MSG_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -210,4 +215,206 @@ pub fn serialize_kv_with_limit(kv: &Map<String, Value>) -> Result<Vec<u8>> {
 
 pub fn sanitize_hosts(hosts: &[ssh::Host]) -> Vec<SanitizedHost> {
     hosts.iter().map(SanitizedHost::from).collect()
+}
+
+/// Sanitized read-only metadata for a single browser tab exposed via `browser.observe`.
+/// Never contains cookies, raw DOM text, CDP WS URLs, or MCP tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObserveTab {
+    pub tab_id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+    pub loading: bool,
+    /// `"idle"` | `"aiControlling"` | `"humanTakeover"`
+    pub control_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObserveConsoleError {
+    pub seq: u64,
+    pub level: String,
+    pub message: String,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObserveSummary {
+    pub available: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+    #[serde(default)]
+    pub tabs: Vec<BrowserObserveTab>,
+    #[serde(default)]
+    pub recent_console_errors: Vec<BrowserObserveConsoleError>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Strips userinfo, query parameters (tokens/OAuth codes), and fragments from URLs before
+/// exposing them to plugins. Non-HTTP(S) schemes (e.g. `ws://`, `file://`, `chrome://`)
+/// are redacted to prevent CDP WebSocket URL or local path leakage.
+pub fn sanitize_observe_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "[redacted]".to_owned();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let clean = parsed.to_string();
+    truncate_chars(&clean, MAX_OBSERVE_URL_CHARS)
+}
+
+fn sanitize_observe_control_state(raw: &str) -> String {
+    match raw.trim() {
+        "aiControlling" => "aiControlling".to_owned(),
+        "humanTakeover" => "humanTakeover".to_owned(),
+        _ => "idle".to_owned(),
+    }
+}
+
+fn redact_observe_secret_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let hit = ["bearer ", "ws://", "wss://", "cookie:", "authorization:"]
+            .iter()
+            .filter_map(|needle| lower.find(needle).map(|idx| (idx, *needle)))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((pos, needle)) = hit else {
+            out.push_str(rest);
+            break;
+        };
+        if needle == "ws://" || needle == "wss://" {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos..];
+            let tok_len = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ')'))
+                .unwrap_or(after.len());
+            out.push_str("[REDACTED_WS_URL]");
+            rest = &after[tok_len..];
+        } else {
+            out.push_str(&rest[..pos + needle.len()]);
+            let after = &rest[pos + needle.len()..];
+            let trimmed_leading = after.len() - after.trim_start().len();
+            out.push_str(&after[..trimmed_leading]);
+            let mut value_part = &after[trimmed_leading..];
+            if needle == "authorization:" {
+                let lower_val = value_part.to_ascii_lowercase();
+                for scheme in ["bearer ", "basic ", "token "] {
+                    if lower_val.starts_with(scheme) {
+                        let rest_after_scheme = &value_part[scheme.len()..];
+                        let ws = rest_after_scheme.len() - rest_after_scheme.trim_start().len();
+                        value_part = &rest_after_scheme[ws..];
+                        break;
+                    }
+                }
+            }
+            let tok_len = value_part
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ';'))
+                .unwrap_or(value_part.len());
+            out.push_str("[REDACTED]");
+            rest = &value_part[tok_len..];
+        }
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    out.push_str("...");
+    out
+}
+
+/// Applies strict read-only sanitization and bounds to a `BrowserObserveSummary` snapshot.
+pub fn sanitize_browser_observe_summary(raw: BrowserObserveSummary) -> BrowserObserveSummary {
+    let tabs = raw
+        .tabs
+        .into_iter()
+        .take(32)
+        .map(|tab| BrowserObserveTab {
+            tab_id: tab.tab_id,
+            title: truncate_chars(
+                &redact_observe_secret_tokens(&tab.title),
+                MAX_OBSERVE_TITLE_CHARS,
+            ),
+            url: sanitize_observe_url(&tab.url),
+            active: tab.active,
+            loading: tab.loading,
+            control_state: sanitize_observe_control_state(&tab.control_state),
+        })
+        .collect();
+
+    let total_errs = raw.recent_console_errors.len();
+    let skip_errs = total_errs.saturating_sub(MAX_BROWSER_OBSERVE_CONSOLE_ERRORS);
+    let recent_console_errors = raw
+        .recent_console_errors
+        .into_iter()
+        .skip(skip_errs)
+        .map(|err| BrowserObserveConsoleError {
+            seq: err.seq,
+            level: match err.level.trim().to_ascii_lowercase().as_str() {
+                "warn" | "warning" => "warn".to_owned(),
+                _ => "error".to_owned(),
+            },
+            message: truncate_utf8_bytes(
+                &redact_observe_secret_tokens(&err.message),
+                MAX_OBSERVE_CONSOLE_MSG_BYTES,
+            ),
+            ts_ms: err.ts_ms,
+        })
+        .collect();
+
+    BrowserObserveSummary {
+        available: raw.available,
+        running: raw.running,
+        active_tab_id: raw.active_tab_id,
+        tabs,
+        recent_console_errors,
+        updated_at_ms: raw.updated_at_ms,
+    }
+}
+
+/// Executes the `browser.observe` plugin capability using an optional snapshot supplied by the
+/// host. Gracefully degrades to `{ available: false, running: false, tabs: [], ... }` when
+/// the browser subsystem is disabled or not yet running.
+pub fn handle_browser_observe(snapshot: Option<BrowserObserveSummary>) -> Result<Value> {
+    let sanitized = match snapshot {
+        Some(raw) => sanitize_browser_observe_summary(raw),
+        None => BrowserObserveSummary::default(),
+    };
+    Ok(serde_json::to_value(sanitized)?)
 }

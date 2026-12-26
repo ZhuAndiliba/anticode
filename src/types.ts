@@ -16,7 +16,14 @@ import {
   type NotificationWhen,
 } from "./lib/notifications";
 import { sanitizeResponseLanguage } from "./lib/responseLanguage";
+import {
+  normalizeBrowserMirrorMode,
+  type BrowserInstallProgressLike,
+  type BrowserMirrorMode,
+  type BrowserRuntimeStatusLike,
+} from "./lib/browserRuntimeView";
 export type {
+  BrowserMirrorMode,
   NotificationEvents,
   NotificationWhen,
   ReplySuggestionSource,
@@ -93,6 +100,10 @@ export type AppSettings = {
   terminalCursorBlink?: boolean;
   terminalScrollback?: number;
   updateChannel?: UpdateChannel | string;
+  browserCustomExecutablePath?: string;
+  browserMirrorMode?: BrowserMirrorMode | string;
+  browserCustomMirrorBase?: string;
+  browserDownloadProxy?: string;
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -124,6 +135,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   customKeybindings: {},
   keybindingsVersion: CURRENT_KEYBINDINGS_VERSION,
   updateChannel: "stable",
+  browserCustomExecutablePath: "",
+  browserMirrorMode: "auto",
+  browserCustomMirrorBase: "",
+  browserDownloadProxy: "",
   ...DEFAULT_EDITOR_TERMINAL_SETTINGS,
 };
 
@@ -137,6 +152,16 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
     responseLanguage: sanitizeResponseLanguage(raw?.responseLanguage),
     replySuggestionSource: normalizeReplySuggestionSource(raw?.replySuggestionSource),
     updateChannel: normalizeUpdateChannel(raw?.updateChannel),
+    browserCustomExecutablePath: typeof raw?.browserCustomExecutablePath === "string"
+      ? raw.browserCustomExecutablePath.trim()
+      : "",
+    browserMirrorMode: normalizeBrowserMirrorMode(raw?.browserMirrorMode),
+    browserCustomMirrorBase: typeof raw?.browserCustomMirrorBase === "string"
+      ? raw.browserCustomMirrorBase.trim()
+      : "",
+    browserDownloadProxy: typeof raw?.browserDownloadProxy === "string"
+      ? raw.browserDownloadProxy.trim()
+      : "",
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
     hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
@@ -685,6 +710,119 @@ export type WorkspaceHandoffSnapshot = {
   activeFile?: string | null;
   updatedAtMs: number;
 };
+
+export type BrowserRuntimeStatus = BrowserRuntimeStatusLike;
+export type BrowserInstallProgress = BrowserInstallProgressLike;
+
+export type BrowserTabInfo = {
+  tabId: string;
+  title: string;
+  url: string;
+  loading?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  faviconUrl?: string | null;
+  active?: boolean;
+  aiControlling?: boolean;
+};
+
+export type BrowserControlMode = "idle" | "ai_controlling" | "human_takeover";
+
+export type BrowserControlState = {
+  tabId: string;
+  mode: BrowserControlMode;
+  ownerLabel?: string | null;
+  cascadeId?: string | null;
+  sinceMs?: number | null;
+};
+
+export type BrowserActionOverlayEvent = {
+  tabId: string;
+  kind: "click" | "type" | "hover" | "scroll";
+  point: { x: number; y: number };
+  rect?: { x: number; y: number; width: number; height: number } | null;
+  label?: string | null;
+  tsMs: number;
+};
+
+export type BrowserPortForwardResult = {
+  remotePort: number;
+  localPort: number;
+  localUrl: string;
+  host?: string | null;
+  kind?: "ssh" | "remote_workspace" | "local";
+};
+
+export type BrowserDevtoolsStreamEvent =
+  | {
+      type: "console";
+      tabId: string;
+      seq: number;
+      level: "log" | "info" | "warn" | "error" | "debug";
+      text: string;
+      stack?: string | null;
+      sourceUrl?: string | null;
+      lineNumber?: number | null;
+      columnNumber?: number | null;
+      timestampMs: number;
+    }
+  | {
+      type: "networkRequest";
+      tabId: string;
+      requestId: string;
+      method: string;
+      url: string;
+      resourceType: string;
+      requestHeaders?: Record<string, string>;
+      postData?: string | null;
+      startedAtMs: number;
+    }
+  | {
+      type: "networkResponse";
+      tabId: string;
+      requestId: string;
+      status: number;
+      statusText?: string | null;
+      responseHeaders?: Record<string, string>;
+      mimeType?: string | null;
+      encodedDataLength?: number | null;
+      durationMs?: number | null;
+    }
+  | {
+      type: "networkFailed";
+      tabId: string;
+      requestId: string;
+      errorText?: string | null;
+      durationMs?: number | null;
+    }
+  | {
+      type: "cursor";
+      tabId: string;
+      cursor: string;
+    }
+  | {
+      type: "caret";
+      tabId: string;
+      rect: { x: number; y: number; width: number; height: number } | null;
+    }
+  | {
+      type: "controlState";
+      tabId: string;
+      state: BrowserControlState;
+    }
+  | {
+      type: "aiOverlay";
+      overlay: BrowserActionOverlayEvent;
+    }
+  | {
+      type: "tabUpdated";
+      tab: BrowserTabInfo;
+    }
+  | {
+      type: "tabList";
+      tabs: BrowserTabInfo[];
+      activeTabId?: string | null;
+    };
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";

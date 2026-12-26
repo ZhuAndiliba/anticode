@@ -1,6 +1,38 @@
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { createSignal } from "solid-js";
 import type { RemoteClientSessionView, RemoteWorkspaceStatus } from "../types";
+import type { BinaryChannelKindValue } from "./browserMediaProtocol";
+
+function toRawUint8Array(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (Array.isArray(raw)) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      out[i] = Number(raw[i]) & 0xff;
+    }
+    return out;
+  }
+  return null;
+}
+
+function packBinaryPacket(
+  kind: BinaryChannelKindValue,
+  streamId: number,
+  seq: number,
+  payload: Uint8Array,
+): Uint8Array {
+  const out = new Uint8Array(9 + payload.byteLength);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint8(0, kind);
+  view.setUint32(1, streamId >>> 0, false);
+  view.setUint32(5, seq >>> 0, false);
+  out.set(payload, 9);
+  return out;
+}
 
 export { Channel };
 
@@ -20,6 +52,10 @@ export const LOCAL_ONLY_COMMANDS = new Set<string>([
   "remote_workspace_update_startup_prefs",
   "remote_workspace_proxy_invoke",
   "remote_workspace_proxy_stream",
+  "remote_workspace_proxy_binary_stream",
+  "remote_workspace_send_binary",
+  "remote_workspace_tcp_forward_open",
+  "remote_workspace_tcp_forward_stop",
   "claim_close_request",
   "finish_close_request",
   "confirm_force_close",
@@ -31,6 +67,7 @@ export const LOCAL_ONLY_COMMANDS = new Set<string>([
   "install_app_update",
   "check_github_release_fallback",
   "open_release_url",
+  "open_external_url",
   "read_local_dropped_file",
   "log_frontend_error",
   // Desktop UI plugins run inside the local WebView and load assets via local `agplugin://`,
@@ -123,6 +160,55 @@ export async function invoke<T>(
     args: plainArgs,
     onChunk: bridge,
   });
+}
+
+/**
+ * Opens a binary media stream (e.g. `browser_stream_subscribe`) over Tauri 2
+ * `Channel<ArrayBuffer>` (zero-Base64 `InvokeResponseBody::Raw` in local mode,
+ * transparent WSS `BinaryPacket` passthrough in Remote Workspace mode).
+ */
+export async function openBinaryStream<T>(
+  command: string,
+  args: Record<string, unknown>,
+  onPacket: (raw: Uint8Array) => void,
+): Promise<T> {
+  const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
+  channel.onmessage = (payload) => {
+    const bytes = toRawUint8Array(payload);
+    if (bytes && bytes.byteLength > 0) {
+      onPacket(bytes);
+    }
+  };
+
+  if (!isRemoteWorkspaceConnected()) {
+    return tauriInvoke<T>(command, {
+      ...args,
+      onFrame: channel,
+    });
+  }
+
+  return tauriInvoke<T>("remote_workspace_proxy_binary_stream", {
+    command,
+    args,
+    onFrame: channel,
+  });
+}
+
+/**
+ * Sends a framed 9B+payload binary packet (`MediaInput` / `BinaryBlob`) using
+ * Tauri 2 raw request body (`InvokeBody::Raw`) with zero JSON serialization.
+ */
+export async function sendBinaryPacket(
+  kind: BinaryChannelKindValue,
+  streamId: number,
+  seq: number,
+  payload: Uint8Array,
+): Promise<void> {
+  const packet = packBinaryPacket(kind, streamId, seq, payload);
+  const cmd = isRemoteWorkspaceConnected()
+    ? "remote_workspace_send_binary"
+    : "browser_binary_input";
+  await tauriInvoke<void>(cmd, packet);
 }
 
 /** Direct local Tauri invoke bypass (used by remote-workspace control UI itself). */

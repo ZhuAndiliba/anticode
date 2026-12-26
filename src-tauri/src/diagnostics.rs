@@ -212,6 +212,10 @@ pub struct StorageStats {
     pub log_bytes: u64,
     pub cache_bytes: u64,
     pub snapshots_bytes: u64,
+    #[serde(default)]
+    pub browser_runtime_bytes: u64,
+    #[serde(default)]
+    pub browser_profile_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -3108,10 +3112,15 @@ pub async fn probe_mcp_server(
     }
 
     if cmd.starts_with("http://") || cmd.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()
-            .context("Creating HTTP probe client")?;
+        let is_loopback = url::Url::parse(cmd).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
+            let norm = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+            norm == "127.0.0.1" || norm == "localhost" || norm == "::1" || norm.ends_with(".localhost")
+        });
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(6));
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().context("Creating HTTP probe client")?;
         let resp = client.head(cmd).send().await;
         let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         return match resp {
@@ -3261,8 +3270,17 @@ pub async fn get_storage_stats(
     app_data_dir: &Path,
     log_path: Option<&Path>,
 ) -> Result<StorageStats> {
+    get_storage_stats_with_browser(app_data_dir, log_path, None).await
+}
+
+pub async fn get_storage_stats_with_browser(
+    app_data_dir: &Path,
+    log_path: Option<&Path>,
+    browser_root: Option<&Path>,
+) -> Result<StorageStats> {
     let dir = app_data_dir.to_path_buf();
     let log_owned = log_path.map(Path::to_path_buf);
+    let browser_owned = browser_root.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
         let log_bytes = log_owned
             .as_deref()
@@ -3273,9 +3291,19 @@ pub async fn get_storage_stats(
             .map(|m| m.len())
             .unwrap_or(0);
         let snapshots_bytes = dir_size_sync(&dir.join("snapshots"));
+        let browser_runtime_bytes = browser_owned
+            .as_deref()
+            .map(|b| dir_size_sync(&b.join("runtimes")))
+            .unwrap_or(0);
+        let browser_profile_bytes = browser_owned
+            .as_deref()
+            .map(|b| dir_size_sync(&b.join("profiles")))
+            .unwrap_or(0);
         let total_bytes = log_bytes
             .saturating_add(cache_bytes)
-            .saturating_add(snapshots_bytes);
+            .saturating_add(snapshots_bytes)
+            .saturating_add(browser_runtime_bytes)
+            .saturating_add(browser_profile_bytes);
         StorageStats {
             log_path: log_owned
                 .as_deref()
@@ -3284,6 +3312,8 @@ pub async fn get_storage_stats(
             log_bytes,
             cache_bytes,
             snapshots_bytes,
+            browser_runtime_bytes,
+            browser_profile_bytes,
             total_bytes,
         }
     })

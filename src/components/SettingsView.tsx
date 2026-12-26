@@ -96,7 +96,13 @@ import {
   selectInactiveAppearancePlugins,
 } from "../lib/appearancePlugins";
 import { ThemeToggle } from "./ThemeToggle";
-import { Button, ICON_SIZE, Input } from "./ui";
+import { Button, Badge, ICON_SIZE, Input } from "./ui";
+import { detectHostPlatform } from "../lib/hotkeys";
+import {
+  platformBrowserExecutablePlaceholder,
+  validateCustomBrowserPathDraft,
+} from "../lib/browserRuntimeView";
+import type { BrowserRuntimeStatus } from "../types";
 import "./SettingsView.css";
 import { settingsViewText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
@@ -170,6 +176,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
   { id: "remote-workspace", tab: "remote_workspace", title: zh.settingsSearchIndexTitleRemoteWorkspace, keywords: zh.settingsSearchIndexKeywordsRemoteWorkspace },
   { id: "diagnostics", tab: "diagnostics", title: zh.settingsSearchIndexTitleDiagnostics, keywords: zh.settingsSearchIndexKeywordsDiagnostics },
   { id: "desktop-editor", tab: "desktop_update", title: zh.settingsSearchIndexTitle6, keywords: zh.settingsSearchIndexKeywords6 },
+  { id: "desktop-browser", tab: "desktop_update", title: zh.settingsSearchIndexTitleBrowser, keywords: zh.settingsSearchIndexKeywordsBrowser },
   { id: "desktop-hidden", tab: "desktop_update", title: zh.settingsSearchIndexTitle8, keywords: zh.settingsSearchIndexKeywords8 },
   { id: "shortcuts", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle10, keywords: zh.settingsSearchIndexKeywords11 },
   { id: "data-export", tab: "shortcuts_data", title: zh.settingsSearchIndexTitle11, keywords: zh.settingsSearchIndexKeywords12 },
@@ -534,6 +541,97 @@ export function SettingsView(props: SettingsViewProps) {
   const [customResponseLangOpen, setCustomResponseLangOpen] = createSignal(false);
   const [customResponseLangDraft, setCustomResponseLangDraft] = createSignal("");
   let customResponseLangInputRef: HTMLInputElement | undefined;
+
+  // Built-in browser custom executable path & cache maintenance
+  const [browserPathDraft, setBrowserPathDraft] = createSignal(
+    props.settings.browserCustomExecutablePath ?? "",
+  );
+  const [browserStatus, setBrowserStatus] = createSignal<BrowserRuntimeStatus | null>(null);
+  const [browserBusy, setBrowserBusy] = createSignal<"save" | "browse" | "cache" | "reset" | null>(null);
+  const [browserPathErr, setBrowserPathErr] = createSignal("");
+  const [browserPathNotice, setBrowserPathNotice] = createSignal("");
+  const hostPlatform = detectHostPlatform();
+
+  createEffect(() => {
+    setBrowserPathDraft(props.settings.browserCustomExecutablePath ?? "");
+  });
+
+  createEffect(() => {
+    if (activeTab() !== "desktop_update") return;
+    void invoke<BrowserRuntimeStatus>("browser_runtime_status")
+      .then((st) => setBrowserStatus(st))
+      .catch(() => {});
+  });
+
+  async function handleBrowseCustomBrowserPath() {
+    if (!nativeDialogAvailable || remoteSession()?.connected || browserBusy()) return;
+    setBrowserBusy("browse");
+    setBrowserPathErr("");
+    try {
+      const picked = await pickLocalFile({
+        title: zh.browserCustomPathBrowseTitle,
+        defaultPath: browserPathDraft().trim() || undefined,
+      });
+      if (picked) {
+        setBrowserPathDraft(picked);
+      }
+    } finally {
+      setBrowserBusy(null);
+    }
+  }
+
+  async function handleSaveCustomBrowserPath(nextPath: string | null) {
+    if (browserBusy()) return;
+    const raw = nextPath ?? "";
+    const validation = validateCustomBrowserPathDraft(raw);
+    if (!validation.valid) {
+      setBrowserPathErr(zh.browserCustomPathRelativeErr);
+      return;
+    }
+    setBrowserBusy("save");
+    setBrowserPathErr("");
+    setBrowserPathNotice("");
+    try {
+      const updatedStatus = await invoke<BrowserRuntimeStatus>("browser_runtime_set_custom_path", {
+        path: validation.trimmed || null,
+      });
+      await updateSettings({ browserCustomExecutablePath: validation.trimmed });
+      setBrowserStatus(updatedStatus);
+      setBrowserPathNotice(
+        validation.trimmed ? zh.browserCustomPathSaved : zh.browserCustomPathCleared,
+      );
+    } catch (err) {
+      setBrowserPathErr(zh.browserCustomPathSaveErr(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setBrowserBusy(null);
+    }
+  }
+
+  async function handleBrowserProfileClear(mode: "cache" | "all") {
+    if (browserBusy()) return;
+    if (mode === "all") {
+      const ok = await askConfirm({
+        title: zh.browserResetProfileConfirmTitle,
+        message: zh.browserResetProfileConfirmMsg,
+        confirmLabel: zh.browserResetProfileConfirmBtn,
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    setBrowserBusy(mode === "cache" ? "cache" : "reset");
+    setBrowserPathErr("");
+    setBrowserPathNotice("");
+    try {
+      await invoke("browser_profile_clear", { mode });
+      setBrowserPathNotice(
+        mode === "cache" ? zh.browserClearCacheDone : zh.browserResetProfileDone,
+      );
+    } catch (err) {
+      setBrowserPathErr(zh.browserProfileClearErr(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setBrowserBusy(null);
+    }
+  }
 
   const responseLanguageSelection = createMemo(() =>
     resolveResponseLanguageSelection(props.settings.responseLanguage),
@@ -3790,6 +3888,128 @@ export function SettingsView(props: SettingsViewProps) {
                     />
                     <span class="switch-slider" />
                   </label>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row settings-browser-row" id="settings-browser-custom-path">
+                  <div class="general-setting-info">
+                    <div class="settings-browser-heading">
+                      <strong>{zh.browserCustomPathLabel}</strong>
+                      <Show
+                        when={(props.settings.browserCustomExecutablePath ?? "").trim()}
+                        fallback={
+                          <Badge tone="muted">{zh.browserCustomPathBadgeDefault}</Badge>
+                        }
+                      >
+                        <Badge
+                          tone={
+                            browserStatus()?.customPathValid === false ? "danger" : "success"
+                          }
+                        >
+                          {browserStatus()?.customPathValid === false
+                            ? zh.browserCustomPathBadgeInvalid
+                            : zh.browserCustomPathBadgeCustom}
+                        </Badge>
+                      </Show>
+                      <Show when={remoteSession()?.connected}>
+                        <Badge tone="accent">
+                          {zh.browserCustomPathRemoteScope(remoteSession()!.hostName)}
+                        </Badge>
+                      </Show>
+                    </div>
+                    <p>{zh.browserCustomPathDesc}</p>
+                    <Show when={browserPathErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-error" role="alert">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                    <Show when={browserPathNotice() && !browserPathErr()}>
+                      {(msg) => (
+                        <p class="settings-browser-feedback is-success" role="status">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="settings-browser-path-controls">
+                    <Input
+                      size="md"
+                      class="settings-browser-path-input"
+                      aria-label={zh.browserCustomPathLabel}
+                      placeholder={platformBrowserExecutablePlaceholder(hostPlatform)}
+                      value={browserPathDraft()}
+                      disabled={savingSettings() || browserBusy() !== null}
+                      onInput={(e) => {
+                        setBrowserPathDraft(e.currentTarget.value);
+                        if (browserPathErr()) setBrowserPathErr("");
+                      }}
+                    />
+                    <Show when={!remoteSession()?.connected}>
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        title={nativeDialogAvailable ? undefined : commonText.browseDesktopOnly}
+                        disabled={!nativeDialogAvailable || browserBusy() !== null}
+                        loading={browserBusy() === "browse"}
+                        onClick={() => void handleBrowseCustomBrowserPath()}
+                      >
+                        <FolderOpen size={ICON_SIZE.sm} />
+                        {commonText.browse}
+                      </Button>
+                    </Show>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      loading={browserBusy() === "save"}
+                      disabled={savingSettings() || browserBusy() !== null}
+                      onClick={() => void handleSaveCustomBrowserPath(browserPathDraft())}
+                    >
+                      {commonText.save}
+                    </Button>
+                    <Show when={(props.settings.browserCustomExecutablePath ?? "").trim()}>
+                      <Button
+                        variant="ghost"
+                        size="md"
+                        disabled={savingSettings() || browserBusy() !== null}
+                        onClick={() => void handleSaveCustomBrowserPath(null)}
+                      >
+                        {commonText.clear}
+                      </Button>
+                    </Show>
+                  </div>
+                </div>
+
+                <div class="general-divider" />
+
+                <div class="general-setting-row">
+                  <div class="general-setting-info">
+                    <strong>{zh.browserDataLabel}</strong>
+                    <p>{zh.browserDataDesc}</p>
+                  </div>
+                  <div class="settings-browser-data-actions">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={browserBusy() === "cache"}
+                      disabled={browserBusy() !== null}
+                      onClick={() => void handleBrowserProfileClear("cache")}
+                    >
+                      {zh.browserClearCacheBtn}
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      loading={browserBusy() === "reset"}
+                      disabled={browserBusy() !== null}
+                      onClick={() => void handleBrowserProfileClear("all")}
+                    >
+                      <Trash2 size={ICON_SIZE.xs} />
+                      {zh.browserResetProfileBtn}
+                    </Button>
+                  </div>
                 </div>
               </div>
 

@@ -132,6 +132,7 @@ import {
   GitBranch,
   GitCompareArrows,
   GitFork,
+  Globe,
   Layers,
   LayoutGrid,
   ListChecks,
@@ -356,7 +357,15 @@ import {
   type Workspace,
 } from "./types";
 
+import {
+  DEFAULT_BROWSER_INSPECTOR_WIDTH,
+  MAX_BROWSER_INSPECTOR_WIDTH,
+  resolveInspectorWidthBounds,
+} from "./lib/browserLayout";
+import type { BrowserDebugCitation } from "./lib/browserDevtools";
+import type { BrowserWorkbenchBadgeState } from "./components/BrowserPanel";
 // Heavy panels are split out of the startup bundle and loaded on first use.
+const BrowserPanel = lazy(() => import("./components/BrowserPanel").then((m) => ({ default: m.BrowserPanel })));
 const DiffReview = lazy(() => import("./components/DiffReview").then((m) => ({ default: m.DiffReview })));
 const GitPanel = lazy(() => import("./components/GitPanel").then((m) => ({ default: m.GitPanel })));
 const TerminalPanel = lazy(() => import("./components/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
@@ -531,7 +540,7 @@ type ConversationStreamEvent =
       reason: string;
     };
 
-type WorkbenchTab = "Preview" | "Files" | "Git" | "Terminal" | "Usage" | "Swarm";
+type WorkbenchTab = "Preview" | "Browser" | "Files" | "Git" | "Terminal" | "Usage" | "Swarm";
 
 type HostKeyQueueItem = {
   parsed: ParsedHostKeyError;
@@ -567,6 +576,7 @@ type ToastMessage = {
 const STORAGE_WORKSPACE_MODE = "ag-workspace-mode";
 const STORAGE_RAIL_WIDTH = "ag-rail-width";
 const STORAGE_INSPECTOR_WIDTH = "ag-inspector-width";
+const STORAGE_BROWSER_INSPECTOR_WIDTH = "ag-browser-inspector-width";
 const STORAGE_IDE_CHAT_WIDTH = "ag-ide-chat-width";
 const STORAGE_GOAL_PREFIX = "ag.goal.v1:";
 const DEFAULT_RAIL_WIDTH = 252;
@@ -580,6 +590,7 @@ const WORKBENCH_TABS: readonly {
   icon: typeof Folder;
 }[] = [
   { name: "Preview", label: zh.workbenchTabsLabelPreview, icon: Eye },
+  { name: "Browser", label: zh.workbenchTabsLabelBrowser, icon: Globe },
   { name: "Files", label: zh.workbenchTabsLabel, icon: Folder },
   { name: "Git", label: "Git", icon: GitBranch },
   { name: "Terminal", label: zh.workbenchTabsLabel4, icon: Terminal },
@@ -1242,9 +1253,27 @@ function App() {
   const [inspectorWidth, setInspectorWidth] = createSignal<number>(
     readStoredWidth(STORAGE_INSPECTOR_WIDTH, DEFAULT_INSPECTOR_WIDTH, 320, 860),
   );
+  const [browserInspectorWidth, setBrowserInspectorWidth] = createSignal<number>(
+    readStoredWidth(
+      STORAGE_BROWSER_INSPECTOR_WIDTH,
+      DEFAULT_BROWSER_INSPECTOR_WIDTH,
+      320,
+      MAX_BROWSER_INSPECTOR_WIDTH,
+    ),
+  );
+  const [browserExpanded, setBrowserExpanded] = createSignal(false);
+  let railOpenBeforeBrowserExpand: boolean | null = null;
+  const [browserBadge, setBrowserBadge] = createSignal<BrowserWorkbenchBadgeState>({
+    tabCount: 0,
+    aiControlling: false,
+    unreadErrors: 0,
+  });
   const [ideChatWidth, setIdeChatWidth] = createSignal<number>(
     readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 380, 680),
   );
+  const [browserSessionAutoAllowByConv, setBrowserSessionAutoAllowByConv] = createSignal<
+    Record<string, boolean>
+  >({});
   const [query, setQuery] = createSignal("");
   const [tab, setTab] = createSignal<WorkbenchTab>(
     normalizeWorkbenchTab(readStoredMode() === "ide" ? "Files" : "Git"),
@@ -1306,6 +1335,7 @@ function App() {
   const [openFileRequest, setOpenFileRequest] = createSignal<OpenFileRequest | null>(null);
   const [closeFileTabSeq, setCloseFileTabSeq] = createSignal(0);
   const [closeTerminalTabSeq, setCloseTerminalTabSeq] = createSignal(0);
+  const [closeBrowserTabSeq, setCloseBrowserTabSeq] = createSignal(0);
   const [recentFilesByProject, setRecentFilesByProject] = createStore<Record<string, string[]>>({});
   const fileCandidates = createFileCandidateService(({ host, project, roots, query }, refresh) =>
     invoke<FileCandidate[]>("search_file_candidates", {
@@ -1414,6 +1444,15 @@ function App() {
     updateConversationApprovalOverrides((prev) =>
       migrateConversationApprovalOverride(prev, host, fromCascade, toCascade),
     );
+    const fromKey = conversationApprovalKey(host, fromCascade);
+    const toKey = conversationApprovalKey(host, toCascade);
+    if (fromKey && toKey && browserSessionAutoAllowByConv()[fromKey]) {
+      setBrowserSessionAutoAllowByConv((prev) => {
+        const next = { ...prev, [toKey]: true };
+        delete next[fromKey];
+        return next;
+      });
+    }
   }
 
   function copyConversationApproval(host: string, fromCascade: string, toCascade: string) {
@@ -1428,6 +1467,18 @@ function App() {
       if (convKey) autoApprovedByConversation.delete(convKey);
       conversationApprovalSyncQueue.clearConversation(host, cascadeId);
     }
+    setBrowserSessionAutoAllowByConv((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const cascadeId of deleted) {
+        const convKey = conversationApprovalKey(host, cascadeId);
+        if (convKey && Object.hasOwn(next, convKey)) {
+          delete next[convKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     updateConversationApprovalOverrides((prev) =>
       deleteConversationApprovalOverrides(prev, host, deleted),
     );
@@ -1442,9 +1493,35 @@ function App() {
         autoApprovedByConversation.delete(convKey);
       }
     }
+    setBrowserSessionAutoAllowByConv((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const parsed = parseConversationApprovalKey(k);
+        if (parsed && parsed[0] === host) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
     updateConversationApprovalOverrides((prev) =>
       clearHostConversationApprovalOverrides(prev, host),
     );
+  }
+
+  function isBrowserSessionAutoAllowed(host: string, cascadeId: string): boolean {
+    const key = conversationApprovalKey(host, cascadeId);
+    return Boolean(key && browserSessionAutoAllowByConv()[key]);
+  }
+
+  function enableBrowserSessionAutoAllow(host: string, project: string, cascadeId: string) {
+    if (!host || !cascadeId) return;
+    const key = conversationApprovalKey(host, cascadeId);
+    if (!key) return;
+    setBrowserSessionAutoAllowByConv((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    reevaluateActiveConversationApprovals(host, project, cascadeId);
   }
 
   function enforceConversationApprovalPolicy(
@@ -1463,6 +1540,7 @@ function App() {
       cascadeId,
       globalDefault: settings().approvalPolicy,
       approvals,
+      browserSessionAutoAllow: isBrowserSessionAutoAllowed(host, cascadeId),
     });
     if (autoApprove.length > 0) {
       const convKey = conversationApprovalKey(host, cascadeId);
@@ -2248,8 +2326,27 @@ function App() {
     );
   }
 
+  function setBrowserWideExpanded(next: boolean) {
+    if (next === browserExpanded()) return;
+    if (next) {
+      railOpenBeforeBrowserExpand = railOpen();
+      if (railOpen()) setRailOpen(false);
+      setBrowserExpanded(true);
+    } else {
+      setBrowserExpanded(false);
+      if (railOpenBeforeBrowserExpand !== null) {
+        setRailOpen(railOpenBeforeBrowserExpand);
+        railOpenBeforeBrowserExpand = null;
+      }
+    }
+  }
+
   function selectPanel(name: WorkbenchTab) {
-    setTab(normalizeWorkbenchTab(name, workspaceMode()));
+    const normalized = normalizeWorkbenchTab(name, workspaceMode());
+    if (normalized !== "Browser" && browserExpanded()) {
+      setBrowserWideExpanded(false);
+    }
+    setTab(normalized);
     setInspector(true);
   }
 
@@ -2320,15 +2417,29 @@ function App() {
   }
 
   function resizeWorkspaceSplit(delta: number) {
-    if (workspaceMode() === "ide") {
+    const mode = workspaceMode();
+    const activeTab = tab();
+    const bounds = resolveInspectorWidthBounds({
+      mode,
+      activeTab,
+      workspaceWidth: workspaceRef?.clientWidth,
+      expanded: browserExpanded(),
+    });
+    if (mode === "ide") {
       setIdeChatWidth((prev) => {
-        const next = clampNumber(prev - delta, 320, 680);
+        const next = clampNumber(prev - delta, bounds.min, bounds.max);
         writeStorage(STORAGE_IDE_CHAT_WIDTH, String(next));
+        return next;
+      });
+    } else if (activeTab === "Browser") {
+      setBrowserInspectorWidth((prev) => {
+        const next = clampNumber(prev - delta, bounds.min, bounds.max);
+        writeStorage(STORAGE_BROWSER_INSPECTOR_WIDTH, String(next));
         return next;
       });
     } else {
       setInspectorWidth((prev) => {
-        const next = clampNumber(prev - delta, 320, 860);
+        const next = clampNumber(prev - delta, bounds.min, bounds.max);
         writeStorage(STORAGE_INSPECTOR_WIDTH, String(next));
         return next;
       });
@@ -2340,6 +2451,10 @@ function App() {
       setIdeChatWidth(DEFAULT_IDE_CHAT_WIDTH);
       workspaceRef?.style.setProperty("--ide-chat-width", `${DEFAULT_IDE_CHAT_WIDTH}px`);
       writeStorage(STORAGE_IDE_CHAT_WIDTH, String(DEFAULT_IDE_CHAT_WIDTH));
+    } else if (tab() === "Browser") {
+      setBrowserInspectorWidth(DEFAULT_BROWSER_INSPECTOR_WIDTH);
+      workspaceRef?.style.setProperty("--inspector-width", `${DEFAULT_BROWSER_INSPECTOR_WIDTH}px`);
+      writeStorage(STORAGE_BROWSER_INSPECTOR_WIDTH, String(DEFAULT_BROWSER_INSPECTOR_WIDTH));
     } else {
       setInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
       workspaceRef?.style.setProperty("--inspector-width", `${DEFAULT_INSPECTOR_WIDTH}px`);
@@ -3118,12 +3233,20 @@ function App() {
         setCloseTerminalTabSeq((n) => n + 1);
         return true;
       }
+      if (activeEl?.closest(".brw-panel, .ag-browser-stage") && tab() === "Browser") {
+        setCloseBrowserTabSeq((n) => n + 1);
+        return true;
+      }
       if (tab() === "Files" && isConfiguredProject()) {
         setCloseFileTabSeq((n) => n + 1);
         return true;
       }
       if (tab() === "Terminal") {
         setCloseTerminalTabSeq((n) => n + 1);
+        return true;
+      }
+      if (tab() === "Browser") {
+        setCloseBrowserTabSeq((n) => n + 1);
         return true;
       }
       return false;
@@ -3136,14 +3259,15 @@ function App() {
       const targetEl = event.target instanceof Element ? event.target : null;
       const inMonaco = Boolean(targetEl?.closest(".monaco-editor"));
       const inTerminal = Boolean(targetEl?.closest(".xterm"));
+      const inBrowser = Boolean(targetEl?.closest(".ag-browser-stage"));
       const matchesGlobalAction = (combo: string) => {
-        if (shouldBypassGlobalShortcut(combo, { inMonaco, inTerminal, defaultPrevented: event.defaultPrevented })) {
+        if (shouldBypassGlobalShortcut(combo, { inMonaco, inTerminal, inBrowser, defaultPrevented: event.defaultPrevented })) {
           return false;
         }
         return matchesShortcutCombo(event, combo);
       };
 
-      if (shouldCloseTabOnShortcut(event, { inTerminal })) {
+      if (shouldCloseTabOnShortcut(event, { inTerminal, inBrowser })) {
         event.preventDefault();
         closeActiveWorkspaceTab();
         return;
@@ -3186,7 +3310,7 @@ function App() {
       }
 
       if (matchesGlobalAction(comboFor("chatFind"))) {
-        if (!inMonaco && !inTerminal && view() === "workspace" && Boolean(messageListEl())) {
+        if (!inMonaco && !inTerminal && !inBrowser && view() === "workspace" && Boolean(messageListEl())) {
           event.preventDefault();
           setChatFindOpen((prev) => !prev);
           return;
@@ -3234,13 +3358,14 @@ function App() {
         return;
       }
 
-      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload) without hijacking macOS Ctrl+P / Ctrl+R
+      // Suppress raw browser shortcuts in WebView2 / WebKitGTK (print, reload) without hijacking macOS Ctrl+P / Ctrl+R or Browser canvas shortcuts
       if (
-        event.key === "F5" ||
-        matchesShortcutCombo(event, "Mod+R") ||
-        matchesShortcutCombo(event, "Mod+Shift+R") ||
-        matchesShortcutCombo(event, "Mod+P") ||
-        matchesShortcutCombo(event, "Mod+Shift+P")
+        !inBrowser &&
+        (event.key === "F5" ||
+          matchesShortcutCombo(event, "Mod+R") ||
+          matchesShortcutCombo(event, "Mod+Shift+R") ||
+          matchesShortcutCombo(event, "Mod+P") ||
+          matchesShortcutCombo(event, "Mod+Shift+P"))
       ) {
         event.preventDefault();
       }
@@ -5483,6 +5608,26 @@ function App() {
     appendComposerParts(pastes.map((paste) => ({ kind: "paste", id: paste.id, text: paste.label! })), [], pastes);
   }
 
+  function appendBrowserDebugCitation(citation: BrowserDebugCitation) {
+    const before = composerPastes[chatKey()]?.length ?? 0;
+    const paste: PastedTextCapsule = {
+      id: makeUid("browser-debug"),
+      index: before + 1,
+      label: citation.label,
+      text: citation.markdownBody,
+      code: true,
+      charCount: citation.markdownBody.length,
+      lineCount: citation.markdownBody.split(/\r?\n/).length,
+    };
+    appendComposerParts([{ kind: "paste", id: paste.id, text: paste.label! }], [], [paste]);
+    if (isCompactRail() && workspaceMode() === "agent" && inspector()) {
+      showToast(citation.label, "success", {
+        label: ui("backToChat"),
+        run: () => setInspector(false),
+      });
+    }
+  }
+
   function openFileLinkMenu(info: FileLinkInfo, event: MouseEvent) {
     event.preventDefault();
     event.stopPropagation();
@@ -6011,7 +6156,7 @@ function App() {
   });
   function isTextNavigationTarget(target: EventTarget | null) {
     return target instanceof Element &&
-      Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .xterm'));
+      Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .xterm, .ag-browser-stage'));
   }
   function isConversationNavigationTarget(target: EventTarget | null) {
     return view() === "workspace" && !globalSearchOpen() && !quickOpenVisible() &&
@@ -9114,9 +9259,11 @@ function App() {
                 "mode-ide": workspaceMode() === "ide",
                 "inspector-hidden": !panelOpen(),
                 "files-active": panelOpen() && tab() === "Files",
+                "browser-active": panelOpen() && tab() === "Browser",
+                "browser-expanded": panelOpen() && tab() === "Browser" && browserExpanded(),
               }}
               style={{
-                "--inspector-width": `${inspectorWidth()}px`,
+                "--inspector-width": `${tab() === "Browser" ? browserInspectorWidth() : inspectorWidth()}px`,
                 "--ide-chat-width": `${ideChatWidth()}px`,
               }}
             >
@@ -9869,6 +10016,21 @@ function App() {
                                         host={selectedHost()}
                                         project={selectedPath()}
                                         cascadeId={activePersistedCascade() || undefined}
+                                        effectiveApprovalPolicy={activeConversationApproval().effectivePolicy}
+                                        browserSessionAutoAllow={isBrowserSessionAutoAllowed(
+                                          selectedHost(),
+                                          activePersistedCascade() || selectedCascade(),
+                                        )}
+                                        onEnableBrowserSessionAutoAllow={() => {
+                                          const cid = activePersistedCascade() || selectedCascade();
+                                          if (cid) {
+                                            enableBrowserSessionAutoAllow(
+                                              selectedHost(),
+                                              selectedPath(),
+                                              cid,
+                                            );
+                                          }
+                                        }}
                                       />
                                     )}
                                   </Show>
@@ -10321,16 +10483,23 @@ function App() {
                   onReset={resetWorkspaceSplit}
                   onDragStart={() => {
                     splitDragMode = workspaceMode();
-                    splitDragStart = splitDragMode === "ide" ? ideChatWidth() : inspectorWidth();
+                    splitDragStart =
+                      splitDragMode === "ide"
+                        ? ideChatWidth()
+                        : tab() === "Browser"
+                          ? browserInspectorWidth()
+                          : inspectorWidth();
                     splitDragDraft = splitDragStart;
                   }}
                   onDragMove={({ totalDelta }) => {
-                    const [min, max, varName] =
-                      splitDragMode === "ide"
-                        ? ([320, 680, "--ide-chat-width"] as const)
-                        : ([320, 860, "--inspector-width"] as const);
-                    splitDragDraft = clampNumber(splitDragStart - totalDelta, min, max);
-                    workspaceRef?.style.setProperty(varName, `${splitDragDraft}px`);
+                    const bounds = resolveInspectorWidthBounds({
+                      mode: splitDragMode,
+                      activeTab: tab(),
+                      workspaceWidth: workspaceRef?.clientWidth,
+                      expanded: browserExpanded(),
+                    });
+                    splitDragDraft = clampNumber(splitDragStart - totalDelta, bounds.min, bounds.max);
+                    workspaceRef?.style.setProperty(bounds.cssVarName, `${splitDragDraft}px`);
                   }}
                   onDragEnd={() => {
                     if (splitDragDraft <= 0) return;
@@ -10338,6 +10507,11 @@ function App() {
                       if (splitDragDraft !== ideChatWidth()) {
                         setIdeChatWidth(splitDragDraft);
                         writeStorage(STORAGE_IDE_CHAT_WIDTH, String(splitDragDraft));
+                      }
+                    } else if (tab() === "Browser") {
+                      if (splitDragDraft !== browserInspectorWidth()) {
+                        setBrowserInspectorWidth(splitDragDraft);
+                        writeStorage(STORAGE_BROWSER_INSPECTOR_WIDTH, String(splitDragDraft));
                       }
                     } else {
                       if (splitDragDraft !== inspectorWidth()) {
@@ -10380,6 +10554,33 @@ function App() {
                       >
                         <item.icon size={ICON_SIZE.sm} />
                         <span class="panel-tab-label">{item.label}</span>
+                        <Show when={item.name === "Browser" && browserBadge().aiControlling}>
+                          <span class="count count-live">
+                            <span class="count-pulse" aria-hidden="true" />
+                            AI
+                          </span>
+                        </Show>
+                        <Show
+                          when={
+                            item.name === "Browser" &&
+                            !browserBadge().aiControlling &&
+                            browserBadge().unreadErrors > 0
+                          }
+                        >
+                          <span class="count count-danger">
+                            {browserBadge().unreadErrors > 99 ? "99+" : browserBadge().unreadErrors}
+                          </span>
+                        </Show>
+                        <Show
+                          when={
+                            item.name === "Browser" &&
+                            !browserBadge().aiControlling &&
+                            browserBadge().unreadErrors === 0 &&
+                            browserBadge().tabCount > 0
+                          }
+                        >
+                          <span class="count">{browserBadge().tabCount}</span>
+                        </Show>
                         <Show when={item.name === "Git" && activeGitTabBadgeCount() > 0}>
                           <span class="count">
                             {activeGitTabBadgeCount() > 99 ? "99+" : activeGitTabBadgeCount()}
@@ -10424,6 +10625,40 @@ function App() {
                     onOpenSwarm={() => selectPanel("Swarm")}
                     onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
                     onOpenLightbox={setLightboxItem}
+                  />
+                </Show>
+
+                {/* Built-in Browser Workbench (lazy loaded on first activation) */}
+                <Show when={tab() === "Browser" || browserBadge().tabCount > 0 || browserBadge().aiControlling}>
+                  <BrowserPanel
+                    visible={panelOpen() && tab() === "Browser"}
+                    host={selectedHost()}
+                    hostKind={current()?.kind}
+                    mirrorMode={settings().browserMirrorMode}
+                    customMirrorBase={settings().browserCustomMirrorBase}
+                    downloadProxy={settings().browserDownloadProxy}
+                    expanded={browserExpanded()}
+                    closeActiveTabSeq={closeBrowserTabSeq()}
+                    onToggleExpanded={() => setBrowserWideExpanded(!browserExpanded())}
+                    onSaveMirrorPrefs={(patch) => void patchAppSettings(patch)}
+                    onOpenBrowserSettings={() => {
+                      openSettings("", "desktop_update");
+                      requestAnimationFrame(() => {
+                        const row = document.getElementById("settings-browser-custom-path");
+                        row?.scrollIntoView({ behavior: "smooth", block: "center" });
+                        row?.querySelector<HTMLInputElement>("input")?.focus();
+                      });
+                    }}
+                    onCiteDebugContext={(citation) => appendBrowserDebugCitation(citation)}
+                    onOpenSourceLocation={(sourceUrl, line, col) => {
+                      if (!isConfiguredProject()) return;
+                      const parsed = parseFileLocation(
+                        line != null ? `${sourceUrl}:${line}${col != null ? `:${col}` : ""}` : sourceUrl,
+                      );
+                      if (parsed) openFileAtLine(parsed);
+                    }}
+                    onNotify={(text, kind) => showToast(text, kind ?? "info")}
+                    onBadgeStateChange={setBrowserBadge}
                   />
                 </Show>
 

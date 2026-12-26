@@ -16,6 +16,7 @@ const VALID_SLOTS = new Set<string>([
   "sidebar.section",
   "composer.status",
   "settings.panel",
+  "browser.panel",
 ]);
 
 const VALID_NOTICE_LEVELS = new Set<string>(["info", "success", "warn", "error"]);

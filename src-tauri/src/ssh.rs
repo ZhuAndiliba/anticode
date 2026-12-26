@@ -91,6 +91,27 @@ fn default_update_channel() -> String {
     "stable".to_owned()
 }
 
+fn default_browser_mirror_mode() -> String {
+    "auto".to_owned()
+}
+
+fn sanitize_browser_mirror_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "npmmirror" => "npmmirror".to_owned(),
+        "official" => "official".to_owned(),
+        "custom" => "custom".to_owned(),
+        _ => default_browser_mirror_mode(),
+    }
+}
+
+fn sanitize_single_line_setting(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return String::new();
+    }
+    trimmed.chars().take(max_len).collect()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -221,6 +242,14 @@ pub struct AppSettings {
     pub terminal_scrollback: u32,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    #[serde(default)]
+    pub browser_custom_executable_path: String,
+    #[serde(default = "default_browser_mirror_mode")]
+    pub browser_mirror_mode: String,
+    #[serde(default)]
+    pub browser_custom_mirror_base: String,
+    #[serde(default)]
+    pub browser_download_proxy: String,
 }
 
 const VALID_EXTERNAL_EDITORS: [&str; 5] = ["auto", "cursor", "vscode", "zed", "windsurf"];
@@ -631,6 +660,13 @@ impl AppSettings {
         self.terminal_cursor_style = sanitize_terminal_cursor_style(&self.terminal_cursor_style);
         self.terminal_scrollback = self.terminal_scrollback.clamp(500, 50_000);
         self.update_channel = sanitize_update_channel(&self.update_channel);
+        self.browser_custom_executable_path =
+            sanitize_single_line_setting(&self.browser_custom_executable_path, 1024);
+        self.browser_mirror_mode = sanitize_browser_mirror_mode(&self.browser_mirror_mode);
+        self.browser_custom_mirror_base =
+            sanitize_single_line_setting(&self.browser_custom_mirror_base, 512);
+        self.browser_download_proxy =
+            sanitize_single_line_setting(&self.browser_download_proxy, 512);
     }
 }
 
@@ -679,6 +715,10 @@ impl Default for AppSettings {
             terminal_cursor_blink: true,
             terminal_scrollback: 5000,
             update_channel: default_update_channel(),
+            browser_custom_executable_path: String::new(),
+            browser_mirror_mode: default_browser_mirror_mode(),
+            browser_custom_mirror_base: String::new(),
+            browser_download_proxy: String::new(),
         }
     }
 }
@@ -1930,10 +1970,48 @@ impl SshStore {
     }
 }
 
+/// Whitelist registry mapping `(ssh_hostname, ssh_port, remote_listen_port) -> local_target_port`
+/// for authenticated `russh` reverse port forwards (`server_channel_open_forwarded_tcpip`).
+#[derive(Default)]
+pub struct ReverseForwardRegistry {
+    routes: std::sync::RwLock<std::collections::HashMap<(String, u16, u16), u16>>,
+}
+
+impl ReverseForwardRegistry {
+    pub fn register(&self, hostname: &str, ssh_port: u16, remote_port: u16, local_port: u16) {
+        if let Ok(mut guard) = self.routes.write() {
+            guard.insert((hostname.to_owned(), ssh_port, remote_port), local_port);
+        }
+    }
+
+    pub fn unregister(&self, hostname: &str, ssh_port: u16, remote_port: u16) {
+        if let Ok(mut guard) = self.routes.write() {
+            guard.remove(&(hostname.to_owned(), ssh_port, remote_port));
+        }
+    }
+
+    pub fn lookup(&self, hostname: &str, ssh_port: u16, remote_port: u16) -> Option<u16> {
+        self.routes
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&(hostname.to_owned(), ssh_port, remote_port)).copied())
+    }
+}
+
+static GLOBAL_REVERSE_FORWARD_REGISTRY: std::sync::OnceLock<Arc<ReverseForwardRegistry>> =
+    std::sync::OnceLock::new();
+
+pub fn global_reverse_forward_registry() -> Arc<ReverseForwardRegistry> {
+    Arc::clone(
+        GLOBAL_REVERSE_FORWARD_REGISTRY.get_or_init(|| Arc::new(ReverseForwardRegistry::default())),
+    )
+}
+
 pub struct VerifyHost {
     hostname: String,
     port: u16,
     expected: Option<KnownHostRecord>,
+    reverse_forwards: Arc<ReverseForwardRegistry>,
 }
 
 impl VerifyHost {
@@ -1942,6 +2020,7 @@ impl VerifyHost {
             hostname,
             port,
             expected,
+            reverse_forwards: global_reverse_forward_registry(),
         }
     }
 
@@ -1995,6 +2074,42 @@ impl client::Handler for VerifyHost {
             bail!("SSH host certificates are not supported in this version.");
         };
         self.verify_key(key)
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        let is_loopback_addr = matches!(
+            connected_address.trim(),
+            "127.0.0.1" | "localhost" | "::1" | ""
+        );
+        let target_port = if is_loopback_addr && connected_port <= u16::MAX as u32 {
+            self.reverse_forwards
+                .lookup(&self.hostname, self.port, connected_port as u16)
+        } else {
+            None
+        };
+        let Some(local_port) = target_port else {
+            // Dropping `reply` declines unauthorized forwarded channels automatically.
+            drop(reply);
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut local) = tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await
+            {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
+            }
+        });
+        Ok(())
     }
 }
 
@@ -2759,6 +2874,10 @@ mod tests {
             terminal_cursor_blink: false,
             terminal_scrollback: 12_000,
             update_channel: "dev".into(),
+            browser_custom_executable_path: String::new(),
+            browser_mirror_mode: "auto".into(),
+            browser_custom_mirror_base: String::new(),
+            browser_download_proxy: String::new(),
         };
         let value = serde_json::to_value(&full).unwrap();
         assert_eq!(value["updateChannel"], "dev");

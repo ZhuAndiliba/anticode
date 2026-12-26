@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  formatBrowserPlatformLabel,
+  formatInstallEta,
+  formatInstallSpeed,
+  normalizeBrowserMirrorMode,
+  platformBrowserExecutablePlaceholder,
+  resolveBrowserSetupPhase,
+  validateCustomBrowserPathDraft,
+  validateCustomMirrorBase,
+  validateDownloadProxy,
+} from "./browserRuntimeView.ts";
+
+test("normalizeBrowserMirrorMode and setup phase state machine", () => {
+  assert.equal(normalizeBrowserMirrorMode("npmmirror"), "npmmirror");
+  assert.equal(normalizeBrowserMirrorMode("OFFICIAL"), "official");
+  assert.equal(normalizeBrowserMirrorMode("custom"), "custom");
+  assert.equal(normalizeBrowserMirrorMode("unknown"), "auto");
+
+  assert.equal(
+    resolveBrowserSetupPhase({ probing: true, status: null, progress: null }),
+    "probing",
+  );
+  assert.equal(
+    resolveBrowserSetupPhase({
+      probing: false,
+      status: { installed: false, supported: true, platform: "mac-arm64" },
+      progress: { stage: "downloading", downloadedBytes: 100 },
+    }),
+    "installing",
+  );
+  assert.equal(
+    resolveBrowserSetupPhase({
+      probing: false,
+      status: { installed: true, supported: true, platform: "mac-arm64" },
+      progress: null,
+    }),
+    "ready",
+  );
+  assert.equal(
+    resolveBrowserSetupPhase({
+      probing: false,
+      status: { installed: false, supported: false, platform: "win-arm64" },
+      progress: null,
+    }),
+    "unsupported",
+  );
+});
+
+test("speed/ETA formatting and validators reject malformed inputs cleanly", () => {
+  assert.equal(formatInstallSpeed(512), "512 B/s");
+  assert.equal(formatInstallSpeed(150 * 1024), "150 KB/s");
+  assert.equal(formatInstallSpeed(12.5 * 1024 * 1024), "12.5 MB/s");
+  assert.equal(formatInstallEta(50_000_000, 100_000_000, 10_000_000), "剩余约 5 秒");
+
+  assert.equal(validateCustomBrowserPathDraft("").valid, true);
+  assert.equal(validateCustomBrowserPathDraft("/usr/bin/chromium").valid, true);
+  assert.equal(validateCustomBrowserPathDraft("C:\\Chrome\\chrome.exe").valid, true);
+  assert.equal(validateCustomBrowserPathDraft("relative/chrome").valid, false);
+
+  assert.equal(validateCustomMirrorBase("https://mirror.corp.local/cft/").trimmed, "https://mirror.corp.local/cft");
+  assert.equal(validateCustomMirrorBase("ftp://bad").valid, false);
+
+  assert.equal(validateDownloadProxy("socks5h://127.0.0.1:7890").valid, true);
+  assert.equal(validateDownloadProxy("not-a-url").valid, false);
+
+  assert.equal(formatBrowserPlatformLabel("linux-arm64"), "Linux ARM64");
+  assert.match(platformBrowserExecutablePlaceholder("macos"), /Google Chrome/);
+});

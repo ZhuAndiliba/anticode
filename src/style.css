@@ -1715,6 +1715,29 @@ main.chat-pane > .project-workspace {
   transform: translate3d(14px, 0, 0);
 }
 
+/* Relaxed inspector bounds when Browser tab is active (keep >= 320px for chat) */
+.workspace.mode-agent.browser-active .inspector,
+.workspace.mode-agent.browser-active .inspector-inner {
+  width: clamp(320px, var(--inspector-width, 640px), min(78cqi, calc(100cqi - 320px)));
+}
+
+.workspace.mode-agent.browser-active .inspector.is-collapsed {
+  width: 0;
+}
+
+.workspace.mode-agent.browser-active.browser-expanded .inspector,
+.workspace.mode-agent.browser-active.browser-expanded .inspector-inner {
+  width: clamp(320px, min(82cqi, calc(100cqi - 340px)), calc(100cqi - 340px));
+}
+
+.workspace.mode-agent.browser-active.browser-expanded .inspector.is-collapsed {
+  width: 0;
+}
+
+.workspace.mode-ide.browser-expanded main.chat-pane {
+  width: 340px;
+}
+
 /* IDE Mode: Workbench primary on left/center, docked AI Chat on right */
 .workspace.mode-ide .inspector {
   order: 1;
@@ -3065,8 +3088,11 @@ body.is-resizing .topbar {
   color: var(--danger);
 }
 
-/* Not enough room for 7 labelled tabs: keep every icon visible, label only the selected one. */
-@container inspector (max-width: 560px) {
+/* 3-tier responsive folding for 7 workbench tabs:
+   > 640px: all icons + labels
+   400px–640px: selected tab keeps label, others show icon + count
+   <= 400px: all icons only, badges tighten into compact indicator */
+@container inspector (max-width: 640px) {
   .panel-tabs button:not(.selected) .panel-tab-label {
     display: none;
   }
@@ -3076,9 +3102,20 @@ body.is-resizing .topbar {
   }
 }
 
-@container inspector (max-width: 380px) {
+@container inspector (max-width: 400px) {
   .panel-tabs button.selected .panel-tab-label {
     display: none;
+  }
+
+  .panel-tabs button {
+    min-width: 32px;
+    padding: 0 var(--space-1);
+  }
+
+  .panel-tabs .count {
+    min-width: 14px;
+    height: 14px;
+    padding: 0 var(--space-0-5);
   }
 }
 
@@ -3208,6 +3245,73 @@ body.is-resizing .topbar {
   font: var(--text-sm)/1.6 var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.approval-browser-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.approval-browser-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  min-width: 0;
+}
+
+.approval-browser-meta-k {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.approval-browser-meta-row code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.approval-card label.approval-browser-auto-allow {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  cursor: pointer;
+}
+
+.approval-card label.approval-browser-auto-allow input[type="checkbox"] {
+  margin-top: var(--space-0-5);
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.approval-browser-auto-allow-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.approval-browser-auto-allow-text strong {
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+
+.approval-browser-auto-allow-text span {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-weight: 400;
+  line-height: 1.45;
 }
 
 .approval-card label {

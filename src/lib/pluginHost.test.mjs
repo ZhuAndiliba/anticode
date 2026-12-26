@@ -713,3 +713,95 @@ test("rename-scan guard: host runtime under src/ contains zero hardcoded optiona
     `Found hardcoded optional plugin IDs in host runtime src/:\n${violations.join("\n")}`,
   );
 });
+
+test("supports Phase 4 browser.panel slot registration, cleanup, and browser.observe read-only bridge", async () => {
+  const dom = installMockDocument();
+  clearAllCustomThemeTokensForTest();
+  const observedCalls = [];
+  const plugin = makeMockPluginInfo({
+    id: "com.test.browser-observer",
+    permissions: ["browser.observe"],
+    grantedPermissions: ["browser.observe"],
+    contributes: { slots: ["browser.panel"] },
+  });
+
+  const engine = createPluginHostEngine({
+    hostVersion: "0.4.4",
+    backend: {
+      async list() {
+        return [plugin];
+      },
+      async installPackage() {
+        throw new Error("unused");
+      },
+      async devMount() {
+        throw new Error("unused");
+      },
+      async devUnmount() {},
+      async enable() {
+        return { ...plugin, status: "enabled" };
+      },
+      async disable() {
+        return { ...plugin, status: "disabled" };
+      },
+      async uninstall() {},
+      async purge() {},
+      async getSettings() {
+        return {};
+      },
+      async setSettings(_id, patch) {
+        return patch;
+      },
+      async invokeCapability(pluginId, capability, params) {
+        observedCalls.push({ pluginId, capability, params });
+        if (capability === "browser.observe") {
+          return {
+            available: false,
+            running: false,
+            tabs: [],
+            recentConsoleErrors: [],
+            updatedAtMs: 0,
+          };
+        }
+        throw new Error(`Unsupported capability ${capability}`);
+      },
+    },
+    theme: {
+      getMode: () => ({ resolved: resolvedTheme(), motionLevel: motionLevel() }),
+      applyTokens: applyCustomThemeTokens,
+      clearTokens: clearCustomThemeTokens,
+      setMotionLevel,
+      subscribe: subscribeThemeChanges,
+    },
+    events: createPluginEventBus(),
+    createContext: createPluginContext,
+    loadModule: async () => ({
+      default: {
+        async activate(ctx) {
+          ctx.ui.registerSlot("browser.panel", {
+            order: 10,
+            mount() {},
+          });
+          const snap = await ctx.bridge.call("browser.observe", {});
+          assert.equal(snap.available, false);
+        },
+      },
+    }),
+  });
+
+  try {
+    await engine.init();
+    assert.equal(engine.getSlotEntries("browser.panel").length, 1);
+    assert.equal(engine.getSlotEntries("browser.panel")[0].pluginId, "com.test.browser-observer");
+    assert.equal(observedCalls.length, 1);
+    assert.equal(observedCalls[0].capability, "browser.observe");
+
+    // Disable cleanly removes browser.panel slot with zero residual entries
+    await engine.disablePlugin("com.test.browser-observer");
+    assert.equal(engine.getSlotEntries("browser.panel").length, 0);
+  } finally {
+    await engine.deactivateAll();
+    clearAllCustomThemeTokensForTest();
+    dom.restore();
+  }
+});

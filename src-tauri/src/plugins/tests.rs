@@ -1059,3 +1059,117 @@ async fn remote_install_verification_upgrade_preservation_and_permissions() {
     assert_eq!(cached_url, DEFAULT_PLUGIN_REGISTRY_URL);
     assert_eq!(cached_bytes, b"{\"schemaVersion\":1}");
 }
+
+#[tokio::test]
+async fn browser_observe_capability_enforces_guard_sanitization_and_graceful_degradation() {
+    let tmp = TempDir::new("browser-observe");
+    let host = PluginHost::new(tmp.path().join("host-plugins"));
+
+    // 1. Manifest accepts `browser.panel` slot and rejects unknown slot names
+    let valid_manifest = PluginManifest {
+        api_version: 4,
+        id: "com.test.browser-lens".to_owned(),
+        name: "Browser Lens".to_owned(),
+        version: "0.1.0".to_owned(),
+        entry: PluginEntry {
+            frontend: "dist/index.mjs".to_owned(),
+        },
+        min_host_version: Some("0.4.0".to_owned()),
+        description: None,
+        category: Some("tools".to_owned()),
+        permissions: vec![CAPABILITY_BROWSER_OBSERVE.to_owned()],
+        contributes: json!({ "slots": ["browser.panel"] }),
+        trust: Value::Null,
+    };
+    validate_manifest(&valid_manifest).expect("browser.panel slot must be valid");
+
+    let mut invalid_slot = valid_manifest.clone();
+    invalid_slot.contributes = json!({ "slots": ["browser.cdp.raw"] });
+    assert!(validate_manifest(&invalid_slot).is_err());
+
+    // 2. PermissionGuard blocks undeclared / ungranted / disabled `browser.observe`
+    let plugin_dir = tmp.path().join("browser-lens");
+    write_sample_plugin_dir(
+        &plugin_dir,
+        "com.test.browser-lens",
+        &[CAPABILITY_BROWSER_OBSERVE],
+        json!({}),
+    );
+    host.dev_mount(&plugin_dir).await.unwrap();
+    PermissionGuard::verify(&host, "com.test.browser-lens", CAPABILITY_BROWSER_OBSERVE)
+        .await
+        .expect("declared + granted browser.observe must pass");
+
+    host.set_granted_permissions("com.test.browser-lens", vec![])
+        .await
+        .unwrap();
+    assert!(
+        PermissionGuard::verify(&host, "com.test.browser-lens", CAPABILITY_BROWSER_OBSERVE)
+            .await
+            .is_err()
+    );
+
+    // 3. Graceful degradation when browser subsystem is unavailable / stopped
+    let unavailable = handle_browser_observe(None).unwrap();
+    assert_eq!(unavailable["available"], false);
+    assert_eq!(unavailable["running"], false);
+    assert_eq!(unavailable["tabs"], json!([]));
+    assert_eq!(unavailable["recentConsoleErrors"], json!([]));
+
+    // 4. Strict sanitization: strips query tokens, userinfo, non-HTTP(S) schemes (ws:// CDP),
+    //    redacts Bearer/WS secrets in console errors, and caps console errors at 20 entries.
+    let mut errors = Vec::new();
+    for i in 1..=25u64 {
+        errors.push(BrowserObserveConsoleError {
+            seq: i,
+            level: "error".into(),
+            message: format!(
+                "err-{i} Authorization: Bearer super_secret_token_xyz ws://127.0.0.1:9222/devtools/browser/abc"
+            ),
+            ts_ms: 1000 + i,
+        });
+    }
+    let raw_snapshot = BrowserObserveSummary {
+        available: true,
+        running: true,
+        active_tab_id: Some("tab-1".into()),
+        tabs: vec![
+            BrowserObserveTab {
+                tab_id: "tab-1".into(),
+                title: "Admin Bearer topsecret123".into(),
+                url: "https://alice:hunter2@app.example.com:8443/dashboard?token=abc&code=999#frag".into(),
+                active: true,
+                loading: false,
+                control_state: "humanTakeover".into(),
+            },
+            BrowserObserveTab {
+                tab_id: "tab-2".into(),
+                title: "CDP leak test".into(),
+                url: "ws://127.0.0.1:9222/devtools/page/12345".into(),
+                active: false,
+                loading: false,
+                control_state: "invalidState".into(),
+            },
+        ],
+        recent_console_errors: errors,
+        updated_at_ms: 9999,
+    };
+
+    let out = handle_browser_observe(Some(raw_snapshot)).unwrap();
+    assert_eq!(out["available"], true);
+    assert_eq!(out["tabs"][0]["url"], "https://app.example.com:8443/dashboard");
+    assert!(!out["tabs"][0]["title"].as_str().unwrap().contains("topsecret123"));
+    assert_eq!(out["tabs"][0]["controlState"], "humanTakeover");
+    assert_eq!(out["tabs"][1]["url"], "[redacted]");
+    assert_eq!(out["tabs"][1]["controlState"], "idle");
+
+    let errs = out["recentConsoleErrors"].as_array().unwrap();
+    assert_eq!(errs.len(), MAX_BROWSER_OBSERVE_CONSOLE_ERRORS);
+    assert_eq!(errs[0]["seq"], 6); // keeps newest 20 (6..=25)
+    assert_eq!(errs[19]["seq"], 25);
+    let msg = errs[19]["message"].as_str().unwrap();
+    assert!(!msg.contains("super_secret_token_xyz"));
+    assert!(!msg.contains("9222/devtools"));
+    assert!(msg.contains("[REDACTED]"));
+    assert!(msg.contains("[REDACTED_WS_URL]"));
+}

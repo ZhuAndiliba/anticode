@@ -237,7 +237,10 @@ export function SlotHost(props: SlotHostProps): JSX.Element {
     return pluginHost.getSlotEntries(props.slotId, props.pluginId);
   });
 
-  const isCompact = () => props.slotId === "composer.status" || props.slotId === "sidebar.section";
+  const isCompact = () =>
+    props.slotId === "composer.status" ||
+    props.slotId === "sidebar.section" ||
+    props.slotId === "browser.panel";
 
   return (
     <Show when={entries().length > 0}>

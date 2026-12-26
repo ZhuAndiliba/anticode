@@ -5,12 +5,15 @@ pub mod registry;
 pub mod store;
 
 pub use capabilities::{
-    MAX_KV_FILE_BYTES, PermissionGuard, SanitizedHost, TelemetrySummary, handle_storage_plugin,
-    sanitize_hosts,
+    BrowserObserveConsoleError, BrowserObserveSummary, BrowserObserveTab,
+    CAPABILITY_BROWSER_OBSERVE, MAX_BROWSER_OBSERVE_CONSOLE_ERRORS, MAX_KV_FILE_BYTES,
+    PermissionGuard, SanitizedHost, TelemetrySummary, handle_browser_observe,
+    handle_storage_plugin, sanitize_browser_observe_summary, sanitize_hosts, sanitize_observe_url,
 };
 pub use manifest::{
     HOST_VERSION, PluginEntry, PluginManifest, SUPPORTED_PLUGIN_API_VERSION,
-    load_and_validate_manifest, validate_manifest, validate_plugin_id, validate_settings_patch,
+    SUPPORTED_PLUGIN_SLOTS, load_and_validate_manifest, validate_manifest, validate_plugin_id,
+    validate_settings_patch,
 };
 pub use protocol::{
     AssetResponse, allowed_asset_mime, parse_agplugin_target, plugin_base_url,

@@ -5,12 +5,18 @@
 //! and choice selection logic can be thoroughly unit-tested in `anticode`.
 
 use super::{
+    frame::write_raw_frame,
     pairing::now_epoch_ms,
     peer::{LinkPeerHandle, LinkRpcError, link_errors},
 };
 use crate::{
+    approval_policy::{
+        ApprovalDecisionOptions, BROWSER_MCP_SERVER_NAME, evaluate_approval_decision,
+        is_browser_approval_item, should_auto_approve_with_options,
+    },
     chat::{self, ApprovalResponse, FileDiffItem, Model, PendingApproval, UserQuotaSummary},
     chat_ops::{ImageAttachment, SendOptions},
+    remote_workspace::protocol::LatestFrameSlot,
 };
 use anyhow::Result;
 use base64::Engine as _;
@@ -163,6 +169,18 @@ pub struct MobileSwarmView {
     pub worker_steps: HashMap<String, Vec<Value>>,
 }
 
+/// Subscription handle returned by host backend for Phase 4 mobile browser `screenStream`.
+#[derive(Clone)]
+pub struct MobileScreenStreamHandle {
+    pub stream_id: u32,
+    pub tab_id: String,
+    pub width: u16,
+    pub height: u16,
+    pub dpr: f32,
+    pub slot: Arc<LatestFrameSlot>,
+    pub unsubscribe: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Abstract host operations backed by Tauri `AppState` in production and a mock in tests.
 pub trait MobileHostBackend: Send + Sync {
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<HostProjectRecord>>>;
@@ -278,6 +296,30 @@ pub trait MobileHostBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<MediaImageBytes>>> {
         Box::pin(async { Ok(None) })
     }
+    /// Phase 4: Returns host browser status, tabs, and control-lock state for mobile `screenStatus`.
+    fn browser_screen_status(&self) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async {
+            Ok(json!({
+                "available": false,
+                "tabs": [],
+            }))
+        })
+    }
+    /// Phase 4: Subscribes the connected phone to a host browser tab's `LatestFrameSlot`
+    /// emitting standard `BinaryPacket(MediaFrame)` frames.
+    fn browser_screen_subscribe(
+        &self,
+        _tab_id: Option<String>,
+        _max_width: u16,
+        _max_fps: u8,
+        _quality: u8,
+    ) -> BoxFuture<'_, Result<Option<MobileScreenStreamHandle>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Phase 4: Forwards mobile touch/scroll/takeover/release input to the host browser engine.
+    fn browser_screen_input(&self, _payload: Value) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async { Err(anyhow::anyhow!("Browser screen input is not enabled on host")) })
+    }
 }
 
 pub fn format_mobile_project_id(host: &str, host_label: &str, project_path: &str) -> String {
@@ -326,6 +368,13 @@ struct SessionPreferences {
     model: Option<String>,
     effort: Option<String>,
     permission: Option<String>,
+    browser_session_auto_allow: bool,
+}
+
+struct ActiveMobileScreenStream {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    unsubscribe: Arc<dyn Fn() + Send + Sync>,
+    slot: Arc<LatestFrameSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +474,7 @@ pub struct MobileSessionBridge {
     media_image_cache: Mutex<MediaImageCacheMap>,
     taken_sends: Mutex<HashMap<String, Value>>,
     auto_approved_keys: Mutex<HashSet<String>>,
+    active_screen_streams: Mutex<HashMap<u32, ActiveMobileScreenStream>>,
     unread_tracker: Mutex<UnreadTracker>,
     last_state_json: Mutex<Option<Value>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
@@ -464,6 +514,7 @@ impl MobileSessionBridge {
             media_image_cache: Mutex::new(HashMap::new()),
             taken_sends: Mutex::new(HashMap::new()),
             auto_approved_keys: Mutex::new(HashSet::new()),
+            active_screen_streams: Mutex::new(HashMap::new()),
             unread_tracker: Mutex::new(UnreadTracker::default()),
             last_state_json: Mutex::new(None),
             stop_tx,
@@ -483,6 +534,13 @@ impl MobileSessionBridge {
         let mut follows = self.follows.lock().await;
         for (_, follow) in follows.drain() {
             let _ = follow.cancel_tx.send(true);
+        }
+        drop(follows);
+        let mut streams = self.active_screen_streams.lock().await;
+        for (_, stream) in streams.drain() {
+            let _ = stream.stop_tx.send(true);
+            stream.slot.close();
+            (stream.unsubscribe)();
         }
     }
 
@@ -581,8 +639,10 @@ impl MobileSessionBridge {
             "extensions" => self.handle_extensions().await,
             "keep" => self.handle_keep(&params).await,
             "undo" => self.handle_undo(&params).await,
+            "screenStatus" => self.handle_screen_status().await,
+            "screenStream" => self.handle_screen_stream(&params).await,
             "download" | "upload" | "uploadPieces" | "edit" | "rewindPlan"
-            | "startPlan" | "screenStatus" | "screenStream" | "polishPrompt" => Err(LinkRpcError::new(
+            | "startPlan" | "polishPrompt" => Err(LinkRpcError::new(
                 link_errors::UNSUPPORTED,
                 format!("Method '{method}' is not enabled in AntiCode Mobile Link yet."),
             )),
@@ -1311,6 +1371,24 @@ impl MobileSessionBridge {
 
         let response = decode_mobile_answer_to_approval(&entry, answer)
             .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?;
+
+        // Decision 2: if user allowed a browser approval with session-wide opt-in on mobile,
+        // enable `browser_session_auto_allow` for this session under `auto_safe` / `acceptEdits`.
+        let opt_in_browser_session = response.confirm
+            && is_browser_approval_item(&entry.approval)
+            && (answer
+                .get("browserSessionAutoAllow")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || matches!(
+                    answer.get("decision").and_then(Value::as_str),
+                    Some("allowAlways" | "allowSession" | "always")
+                ));
+        if opt_in_browser_session {
+            let mut prefs = self.prefs.write().await;
+            prefs.entry(session_id.to_owned()).or_default().browser_session_auto_allow = true;
+        }
+
         self.backend
             .respond_approval(host.clone(), cascade_id.clone(), response)
             .await
@@ -2620,6 +2698,157 @@ impl MobileSessionBridge {
         out
     }
 
+    async fn handle_screen_status(&self) -> std::result::Result<Value, LinkRpcError> {
+        self.backend
+            .browser_screen_status()
+            .await
+            .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))
+    }
+
+    async fn handle_screen_stream(
+        &self,
+        params: &Map<String, Value>,
+    ) -> std::result::Result<Value, LinkRpcError> {
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("start")
+            .trim()
+            .to_ascii_lowercase();
+
+        if action == "stop" || params.get("stop").and_then(Value::as_bool) == Some(true) {
+            let target_id = params
+                .get("streamId")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let mut streams = self.active_screen_streams.lock().await;
+            if let Some(sid) = target_id {
+                if let Some(active) = streams.remove(&sid) {
+                    let _ = active.stop_tx.send(true);
+                    active.slot.close();
+                    (active.unsubscribe)();
+                }
+            } else {
+                for (_, active) in streams.drain() {
+                    let _ = active.stop_tx.send(true);
+                    active.slot.close();
+                    (active.unsubscribe)();
+                }
+            }
+            return Ok(json!({ "stopped": true }));
+        }
+
+        if action == "input" {
+            let payload = params
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(params.clone()));
+            return self
+                .backend
+                .browser_screen_input(payload)
+                .await
+                .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")));
+        }
+
+        let tab_id = params
+            .get("tabId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let max_width = params
+            .get("maxWidth")
+            .and_then(Value::as_u64)
+            .map(|v| (v.min(u16::MAX as u64) as u16).clamp(240, 1280))
+            .unwrap_or(480);
+        let max_fps = params
+            .get("fps")
+            .and_then(Value::as_u64)
+            .map(|v| (v.min(u8::MAX as u64) as u8).clamp(1, 20))
+            .unwrap_or(8);
+        let quality = params
+            .get("quality")
+            .and_then(Value::as_u64)
+            .map(|v| (v.min(u8::MAX as u64) as u8).clamp(30, 85))
+            .unwrap_or(55);
+
+        let handle = self
+            .backend
+            .browser_screen_subscribe(tab_id, max_width, max_fps, quality)
+            .await
+            .map_err(|e| LinkRpcError::new(link_errors::FAILED, format!("{e:#}")))?
+            .ok_or_else(|| {
+                LinkRpcError::new(
+                    link_errors::UNSUPPORTED,
+                    "宿主机浏览器内核尚未就绪或未打开标签页。",
+                )
+            })?;
+
+        let mut uni_send = self.peer.open_uni().await.map_err(|e| {
+            handle.slot.close();
+            (handle.unsubscribe)();
+            LinkRpcError::new(
+                link_errors::FAILED,
+                format!("无法开启手机画面 QUIC 单向流：{e:#}"),
+            )
+        })?;
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let stream_id = handle.stream_id;
+        let slot = Arc::clone(&handle.slot);
+        let unsubscribe = Arc::clone(&handle.unsubscribe);
+
+        {
+            let mut streams = self.active_screen_streams.lock().await;
+            if let Some(prev) = streams.insert(
+                stream_id,
+                ActiveMobileScreenStream {
+                    stop_tx,
+                    unsubscribe: Arc::clone(&unsubscribe),
+                    slot: Arc::clone(&slot),
+                },
+            ) {
+                let _ = prev.stop_tx.send(true);
+                prev.slot.close();
+                (prev.unsubscribe)();
+            }
+        }
+
+        // Pump `BinaryPacket(MediaFrame)` directly over the unidirectional QUIC stream with
+        // `flags = 0` (bypassing deflate compression because JPEG/WebP bytes are pre-compressed).
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_pkt = slot.take_next() => {
+                        let Some(pkt) = maybe_pkt else { break };
+                        let encoded = pkt.encode();
+                        if write_raw_frame(&mut uni_send, &encoded).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = uni_send.finish();
+            slot.close();
+            (unsubscribe)();
+        });
+
+        Ok(json!({
+            "streamId": handle.stream_id,
+            "tabId": handle.tab_id,
+            "width": handle.width,
+            "height": handle.height,
+            "dpr": handle.dpr,
+            "transport": "iroh_uni_raw_media_frame",
+        }))
+    }
+
     async fn maybe_auto_approve(
         &self,
         host: &str,
@@ -2627,23 +2856,24 @@ impl MobileSessionBridge {
         session_id: &str,
         pending: &PendingInteractionEntry,
     ) -> bool {
-        let perm = {
+        let (policy, browser_session_auto_allow) = {
             let prefs = self.prefs.read().await;
-            prefs.get(session_id).and_then(|p| p.permission.clone())
+            let entry = prefs.get(session_id);
+            (
+                entry.and_then(|p| p.permission.clone()),
+                entry.is_some_and(|p| p.browser_session_auto_allow),
+            )
         };
-        let Some(policy) = perm else {
+        let Some(policy) = policy else {
             return false;
         };
-        if pending.approval.variant == "askQuestion" || pending.approval.variant == "elicitation" {
-            return false;
-        }
-        let allow = match to_baocode_permission(&policy) {
-            "bypassPermissions" => true,
-            "acceptEdits" => {
-                pending.approval.variant != "runCommand" && pending.approval.variant != "deploy"
-            }
-            _ => false,
-        };
+        let allow = should_auto_approve_with_options(
+            &pending.approval,
+            &policy,
+            ApprovalDecisionOptions {
+                browser_session_auto_allow,
+            },
+        );
         if !allow {
             return false;
         }
@@ -6040,27 +6270,89 @@ fn encode_pending_interaction(entry: &PendingInteractionEntry) -> Value {
         });
     }
 
+    let is_builtin_browser_mcp = a
+        .mcp_server
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(BROWSER_MCP_SERVER_NAME));
     let title = match a.variant.as_str() {
         "runCommand" => "允许执行命令？",
+        "sendCommandInput" => "允许向终端发送输入？",
+        "runExtensionCode" => "允许执行扩展代码？",
         "filePermission" => "允许访问文件？",
-        "permission" => "允许执行权限操作？",
-        "mcp" => "允许调用 MCP 工具？",
+        "permission" => {
+            if is_builtin_browser_mcp {
+                "允许 AI 操控浏览器？"
+            } else {
+                "允许执行权限操作？"
+            }
+        }
+        "mcp" => {
+            if is_builtin_browser_mcp {
+                "允许 AI 操控浏览器？"
+            } else {
+                "允许调用 MCP 工具？"
+            }
+        }
+        "openBrowserUrl" => "允许浏览器打开网址？",
+        "executeBrowserJavascript" => "允许在浏览器中执行 JavaScript？",
+        "captureBrowserScreenshot" => "允许截取浏览器画面？",
+        "clickBrowserPixel" => "允许点击浏览器页面？",
+        "browserAction" => "允许执行浏览器操作？",
+        "openBrowserSetup" | "confirmBrowserSetup" => "允许配置浏览器环境？",
+        "readUrlContent" => "允许读取网页内容？",
         "deploy" => "允许执行部署？",
         _ => "需要你的确认",
     };
+
+    let browser_decision =
+        evaluate_approval_decision(a, "auto_safe", ApprovalDecisionOptions::default());
 
     let mut obj = json!({
         "t": "approval",
         "id": entry.request_id,
         "title": title,
-        "tool": a.variant,
+        "tool": a.mcp_tool.as_deref().unwrap_or(&a.variant),
     });
-    if a.command_line.is_none()
-        && let Some(ref detail) = a.detail
-    {
-        obj["reason"] = json!(detail);
+    if let Some(ref srv) = a.mcp_server {
+        obj["mcpServer"] = json!(srv);
     }
-    if a.supports_scope {
+    if let Some(ref tool) = a.mcp_tool {
+        obj["mcpTool"] = json!(tool);
+    }
+    if let Some(ref url) = a.target_url {
+        obj["targetUrl"] = json!(url);
+    }
+
+    let summary_text = {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref srv) = a.mcp_server {
+            if let Some(ref tool) = a.mcp_tool {
+                parts.push(format!("{srv} / {tool}"));
+            } else {
+                parts.push(srv.clone());
+            }
+        } else if let Some(ref tool) = a.mcp_tool {
+            parts.push(tool.clone());
+        }
+        if let Some(ref url) = a.target_url {
+            parts.push(url.clone());
+        }
+        if parts.is_empty() {
+            a.detail.clone()
+        } else {
+            Some(parts.join(" — "))
+        }
+    };
+
+    if a.command_line.is_none()
+        && let Some(ref reason) = summary_text
+    {
+        obj["reason"] = json!(reason);
+    }
+    if browser_decision.supports_browser_session_auto_allow {
+        obj["always"] = json!("本会话浏览器全自动放行");
+        obj["supportsBrowserSessionAutoAllow"] = json!(true);
+    } else if a.supports_scope {
         obj["always"] = json!("本会话始终允许");
     }
     if let Some(ref cmd) = a.command_line {
@@ -6072,7 +6364,7 @@ fn encode_pending_interaction(entry: &PendingInteractionEntry) -> Value {
             preview["description"] = json!(cwd);
         }
         obj["preview"] = preview;
-    } else if let Some(ref text) = a.path_uri.as_ref().or(a.detail.as_ref()) {
+    } else if let Some(ref text) = a.path_uri.as_ref().or(summary_text.as_ref()) {
         obj["preview"] = json!({
             "t": "text",
             "text": text,
@@ -6477,6 +6769,9 @@ mod tests {
             questions: None,
             permission_action: None,
             shell_name: None,
+            mcp_server: None,
+            mcp_tool: None,
+            target_url: None,
         };
         let entry = PendingInteractionEntry {
             request_id: "traj-1:4:runCommand".into(),
@@ -6528,6 +6823,9 @@ mod tests {
             }]),
             permission_action: None,
             shell_name: None,
+            mcp_server: None,
+            mcp_tool: None,
+            target_url: None,
         };
         let q_entry = PendingInteractionEntry {
             request_id: "traj-2:5:askQuestion".into(),
@@ -7162,6 +7460,7 @@ mod tests {
             model: Some("MODEL_NEON_HIGH".into()),
             effort: Some("low".into()),
             permission: None,
+            browser_session_auto_allow: false,
         };
         let resolved = resolve_mobile_model_and_effort(
             &catalog,
@@ -7400,5 +7699,98 @@ mod tests {
         assert_eq!(classify_summary_status("error"), SummaryStatusKind::Error);
         assert_eq!(classify_summary_status("idle"), SummaryStatusKind::Idle);
         assert_eq!(classify_summary_status("standby"), SummaryStatusKind::Idle);
+    }
+
+    #[test]
+    fn mobile_approval_encoding_includes_browser_titles_target_url_and_unified_policy() {
+        let browser_mcp = PendingApproval {
+            trajectory_id: "traj-br".into(),
+            step_index: 12,
+            variant: "mcp".into(),
+            title: "approval.mcp".into(),
+            detail: Some("browser_navigate".into()),
+            command_line: None,
+            path_uri: None,
+            supports_scope: false,
+            questions: None,
+            permission_action: None,
+            shell_name: None,
+            mcp_server: Some("anticode-browser".into()),
+            mcp_tool: Some("browser_navigate".into()),
+            target_url: Some("https://example.com/login".into()),
+        };
+        let entry = PendingInteractionEntry {
+            request_id: "traj-br:12:mcp".into(),
+            approval: browser_mcp.clone(),
+        };
+        let encoded = encode_pending_interaction(&entry);
+        assert_eq!(encoded["title"], "允许 AI 操控浏览器？");
+        assert_eq!(encoded["mcpServer"], "anticode-browser");
+        assert_eq!(encoded["mcpTool"], "browser_navigate");
+        assert_eq!(encoded["targetUrl"], "https://example.com/login");
+        assert_eq!(encoded["supportsBrowserSessionAutoAllow"], true);
+        assert_eq!(encoded["always"], "本会话浏览器全自动放行");
+        assert!(
+            encoded["preview"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("https://example.com/login")
+        );
+
+        // Unified policy check (V3/V4/V5): deploy blocked under bypassPermissions,
+        // V2 permission(command, bash) & browser L1 blocked under acceptEdits
+        assert!(!crate::approval_policy::should_auto_approve(
+            &browser_mcp,
+            "acceptEdits"
+        ));
+        assert!(crate::approval_policy::should_auto_approve_with_options(
+            &browser_mcp,
+            "acceptEdits",
+            ApprovalDecisionOptions {
+                browser_session_auto_allow: true
+            }
+        ));
+
+        let v2_shell = PendingApproval {
+            trajectory_id: "traj-v5".into(),
+            step_index: 2,
+            variant: "permission".into(),
+            title: "approval.permission".into(),
+            detail: Some("rm -rf /tmp/x".into()),
+            command_line: None,
+            path_uri: None,
+            supports_scope: true,
+            questions: None,
+            permission_action: Some("command".into()),
+            shell_name: Some("bash".into()),
+            mcp_server: None,
+            mcp_tool: None,
+            target_url: None,
+        };
+        assert!(!crate::approval_policy::should_auto_approve(
+            &v2_shell,
+            "acceptEdits"
+        ));
+
+        let deploy = PendingApproval {
+            trajectory_id: "traj-v3".into(),
+            step_index: 3,
+            variant: "deploy".into(),
+            title: "approval.deploy".into(),
+            detail: Some("prod".into()),
+            command_line: None,
+            path_uri: None,
+            supports_scope: false,
+            questions: None,
+            permission_action: None,
+            shell_name: None,
+            mcp_server: None,
+            mcp_tool: None,
+            target_url: None,
+        };
+        assert!(!crate::approval_policy::should_auto_approve(
+            &deploy,
+            "bypassPermissions"
+        ));
     }
 }

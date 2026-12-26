@@ -28,6 +28,15 @@ test("LOCAL_ONLY_COMMANDS keeps remote control and window shell commands local",
   assert.equal(LOCAL_ONLY_COMMANDS.has("sidebar"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("send_message"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("set_conversation_approval_policy"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_proxy_binary_stream"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_send_binary"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_tcp_forward_open"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("remote_workspace_tcp_forward_stop"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("open_external_url"), true);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("browser_runtime_status"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("browser_tab_navigate"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("browser_input_ime_insert"), false);
+  assert.equal(LOCAL_ONLY_COMMANDS.has("browser_devtools_unsubscribe"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("terminal_open"), false);
   assert.equal(LOCAL_ONLY_COMMANDS.has("git_status"), false);
 });

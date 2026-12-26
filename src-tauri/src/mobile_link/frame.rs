@@ -73,6 +73,23 @@ pub async fn write_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writes a framed payload with `flags = 0` (explicitly bypassing deflate compression).
+/// Used by Phase 4 browser `MediaFrame` streams where JPEG/WebP bytes are already compressed.
+pub async fn write_raw_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
+    if payload.len() > MAX_MESSAGE_BYTES {
+        bail!(
+            "Message of {} bytes exceeds limit ({MAX_MESSAGE_BYTES})",
+            payload.len()
+        );
+    }
+    let mut hdr = [0u8; HEADER_BYTES];
+    hdr[..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    hdr[4] = 0;
+    send.write_all(&hdr).await?;
+    send.write_all(payload).await?;
+    Ok(())
+}
+
 /// Reads the next framed message from `recv`. Returns `Ok(None)` on clean EOF.
 pub async fn read_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>> {
     let mut hdr = [0u8; HEADER_BYTES];

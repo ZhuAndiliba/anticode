@@ -5,6 +5,13 @@ use std::path::{Component, Path, PathBuf};
 
 pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 4;
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SUPPORTED_PLUGIN_SLOTS: &[&str] = &[
+    "wallpaper",
+    "sidebar.section",
+    "composer.status",
+    "settings.panel",
+    "browser.panel",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +170,19 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
 
     if !manifest.contributes.is_object() {
         bail!("Manifest 'contributes' must be a JSON object.");
+    }
+    if let Some(slots_val) = manifest.contributes.get("slots") {
+        let Some(slots) = slots_val.as_array() else {
+            bail!("Manifest 'contributes.slots' must be an array of slot IDs.");
+        };
+        for item in slots {
+            let Some(slot_id) = item.as_str() else {
+                bail!("Manifest 'contributes.slots' entries must be strings.");
+            };
+            if !SUPPORTED_PLUGIN_SLOTS.contains(&slot_id) {
+                bail!("Unsupported plugin slot '{slot_id}' declared in contributes.slots.");
+            }
+        }
     }
     Ok(())
 }

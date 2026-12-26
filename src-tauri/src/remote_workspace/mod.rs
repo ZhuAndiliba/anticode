@@ -21,8 +21,9 @@ use crypto::{
 };
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    BinaryPacket, ClientMessage, ConnectionInvite, PROTOCOL_VERSION, ServerMessage,
-    WorkspaceHandoffSnapshot,
+    BINARY_HEADER_BYTES, BinaryChannelKind, BinaryPacket, ClientMessage, ConnectionInvite,
+    DEFAULT_REMOTE_PORT, LatestFrameSlot, LatestRawFrameSlot, MAX_TCP_TUNNEL_CHUNK_BYTES,
+    PROTOCOL_VERSION, ServerMessage, TcpTunnelFrame, WorkspaceHandoffSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -43,6 +44,7 @@ use store::{
     TrustedClientDevice, load_store, save_store,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Mutex, RwLock, mpsc, oneshot, watch},
 };
@@ -56,10 +58,18 @@ use crate::mobile_link::pairing::{
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type StatusCallback = Arc<dyn Fn() + Send + Sync>;
 pub type RemoteEventCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
+pub type BlockedPortChecker = Arc<dyn Fn(u16) -> bool + Send + Sync>;
 
 const PAIR_CODE_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_PAIR_ATTEMPTS: u32 = 5;
-const MAX_MEDIA_QUEUE: usize = 16;
+const MAX_MEDIA_QUEUE: usize = 2;
+const MAX_BINARY_QUEUE: usize = 64;
+const MAX_CONCURRENT_TCP_TUNNELS: usize = 64;
+const MAX_PENDING_MEDIA_STREAMS: usize = 8;
+const PENDING_MEDIA_FRAME_TTL_MS: u64 = 5_000;
+
+type ClientMediaSlotMap = Arc<Mutex<HashMap<u32, Arc<LatestFrameSlot>>>>;
+type ClientMediaTarget = (ClientMediaSlotMap, mpsc::Sender<BinaryPacket>);
 
 /// Routes incoming remote RPC calls into the host's Tauri `AppState` handlers.
 pub trait RemoteCommandDispatcher: Send + Sync {
@@ -69,6 +79,20 @@ pub trait RemoteCommandDispatcher: Send + Sync {
         args: Value,
         stream_tx: Option<mpsc::UnboundedSender<Value>>,
     ) -> BoxFuture<'_, Result<Value>>;
+}
+
+/// Transport-level handler for incoming `BinaryChannelKind::MediaInput` packets from remote clients.
+/// Named strictly by capability (never coupled to browser internals).
+pub trait RemoteBinaryHandler: Send + Sync {
+    fn on_media_input(&self, client_id: String, packet: BinaryPacket) -> BoxFuture<'_, ()>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTcpForwardView {
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub local_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,7 +196,9 @@ struct ConnectedClientHandle {
     remote_ip: String,
     connected_at_ms: u64,
     control_tx: mpsc::UnboundedSender<ServerMessage>,
-    _media_tx: mpsc::Sender<BinaryPacket>,
+    binary_tx: mpsc::Sender<BinaryPacket>,
+    media_tx: mpsc::Sender<BinaryPacket>,
+    media_slots: ClientMediaSlotMap,
     close_tx: watch::Sender<bool>,
 }
 
@@ -181,12 +207,33 @@ struct RunningServer {
     stop_tx: watch::Sender<bool>,
 }
 
+struct ClientTcpConnState {
+    open_tx: Option<oneshot::Sender<Result<()>>>,
+    data_tx: mpsc::Sender<Vec<u8>>,
+}
+
+struct RunningClientTcpForward {
+    view: RemoteTcpForwardView,
+    stop_tx: watch::Sender<bool>,
+}
+
+struct PendingEarlyMediaFrame {
+    raw: Vec<u8>,
+    received_at_ms: u64,
+}
+
 struct ActiveRemoteClient {
     view: RemoteClientSessionView,
     tx: mpsc::UnboundedSender<ClientMessage>,
+    binary_tx: mpsc::Sender<BinaryPacket>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    media_streams: Arc<Mutex<HashMap<u32, Arc<LatestRawFrameSlot>>>>,
+    pending_media_frames: Arc<Mutex<HashMap<u32, PendingEarlyMediaFrame>>>,
+    tcp_conns: Arc<Mutex<HashMap<u32, ClientTcpConnState>>>,
+    tcp_forwards: Arc<Mutex<HashMap<u16, RunningClientTcpForward>>>,
     next_id: AtomicU64,
+    next_conn_id: AtomicU32,
     close_tx: watch::Sender<bool>,
 }
 
@@ -205,6 +252,8 @@ struct InnerState {
 pub struct RemoteWorkspaceManager {
     config_dir: PathBuf,
     dispatcher: RwLock<Option<Arc<dyn RemoteCommandDispatcher>>>,
+    binary_handler: RwLock<Option<Arc<dyn RemoteBinaryHandler>>>,
+    blocked_port_checker: RwLock<Option<BlockedPortChecker>>,
     on_status_change: RwLock<Option<StatusCallback>>,
     on_remote_event: RwLock<Option<RemoteEventCallback>>,
     inner: Mutex<InnerState>,
@@ -215,6 +264,8 @@ impl RemoteWorkspaceManager {
         Arc::new(Self {
             config_dir,
             dispatcher: RwLock::new(None),
+            binary_handler: RwLock::new(None),
+            blocked_port_checker: RwLock::new(None),
             on_status_change: RwLock::new(None),
             on_remote_event: RwLock::new(None),
             inner: Mutex::new(InnerState {
@@ -229,6 +280,36 @@ impl RemoteWorkspaceManager {
                 active_client: None,
             }),
         })
+    }
+
+    pub async fn set_binary_handler(&self, handler: Option<Arc<dyn RemoteBinaryHandler>>) {
+        *self.binary_handler.write().await = handler;
+    }
+
+    pub async fn set_blocked_port_checker(&self, checker: Option<BlockedPortChecker>) {
+        *self.blocked_port_checker.write().await = checker;
+    }
+
+    async fn is_host_local_port_blocked(&self, port: u16) -> bool {
+        if port == 0 || port == DEFAULT_REMOTE_PORT {
+            return true;
+        }
+        let bound_port = self
+            .inner
+            .lock()
+            .await
+            .server
+            .as_ref()
+            .map(|s| s.bound_port);
+        if bound_port == Some(port) {
+            return true;
+        }
+        if let Some(checker) = self.blocked_port_checker.read().await.clone()
+            && checker(port)
+        {
+            return true;
+        }
+        false
     }
 
     pub async fn attach(
@@ -556,6 +637,57 @@ impl RemoteWorkspaceManager {
         }
     }
 
+    /// Pushes a droppable `BinaryChannelKind::MediaFrame` packet to a specific connected client
+    /// via its per-stream `LatestFrameSlot` (drop-oldest on congestion, never blocks control RPCs).
+    /// Returns `true` if queued to the client, `false` if client is not connected.
+    pub async fn send_media_frame_to_client(&self, client_id: &str, pkt: BinaryPacket) -> bool {
+        let target = {
+            let inner = self.inner.lock().await;
+            inner
+                .connected_clients
+                .get(client_id)
+                .map(|c| (Arc::clone(&c.media_slots), c.media_tx.clone()))
+        };
+        let Some((slots, media_tx)) = target else {
+            return false;
+        };
+        push_to_client_media_slot(&slots, &media_tx, pkt).await;
+        true
+    }
+
+    /// Broadcasts a droppable `BinaryChannelKind::MediaFrame` packet to all connected clients.
+    /// Returns the number of active connected clients delivered to (`0` means no remote clients online).
+    pub async fn broadcast_media_frame(&self, pkt: BinaryPacket) -> usize {
+        let targets: Vec<ClientMediaTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .connected_clients
+                .values()
+                .map(|c| (Arc::clone(&c.media_slots), c.media_tx.clone()))
+                .collect()
+        };
+        let delivered = targets.len();
+        for (slots, media_tx) in targets {
+            push_to_client_media_slot(&slots, &media_tx, pkt.clone()).await;
+        }
+        delivered
+    }
+
+    /// Sends a reliable binary packet (e.g. `BinaryBlob`) to a specific connected client.
+    pub async fn send_binary_to_client(&self, client_id: &str, pkt: BinaryPacket) -> Result<()> {
+        let tx = {
+            let inner = self.inner.lock().await;
+            inner
+                .connected_clients
+                .get(client_id)
+                .map(|c| c.binary_tx.clone())
+        }
+        .context("目标远程客户端未连接。")?;
+        tx.send(pkt)
+            .await
+            .map_err(|_| anyhow::anyhow!("目标远程客户端连接已关闭。"))
+    }
+
     async fn handle_host_connection(
         self: &Arc<Self>,
         stream: TcpStream,
@@ -628,7 +760,10 @@ impl RemoteWorkspaceManager {
         }
 
         let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ServerMessage>();
+        let (binary_tx, mut binary_rx) = mpsc::channel::<BinaryPacket>(MAX_BINARY_QUEUE);
         let (media_tx, mut media_rx) = mpsc::channel::<BinaryPacket>(MAX_MEDIA_QUEUE);
+        let media_slots: Arc<Mutex<HashMap<u32, Arc<LatestFrameSlot>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (close_tx, mut close_rx) = watch::channel(false);
 
         {
@@ -645,14 +780,16 @@ impl RemoteWorkspaceManager {
                     remote_ip,
                     connected_at_ms: now_epoch_ms(),
                     control_tx: control_tx.clone(),
-                    _media_tx: media_tx,
+                    binary_tx: binary_tx.clone(),
+                    media_tx,
+                    media_slots: Arc::clone(&media_slots),
                     close_tx,
                 },
             );
         }
         self.notify_ui().await;
 
-        // Writer loop prioritizes control frames over droppable media frames
+        // Writer loop strictly prioritizes control frames > reliable binary tunnels > droppable media frames
         let writer_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -669,6 +806,12 @@ impl RemoteWorkspaceManager {
                             break;
                         }
                     }
+                    maybe_bin = binary_rx.recv() => {
+                        let Some(pkt) = maybe_bin else { break };
+                        if ws_sink.send(WsMessage::Binary(pkt.encode().into())).await.is_err() {
+                            break;
+                        }
+                    }
                     maybe_media = media_rx.recv() => {
                         let Some(pkt) = maybe_media else { break };
                         if ws_sink.send(WsMessage::Binary(pkt.encode().into())).await.is_err() {
@@ -680,6 +823,8 @@ impl RemoteWorkspaceManager {
         });
 
         let active_streams: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let host_tunnels: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         while let Some(Ok(frame)) = ws_stream.next().await {
@@ -774,8 +919,159 @@ impl RemoteWorkspaceManager {
                         ClientMessage::Hello { .. } => {}
                     }
                 }
-                WsMessage::Binary(_bytes) => {
-                    // Reserved for Phase 2 browser media input & binary transfers.
+                WsMessage::Binary(bytes) => {
+                    let Ok(pkt) = BinaryPacket::decode(bytes.as_ref()) else {
+                        continue;
+                    };
+                    match pkt.kind {
+                        BinaryChannelKind::MediaInput => {
+                            if let Some(handler) = self.binary_handler.read().await.clone() {
+                                let cid = client_id.clone();
+                                tokio::spawn(async move {
+                                    handler.on_media_input(cid, pkt).await;
+                                });
+                            }
+                        }
+                        BinaryChannelKind::BinaryBlob => {
+                            let Ok(frame) = TcpTunnelFrame::decode(&pkt.payload) else {
+                                continue;
+                            };
+                            let conn_id = pkt.stream_id;
+                            match frame {
+                                TcpTunnelFrame::Open { target_port } => {
+                                    let mgr = Arc::clone(self);
+                                    let btx = binary_tx.clone();
+                                    let tunnels = Arc::clone(&host_tunnels);
+                                    tokio::spawn(async move {
+                                        if mgr.is_host_local_port_blocked(target_port).await {
+                                            let _ = btx
+                                                .send(
+                                                    TcpTunnelFrame::Close {
+                                                        reason: format!(
+                                                            "安全策略禁止转发宿主机控制面端口 :{target_port}"
+                                                        ),
+                                                    }
+                                                    .to_binary_packet(conn_id, 0),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                        {
+                                            let guard = tunnels.lock().await;
+                                            if guard.len() >= MAX_CONCURRENT_TCP_TUNNELS {
+                                                let _ = btx
+                                                    .send(
+                                                        TcpTunnelFrame::Close {
+                                                            reason: "远程端口转发并发连接已达上限。".into(),
+                                                        }
+                                                        .to_binary_packet(conn_id, 0),
+                                                    )
+                                                    .await;
+                                                return;
+                                            }
+                                        }
+                                        let connect_res = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            TcpStream::connect(("127.0.0.1", target_port)),
+                                        )
+                                        .await;
+                                        let tcp = match connect_res {
+                                            Ok(Ok(stream)) => stream,
+                                            Ok(Err(err)) => {
+                                                let _ = btx
+                                                    .send(
+                                                        TcpTunnelFrame::Close {
+                                                            reason: format!(
+                                                                "无法连接宿主机 127.0.0.1:{target_port}：{err}"
+                                                            ),
+                                                        }
+                                                        .to_binary_packet(conn_id, 0),
+                                                    )
+                                                    .await;
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                let _ = btx
+                                                    .send(
+                                                        TcpTunnelFrame::Close {
+                                                            reason: format!(
+                                                                "连接宿主机 127.0.0.1:{target_port} 超时。"
+                                                            ),
+                                                        }
+                                                        .to_binary_packet(conn_id, 0),
+                                                    )
+                                                    .await;
+                                                return;
+                                            }
+                                        };
+                                        let _ = tcp.set_nodelay(true);
+                                        let (mut rd, mut wr) = tcp.into_split();
+                                        let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(32);
+                                        tunnels.lock().await.insert(conn_id, wtx);
+
+                                        if btx
+                                            .send(TcpTunnelFrame::OpenOk.to_binary_packet(conn_id, 0))
+                                            .await
+                                            .is_err()
+                                        {
+                                            tunnels.lock().await.remove(&conn_id);
+                                            return;
+                                        }
+
+                                        let writer_handle = tokio::spawn(async move {
+                                            while let Some(chunk) = wrx.recv().await {
+                                                if wr.write_all(&chunk).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            let _ = wr.shutdown().await;
+                                        });
+
+                                        let mut buf = vec![0u8; MAX_TCP_TUNNEL_CHUNK_BYTES];
+                                        let mut seq: u32 = 1;
+                                        loop {
+                                            match rd.read(&mut buf).await {
+                                                Ok(0) => break,
+                                                Ok(n) => {
+                                                    let pkt = TcpTunnelFrame::Data(buf[..n].to_vec())
+                                                        .to_binary_packet(conn_id, seq);
+                                                    seq = seq.wrapping_add(1).max(1);
+                                                    if btx.send(pkt).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+
+                                        tunnels.lock().await.remove(&conn_id);
+                                        writer_handle.abort();
+                                        let _ = btx
+                                            .send(
+                                                TcpTunnelFrame::Close {
+                                                    reason: String::new(),
+                                                }
+                                                .to_binary_packet(conn_id, seq),
+                                            )
+                                            .await;
+                                    });
+                                }
+                                TcpTunnelFrame::Data(chunk) => {
+                                    let wtx = host_tunnels.lock().await.get(&conn_id).cloned();
+                                    if let Some(tx) = wtx
+                                        && tx.send(chunk).await.is_err()
+                                    {
+                                        host_tunnels.lock().await.remove(&conn_id);
+                                    }
+                                }
+                                TcpTunnelFrame::Close { .. } => {
+                                    host_tunnels.lock().await.remove(&conn_id);
+                                }
+                                TcpTunnelFrame::OpenOk => {}
+                            }
+                        }
+                        BinaryChannelKind::MediaFrame => {}
+                    }
                 }
                 WsMessage::Close(_) => break,
                 _ => {}
@@ -785,6 +1081,10 @@ impl RemoteWorkspaceManager {
         for (_, h) in active_streams.lock().await.drain() {
             h.abort();
         }
+        for (_, slot) in media_slots.lock().await.drain() {
+            slot.close();
+        }
+        host_tunnels.lock().await.clear();
         writer_task.abort();
         {
             let mut inner = self.inner.lock().await;
@@ -1100,9 +1400,18 @@ impl RemoteWorkspaceManager {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let (binary_tx, mut binary_rx) = mpsc::channel::<BinaryPacket>(MAX_BINARY_QUEUE);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let media_streams: Arc<Mutex<HashMap<u32, Arc<LatestRawFrameSlot>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_media_frames: Arc<Mutex<HashMap<u32, PendingEarlyMediaFrame>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tcp_conns: Arc<Mutex<HashMap<u32, ClientTcpConnState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tcp_forwards: Arc<Mutex<HashMap<u16, RunningClientTcpForward>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (close_tx, mut close_rx) = watch::channel(false);
 
@@ -1119,20 +1428,27 @@ impl RemoteWorkspaceManager {
         let active = Arc::new(ActiveRemoteClient {
             view,
             tx: tx.clone(),
+            binary_tx: binary_tx.clone(),
             pending: Arc::clone(&pending),
             streams: Arc::clone(&streams),
+            media_streams: Arc::clone(&media_streams),
+            pending_media_frames: Arc::clone(&pending_media_frames),
+            tcp_conns: Arc::clone(&tcp_conns),
+            tcp_forwards: Arc::clone(&tcp_forwards),
             next_id: AtomicU64::new(1),
+            next_conn_id: AtomicU32::new(1),
             close_tx,
         });
         self.inner.lock().await.active_client = Some(Arc::clone(&active));
 
-        // Writer + heartbeat loop
+        // Writer + heartbeat loop (control frames prioritized over binary)
         let tx_hb = tx.clone();
         let mut close_rx_w = close_rx.clone();
         let writer = tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(Duration::from_secs(15));
             loop {
                 tokio::select! {
+                    biased;
                     _ = close_rx_w.changed() => {
                         if *close_rx_w.borrow() {
                             let _ = ws_sink.send(WsMessage::Close(None)).await;
@@ -1146,6 +1462,12 @@ impl RemoteWorkspaceManager {
                         let Some(msg) = maybe_msg else { break };
                         let Ok(text) = serde_json::to_string(&msg) else { continue };
                         if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_bin = binary_rx.recv() => {
+                        let Some(pkt) = maybe_bin else { break };
+                        if ws_sink.send(WsMessage::Binary(pkt.encode().into())).await.is_err() {
                             break;
                         }
                     }
@@ -1198,6 +1520,92 @@ impl RemoteWorkspaceManager {
                                     _ => {}
                                 }
                             }
+                            WsMessage::Binary(bytes) => {
+                                let raw = bytes.as_ref();
+                                if raw.len() < BINARY_HEADER_BYTES {
+                                    continue;
+                                }
+                                match BinaryChannelKind::from_u8(raw[0]) {
+                                    Some(BinaryChannelKind::MediaFrame) => {
+                                        // Zero-decode passthrough into drop-oldest LatestRawFrameSlot.
+                                        // Lock order: `media_streams` -> `pending_media_frames` to prevent
+                                        // TOCTOU drops when the initial frame arrives before registration.
+                                        let stream_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                                        let streams_guard = media_streams.lock().await;
+                                        if let Some(slot) = streams_guard.get(&stream_id) {
+                                            slot.push(raw.to_vec());
+                                        } else {
+                                            let now = now_epoch_ms();
+                                            let mut early = pending_media_frames.lock().await;
+                                            early.retain(|_, v| {
+                                                now.saturating_sub(v.received_at_ms)
+                                                    <= PENDING_MEDIA_FRAME_TTL_MS
+                                            });
+                                            if !early.contains_key(&stream_id)
+                                                && early.len() >= MAX_PENDING_MEDIA_STREAMS
+                                                && let Some(oldest_id) = early
+                                                    .iter()
+                                                    .min_by_key(|(_, v)| v.received_at_ms)
+                                                    .map(|(&k, _)| k)
+                                            {
+                                                early.remove(&oldest_id);
+                                            }
+                                            early.insert(
+                                                stream_id,
+                                                PendingEarlyMediaFrame {
+                                                    raw: raw.to_vec(),
+                                                    received_at_ms: now,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Some(BinaryChannelKind::BinaryBlob) => {
+                                        let Ok(pkt) = BinaryPacket::decode(raw) else {
+                                            continue;
+                                        };
+                                        let Ok(tunnel_frame) = TcpTunnelFrame::decode(&pkt.payload) else {
+                                            continue;
+                                        };
+                                        let conn_id = pkt.stream_id;
+                                        match tunnel_frame {
+                                            TcpTunnelFrame::OpenOk => {
+                                                let mut guard = tcp_conns.lock().await;
+                                                if let Some(conn) = guard.get_mut(&conn_id)
+                                                    && let Some(waiter) = conn.open_tx.take()
+                                                {
+                                                    let _ = waiter.send(Ok(()));
+                                                }
+                                            }
+                                            TcpTunnelFrame::Data(chunk) => {
+                                                let data_tx = tcp_conns
+                                                    .lock()
+                                                    .await
+                                                    .get(&conn_id)
+                                                    .map(|c| c.data_tx.clone());
+                                                if let Some(dtx) = data_tx
+                                                    && dtx.send(chunk).await.is_err()
+                                                {
+                                                    tcp_conns.lock().await.remove(&conn_id);
+                                                }
+                                            }
+                                            TcpTunnelFrame::Close { reason } => {
+                                                if let Some(mut conn) = tcp_conns.lock().await.remove(&conn_id)
+                                                    && let Some(waiter) = conn.open_tx.take()
+                                                {
+                                                    let msg = if reason.is_empty() {
+                                                        "远程端口转发连接已关闭。".to_owned()
+                                                    } else {
+                                                        reason
+                                                    };
+                                                    let _ = waiter.send(Err(anyhow::anyhow!("{msg}")));
+                                                }
+                                            }
+                                            TcpTunnelFrame::Open { .. } => {}
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             WsMessage::Close(_) => break,
                             _ => {}
                         }
@@ -1209,6 +1617,18 @@ impl RemoteWorkspaceManager {
                 let _ = waiter.send(Err(anyhow::anyhow!("与远程 AntiCode 的连接已断开。")));
             }
             streams.lock().await.clear();
+            for (_, slot) in media_streams.lock().await.drain() {
+                slot.close();
+            }
+            pending_media_frames.lock().await.clear();
+            for (_, fwd) in tcp_forwards.lock().await.drain() {
+                let _ = fwd.stop_tx.send(true);
+            }
+            for (_, mut conn) in tcp_conns.lock().await.drain() {
+                if let Some(waiter) = conn.open_tx.take() {
+                    let _ = waiter.send(Err(anyhow::anyhow!("与远程 AntiCode 的连接已断开。")));
+                }
+            }
             let mut inner = mgr_r.inner.lock().await;
             if inner
                 .active_client
@@ -1233,6 +1653,18 @@ impl RemoteWorkspaceManager {
                 let _ = waiter.send(Err(anyhow::anyhow!("已断开远程 AntiCode 连接。")));
             }
             client.streams.lock().await.clear();
+            for (_, slot) in client.media_streams.lock().await.drain() {
+                slot.close();
+            }
+            client.pending_media_frames.lock().await.clear();
+            for (_, fwd) in client.tcp_forwards.lock().await.drain() {
+                let _ = fwd.stop_tx.send(true);
+            }
+            for (_, mut conn) in client.tcp_conns.lock().await.drain() {
+                if let Some(waiter) = conn.open_tx.take() {
+                    let _ = waiter.send(Err(anyhow::anyhow!("已断开远程 AntiCode 连接。")));
+                }
+            }
         }
         self.notify_ui().await;
     }
@@ -1348,6 +1780,265 @@ impl RemoteWorkspaceManager {
         }
         result
     }
+
+    /// Registers a client-side drop-oldest `LatestRawFrameSlot` for incoming WSS `MediaFrame`
+    /// packets matching `stream_id`. Used by `remote_workspace_proxy_binary_stream`.
+    pub async fn register_remote_media_stream(
+        &self,
+        stream_id: u32,
+    ) -> Result<Arc<LatestRawFrameSlot>> {
+        let client = self
+            .inner
+            .lock()
+            .await
+            .active_client
+            .clone()
+            .context("当前未连接到远程 AntiCode。")?;
+        let slot = Arc::new(LatestRawFrameSlot::new());
+        // Lock order: `media_streams` -> `pending_media_frames` matches the reader loop so
+        // an early initial frame can never slip between lookup and registration.
+        let mut streams_guard = client.media_streams.lock().await;
+        {
+            let now = now_epoch_ms();
+            let mut early = client.pending_media_frames.lock().await;
+            early.retain(|_, v| now.saturating_sub(v.received_at_ms) <= PENDING_MEDIA_FRAME_TTL_MS);
+            if let Some(pending) = early.remove(&stream_id) {
+                slot.push(pending.raw);
+            }
+        }
+        if let Some(prev) = streams_guard.insert(stream_id, Arc::clone(&slot)) {
+            prev.close();
+        }
+        Ok(slot)
+    }
+
+    pub async fn unregister_remote_media_stream(&self, stream_id: u32) {
+        let client = self.inner.lock().await.active_client.clone();
+        if let Some(client) = client {
+            let mut streams_guard = client.media_streams.lock().await;
+            client.pending_media_frames.lock().await.remove(&stream_id);
+            if let Some(prev) = streams_guard.remove(&stream_id) {
+                prev.close();
+            }
+        }
+    }
+
+    /// Sends a pre-encoded `BinaryPacket` (typically `BinaryChannelKind::MediaInput`)
+    /// from the company client to the remote home host over WSS binary frames.
+    pub async fn send_remote_binary_raw(&self, raw_packet: Vec<u8>) -> Result<()> {
+        let pkt = BinaryPacket::decode(&raw_packet)?;
+        if pkt.kind != BinaryChannelKind::MediaInput {
+            bail!(
+                "send_remote_binary_raw only accepts MediaInput packets (got {:?})",
+                pkt.kind
+            );
+        }
+        let client = self
+            .inner
+            .lock()
+            .await
+            .active_client
+            .clone()
+            .context("当前未连接到远程 AntiCode。")?;
+        client
+            .binary_tx
+            .try_send(pkt)
+            .map_err(|err| anyhow::anyhow!("发送远程二进制输入失败：{err}"))
+    }
+
+    /// Phase 4: Opens a local `127.0.0.1:0` listener on the company client that tunnels
+    /// TCP connections over `BinaryChannelKind::BinaryBlob` to `127.0.0.1:<remote_port>`
+    /// on the remote home host (allowing the company's system browser to open home `localhost`).
+    pub async fn open_tcp_forward(&self, remote_port: u16) -> Result<RemoteTcpForwardView> {
+        if remote_port == 0 {
+            bail!("远程目标端口无效（不能为 0）。");
+        }
+        let client = self
+            .inner
+            .lock()
+            .await
+            .active_client
+            .clone()
+            .context("当前未连接到远程 AntiCode。")?;
+
+        {
+            let guard = client.tcp_forwards.lock().await;
+            if let Some(existing) = guard.get(&remote_port) {
+                return Ok(existing.view.clone());
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("无法在本地绑定端口转发监听端口。")?;
+        let local_port = listener.local_addr()?.port();
+        let view = RemoteTcpForwardView {
+            remote_port,
+            local_port,
+            local_url: format!("http://127.0.0.1:{local_port}"),
+        };
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        {
+            let mut guard = client.tcp_forwards.lock().await;
+            if let Some(existing) = guard.get(&remote_port) {
+                return Ok(existing.view.clone());
+            }
+            guard.insert(
+                remote_port,
+                RunningClientTcpForward {
+                    view: view.clone(),
+                    stop_tx,
+                },
+            );
+        }
+
+        let client_ref = Arc::clone(&client);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((local_stream, _)) = accepted else { break };
+                        let _ = local_stream.set_nodelay(true);
+                        let cli = Arc::clone(&client_ref);
+                        tokio::spawn(async move {
+                            let mut conn_id = cli.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                            if conn_id == 0 {
+                                conn_id = cli.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let (open_tx, open_rx) = oneshot::channel::<Result<()>>();
+                            let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(32);
+                            cli.tcp_conns.lock().await.insert(
+                                conn_id,
+                                ClientTcpConnState {
+                                    open_tx: Some(open_tx),
+                                    data_tx,
+                                },
+                            );
+
+                            let open_pkt = TcpTunnelFrame::Open { target_port: remote_port }
+                                .to_binary_packet(conn_id, 0);
+                            if cli.binary_tx.send(open_pkt).await.is_err() {
+                                cli.tcp_conns.lock().await.remove(&conn_id);
+                                return;
+                            }
+
+                            match tokio::time::timeout(Duration::from_secs(5), open_rx).await {
+                                Ok(Ok(Ok(()))) => {}
+                                _ => {
+                                    cli.tcp_conns.lock().await.remove(&conn_id);
+                                    return;
+                                }
+                            }
+
+                            let (mut rd, mut wr) = local_stream.into_split();
+                            let write_task = tokio::spawn(async move {
+                                while let Some(chunk) = data_rx.recv().await {
+                                    if wr.write_all(&chunk).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = wr.shutdown().await;
+                            });
+
+                            let mut buf = vec![0u8; MAX_TCP_TUNNEL_CHUNK_BYTES];
+                            let mut seq: u32 = 1;
+                            loop {
+                                match rd.read(&mut buf).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        let pkt = TcpTunnelFrame::Data(buf[..n].to_vec())
+                                            .to_binary_packet(conn_id, seq);
+                                        seq = seq.wrapping_add(1).max(1);
+                                        if cli.binary_tx.send(pkt).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+
+                            cli.tcp_conns.lock().await.remove(&conn_id);
+                            write_task.abort();
+                            let _ = cli
+                                .binary_tx
+                                .send(
+                                    TcpTunnelFrame::Close {
+                                        reason: String::new(),
+                                    }
+                                    .to_binary_packet(conn_id, seq),
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(view)
+    }
+
+    pub async fn stop_tcp_forward(&self, remote_port: u16) -> Result<()> {
+        let client = self
+            .inner
+            .lock()
+            .await
+            .active_client
+            .clone()
+            .context("当前未连接到远程 AntiCode。")?;
+        if let Some(fwd) = client.tcp_forwards.lock().await.remove(&remote_port) {
+            let _ = fwd.stop_tx.send(true);
+        }
+        Ok(())
+    }
+
+    pub async fn list_tcp_forwards(&self) -> Vec<RemoteTcpForwardView> {
+        let Some(client) = self.inner.lock().await.active_client.clone() else {
+            return Vec::new();
+        };
+        client
+            .tcp_forwards
+            .lock()
+            .await
+            .values()
+            .map(|f| f.view.clone())
+            .collect()
+    }
+}
+
+async fn push_to_client_media_slot(
+    slots: &ClientMediaSlotMap,
+    media_tx: &mpsc::Sender<BinaryPacket>,
+    pkt: BinaryPacket,
+) {
+    let stream_id = pkt.stream_id;
+    let slot = {
+        let mut guard = slots.lock().await;
+        if let Some(existing) = guard.get(&stream_id) {
+            Arc::clone(existing)
+        } else {
+            let fresh = Arc::new(LatestFrameSlot::new());
+            guard.insert(stream_id, Arc::clone(&fresh));
+            let pump_slot = Arc::clone(&fresh);
+            let pump_tx = media_tx.clone();
+            let slots_ref = Arc::clone(slots);
+            tokio::spawn(async move {
+                while let Some(frame) = pump_slot.take_next().await {
+                    if pump_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                slots_ref.lock().await.remove(&stream_id);
+            });
+            fresh
+        }
+    };
+    slot.push(pkt);
 }
 
 async fn send_ws_server<S>(sink: &mut S, msg: &ServerMessage) -> Result<()>
@@ -1608,5 +2299,192 @@ mod tests {
         assert_eq!(local_target.last_target.as_deref(), Some("local"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn binary_media_frames_media_input_and_phase4_tcp_port_forwarding_over_wss() {
+        let host_dir =
+            std::env::temp_dir().join(format!("anticode-rw-bin-host-{}", Uuid::new_v4()));
+        let client_dir =
+            std::env::temp_dir().join(format!("anticode-rw-bin-client-{}", Uuid::new_v4()));
+
+        let host_mgr = RemoteWorkspaceManager::new(host_dir.clone());
+        let client_mgr = RemoteWorkspaceManager::new(client_dir.clone());
+        host_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+        client_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<BinaryPacket>();
+        struct CaptureInputHandler {
+            tx: mpsc::UnboundedSender<BinaryPacket>,
+        }
+        impl RemoteBinaryHandler for CaptureInputHandler {
+            fn on_media_input(&self, _client_id: String, packet: BinaryPacket) -> BoxFuture<'_, ()> {
+                let tx = self.tx.clone();
+                Box::pin(async move {
+                    let _ = tx.send(packet);
+                })
+            }
+        }
+        host_mgr
+            .set_binary_handler(Some(Arc::new(CaptureInputHandler { tx: input_tx })))
+            .await;
+
+        // Start a dummy loopback service on the host side to verify Phase 4 TCP forwarding
+        let dummy_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dummy_port = dummy_srv.local_addr().unwrap().port();
+        let blocked_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = blocked_srv.local_addr().unwrap().port();
+        host_mgr
+            .set_blocked_port_checker(Some(Arc::new(move |p| p == blocked_port)))
+            .await;
+
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = dummy_srv.accept().await {
+                let mut req = [0u8; 64];
+                if let Ok(n) = sock.read(&mut req).await {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let _ = sock.write_all(&req[..n]).await;
+                }
+            }
+        });
+
+        // Pick a free ephemeral port for the host WSS server
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        host_mgr
+            .update_host_config(RemoteHostConfig {
+                enabled: true,
+                port: host_port,
+                bind_host: "127.0.0.1".into(),
+                public_address: format!("127.0.0.1:{host_port}"),
+                host_name: "家里主机".into(),
+                allow_snapshot_handoff: true,
+            })
+            .await
+            .unwrap();
+        let invite = host_mgr
+            .create_pairing_invite()
+            .await
+            .unwrap()
+            .active_invite
+            .unwrap();
+        client_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: None,
+                invite_uri: Some(invite.uri),
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: Some("公司电脑".into()),
+            })
+            .await
+            .unwrap();
+
+        // 1. Register client media stream & verify zero-decode MediaFrame delivery + active count
+        let media_slot = client_mgr.register_remote_media_stream(77).await.unwrap();
+        let media_pkt = BinaryPacket {
+            kind: BinaryChannelKind::MediaFrame,
+            stream_id: 77,
+            seq: 5,
+            payload: vec![0x11, 0x01, 0x00, 0xc8],
+        };
+        assert_eq!(host_mgr.broadcast_media_frame(media_pkt.clone()).await, 1);
+        let received_raw = tokio::time::timeout(Duration::from_secs(3), media_slot.take_next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(BinaryPacket::decode(&received_raw).unwrap(), media_pkt);
+
+        // 1b. P0-3a: Early initial frame arriving BEFORE register_remote_media_stream must be
+        //     retained (keeping latest frame) and delivered immediately upon registration.
+        let early_old = BinaryPacket {
+            kind: BinaryChannelKind::MediaFrame,
+            stream_id: 88,
+            seq: 1,
+            payload: vec![0x11, 0x01, 0x00, 0x64],
+        };
+        let early_latest = BinaryPacket {
+            kind: BinaryChannelKind::MediaFrame,
+            stream_id: 88,
+            seq: 2,
+            payload: vec![0x11, 0x01, 0x00, 0xc8],
+        };
+        assert_eq!(host_mgr.broadcast_media_frame(early_old).await, 1);
+        assert_eq!(host_mgr.broadcast_media_frame(early_latest.clone()).await, 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let early_slot = client_mgr.register_remote_media_stream(88).await.unwrap();
+        let early_got = tokio::time::timeout(Duration::from_secs(3), early_slot.take_next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(BinaryPacket::decode(&early_got).unwrap(), early_latest);
+        client_mgr.unregister_remote_media_stream(88).await;
+
+        // 2. Verify client -> host MediaInput delivery
+        let input_pkt = BinaryPacket {
+            kind: BinaryChannelKind::MediaInput,
+            stream_id: 77,
+            seq: 1,
+            payload: vec![1, 0, 0, 0, 5, 0, 0, 0, 9, 0, 4, 0, 1],
+        };
+        client_mgr
+            .send_remote_binary_raw(input_pkt.encode())
+            .await
+            .unwrap();
+        let got_input = tokio::time::timeout(Duration::from_secs(3), input_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_input, input_pkt);
+
+        // 3. Verify Phase 4 cross-WSS TCP port forwarding works for allowed loopback port
+        let fwd = client_mgr.open_tcp_forward(dummy_port).await.unwrap();
+        assert_eq!(fwd.remote_port, dummy_port);
+        let mut local_cli = TcpStream::connect(("127.0.0.1", fwd.local_port))
+            .await
+            .unwrap();
+        local_cli.write_all(b"PING-HOME").await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), local_cli.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"HTTP/1.1 200 OK\r\n\r\nPING-HOME");
+        client_mgr.stop_tcp_forward(dummy_port).await.unwrap();
+
+        // 4. Verify blocked host control-plane port is rejected by the host tunnel guard
+        let blocked_fwd = client_mgr.open_tcp_forward(blocked_port).await.unwrap();
+        let mut blocked_cli = TcpStream::connect(("127.0.0.1", blocked_fwd.local_port))
+            .await
+            .unwrap();
+        let mut blocked_buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(3), blocked_cli.read(&mut blocked_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "blocked control port must be immediately closed by host");
+
+        srv_task.abort();
+        drop(blocked_srv);
+        client_mgr.disconnect_remote().await;
+        // Wait briefly for host to observe WSS close and verify P0-3b returns 0 active clients
+        let mut zero_clients = false;
+        for _ in 0..20 {
+            if host_mgr.broadcast_media_frame(media_pkt.clone()).await == 0 {
+                zero_clients = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(zero_clients, "broadcast_media_frame must report 0 once client disconnects");
+        host_mgr.stop_host_server().await;
+        let _ = std::fs::remove_dir_all(host_dir);
+        let _ = std::fs::remove_dir_all(client_dir);
     }
 }

@@ -3314,6 +3314,55 @@
   transition: none;
 }
 
+/* Built-in browser custom executable path & profile controls */
+.settings-browser-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.settings-browser-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.settings-browser-path-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.settings-browser-path-input {
+  flex: 1 1 260px;
+  min-width: 180px;
+  font-family: var(--font-mono);
+}
+
+.settings-browser-data-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.settings-browser-feedback {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+}
+
+.settings-browser-feedback.is-error {
+  color: var(--danger);
+}
+
+.settings-browser-feedback.is-success {
+  color: var(--success);
+}
+
 [data-motion-level="reduced"] .settings-nav-item:active,
 [data-motion-level="reduced"] .filter-pill:active,
 [data-motion-level="reduced"] .ext-subtab:active,

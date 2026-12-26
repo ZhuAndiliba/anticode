@@ -290,9 +290,27 @@ export function isTerminalControlShortcut(
   );
 }
 
+const BROWSER_PAGE_PRIMARY_KEYS = new Set(["F", "P", "R", "A", "C", "V", "X", "Z", "Y", "L", "T"]);
+
+export function isBrowserPageShortcut(
+  combo: string,
+  platform: HostPlatform = detectHostPlatform(),
+): boolean {
+  const parsed = parseShortcutCombo(combo, platform);
+  if (!parsed) return false;
+  const primary = platform === "macos" ? parsed.meta && !parsed.ctrl : parsed.ctrl && !parsed.meta;
+  if (primary && !parsed.alt && BROWSER_PAGE_PRIMARY_KEYS.has(parsed.key.toUpperCase())) {
+    if (!parsed.shift) return true;
+    const upper = parsed.key.toUpperCase();
+    return upper === "R" || upper === "Z";
+  }
+  return false;
+}
+
 export type ShortcutTargetContext = {
   inMonaco?: boolean;
   inTerminal?: boolean;
+  inBrowser?: boolean;
   defaultPrevented?: boolean;
 };
 
@@ -303,11 +321,14 @@ export function shouldBypassGlobalShortcut(
 ): boolean {
   if (
     isUnmodifiedFunctionShortcut(combo, platform) &&
-    (ctx.defaultPrevented || ctx.inMonaco || ctx.inTerminal)
+    (ctx.defaultPrevented || ctx.inMonaco || ctx.inTerminal || ctx.inBrowser)
   ) {
     return true;
   }
   if (ctx.inTerminal && isTerminalControlShortcut(combo, platform)) {
+    return true;
+  }
+  if (ctx.inBrowser && isBrowserPageShortcut(combo, platform)) {
     return true;
   }
   return false;
@@ -315,7 +336,7 @@ export function shouldBypassGlobalShortcut(
 
 export function shouldCloseTabOnShortcut(
   event: HotkeyEventLike,
-  ctx: { inTerminal?: boolean },
+  ctx: { inTerminal?: boolean; inBrowser?: boolean },
   platform: HostPlatform = detectHostPlatform(),
 ): boolean {
   if (!matchesShortcutCombo(event, "Mod+W", platform)) return false;

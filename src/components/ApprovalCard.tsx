@@ -13,6 +13,8 @@ import {
   type AskQuestionEntry,
 } from "../lib/askQuestion";
 import { approvalCardText as zh } from "../locales/zh-CN";
+import { supportsBrowserSessionAutoAllow } from "../lib/conversationApproval";
+import type { ApprovalPolicy } from "../types";
 import { ICON_SIZE } from "./ui";
 
 export type PendingApproval = {
@@ -27,6 +29,9 @@ export type PendingApproval = {
   questions?: AskQuestionEntry[];
   permissionAction?: string | null;
   shellName?: string | null;
+  mcpServer?: string | null;
+  mcpTool?: string | null;
+  targetUrl?: string | null;
 };
 
 type Scope = keyof typeof t.approval.scopes;
@@ -41,8 +46,12 @@ export function ApprovalCard(props: {
   project: string;
   cascadeId?: string;
   approval: PendingApproval;
+  effectiveApprovalPolicy?: ApprovalPolicy;
+  browserSessionAutoAllow?: boolean;
+  onEnableBrowserSessionAutoAllow?: () => void;
 }) {
   const [draft, setDraft] = createSignal<string>();
+  const [browserAutoAllowChecked, setBrowserAutoAllowChecked] = createSignal(false);
   const [questionDrafts, setQuestionDrafts] = createSignal<AskQuestionDraft[]>(
     createAskQuestionDrafts(props.approval.questions ?? []),
   );
@@ -52,6 +61,11 @@ export function ApprovalCard(props: {
   const command = () => draft() ?? props.approval.commandLine ?? "";
   const questions = () => props.approval.questions ?? [];
   const hasAskQuestions = () => props.approval.variant === "askQuestion" && questions().length > 0;
+  const showBrowserAutoAllowOption = () =>
+    props.effectiveApprovalPolicy === "auto_safe" &&
+    !props.browserSessionAutoAllow &&
+    Boolean(props.onEnableBrowserSessionAutoAllow) &&
+    supportsBrowserSessionAutoAllow(props.approval);
   const structured = () =>
     (props.approval.variant === "askQuestion" && !hasAskQuestions()) ||
     ["deploy", "elicitation"].includes(props.approval.variant);
@@ -130,6 +144,9 @@ export function ApprovalCard(props: {
             }),
         },
       });
+      if (confirm && browserAutoAllowChecked() && showBrowserAutoAllowOption()) {
+        props.onEnableBrowserSessionAutoAllow?.();
+      }
       setState("submitted");
     } catch (err) {
       setError(`${t.approval.failed}：${String(err)}`);
@@ -153,6 +170,43 @@ export function ApprovalCard(props: {
       </div>
       <Show when={props.approval.detail ?? props.approval.pathUri}>
         {(detail) => <div class="approval-detail">{detail()}</div>}
+      </Show>
+      <Show when={props.approval.mcpTool || props.approval.targetUrl}>
+        <div class="approval-browser-meta">
+          <Show when={props.approval.mcpTool}>
+            {(tool) => (
+              <div class="approval-browser-meta-row">
+                <span class="approval-browser-meta-k">{zh.browserMcpToolLabel}</span>
+                <code>
+                  {props.approval.mcpServer ? `${props.approval.mcpServer} / ` : ""}
+                  {tool()}
+                </code>
+              </div>
+            )}
+          </Show>
+          <Show when={props.approval.targetUrl}>
+            {(url) => (
+              <div class="approval-browser-meta-row">
+                <span class="approval-browser-meta-k">{zh.browserTargetUrlLabel}</span>
+                <code>{url()}</code>
+              </div>
+            )}
+          </Show>
+        </div>
+      </Show>
+      <Show when={showBrowserAutoAllowOption()}>
+        <label class="approval-browser-auto-allow">
+          <input
+            type="checkbox"
+            checked={browserAutoAllowChecked()}
+            disabled={state() !== "idle"}
+            onChange={(e) => setBrowserAutoAllowChecked(e.currentTarget.checked)}
+          />
+          <span class="approval-browser-auto-allow-text">
+            <strong>{zh.browserSessionAutoAllowLabel}</strong>
+            <span>{zh.browserSessionAutoAllowHint}</span>
+          </span>
+        </label>
       </Show>
       <Show when={props.approval.variant === "runCommand"}>
         <label class="approval-field">

@@ -9,12 +9,23 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::Notify;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_REMOTE_PORT: u16 = 47_600;
 pub const INVITE_SCHEME: &str = "anticode";
 pub const MAX_CONTROL_FRAME_BYTES: usize = 32 << 20;
 pub const BINARY_HEADER_BYTES: usize = 9;
+pub const MAX_TCP_TUNNEL_CHUNK_BYTES: usize = 64 * 1024;
+
+pub const TCP_TUNNEL_OP_OPEN: u8 = 0x01;
+pub const TCP_TUNNEL_OP_OPEN_OK: u8 = 0x02;
+pub const TCP_TUNNEL_OP_DATA: u8 = 0x03;
+pub const TCP_TUNNEL_OP_CLOSE: u8 = 0x04;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +78,247 @@ impl BinaryPacket {
             seq,
             payload: bytes[BINARY_HEADER_BYTES..].to_vec(),
         })
+    }
+}
+
+/// Single-slot drop-oldest buffer for `BinaryPacket` frames.
+/// Ensures congested consumers always receive the freshest frame without FIFO latency buildup.
+pub struct LatestFrameSlot {
+    state: Mutex<(Option<BinaryPacket>, bool)>,
+    notify: Notify,
+    dropped: AtomicU64,
+}
+
+impl Default for LatestFrameSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatestFrameSlot {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            notify: Notify::new(),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Inserts a packet, atomically overwriting any unconsumed older packet.
+    /// Returns `true` if an older packet was dropped.
+    pub fn push(&self, pkt: BinaryPacket) -> bool {
+        let replaced = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.1 {
+                return false;
+            }
+            guard.0.replace(pkt).is_some()
+        };
+        if replaced {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        replaced
+    }
+
+    pub async fn take_next(&self) -> Option<BinaryPacket> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pkt) = guard.0.take() {
+                    return Some(pkt);
+                }
+                if guard.1 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn try_take(&self) -> Option<BinaryPacket> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .take()
+    }
+
+    pub fn close(&self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Zero-re-encode single-slot drop-oldest buffer for raw encoded `BinaryPacket` bytes
+/// (used on the Remote Workspace client side to forward WSS binary frames directly to
+/// Tauri `Channel<InvokeResponseBody::Raw>` without decoding or Base64 encoding).
+pub struct LatestRawFrameSlot {
+    state: Mutex<(Option<Vec<u8>>, bool)>,
+    notify: Notify,
+    dropped: AtomicU64,
+}
+
+impl Default for LatestRawFrameSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatestRawFrameSlot {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            notify: Notify::new(),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    pub fn push(&self, raw: Vec<u8>) -> bool {
+        let replaced = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.1 {
+                return false;
+            }
+            guard.0.replace(raw).is_some()
+        };
+        if replaced {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        replaced
+    }
+
+    pub async fn take_next(&self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(raw) = guard.0.take() {
+                    return Some(raw);
+                }
+                if guard.1 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn try_take(&self) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .take()
+    }
+
+    pub fn close(&self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Multiplexed loopback TCP port-forwarding sub-frame carried inside
+/// `BinaryChannelKind::BinaryBlob = 3` (`stream_id = conn_id`, `seq = chunk_seq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TcpTunnelFrame {
+    /// Client -> Host: request TCP connection to host `127.0.0.1:<target_port>`.
+    Open { target_port: u16 },
+    /// Host -> Client: loopback connection established.
+    OpenOk,
+    /// Bidirectional raw TCP stream chunk (<= `MAX_TCP_TUNNEL_CHUNK_BYTES`).
+    Data(Vec<u8>),
+    /// Bidirectional graceful/error close with optional UTF-8 reason.
+    Close { reason: String },
+}
+
+impl TcpTunnelFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Open { target_port } => {
+                let mut out = Vec::with_capacity(3);
+                out.push(TCP_TUNNEL_OP_OPEN);
+                out.extend_from_slice(&target_port.to_be_bytes());
+                out
+            }
+            Self::OpenOk => vec![TCP_TUNNEL_OP_OPEN_OK],
+            Self::Data(chunk) => {
+                let mut out = Vec::with_capacity(1 + chunk.len());
+                out.push(TCP_TUNNEL_OP_DATA);
+                out.extend_from_slice(chunk);
+                out
+            }
+            Self::Close { reason } => {
+                let bytes = reason.as_bytes();
+                let len = bytes.len().min(512);
+                let mut out = Vec::with_capacity(1 + len);
+                out.push(TCP_TUNNEL_OP_CLOSE);
+                out.extend_from_slice(&bytes[..len]);
+                out
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let Some(&op) = bytes.first() else {
+            bail!("Empty TcpTunnelFrame payload");
+        };
+        match op {
+            TCP_TUNNEL_OP_OPEN => {
+                if bytes.len() != 3 {
+                    bail!("Invalid TcpTunnelFrame::Open length: {}", bytes.len());
+                }
+                let target_port = u16::from_be_bytes([bytes[1], bytes[2]]);
+                if target_port == 0 {
+                    bail!("TcpTunnelFrame::Open target_port cannot be 0");
+                }
+                Ok(Self::Open { target_port })
+            }
+            TCP_TUNNEL_OP_OPEN_OK => Ok(Self::OpenOk),
+            TCP_TUNNEL_OP_DATA => {
+                let data = &bytes[1..];
+                if data.len() > MAX_TCP_TUNNEL_CHUNK_BYTES {
+                    bail!(
+                        "TcpTunnelFrame::Data ({} bytes) exceeds limit ({MAX_TCP_TUNNEL_CHUNK_BYTES})",
+                        data.len()
+                    );
+                }
+                Ok(Self::Data(data.to_vec()))
+            }
+            TCP_TUNNEL_OP_CLOSE => Ok(Self::Close {
+                reason: String::from_utf8_lossy(&bytes[1..]).into_owned(),
+            }),
+            other => bail!("Unknown TcpTunnelFrame op: {other:#04x}"),
+        }
+    }
+
+    pub fn to_binary_packet(&self, conn_id: u32, seq: u32) -> BinaryPacket {
+        BinaryPacket {
+            kind: BinaryChannelKind::BinaryBlob,
+            stream_id: conn_id,
+            seq,
+            payload: self.encode(),
+        }
     }
 }
 
@@ -224,5 +476,19 @@ mod tests {
         let uri = invite.to_uri().unwrap();
         assert!(uri.starts_with("anticode://connect?d="));
         assert_eq!(ConnectionInvite::parse_uri(&uri).unwrap(), invite);
+
+        for frame in [
+            TcpTunnelFrame::Open { target_port: 5173 },
+            TcpTunnelFrame::OpenOk,
+            TcpTunnelFrame::Data(b"GET / HTTP/1.1\r\n\r\n".to_vec()),
+            TcpTunnelFrame::Close {
+                reason: "done".into(),
+            },
+        ] {
+            let bin = frame.to_binary_packet(7, 3);
+            let rt = BinaryPacket::decode(&bin.encode()).unwrap();
+            assert_eq!(rt.kind, BinaryChannelKind::BinaryBlob);
+            assert_eq!(TcpTunnelFrame::decode(&rt.payload).unwrap(), frame);
+        }
     }
 }

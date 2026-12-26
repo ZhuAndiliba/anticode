@@ -35,6 +35,11 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+.ag-slot-host[data-slot-id="browser.panel"] {
+  padding: var(--space-1-5) var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
 .ag-plugin-mount {
   min-width: 0;
 }

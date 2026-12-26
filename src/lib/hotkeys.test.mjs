@@ -323,3 +323,18 @@ test("composer Mod+Z / Mod+Shift+Z / Mod+Y / Mod+R never hijack macOS Ctrl chord
   assert.equal(matchesShortcutCombo(press("r", { ctrlKey: true }), "Mod+R", "linux"), true);
 });
 
+test("browser canvas focus bypasses page shortcuts while preserving Mod+W / Mod+, / Ctrl+`", () => {
+  assert.equal(shouldBypassGlobalShortcut("Mod+F", { inBrowser: true }, "macos"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+P", { inBrowser: true }, "windows"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+R", { inBrowser: true }, "macos"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+Shift+R", { inBrowser: true }, "linux"), true);
+  assert.equal(shouldBypassGlobalShortcut("F5", { inBrowser: true }, "windows"), true);
+  assert.equal(shouldBypassGlobalShortcut("Mod+,", { inBrowser: true }, "macos"), false);
+  assert.equal(shouldBypassGlobalShortcut("Ctrl+`", { inBrowser: true }, "macos"), false);
+  assert.equal(shouldBypassGlobalShortcut("Mod+K", { inBrowser: true }, "macos"), false);
+
+  // Mod+W still routes to closeActiveWorkspaceTab so Browser can close active sub-tab
+  assert.equal(shouldCloseTabOnShortcut(press("w", { metaKey: true }), { inBrowser: true }, "macos"), true);
+  assert.equal(shouldCloseTabOnShortcut(press("w", { ctrlKey: true }), { inBrowser: true }, "windows"), true);
+});
+
