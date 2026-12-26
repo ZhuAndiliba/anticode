@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Stethoscope,
+  Trash2,
   X,
 } from "lucide-solid";
 import {
@@ -48,7 +49,23 @@ import {
   type FocusTarget,
 } from "../lib/overlayFocus";
 import { copyText } from "../lib/clipboard";
-import { ICON_SIZE } from "./ui";
+import {
+  applyLsPluginToggle,
+  applyLsPluginUninstall,
+  buildLsPluginUninstallConfirm,
+  canToggleLsPlugin,
+  canUninstallLsPlugin,
+  formatLsPluginToggleNotice,
+  formatLsPluginUninstallNotice,
+  formatLsPluginVersion,
+  matchesLsPluginSearch,
+  resolveLsPluginId,
+  type CustomItem,
+  type LsPluginActionResult,
+} from "../lib/lsPlugins";
+import { Badge, ICON_SIZE, IconButton } from "./ui";
+
+export type { CustomItem, LsPluginActionResult };
 
 export type DiagnosticsTab = "customizations" | "recovery" | "memory" | "logs";
 
@@ -59,14 +76,6 @@ export type McpServerItem = {
   enabled: boolean;
   sourcePath: string;
   statusNote: string;
-};
-
-export type CustomItem = {
-  name: string;
-  kind: string;
-  path: string;
-  description: string;
-  enabled: boolean;
 };
 
 export type CustomizationInventory = {
@@ -193,6 +202,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   const [customSearch, setCustomSearch] = createSignal("");
   const [customFilter, setCustomFilter] = createSignal<CustomCategoryFilter>("all");
   const [togglingMcp, setTogglingMcp] = createSignal<string | null>(null);
+  const [togglingPlugin, setTogglingPlugin] = createSignal<string | null>(null);
+  const [uninstallingPlugin, setUninstallingPlugin] = createSignal<string | null>(null);
 
   // Tab 2: Recovery state
   const [orphans, setOrphans] = createSignal<OrphanConversation[]>([]);
@@ -270,6 +281,25 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     }
   });
 
+  // Silently re-fetch customizations when LS transitions from offline -> online
+  // so online-only builtin plugins appear without manual refresh.
+  let prevOnline = props.online;
+  let prevOnlineHost = props.host;
+  createEffect(() => {
+    const host = props.host;
+    const online = props.online;
+    if (host !== prevOnlineHost) {
+      prevOnlineHost = host;
+      prevOnline = online;
+      return;
+    }
+    const becameOnline = !prevOnline && online;
+    prevOnline = online;
+    if (becameOnline && activeTab() === "customizations" && host && customLoadedHost === host) {
+      void loadCustomizations(true, true);
+    }
+  });
+
   // Optional 5-second memory polling when enabled on memory tab
   createEffect(() => {
     if (!isVisible() || activeTab() !== "memory" || !autoPollMemory() || !props.online || !props.host) {
@@ -311,22 +341,27 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     }, 1600);
   }
 
-  async function loadCustomizations(force = false) {
+  async function loadCustomizations(force = false, silent = false) {
     const host = props.host;
     if (!host) return;
     if (!force && customLoadedHost === host && inventory()) return;
-    setCustomLoading(true);
-    setCustomError("");
+    if (!silent) {
+      setCustomLoading(true);
+      setCustomError("");
+    }
     try {
       const data = await invoke<CustomizationInventory>("list_customizations", { host });
       // A slower reply for a previously selected host must not replace this host's data.
       if (props.host !== host) return;
       customLoadedHost = host;
       setInventory(data);
+      if (silent) setCustomError("");
     } catch (err) {
-      setCustomError(zh.loadCustomizations(String(err)));
+      if (!silent) {
+        setCustomError(zh.loadCustomizations(String(err)));
+      }
     } finally {
-      setCustomLoading(false);
+      if (!silent) setCustomLoading(false);
     }
   }
 
@@ -358,6 +393,88 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       setCustomError(zh.handleToggleMcp3(server.name, String(err)));
     } finally {
       setTogglingMcp(null);
+    }
+  }
+
+  async function handleToggleLsPlugin(
+    item: CustomItem,
+    nextEnabled: boolean,
+    inputEl?: HTMLInputElement,
+  ) {
+    const host = props.host;
+    if (!host) {
+      if (inputEl) inputEl.checked = item.enabled;
+      return;
+    }
+    const guard = canToggleLsPlugin(item);
+    if (!guard.allowed) {
+      if (inputEl) inputEl.checked = item.enabled;
+      if (guard.reason) showBanner("warn", guard.reason);
+      return;
+    }
+    const pluginId = resolveLsPluginId(item);
+    setTogglingPlugin(pluginId);
+    setCustomError("");
+    try {
+      const result = await invoke<LsPluginActionResult>("toggle_ls_plugin", {
+        host,
+        pluginId,
+        enabled: nextEnabled,
+      });
+      if (props.host === host) {
+        setInventory((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            plugins: applyLsPluginToggle(prev.plugins, pluginId, nextEnabled),
+          };
+        });
+      }
+      showBanner("success", formatLsPluginToggleNotice(item, nextEnabled, result));
+      void loadCustomizations(true, true);
+    } catch (err) {
+      if (inputEl) inputEl.checked = item.enabled;
+      setCustomError(zh.lsPluginToggleFailed(item.name, String(err)));
+    } finally {
+      setTogglingPlugin(null);
+    }
+  }
+
+  async function handleUninstallLsPlugin(item: CustomItem) {
+    const host = props.host;
+    if (!host) return;
+    const guard = canUninstallLsPlugin(item);
+    if (!guard.allowed) {
+      if (guard.reason) showBanner("warn", guard.reason);
+      return;
+    }
+    const ok = await askConfirm(buildLsPluginUninstallConfirm(item));
+    if (!ok) return;
+
+    const pluginId = resolveLsPluginId(item);
+    setUninstallingPlugin(pluginId);
+    setCustomError("");
+    try {
+      const result = await invoke<LsPluginActionResult>("uninstall_ls_plugin", {
+        host,
+        pluginId,
+        path: item.path || null,
+      });
+      if (props.host === host) {
+        setInventory((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            plugins: applyLsPluginUninstall(prev.plugins, pluginId),
+          };
+        });
+      }
+      showBanner("success", formatLsPluginUninstallNotice(item, result));
+      void loadCustomizations(true, true);
+    } catch (err) {
+      setCustomError(zh.lsPluginUninstallFailed(item.name, String(err)));
+    } finally {
+      setUninstallingPlugin(null);
     }
   }
 
@@ -572,7 +689,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       skills: inv.skills.filter((s) => matchText(s.name, s.description, s.path)),
       rules: inv.rules.filter((r) => matchText(r.name, r.description, r.path)),
       workflows: inv.workflows.filter((w) => matchText(w.name, w.description, w.path)),
-      plugins: inv.plugins.filter((p) => matchText(p.name, p.description, p.path)),
+      plugins: inv.plugins.filter((p) => matchesLsPluginSearch(p, q)),
     };
   });
 
@@ -631,6 +748,139 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     if (tab === "memory") return memoryLoading();
     return logLoading();
   };
+
+  function renderLsPluginsSection(items: CustomItem[]) {
+    return (
+      <Show when={items.length > 0}>
+        <div class="diag-group">
+          <div class="diag-group-head">
+            <div class="diag-group-title">
+              <Puzzle size={ICON_SIZE.xs} />
+              <h4>{zh.panelContentLabel6}</h4>
+            </div>
+            <span class="diag-count-pill">{items.length}</span>
+          </div>
+          <div class="diag-item-list">
+            <For each={items}>
+              {(item) => {
+                const pluginId = () => resolveLsPluginId(item);
+                const busy = () =>
+                  togglingPlugin() === pluginId() || uninstallingPlugin() === pluginId();
+                const toggleGuard = () => canToggleLsPlugin(item);
+                const uninstallGuard = () => canUninstallLsPlugin(item);
+                const switchDisabled = () => busy() || !toggleGuard().allowed;
+                const versionLabel = () => formatLsPluginVersion(item.version);
+                const showUninstallBtn = () => !item.isBuiltin && !item.isManaged;
+                const uninstallActionLabel = () =>
+                  item.isSymlink
+                    ? zh.lsPluginUnlinkLabel(item.name)
+                    : zh.lsPluginUninstallLabel(item.name);
+
+                return (
+                  <div class="diag-item-card" classList={{ disabled: !item.enabled }}>
+                    <div class="diag-item-top">
+                      <div class="diag-item-title-row">
+                        <strong>{item.name}</strong>
+                        <span class={`diag-status-pill ${item.enabled ? "ok" : "muted"}`}>
+                          {item.enabled ? commonText.enabled : commonText.disabled}
+                        </span>
+                        <Show when={item.isBuiltin}>
+                          <Badge tone="accent">{zh.lsPluginBadgeBuiltin}</Badge>
+                        </Show>
+                        <Show when={item.isManaged}>
+                          <Badge tone="accent">{zh.lsPluginBadgeManaged}</Badge>
+                        </Show>
+                        <Show when={item.isSymlink}>
+                          <Badge tone="muted">{zh.lsPluginBadgeSymlink}</Badge>
+                        </Show>
+                        <Show when={versionLabel()}>
+                          {(ver) => <Badge tone="muted">{ver()}</Badge>}
+                        </Show>
+                        <Show when={item.forceDisabled}>
+                          <Badge tone="warn">{zh.lsPluginBadgeForceDisabled}</Badge>
+                        </Show>
+                      </div>
+                      <div class="diag-plugin-actions">
+                        <Show when={showUninstallBtn()}>
+                          <IconButton
+                            size="sm"
+                            variant="danger"
+                            label={uninstallActionLabel()}
+                            title={uninstallGuard().reason || uninstallActionLabel()}
+                            disabled={busy() || !uninstallGuard().allowed}
+                            onClick={() => void handleUninstallLsPlugin(item)}
+                          >
+                            <Trash2 size={ICON_SIZE.sm} />
+                          </IconButton>
+                        </Show>
+                        <label
+                          class="diag-switch"
+                          classList={{ disabled: switchDisabled() }}
+                          title={
+                            toggleGuard().reason ||
+                            (item.enabled
+                              ? zh.lsPluginDisableTitle(item.name)
+                              : zh.lsPluginEnableTitle(item.name))
+                          }
+                          aria-label={zh.lsPluginToggleAriaLabel(item.name)}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={item.enabled}
+                            disabled={switchDisabled()}
+                            onChange={(e) =>
+                              void handleToggleLsPlugin(
+                                item,
+                                e.currentTarget.checked,
+                                e.currentTarget,
+                              )
+                            }
+                          />
+                          <span class="diag-switch-slider" />
+                        </label>
+                      </div>
+                    </div>
+                    <Show when={item.description}>
+                      <p class="diag-item-desc">{item.description}</p>
+                    </Show>
+                    <Show when={item.disabledReason}>
+                      <p class="diag-plugin-reason">
+                        {zh.lsPluginDisabledReasonPrefix}
+                        {item.disabledReason}
+                      </p>
+                    </Show>
+                    <Show when={item.path}>
+                      <div class="diag-item-foot">
+                        <code class="diag-item-path" title={item.path}>
+                          {item.path}
+                        </code>
+                        <button
+                          type="button"
+                          class="icon"
+                          title={commonText.copyPath}
+                          aria-label={zh.renderCustomItemSectionAriaLabel(item.name)}
+                          onClick={() =>
+                            void copyWithFeedback(`plugin:${item.path}`, item.path)
+                          }
+                        >
+                          <Show
+                            when={copiedId() === `plugin:${item.path}`}
+                            fallback={<Copy size={ICON_SIZE.xs} />}
+                          >
+                            <Check size={ICON_SIZE.xs} />
+                          </Show>
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+      </Show>
+    );
+  }
 
   function renderCustomItemSection(
     title: string,
@@ -975,7 +1225,7 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
                         {/* LS Plugins (e.g. agy-fast) */}
                         <Show when={showPlugins()}>
-                          {renderCustomItemSection(zh.panelContentLabel6, fc().plugins, "plugin")}
+                          {renderLsPluginsSection(fc().plugins)}
                         </Show>
 
                         {/* Skills */}

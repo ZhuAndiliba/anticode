@@ -518,6 +518,20 @@
   line-height: 1.5;
 }
 
+.diag-plugin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex: none;
+}
+
+.diag-plugin-reason {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--warn);
+  line-height: 1.45;
+}
+
 .diag-cmd-preview {
   display: block;
   padding: var(--space-1-5) var(--space-2);
@@ -595,6 +609,16 @@
 
 .diag-switch input:checked + .diag-switch-slider::before {
   transform: translateX(16px);
+}
+
+.diag-switch:has(input:disabled),
+.diag-switch.disabled {
+  cursor: not-allowed;
+}
+
+.diag-switch input:disabled + .diag-switch-slider {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .diag-switch input:focus-visible + .diag-switch-slider {

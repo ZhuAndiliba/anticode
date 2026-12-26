@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom},
@@ -40,6 +40,48 @@ pub struct CustomItem {
     pub path: String,
     pub description: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub is_symlink: bool,
+    #[serde(default)]
+    pub is_managed: bool,
+    #[serde(default)]
+    pub force_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl CustomItem {
+    fn basic(name: String, kind: String, path: String, description: String, enabled: bool) -> Self {
+        Self {
+            name,
+            kind,
+            path,
+            description,
+            enabled,
+            plugin_id: None,
+            is_builtin: false,
+            is_symlink: false,
+            is_managed: false,
+            force_disabled: false,
+            disabled_reason: None,
+            version: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LsPluginActionResult {
+    pub plugin_id: String,
+    pub used_ls_rpc: bool,
+    pub refreshed_mcp: bool,
+    pub removed_symlink: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -467,13 +509,13 @@ fn scan_markdown_items(
                 .map(|c| extract_markdown_metadata(&c))
                 .unwrap_or((None, String::new()));
             let enabled = !file_name.ends_with(".disabled");
-            out.push(CustomItem {
-                name: fm_name.unwrap_or_else(|| file_name.trim_end_matches(".disabled").to_owned()),
-                kind: kind.to_owned(),
-                path: path_str,
+            out.push(CustomItem::basic(
+                fm_name.unwrap_or_else(|| file_name.trim_end_matches(".disabled").to_owned()),
+                kind.to_owned(),
+                path_str,
                 description,
                 enabled,
-            });
+            ));
         } else if meta.is_file() {
             let lower = file_name.to_ascii_lowercase();
             let is_disabled = lower.ends_with(".disabled");
@@ -499,18 +541,149 @@ fn scan_markdown_items(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| file_name.clone());
-            out.push(CustomItem {
-                name: fm_name.unwrap_or(stem),
-                kind: kind.to_owned(),
-                path: path_str,
+            out.push(CustomItem::basic(
+                fm_name.unwrap_or(stem),
+                kind.to_owned(),
+                path_str,
                 description,
-                enabled: !is_disabled,
-            });
+                !is_disabled,
+            ));
         }
     }
 }
 
-fn scan_plugins_dir(dir: &Path, seen_paths: &mut HashSet<String>, out: &mut Vec<CustomItem>) {
+pub fn validate_ls_plugin_id(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.is_empty() && !raw.trim().is_empty(),
+        "Invalid LS plugin ID: cannot be empty."
+    );
+    ensure!(
+        raw.chars().count() <= 128,
+        "Invalid LS plugin ID '{raw}': exceeds 128 characters."
+    );
+    ensure!(
+        raw != "." && raw != ".." && !raw.starts_with('.'),
+        "Invalid LS plugin ID '{raw}': cannot be '.'/'..' or start with '.'."
+    );
+    ensure!(
+        !raw.chars()
+            .any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control()),
+        "Invalid LS plugin ID '{raw}': contains forbidden path or control characters."
+    );
+    Ok(raw.to_owned())
+}
+
+fn is_builtin_plugin_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("/builtin/plugins/") || normalized.ends_with("/builtin/plugins")
+}
+
+fn extract_plugin_id_from_path(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_plugin_path_key(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn sort_plugin_items(plugins: &mut [CustomItem]) {
+    plugins.sort_by(|a, b| {
+        a.is_builtin
+            .cmp(&b.is_builtin)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.plugin_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.plugin_id.as_deref().unwrap_or(""))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn parse_plugin_enabled_overrides_from_config_json(raw: &str) -> HashMap<String, bool> {
+    let mut overrides = HashMap::new();
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return overrides;
+    };
+    let Some(plugins) = root.get("plugins").and_then(Value::as_object) else {
+        return overrides;
+    };
+    for (plugin_id, entry) in plugins {
+        if let Some(enabled) = entry
+            .as_object()
+            .and_then(|obj| obj.get("enabled"))
+            .and_then(Value::as_bool)
+        {
+            overrides.insert(plugin_id.clone(), enabled);
+        }
+    }
+    overrides
+}
+
+fn apply_plugin_manifest_json(
+    val: &Value,
+    display_name: &mut String,
+    description: &mut String,
+    enabled: &mut bool,
+    version: &mut Option<String>,
+) {
+    if let Some(dn) = val
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *display_name = dn.to_owned();
+    } else if let Some(n) = val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *display_name = n.to_owned();
+    }
+    if let Some(d) = val
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *description = truncate_text(d, MAX_DESC_CHARS);
+    }
+    if let Some(v) = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *version = Some(v.to_owned());
+    }
+    if let Some(dis) = val.get("disabled").and_then(Value::as_bool) {
+        *enabled = !dis;
+    } else if let Some(en) = val.get("enabled").and_then(Value::as_bool) {
+        *enabled = en;
+    }
+}
+
+fn scan_plugins_dir(
+    dir: &Path,
+    plugin_overrides: &HashMap<String, bool>,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CustomItem>,
+) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
     };
@@ -523,6 +696,10 @@ fn scan_plugins_dir(dir: &Path, seen_paths: &mut HashSet<String>, out: &mut Vec<
         if file_name.starts_with('.') {
             continue;
         }
+        let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_symlink = lmeta.file_type().is_symlink();
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -533,36 +710,31 @@ fn scan_plugins_dir(dir: &Path, seen_paths: &mut HashSet<String>, out: &mut Vec<
             continue;
         }
         let path_str = path.to_string_lossy().into_owned();
+        let plugin_id = file_name.clone();
+        let is_managed = plugin_id == crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME;
+        let is_builtin = is_builtin_plugin_path(&path_str);
         let mut display_name = file_name.trim_end_matches(".disabled").to_owned();
         let mut description = String::new();
         let mut enabled = !file_name.ends_with(".disabled");
+        let mut version: Option<String> = None;
 
         for manifest_name in ["plugin.json", "package.json", "manifest.json"] {
             let manifest_path = path.join(manifest_name);
             if let Some(raw) = read_small_text(&manifest_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
-                if let Some(n) = val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    display_name = n.to_owned();
-                }
-                if let Some(d) = val
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    description = truncate_text(d, MAX_DESC_CHARS);
-                }
-                if let Some(dis) = val.get("disabled").and_then(Value::as_bool) {
-                    enabled = !dis;
-                } else if let Some(en) = val.get("enabled").and_then(Value::as_bool) {
-                    enabled = en;
-                }
+                apply_plugin_manifest_json(
+                    &val,
+                    &mut display_name,
+                    &mut description,
+                    &mut enabled,
+                    &mut version,
+                );
                 break;
             }
+        }
+        if let Some(&cfg_enabled) = plugin_overrides.get(&plugin_id) {
+            enabled = cfg_enabled;
         }
         if description.is_empty()
             && let Some(readme) = read_small_text(&path.join("README.md"))
@@ -578,8 +750,174 @@ fn scan_plugins_dir(dir: &Path, seen_paths: &mut HashSet<String>, out: &mut Vec<
             path: path_str,
             description,
             enabled,
+            plugin_id: Some(plugin_id),
+            is_builtin,
+            is_symlink,
+            is_managed,
+            force_disabled: false,
+            disabled_reason: None,
+            version,
         });
     }
+}
+
+/// Pure merge helper combining disk-discovered plugins with live LS `GetAllPlugins` response.
+/// Extracts only lightweight metadata fields (never forwards large SKILL.md/readme payloads).
+pub fn parse_and_merge_ls_plugins(plugins: &mut Vec<CustomItem>, resp: &Value) {
+    if let Some(entries) = resp.get("plugins").and_then(Value::as_array) {
+        for entry in entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let raw_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let raw_display_name = obj
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let plugin_id = extract_plugin_id_from_path(raw_path)
+                .or_else(|| (!raw_name.is_empty()).then(|| raw_name.to_owned()));
+            if plugin_id.is_none() && raw_display_name.is_empty() && raw_path.is_empty() {
+                continue;
+            }
+
+            let is_builtin = obj
+                .get("isBuiltin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || is_builtin_plugin_path(raw_path);
+            let force_disabled = obj
+                .get("forceDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let disabled = obj
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = !disabled && !force_disabled;
+            let disabled_reason = obj
+                .get("disabledReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_text(s, MAX_DESC_CHARS));
+            let description = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_text(s, MAX_DESC_CHARS))
+                .unwrap_or_default();
+            let version = obj
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_managed = plugin_id.as_deref()
+                == Some(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+            let display_name = if !raw_display_name.is_empty() {
+                raw_display_name.to_owned()
+            } else if !raw_name.is_empty() {
+                raw_name.to_owned()
+            } else {
+                plugin_id.clone().unwrap_or_default()
+            };
+
+            let norm_path = normalize_plugin_path_key(raw_path);
+            let matched_idx = plugins.iter().position(|existing| {
+                if let (Some(eid), Some(pid)) =
+                    (existing.plugin_id.as_deref(), plugin_id.as_deref())
+                    && eid == pid
+                {
+                    return true;
+                }
+                !norm_path.is_empty() && normalize_plugin_path_key(&existing.path) == norm_path
+            });
+
+            if let Some(idx) = matched_idx {
+                let existing = &mut plugins[idx];
+                existing.enabled = enabled;
+                existing.force_disabled = force_disabled;
+                existing.disabled_reason = disabled_reason;
+                existing.is_builtin = existing.is_builtin || is_builtin;
+                existing.is_managed = existing.is_managed || is_managed;
+                if existing.plugin_id.is_none() {
+                    existing.plugin_id = plugin_id;
+                }
+                if existing.version.is_none() && version.is_some() {
+                    existing.version = version;
+                }
+                if existing.description.is_empty() && !description.is_empty() {
+                    existing.description = description;
+                }
+                if existing.path.is_empty() && !raw_path.is_empty() {
+                    existing.path = raw_path.to_owned();
+                }
+                if !raw_display_name.is_empty()
+                    && existing.plugin_id.as_deref() == Some(existing.name.as_str())
+                {
+                    existing.name = raw_display_name.to_owned();
+                }
+            } else {
+                plugins.push(CustomItem {
+                    name: display_name,
+                    kind: "plugin".to_owned(),
+                    path: raw_path.to_owned(),
+                    description,
+                    enabled,
+                    plugin_id,
+                    is_builtin,
+                    is_symlink: false,
+                    is_managed,
+                    force_disabled,
+                    disabled_reason,
+                    version,
+                });
+            }
+        }
+    }
+    sort_plugin_items(plugins);
+}
+
+/// Calls online LS `GetAllPlugins` and merges live plugin state (including builtin plugins)
+/// into disk-scanned plugins. Silently degrades on timeout, network error, or unimplemented RPC.
+pub async fn merge_live_ls_plugins(
+    plugins: &mut Vec<CustomItem>,
+    remote: &crate::remote::Remote,
+) {
+    let rpc_timeout = Duration::from_secs(6);
+    let resp = match tokio::time::timeout(
+        rpc_timeout,
+        remote.unary_with_timeout("GetAllPlugins", json!({}), rpc_timeout),
+    )
+    .await
+    {
+        Ok(Ok(val)) => val,
+        Ok(Err(err)) => {
+            crate::logging::info(&format!(
+                "GetAllPlugins failed, falling back to disk plugin inventory: {err:#}"
+            ));
+            return;
+        }
+        Err(_) => {
+            crate::logging::info(&format!(
+                "GetAllPlugins timed out after {}s, falling back to disk plugin inventory",
+                rpc_timeout.as_secs()
+            ));
+            return;
+        }
+    };
+    parse_and_merge_ls_plugins(plugins, &resp);
 }
 
 pub(crate) fn list_customizations_from_home(
@@ -638,13 +976,13 @@ pub(crate) fn list_customizations_from_home(
             let (_, desc) = read_small_text(&rule_file)
                 .map(|c| extract_markdown_metadata(&c))
                 .unwrap_or((None, String::new()));
-            rules.push(CustomItem {
-                name: label.to_owned(),
-                kind: "rule".to_owned(),
-                path: rule_file.to_string_lossy().into_owned(),
-                description: desc,
-                enabled: true,
-            });
+            rules.push(CustomItem::basic(
+                label.to_owned(),
+                "rule".to_owned(),
+                rule_file.to_string_lossy().into_owned(),
+                desc,
+                true,
+            ));
         }
     }
 
@@ -660,11 +998,15 @@ pub(crate) fn list_customizations_from_home(
         scan_markdown_items(&dir, "workflow", &mut seen_workflows, &mut workflows);
     }
 
+    let plugin_overrides = read_small_text(&config_dir.join("config.json"))
+        .map(|raw| parse_plugin_enabled_overrides_from_config_json(&raw))
+        .unwrap_or_default();
     let mut seen_plugins = HashSet::new();
     let mut plugins = Vec::new();
     for dir in [config_dir.join("plugins"), app_dir.join("plugins")] {
-        scan_plugins_dir(&dir, &mut seen_plugins, &mut plugins);
+        scan_plugins_dir(&dir, &plugin_overrides, &mut seen_plugins, &mut plugins);
     }
+    sort_plugin_items(&mut plugins);
 
     Ok(CustomizationInventory {
         mcp_servers,
@@ -856,6 +1198,19 @@ workflows = scan_md([
     os.path.join(gemini, "workflows"),
 ], "workflow")
 
+plugin_overrides = {}
+cfg_raw = read_text(os.path.join(config_dir, "config.json"))
+if cfg_raw:
+    try:
+        cfg_obj = json.loads(cfg_raw)
+        cfg_plugins = cfg_obj.get("plugins") if isinstance(cfg_obj, dict) else None
+        if isinstance(cfg_plugins, dict):
+            for pid, pval in cfg_plugins.items():
+                if isinstance(pval, dict) and isinstance(pval.get("enabled"), bool):
+                    plugin_overrides[pid] = pval["enabled"]
+    except Exception:
+        pass
+
 plugins = []
 seen_plugins = set()
 for pdir in [os.path.join(config_dir, "plugins"), os.path.join(app_dir, "plugins")]:
@@ -869,41 +1224,63 @@ for pdir in [os.path.join(config_dir, "plugins"), os.path.join(app_dir, "plugins
         if fname.startswith("."):
             continue
         full = os.path.join(pdir, fname)
+        is_symlink = os.path.islink(full)
         if not os.path.isdir(full):
             continue
         pkey = os.path.realpath(full)
         if pkey in seen_plugins:
             continue
         seen_plugins.add(pkey)
+        plugin_id = fname
+        is_managed = (plugin_id == "anticode-browser-routing")
+        is_builtin = "/builtin/plugins/" in full.replace("\\", "/").lower()
         dname = fname[:-9] if fname.endswith(".disabled") else fname
         desc = ""
         enabled = not fname.endswith(".disabled")
+        version = None
         for mname in ("plugin.json", "package.json", "manifest.json"):
             raw = read_text(os.path.join(full, mname))
             if raw:
                 try:
                     mv = json.loads(raw)
-                    if isinstance(mv.get("name"), str) and mv["name"]:
-                        dname = mv["name"]
-                    if isinstance(mv.get("description"), str) and mv["description"]:
-                        desc = trunc(mv["description"])
-                    if isinstance(mv.get("disabled"), bool):
-                        enabled = not mv["disabled"]
-                    elif isinstance(mv.get("enabled"), bool):
-                        enabled = mv["enabled"]
+                    if isinstance(mv, dict):
+                        if isinstance(mv.get("displayName"), str) and mv["displayName"].strip():
+                            dname = mv["displayName"].strip()
+                        elif isinstance(mv.get("name"), str) and mv["name"].strip():
+                            dname = mv["name"].strip()
+                        if isinstance(mv.get("description"), str) and mv["description"].strip():
+                            desc = trunc(mv["description"].strip())
+                        if isinstance(mv.get("version"), str) and mv["version"].strip():
+                            version = mv["version"].strip()
+                        if isinstance(mv.get("disabled"), bool):
+                            enabled = not mv["disabled"]
+                        elif isinstance(mv.get("enabled"), bool):
+                            enabled = mv["enabled"]
+                        break
                 except Exception:
                     pass
-                break
+        if plugin_id in plugin_overrides:
+            enabled = plugin_overrides[plugin_id]
         if not desc:
             rtxt = read_text(os.path.join(full, "README.md")) or read_text(os.path.join(full, "SKILL.md")) or ""
             _, desc = extract_md(rtxt)
-        plugins.append({
+        pitem = {
             "name": dname,
             "kind": "plugin",
             "path": full,
             "description": desc,
             "enabled": enabled,
-        })
+            "pluginId": plugin_id,
+            "isBuiltin": is_builtin,
+            "isSymlink": is_symlink,
+            "isManaged": is_managed,
+            "forceDisabled": False,
+        }
+        if version:
+            pitem["version"] = version
+        plugins.append(pitem)
+
+plugins.sort(key=lambda p: (1 if p.get("isBuiltin") else 0, p["name"].lower(), p.get("pluginId") or "", p["name"]))
 
 print(json.dumps({
     "mcpServers": mcp_servers,
@@ -934,13 +1311,22 @@ agd_realpath() {
   fi
   printf '%s' "$_p"
 }
+has_b64=0
+if command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
+  has_b64=1
+fi
 for p in "$HOME/.gemini/$DATA_DIR/mcp_config.json" "$HOME/.gemini/config/mcp_config.json"; do
-  if [ -f "$p" ]; then
+  if [ -f "$p" ] && [ "$has_b64" -eq 1 ]; then
     printf 'MCP_FILE:%s\n' "$p"
-    base64 < "$p" | tr -d '\n'
+    base64 < "$p" | tr -d '\r\n'
     printf '\n'
   fi
 done
+if [ -f "$HOME/.gemini/config/config.json" ] && [ "$has_b64" -eq 1 ]; then
+  printf 'CONFIG_JSON\n'
+  base64 < "$HOME/.gemini/config/config.json" | tr -d '\r\n'
+  printf '\n'
+fi
 for pair in \
   "skill:$HOME/.gemini/config/skills" \
   "skill:$HOME/.gemini/config/global_skills" \
@@ -963,6 +1349,10 @@ for pair in \
     for entry in "$dir"/*; do
       [ -e "$entry" ] || continue
       target="$entry"
+      is_link=0
+      if [ -L "$entry" ]; then
+        is_link=1
+      fi
       if [ "$kind" = "skill" ] && [ -d "$entry" ]; then
         if [ -f "$entry/SKILL.md" ]; then
           target="$entry/SKILL.md"
@@ -978,7 +1368,21 @@ for pair in \
         continue
       fi
       rkey="$(agd_realpath "$target")"
-      printf 'ITEM:%s\t%s\t%s\n' "$kind" "$target" "$rkey"
+      if [ "$kind" = "plugin" ]; then
+        printf 'ITEM:%s\t%s\t%s\t%s\n' "$kind" "$target" "$rkey" "$is_link"
+        if [ "$has_b64" -eq 1 ]; then
+          for mf in "$entry/plugin.json" "$entry/package.json" "$entry/manifest.json"; do
+            if [ -f "$mf" ]; then
+              printf 'PLUGIN_MANIFEST:%s\n' "$entry"
+              base64 < "$mf" | tr -d '\r\n'
+              printf '\n'
+              break
+            fi
+          done
+        fi
+      else
+        printf 'ITEM:%s\t%s\t%s\n' "$kind" "$target" "$rkey"
+      fi
     done
   fi
 done
@@ -988,6 +1392,7 @@ for rfile in "$HOME/.gemini/config/GEMINI.md" "$HOME/.gemini/config/AGENTS.md" "
     printf 'ITEM:rule\t%s\t%s\n' "$rfile" "$rkey"
   fi
 done
+true
 "##;
 
 pub async fn list_customizations(
@@ -1040,6 +1445,8 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
     let mut inv = CustomizationInventory::default();
     let mut seen_mcp = HashSet::new();
     let mut seen_items = HashSet::new();
+    let mut plugin_overrides: HashMap<String, bool> = HashMap::new();
+    let mut plugin_manifests: HashMap<String, Value> = HashMap::new();
     let mut lines = raw.lines();
 
     while let Some(line) = lines.next() {
@@ -1054,13 +1461,31 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                     }
                 }
             }
+        } else if line.trim() == "CONFIG_JSON" {
+            if let Some(b64) = lines.next()
+                && let Ok(bytes) = STANDARD.decode(b64.trim())
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                plugin_overrides = parse_plugin_enabled_overrides_from_config_json(&text);
+            }
+        } else if let Some(entry_path) = line.strip_prefix("PLUGIN_MANIFEST:") {
+            if let Some(b64) = lines.next()
+                && let Ok(bytes) = STANDARD.decode(b64.trim())
+                && let Ok(text) = String::from_utf8(bytes)
+                && let Ok(val) = serde_json::from_str::<Value>(&text)
+            {
+                plugin_manifests.insert(entry_path.trim().to_owned(), val);
+            }
         } else if let Some(rest) = line.strip_prefix("ITEM:")
-            && let Some((kind, path_and_key)) = rest.split_once('\t')
+            && let Some((kind, path_and_rest)) = rest.split_once('\t')
         {
-            let (path, dedup_key) = match path_and_key.split_once('\t') {
-                Some((p, k)) if !k.is_empty() => (p, k),
-                _ => (path_and_key, path_and_key),
-            };
+            let mut parts = path_and_rest.split('\t');
+            let path = parts.next().unwrap_or("");
+            let dedup_key = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(path);
+            let link_flag = parts.next();
             if !seen_items.insert(format!("{kind}\0{dedup_key}")) {
                 continue;
             }
@@ -1079,12 +1504,32 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                 let without_txt = strip_ascii_suffix_ignore_case(without_md, ".txt");
                 strip_ascii_suffix_ignore_case(without_txt, ".mdc").to_owned()
             };
-            let item = CustomItem {
-                name: clean_name,
-                kind: kind.to_owned(),
-                path: path.to_owned(),
-                description: String::new(),
-                enabled,
+            let item = if kind == "plugin" {
+                let plugin_id = file_name.to_owned();
+                let is_managed =
+                    plugin_id == crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME;
+                CustomItem {
+                    name: strip_ascii_suffix_ignore_case(file_name, ".disabled").to_owned(),
+                    kind: kind.to_owned(),
+                    path: path.to_owned(),
+                    description: String::new(),
+                    enabled,
+                    plugin_id: Some(plugin_id),
+                    is_builtin: is_builtin_plugin_path(path),
+                    is_symlink: link_flag == Some("1"),
+                    is_managed,
+                    force_disabled: false,
+                    disabled_reason: None,
+                    version: None,
+                }
+            } else {
+                CustomItem::basic(
+                    clean_name,
+                    kind.to_owned(),
+                    path.to_owned(),
+                    String::new(),
+                    enabled,
+                )
             };
             match kind {
                 "skill" => inv.skills.push(item),
@@ -1095,6 +1540,23 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
             }
         }
     }
+    for plugin in &mut inv.plugins {
+        if let Some(manifest) = plugin_manifests.get(&plugin.path) {
+            apply_plugin_manifest_json(
+                manifest,
+                &mut plugin.name,
+                &mut plugin.description,
+                &mut plugin.enabled,
+                &mut plugin.version,
+            );
+        }
+        if let Some(pid) = plugin.plugin_id.as_deref()
+            && let Some(&cfg_enabled) = plugin_overrides.get(pid)
+        {
+            plugin.enabled = cfg_enabled;
+        }
+    }
+    sort_plugin_items(&mut inv.plugins);
     inv.mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
     inv
 }
@@ -1220,6 +1682,916 @@ exit 1
                 }
             }
             bail!("MCP server '{server_name}' was not found in remote mcp_config.json.")
+        }
+    }
+}
+
+async fn write_atomic_local_private(path: &Path, content: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    let write_res: Result<()> = async {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .await
+            .with_context(|| format!("Creating temporary file {}", tmp.display()))?;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        fs::rename(&tmp, path).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Losslessly sets `plugins.<plugin_id>.enabled` inside `~/.gemini/config/config.json`.
+/// Preserves all top-level sibling keys and all existing fields on `plugins.<plugin_id>`.
+/// Refuses to overwrite malformed JSON or non-object roots/`plugins` fields.
+pub fn set_plugin_enabled_in_config_json(
+    raw_json: &str,
+    plugin_id: &str,
+    enabled: bool,
+) -> Result<String> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let mut root: Value = if raw_json.trim().is_empty() {
+        json!({ "plugins": {} })
+    } else {
+        serde_json::from_str(raw_json).context("Invalid JSON in ~/.gemini/config/config.json")?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .context("Root of ~/.gemini/config/config.json must be a JSON object.")?;
+    let plugins = match root_obj.get_mut("plugins") {
+        Some(Value::Object(map)) => map,
+        Some(_) => bail!("Field 'plugins' in ~/.gemini/config/config.json must be a JSON object."),
+        None => {
+            root_obj.insert("plugins".to_owned(), Value::Object(Map::new()));
+            root_obj
+                .get_mut("plugins")
+                .and_then(Value::as_object_mut)
+                .expect("inserted plugins object")
+        }
+    };
+
+    match plugins.get_mut(&plugin_id) {
+        Some(Value::Object(entry)) => {
+            entry.insert("enabled".to_owned(), Value::Bool(enabled));
+        }
+        Some(Value::Null) | None => {
+            plugins.insert(plugin_id, json!({ "enabled": enabled }));
+        }
+        Some(_) => {
+            bail!(
+                "Plugin entry '{plugin_id}' in ~/.gemini/config/config.json must be a JSON object."
+            );
+        }
+    }
+
+    let mut formatted = serde_json::to_string_pretty(&root)?;
+    formatted.push('\n');
+    Ok(formatted)
+}
+
+/// Losslessly removes `plugins.<plugin_id>` from `~/.gemini/config/config.json`.
+/// Returns `Ok(None)` when the file is empty or does not contain the entry.
+/// Refuses to overwrite malformed JSON or non-object roots/`plugins` fields.
+pub fn remove_plugin_from_config_json(raw_json: &str, plugin_id: &str) -> Result<Option<String>> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    if raw_json.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut root: Value =
+        serde_json::from_str(raw_json).context("Invalid JSON in ~/.gemini/config/config.json")?;
+    let root_obj = root
+        .as_object_mut()
+        .context("Root of ~/.gemini/config/config.json must be a JSON object.")?;
+    let plugins = match root_obj.get_mut("plugins") {
+        None => return Ok(None),
+        Some(Value::Object(map)) => map,
+        Some(_) => bail!("Field 'plugins' in ~/.gemini/config/config.json must be a JSON object."),
+    };
+    if plugins.remove(&plugin_id).is_none() {
+        return Ok(None);
+    }
+    let mut formatted = serde_json::to_string_pretty(&root)?;
+    formatted.push('\n');
+    Ok(Some(formatted))
+}
+
+const REMOTE_READ_GEMINI_CONFIG_SCRIPT: &str = r#"
+target="$HOME/.gemini/config/config.json"
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then exit 3; fi
+if [ ! -f "$target" ]; then
+  echo "Remote ~/.gemini/config/config.json is not a regular file." >&2
+  exit 4
+fi
+base64 < "$target"
+"#;
+
+const REMOTE_WRITE_GEMINI_CONFIG_SCRIPT: &str = r#"
+umask 077
+target="$HOME/.gemini/config/config.json"
+dir="$(dirname -- "$target")"
+mkdir -p -- "$dir"
+tmp="${target}.agd-tmp-$$"
+if base64 -d > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$target"; then
+  exit 0
+fi
+rm -f -- "$tmp"
+exit 1
+"#;
+
+async fn read_remote_gemini_config_json(transport: &TargetTransport) -> Result<Option<String>> {
+    let (rc, b64_out, stderr) = run_remote_shell(
+        transport,
+        REMOTE_READ_GEMINI_CONFIG_SCRIPT,
+        &[],
+        None,
+        DIAG_TIMEOUT,
+    )
+    .await?;
+    if rc == 3 {
+        return Ok(None);
+    }
+    if rc != 0 {
+        bail!(
+            "Failed reading remote ~/.gemini/config/config.json: {}",
+            stderr.trim()
+        );
+    }
+    let compact: String = b64_out.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = STANDARD
+        .decode(&compact)
+        .context("Decoding remote ~/.gemini/config/config.json")?;
+    let raw = String::from_utf8(bytes).context("Invalid UTF-8 in ~/.gemini/config/config.json")?;
+    Ok(Some(raw))
+}
+
+async fn write_remote_gemini_config_json(
+    transport: &TargetTransport,
+    content: &str,
+) -> Result<()> {
+    let encoded = STANDARD.encode(content.as_bytes());
+    let (wrc, _, werr) = run_remote_shell(
+        transport,
+        REMOTE_WRITE_GEMINI_CONFIG_SCRIPT,
+        &[],
+        Some(encoded.as_bytes()),
+        DIAG_TIMEOUT,
+    )
+    .await?;
+    if wrc != 0 {
+        bail!(
+            "Failed updating remote ~/.gemini/config/config.json: {}",
+            werr.trim()
+        );
+    }
+    Ok(())
+}
+
+async fn best_effort_refresh_mcp_servers(remote: Option<&crate::remote::Remote>) -> bool {
+    let Some(remote) = remote else {
+        return false;
+    };
+    let rpc_timeout = Duration::from_secs(4);
+    match tokio::time::timeout(
+        rpc_timeout,
+        remote.unary_with_timeout("RefreshMcpServers", json!({}), rpc_timeout),
+    )
+    .await
+    {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            crate::logging::info(&format!(
+                "RefreshMcpServers after LS plugin mutation failed (non-fatal): {err:#}"
+            ));
+            false
+        }
+        Err(_) => {
+            crate::logging::info(
+                "RefreshMcpServers after LS plugin mutation timed out (non-fatal)",
+            );
+            false
+        }
+    }
+}
+
+pub(crate) async fn toggle_ls_plugin_in_home(
+    home: &Path,
+    plugin_id: &str,
+    enabled: bool,
+) -> Result<()> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let config_path = home.join(".gemini").join("config").join("config.json");
+    let raw = match fs::read_to_string(&config_path).await {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Reading {}", config_path.display()));
+        }
+    };
+    let updated = set_plugin_enabled_in_config_json(&raw, &plugin_id, enabled)?;
+    write_atomic_local_private(&config_path, &updated).await?;
+    Ok(())
+}
+
+pub async fn toggle_ls_plugin(
+    target: &ResolvedTarget,
+    plugin_id: &str,
+    enabled: bool,
+    remote: Option<&crate::remote::Remote>,
+) -> Result<LsPluginActionResult> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            toggle_ls_plugin_in_home(&home, &plugin_id, enabled).await?;
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let raw = read_remote_gemini_config_json(&target.transport)
+                .await?
+                .unwrap_or_default();
+            let updated = set_plugin_enabled_in_config_json(&raw, &plugin_id, enabled)?;
+            write_remote_gemini_config_json(&target.transport, &updated).await?;
+        }
+    }
+
+    let refreshed_mcp = best_effort_refresh_mcp_servers(remote).await;
+    Ok(LsPluginActionResult {
+        plugin_id,
+        used_ls_rpc: false,
+        refreshed_mcp,
+        removed_symlink: false,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginRootKind {
+    ConfigPlugins,
+    AppPlugins,
+}
+
+impl PluginRootKind {
+    fn as_remote_tag(self) -> &'static str {
+        match self {
+            Self::ConfigPlugins => "config",
+            Self::AppPlugins => "app",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeletePluginRpcOutcome {
+    Success,
+    Rejected(String),
+    Fallback(String),
+}
+
+fn is_plugin_policy_or_builtin_rejection(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("builtin")
+        || lower.contains("built-in")
+        || lower.contains("policy")
+        || lower.contains("force disabled")
+        || lower.contains("protected")
+        || lower.contains("managed")
+        || lower.contains("cannot delete")
+        || lower.contains("cannot uninstall")
+        || lower.contains("not allowed")
+        || lower.contains("permission denied")
+        || lower.contains("forbidden")
+        || msg.contains("内置")
+        || msg.contains("策略")
+}
+
+fn classify_delete_plugin_response(resp: &Value) -> DeletePluginRpcOutcome {
+    if resp.get("success").and_then(Value::as_bool) == Some(false) {
+        let msg = resp
+            .get("error")
+            .or_else(|| resp.get("message"))
+            .or_else(|| resp.get("errorMessage"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("LS DeletePlugin returned success=false");
+        if is_plugin_policy_or_builtin_rejection(msg) {
+            return DeletePluginRpcOutcome::Rejected(msg.to_owned());
+        }
+        if is_rpc_unimplemented_message(msg) {
+            return DeletePluginRpcOutcome::Fallback(msg.to_owned());
+        }
+        return DeletePluginRpcOutcome::Rejected(msg.to_owned());
+    }
+    DeletePluginRpcOutcome::Success
+}
+
+fn validate_requested_plugin_path_syntax(raw_path: &str, plugin_id: &str) -> Result<String> {
+    let trimmed = raw_path.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\0'),
+        "Invalid plugin path."
+    );
+    ensure!(
+        !is_builtin_plugin_path(trimmed),
+        "LS 内置插件不可卸载，仅支持停用。"
+    );
+    let normalized = trimmed.replace('\\', "/");
+    ensure!(
+        !normalized.split('/').any(|seg| seg == ".."),
+        "插件路径不允许包含 '..' 路径穿越。"
+    );
+    let last_seg = extract_plugin_id_from_path(trimmed)
+        .ok_or_else(|| anyhow::anyhow!("无法解析插件路径目录名。"))?;
+    ensure!(
+        last_seg == plugin_id,
+        "插件路径 '{trimmed}' 与插件 ID '{plugin_id}' 不匹配。"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn verify_plugin_parent_confined(home: &Path, parent_dir: &Path) -> Result<PathBuf> {
+    let gemini_canon = std::fs::canonicalize(home.join(".gemini"))
+        .context("无法解析 ~/.gemini 目录，拒绝卸载。")?;
+    let parent_canon = std::fs::canonicalize(parent_dir)
+        .with_context(|| format!("无法解析插件目录 {}", parent_dir.display()))?;
+    ensure!(
+        parent_canon.starts_with(&gemini_canon) && parent_canon != gemini_canon,
+        "插件父目录不在 ~/.gemini 安全边界内，拒绝卸载。"
+    );
+    Ok(parent_canon)
+}
+
+fn resolve_local_uninstall_target(
+    home: &Path,
+    data_dir: &str,
+    plugin_id: &str,
+    requested_path: Option<&str>,
+) -> Result<(PluginRootKind, PathBuf, PathBuf, bool)> {
+    let config_plugins_dir = home.join(".gemini").join("config").join("plugins");
+    let app_plugins_dir = home.join(".gemini").join(data_dir).join("plugins");
+    let config_canon = verify_plugin_parent_confined(home, &config_plugins_dir).ok();
+    let app_canon = verify_plugin_parent_confined(home, &app_plugins_dir).ok();
+
+    let (root_kind, parent_dir, entry_path) = if let Some(req) = requested_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid_req = validate_requested_plugin_path_syntax(req, plugin_id)?;
+        let req_pb = if let Some(rest) = valid_req.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(&valid_req)
+        };
+        let req_parent = req_pb
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("插件路径缺少父目录，拒绝卸载。"))?;
+        let req_name = req_pb
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("插件路径目录名无效，拒绝卸载。"))?;
+        ensure!(
+            req_name == plugin_id,
+            "插件路径目录名与 pluginId 不一致，拒绝卸载。"
+        );
+        let req_parent_canon = std::fs::canonicalize(req_parent).with_context(|| {
+            format!(
+                "插件路径 '{}' 不在允许的用户插件目录中。",
+                req_pb.display()
+            )
+        })?;
+        if config_canon.as_ref() == Some(&req_parent_canon) {
+            (
+                PluginRootKind::ConfigPlugins,
+                config_plugins_dir.clone(),
+                config_plugins_dir.join(plugin_id),
+            )
+        } else if app_canon.as_ref() == Some(&req_parent_canon) {
+            (
+                PluginRootKind::AppPlugins,
+                app_plugins_dir.clone(),
+                app_plugins_dir.join(plugin_id),
+            )
+        } else {
+            bail!(
+                "仅允许卸载位于 ~/.gemini/config/plugins 或 ~/.gemini/{data_dir}/plugins 下的用户插件。"
+            );
+        }
+    } else {
+        let cfg_entry = config_plugins_dir.join(plugin_id);
+        let app_entry = app_plugins_dir.join(plugin_id);
+        if config_canon.is_some() && std::fs::symlink_metadata(&cfg_entry).is_ok() {
+            (
+                PluginRootKind::ConfigPlugins,
+                config_plugins_dir.clone(),
+                cfg_entry,
+            )
+        } else if app_canon.is_some() && std::fs::symlink_metadata(&app_entry).is_ok() {
+            (
+                PluginRootKind::AppPlugins,
+                app_plugins_dir.clone(),
+                app_entry,
+            )
+        } else {
+            bail!("未找到可卸载的用户插件 '{plugin_id}'（内置插件不可卸载）。");
+        }
+    };
+
+    let lmeta = std::fs::symlink_metadata(&entry_path).with_context(|| {
+        format!("未找到可卸载的用户插件 '{plugin_id}'（内置插件不可卸载）。")
+    })?;
+    let is_symlink = lmeta.file_type().is_symlink();
+    ensure!(
+        is_symlink || lmeta.is_dir(),
+        "目标条目 '{}' 不是插件目录或软链接，拒绝卸载。",
+        entry_path.display()
+    );
+    verify_plugin_parent_confined(home, &parent_dir)?;
+    Ok((root_kind, parent_dir, entry_path, is_symlink))
+}
+
+async fn unlink_symlink_only(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        match fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(file_err) => fs::remove_dir(path)
+                .await
+                .map_err(|_| anyhow::Error::from(file_err)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+            .await
+            .with_context(|| format!("Removing plugin symlink {}", path.display()))
+    }
+}
+
+async fn remove_plugin_entry_from_local_config(home: &Path, plugin_id: &str) -> Result<()> {
+    let config_path = home.join(".gemini").join("config").join("config.json");
+    match fs::read_to_string(&config_path).await {
+        Ok(raw) => {
+            if let Some(cleaned) = remove_plugin_from_config_json(&raw, plugin_id)? {
+                write_atomic_local_private(&config_path, &cleaned).await?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("Reading {}", config_path.display())),
+    }
+}
+
+async fn remove_plugin_entry_from_remote_config(
+    transport: &TargetTransport,
+    plugin_id: &str,
+) -> Result<()> {
+    if let Some(raw) = read_remote_gemini_config_json(transport).await?
+        && let Some(cleaned) = remove_plugin_from_config_json(&raw, plugin_id)?
+    {
+        write_remote_gemini_config_json(transport, &cleaned).await?;
+    }
+    Ok(())
+}
+
+async fn try_delete_plugin_via_ls_rpc(
+    remote: &crate::remote::Remote,
+    plugin_id: &str,
+) -> DeletePluginRpcOutcome {
+    let rpc_timeout = Duration::from_secs(10);
+    match tokio::time::timeout(
+        rpc_timeout,
+        remote.unary_with_timeout(
+            "DeletePlugin",
+            json!({ "pluginId": plugin_id }),
+            rpc_timeout,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => classify_delete_plugin_response(&resp),
+        Ok(Err(err)) => {
+            let msg = format!("{err:#}");
+            if is_plugin_policy_or_builtin_rejection(&msg) {
+                DeletePluginRpcOutcome::Rejected(msg)
+            } else {
+                DeletePluginRpcOutcome::Fallback(msg)
+            }
+        }
+        Err(_) => DeletePluginRpcOutcome::Fallback(format!(
+            "DeletePlugin timed out after {}s",
+            rpc_timeout.as_secs()
+        )),
+    }
+}
+
+const REMOTE_INSPECT_PLUGIN_SCRIPT: &str = r#"
+data_dir="$1"
+plugin_id="$2"
+req_path="$3"
+
+resolve_dir_real() {
+  if [ -d "$1" ]; then
+    (cd -P -- "$1" 2>/dev/null && pwd -P) && return 0
+  fi
+  return 1
+}
+
+gemini_real="$(resolve_dir_real "$HOME/.gemini")" || {
+  printf 'ERR:NOT_FOUND\n'
+  exit 0
+}
+cfg_dir="$HOME/.gemini/config/plugins"
+app_dir="$HOME/.gemini/$data_dir/plugins"
+cfg_real="$(resolve_dir_real "$cfg_dir" || true)"
+app_real="$(resolve_dir_real "$app_dir" || true)"
+
+is_under_gemini() {
+  case "$1" in
+    "$gemini_real"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ -n "$cfg_real" ] && ! is_under_gemini "$cfg_real"; then
+  cfg_real=""
+fi
+if [ -n "$app_real" ] && ! is_under_gemini "$app_real"; then
+  app_real=""
+fi
+
+root_kind=""
+entry=""
+
+if [ -n "$req_path" ]; then
+  case "$req_path" in
+    "~/"*) req_expanded="$HOME/${req_path#\~/}" ;;
+    *) req_expanded="$req_path" ;;
+  esac
+  while [ "${req_expanded%/}" != "$req_expanded" ] && [ "$req_expanded" != "/" ]; do
+    req_expanded="${req_expanded%/}"
+  done
+  req_base="${req_expanded##*/}"
+  req_parent="${req_expanded%/*}"
+  if [ "$req_base" != "$plugin_id" ] || [ -z "$req_parent" ] || [ "$req_parent" = "$req_expanded" ]; then
+    printf 'ERR:OUTSIDE_ALLOWED\n'
+    exit 0
+  fi
+  req_parent_real="$(resolve_dir_real "$req_parent" || true)"
+  if [ -n "$cfg_real" ] && [ "$req_parent_real" = "$cfg_real" ]; then
+    root_kind="config"
+    entry="$cfg_dir/$plugin_id"
+  elif [ -n "$app_real" ] && [ "$req_parent_real" = "$app_real" ]; then
+    root_kind="app"
+    entry="$app_dir/$plugin_id"
+  else
+    printf 'ERR:OUTSIDE_ALLOWED\n'
+    exit 0
+  fi
+else
+  if [ -n "$cfg_real" ] && { [ -L "$cfg_dir/$plugin_id" ] || [ -e "$cfg_dir/$plugin_id" ]; }; then
+    root_kind="config"
+    entry="$cfg_dir/$plugin_id"
+  elif [ -n "$app_real" ] && { [ -L "$app_dir/$plugin_id" ] || [ -e "$app_dir/$plugin_id" ]; }; then
+    root_kind="app"
+    entry="$app_dir/$plugin_id"
+  else
+    printf 'ERR:NOT_FOUND\n'
+    exit 0
+  fi
+fi
+
+if [ -L "$entry" ]; then
+  printf 'OK:%s\tSYMLINK\t%s\n' "$root_kind" "$entry"
+elif [ -d "$entry" ]; then
+  printf 'OK:%s\tDIR\t%s\n' "$root_kind" "$entry"
+elif [ -e "$entry" ]; then
+  printf 'ERR:NOT_DIR\n'
+else
+  printf 'ERR:NOT_FOUND\n'
+fi
+"#;
+
+const REMOTE_REMOVE_PLUGIN_SCRIPT: &str = r#"
+mode="$1"
+data_dir="$2"
+plugin_id="$3"
+root_kind="$4"
+
+resolve_dir_real() {
+  if [ -d "$1" ]; then
+    (cd -P -- "$1" 2>/dev/null && pwd -P) && return 0
+  fi
+  return 1
+}
+
+gemini_real="$(resolve_dir_real "$HOME/.gemini")" || {
+  echo "Remote ~/.gemini directory not found." >&2
+  exit 4
+}
+if [ "$root_kind" = "config" ]; then
+  parent="$HOME/.gemini/config/plugins"
+elif [ "$root_kind" = "app" ]; then
+  parent="$HOME/.gemini/$data_dir/plugins"
+else
+  echo "Invalid plugin root kind." >&2
+  exit 4
+fi
+parent_real="$(resolve_dir_real "$parent")" || {
+  if [ "$mode" = "exists" ]; then
+    printf 'GONE\n'
+    exit 0
+  fi
+  echo "Remote plugin parent directory not found." >&2
+  exit 4
+}
+case "$parent_real" in
+  "$gemini_real"/*) ;;
+  *)
+    echo "Plugin parent directory escapes ~/.gemini boundary." >&2
+    exit 4
+    ;;
+esac
+
+entry="$parent/$plugin_id"
+
+if [ "$mode" = "exists" ]; then
+  if [ -L "$entry" ] || [ -e "$entry" ]; then
+    printf 'EXISTS\n'
+  else
+    printf 'GONE\n'
+  fi
+  exit 0
+elif [ "$mode" = "unlink" ]; then
+  if [ ! -L "$entry" ]; then
+    echo "Refusing unlink: target is not a symlink." >&2
+    exit 5
+  fi
+  rm -f -- "$entry"
+  exit 0
+elif [ "$mode" = "rmdir" ]; then
+  if [ -L "$entry" ]; then
+    echo "Refusing recursive delete on a symlink." >&2
+    exit 5
+  fi
+  if [ ! -d "$entry" ]; then
+    echo "Target plugin directory does not exist." >&2
+    exit 3
+  fi
+  rm -rf -- "$entry"
+  exit 0
+else
+  echo "Unsupported plugin removal mode." >&2
+  exit 4
+fi
+"#;
+
+pub(crate) async fn uninstall_ls_plugin_in_home(
+    home: &Path,
+    data_dir_name: &str,
+    plugin_id: &str,
+    requested_path: Option<&str>,
+    remote: Option<&crate::remote::Remote>,
+) -> Result<LsPluginActionResult> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    ensure!(
+        plugin_id != crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+        "AntiCode 宿主托管插件 '{plugin_id}' 不可手动卸载。"
+    );
+    if let Some(req) = requested_path.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_requested_plugin_path_syntax(req, &plugin_id)?;
+    }
+
+    let (root_kind, parent_dir, entry_path, is_symlink) =
+        resolve_local_uninstall_target(home, &data_dir, &plugin_id, requested_path)?;
+
+    let mut used_ls_rpc = false;
+    let mut removed_symlink = false;
+
+    if is_symlink {
+        unlink_symlink_only(&entry_path).await?;
+        removed_symlink = true;
+    } else {
+        if root_kind == PluginRootKind::ConfigPlugins
+            && let Some(active_remote) = remote
+        {
+            match try_delete_plugin_via_ls_rpc(active_remote, &plugin_id).await {
+                DeletePluginRpcOutcome::Success => {
+                    if fs::symlink_metadata(&entry_path).await.is_err() {
+                        used_ls_rpc = true;
+                    } else {
+                        crate::logging::info(&format!(
+                            "DeletePlugin RPC succeeded for '{plugin_id}' but directory still exists; falling back to local removal"
+                        ));
+                    }
+                }
+                DeletePluginRpcOutcome::Rejected(msg) => {
+                    bail!("卸载插件 '{plugin_id}' 被拒绝：{msg}");
+                }
+                DeletePluginRpcOutcome::Fallback(msg) => {
+                    crate::logging::info(&format!(
+                        "DeletePlugin RPC unavailable/failed for '{plugin_id}', falling back to controlled local removal: {msg}"
+                    ));
+                }
+            }
+        }
+
+        if !used_ls_rpc {
+            verify_plugin_parent_confined(home, &parent_dir)?;
+            let current_meta = fs::symlink_metadata(&entry_path).await.with_context(|| {
+                format!("Inspecting plugin directory {}", entry_path.display())
+            })?;
+            if current_meta.file_type().is_symlink() {
+                unlink_symlink_only(&entry_path).await?;
+                removed_symlink = true;
+            } else {
+                ensure!(
+                    current_meta.is_dir(),
+                    "目标条目 '{}' 不是插件目录，拒绝卸载。",
+                    entry_path.display()
+                );
+                fs::remove_dir_all(&entry_path).await.with_context(|| {
+                    format!("Removing plugin directory {}", entry_path.display())
+                })?;
+            }
+        }
+    }
+
+    remove_plugin_entry_from_local_config(home, &plugin_id).await?;
+    let refreshed_mcp = best_effort_refresh_mcp_servers(remote).await;
+
+    Ok(LsPluginActionResult {
+        plugin_id,
+        used_ls_rpc,
+        refreshed_mcp,
+        removed_symlink,
+    })
+}
+
+pub async fn uninstall_ls_plugin(
+    target: &ResolvedTarget,
+    data_dir_name: &str,
+    plugin_id: &str,
+    requested_path: Option<&str>,
+    remote: Option<&crate::remote::Remote>,
+) -> Result<LsPluginActionResult> {
+    let data_dir = validate_data_dir_name(data_dir_name)?;
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    ensure!(
+        plugin_id != crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+        "AntiCode 宿主托管插件 '{plugin_id}' 不可手动卸载。"
+    );
+    let clean_req_path = match requested_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req) => Some(validate_requested_plugin_path_syntax(req, &plugin_id)?),
+        None => None,
+    };
+
+    match &target.transport {
+        TargetTransport::Local => {
+            let home = std::env::home_dir().context("Could not find home directory")?;
+            uninstall_ls_plugin_in_home(
+                &home,
+                &data_dir,
+                &plugin_id,
+                clean_req_path.as_deref(),
+                remote,
+            )
+            .await
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let req_arg = clean_req_path.as_deref().unwrap_or("");
+            let (rc, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                REMOTE_INSPECT_PLUGIN_SCRIPT,
+                &[&data_dir, &plugin_id, req_arg],
+                None,
+                DIAG_TIMEOUT,
+            )
+            .await?;
+            if rc != 0 {
+                bail!("检查远端插件目录失败：{}", stderr.trim());
+            }
+            let line = stdout.lines().next().unwrap_or("").trim();
+            if line == "ERR:OUTSIDE_ALLOWED" {
+                bail!(
+                    "仅允许卸载位于 ~/.gemini/config/plugins 或 ~/.gemini/{data_dir}/plugins 下的用户插件。"
+                );
+            }
+            if line == "ERR:NOT_FOUND" {
+                bail!("未找到可卸载的用户插件 '{plugin_id}'（内置插件不可卸载）。");
+            }
+            if line == "ERR:NOT_DIR" {
+                bail!("远端目标条目 '{plugin_id}' 不是插件目录或软链接，拒绝卸载。");
+            }
+            let Some(ok_rest) = line.strip_prefix("OK:") else {
+                bail!("远端插件目录探测返回异常：{line}");
+            };
+            let mut parts = ok_rest.split('\t');
+            let root_kind = match parts.next() {
+                Some("config") => PluginRootKind::ConfigPlugins,
+                Some("app") => PluginRootKind::AppPlugins,
+                _ => bail!("远端插件根目录识别异常：{line}"),
+            };
+            let entry_kind = parts.next().unwrap_or("");
+            let is_symlink = match entry_kind {
+                "SYMLINK" => true,
+                "DIR" => false,
+                _ => bail!("远端插件类型识别异常：{line}"),
+            };
+
+            let mut used_ls_rpc = false;
+            let mut removed_symlink = false;
+
+            if is_symlink {
+                let (urc, _, uerr) = run_remote_shell(
+                    &target.transport,
+                    REMOTE_REMOVE_PLUGIN_SCRIPT,
+                    &["unlink", &data_dir, &plugin_id, root_kind.as_remote_tag()],
+                    None,
+                    DIAG_TIMEOUT,
+                )
+                .await?;
+                if urc != 0 {
+                    bail!("解除远端插件软链接失败：{}", uerr.trim());
+                }
+                removed_symlink = true;
+            } else {
+                if root_kind == PluginRootKind::ConfigPlugins
+                    && let Some(active_remote) = remote
+                {
+                    match try_delete_plugin_via_ls_rpc(active_remote, &plugin_id).await {
+                        DeletePluginRpcOutcome::Success => {
+                            let (erc, eout, _) = run_remote_shell(
+                                &target.transport,
+                                REMOTE_REMOVE_PLUGIN_SCRIPT,
+                                &["exists", &data_dir, &plugin_id, root_kind.as_remote_tag()],
+                                None,
+                                DIAG_TIMEOUT,
+                            )
+                            .await?;
+                            if erc == 0 && eout.trim() == "GONE" {
+                                used_ls_rpc = true;
+                            } else {
+                                crate::logging::info(&format!(
+                                    "Remote DeletePlugin RPC succeeded for '{plugin_id}' but entry still exists; falling back to remote removal"
+                                ));
+                            }
+                        }
+                        DeletePluginRpcOutcome::Rejected(msg) => {
+                            bail!("卸载远端插件 '{plugin_id}' 被拒绝：{msg}");
+                        }
+                        DeletePluginRpcOutcome::Fallback(msg) => {
+                            crate::logging::info(&format!(
+                                "Remote DeletePlugin RPC unavailable/failed for '{plugin_id}', falling back to controlled remote removal: {msg}"
+                            ));
+                        }
+                    }
+                }
+
+                if !used_ls_rpc {
+                    let (drc, _, derr) = run_remote_shell(
+                        &target.transport,
+                        REMOTE_REMOVE_PLUGIN_SCRIPT,
+                        &["rmdir", &data_dir, &plugin_id, root_kind.as_remote_tag()],
+                        None,
+                        DIAG_TIMEOUT,
+                    )
+                    .await?;
+                    if drc != 0 {
+                        bail!("删除远端插件目录失败：{}", derr.trim());
+                    }
+                }
+            }
+
+            remove_plugin_entry_from_remote_config(&target.transport, &plugin_id).await?;
+            let refreshed_mcp = best_effort_refresh_mcp_servers(remote).await;
+
+            Ok(LsPluginActionResult {
+                plugin_id,
+                used_ls_rpc,
+                refreshed_mcp,
+                removed_symlink,
+            })
         }
     }
 }
@@ -4599,5 +5971,847 @@ sys.stdin.read()
             format_http_head_probe_message(200),
             "HTTP 端点可达（状态码 200）"
         );
+    }
+
+    #[tokio::test]
+    async fn ls_plugin_config_json_overrides_manifest_and_degrades_on_corrupt_config() {
+        let home = std::env::temp_dir().join(format!("agd-ls-plug-list-{}", Uuid::new_v4()));
+        let cfg_dir = home.join(".gemini/config");
+        let plugins_dir = cfg_dir.join("plugins");
+        std::fs::create_dir_all(plugins_dir.join("my-plug")).unwrap();
+        std::fs::create_dir_all(plugins_dir.join("disabled-dir.disabled")).unwrap();
+        std::fs::create_dir_all(
+            plugins_dir.join(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME),
+        )
+        .unwrap();
+
+        std::fs::write(
+            plugins_dir.join("my-plug/plugin.json"),
+            r#"{"name":"my-plug","displayName":"My Display Plugin","version":"1.2.3","description":"Plugin desc","disabled":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("disabled-dir.disabled/package.json"),
+            r#"{"name":"disabled-dir","version":"0.5.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir
+                .join(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME)
+                .join("plugin.json"),
+            r#"{"name":"anticode-browser-routing","displayName":"AntiCode Browser Routing (Managed)","version":"0.1.0"}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let ext_src = {
+            use std::os::unix::fs::symlink;
+            let src = home.join("external-plugin-src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(
+                src.join("plugin.json"),
+                r#"{"name":"linked-plug","displayName":"Linked Plugin","version":"2.0.0"}"#,
+            )
+            .unwrap();
+            symlink(&src, plugins_dir.join("linked-plug")).unwrap();
+            src
+        };
+
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            r#"{
+  "userSettings": {"theme": "dark"},
+  "plugins": {
+    "my-plug": {"enabled": false, "installedFrom": "marketplace"},
+    "disabled-dir.disabled": {"enabled": true}
+  }
+}"#,
+        )
+        .unwrap();
+
+        let inv = list_customizations_from_home(&home, "antigravity").unwrap();
+        let my_plug = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("my-plug"))
+            .expect("my-plug missing");
+        assert_eq!(my_plug.name, "My Display Plugin");
+        assert!(!my_plug.enabled, "config.json must override plugin.json");
+        assert_eq!(my_plug.version.as_deref(), Some("1.2.3"));
+        assert!(!my_plug.is_symlink);
+        assert!(!my_plug.is_managed);
+        assert!(!my_plug.is_builtin);
+
+        let dis_dir = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("disabled-dir.disabled"))
+            .expect("disabled-dir.disabled missing");
+        assert!(
+            dis_dir.enabled,
+            "config.json must override .disabled directory suffix"
+        );
+        assert_eq!(dis_dir.version.as_deref(), Some("0.5.0"));
+
+        let managed = inv
+            .plugins
+            .iter()
+            .find(|p| {
+                p.plugin_id.as_deref()
+                    == Some(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME)
+            })
+            .expect("managed plugin missing");
+        assert!(managed.is_managed);
+        assert_eq!(managed.name, "AntiCode Browser Routing (Managed)");
+
+        #[cfg(unix)]
+        {
+            let linked = inv
+                .plugins
+                .iter()
+                .find(|p| p.plugin_id.as_deref() == Some("linked-plug"))
+                .expect("linked-plug missing");
+            assert!(linked.is_symlink);
+            assert!(!linked.is_managed);
+            assert_eq!(linked.name, "Linked Plugin");
+            assert_eq!(linked.version.as_deref(), Some("2.0.0"));
+            let _ = &ext_src;
+
+            // Verify REMOTE_CUSTOMIZATIONS_SCRIPT (Python path and POSIX fallback) match local semantics
+            let py_out = hidden_command("sh")
+                .args(["-c", REMOTE_CUSTOMIZATIONS_SCRIPT, "sh", "antigravity"])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                py_out.status.success(),
+                "remote python script failed: {}",
+                String::from_utf8_lossy(&py_out.stderr)
+            );
+            let py_stdout = String::from_utf8(py_out.stdout).unwrap();
+            let py_inv: CustomizationInventory =
+                if let Some(fb) = py_stdout.strip_prefix("AGD_FALLBACK\n") {
+                    parse_remote_customization_fallback(fb)
+                } else {
+                    serde_json::from_str(py_stdout.trim()).unwrap()
+                };
+            let py_my = py_inv
+                .plugins
+                .iter()
+                .find(|p| p.plugin_id.as_deref() == Some("my-plug"))
+                .unwrap();
+            assert!(!py_my.enabled);
+            assert_eq!(py_my.name, "My Display Plugin");
+            assert_eq!(py_my.version.as_deref(), Some("1.2.3"));
+            let py_linked = py_inv
+                .plugins
+                .iter()
+                .find(|p| p.plugin_id.as_deref() == Some("linked-plug"))
+                .unwrap();
+            assert!(py_linked.is_symlink);
+            let py_managed = py_inv
+                .plugins
+                .iter()
+                .find(|p| {
+                    p.plugin_id.as_deref()
+                        == Some(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME)
+                })
+                .unwrap();
+            assert!(py_managed.is_managed);
+
+            // POSIX fallback with base64 + tr available (no python3)
+            let posix_bin = home.join("_posix_bin");
+            std::fs::create_dir_all(&posix_bin).unwrap();
+            for tool in ["base64", "tr", "realpath"] {
+                for dir in ["/usr/bin", "/bin"] {
+                    let cand = Path::new(dir).join(tool);
+                    if cand.exists() {
+                        let _ = std::os::unix::fs::symlink(&cand, posix_bin.join(tool));
+                        break;
+                    }
+                }
+            }
+            let fb_out = hidden_command("/bin/sh")
+                .args(["-c", REMOTE_CUSTOMIZATIONS_SCRIPT, "sh", "antigravity"])
+                .env("HOME", &home)
+                .env("PATH", &posix_bin)
+                .output()
+                .await
+                .unwrap();
+            assert!(fb_out.status.success());
+            let fb_stdout = String::from_utf8(fb_out.stdout).unwrap();
+            let fb_body = fb_stdout
+                .strip_prefix("AGD_FALLBACK\n")
+                .expect("expected AGD_FALLBACK");
+            let fb_inv = parse_remote_customization_fallback(fb_body);
+            let fb_my = fb_inv
+                .plugins
+                .iter()
+                .find(|p| p.plugin_id.as_deref() == Some("my-plug"))
+                .unwrap();
+            assert!(!fb_my.enabled);
+            assert_eq!(fb_my.name, "My Display Plugin");
+            assert_eq!(fb_my.version.as_deref(), Some("1.2.3"));
+            let fb_linked = fb_inv
+                .plugins
+                .iter()
+                .find(|p| p.plugin_id.as_deref() == Some("linked-plug"))
+                .unwrap();
+            assert!(fb_linked.is_symlink);
+            let fb_managed = fb_inv
+                .plugins
+                .iter()
+                .find(|p| {
+                    p.plugin_id.as_deref()
+                        == Some(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME)
+                })
+                .unwrap();
+            assert!(fb_managed.is_managed);
+        }
+
+        // Corrupt config.json gracefully degrades to manifest / directory suffix
+        std::fs::write(cfg_dir.join("config.json"), "{ corrupt json").unwrap();
+        let degraded = list_customizations_from_home(&home, "antigravity").unwrap();
+        let my_degraded = degraded
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("my-plug"))
+            .unwrap();
+        assert!(
+            my_degraded.enabled,
+            "corrupt config.json should fall back to plugin.json disabled=false"
+        );
+        let dis_degraded = degraded
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("disabled-dir.disabled"))
+            .unwrap();
+        assert!(
+            !dis_degraded.enabled,
+            "corrupt config.json should fall back to .disabled suffix"
+        );
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn ls_plugin_config_json_lossless_toggle_and_remove_and_rejects_corrupt() {
+        let original = r#"{
+  "sidecars": {"browser": {"port": 9999}},
+  "userSettings": {"locale": "zh-CN"},
+  "conversationGroups": [{"id": "g1", "name": "Work"}],
+  "skills": {"custom": {"enabled": true}},
+  "plugins": {
+    "alpha": {
+      "enabled": true,
+      "installedFrom": "https://registry.example/alpha",
+      "mcp": {"servers": ["s1"]},
+      "bundle": {"sha256": "deadbeef"},
+      "installDir": "/home/u/.gemini/config/plugins/alpha",
+      "installProvenance": "marketplace"
+    },
+    "beta": {
+      "enabled": false,
+      "installedFrom": "local"
+    }
+  }
+}"#;
+
+        let disabled = set_plugin_enabled_in_config_json(original, "alpha", false).unwrap();
+        let v: Value = serde_json::from_str(&disabled).unwrap();
+        assert_eq!(v["sidecars"]["browser"]["port"], 9999);
+        assert_eq!(v["userSettings"]["locale"], "zh-CN");
+        assert_eq!(v["conversationGroups"][0]["name"], "Work");
+        assert_eq!(v["skills"]["custom"]["enabled"], true);
+        assert_eq!(v["plugins"]["alpha"]["enabled"], false);
+        assert_eq!(
+            v["plugins"]["alpha"]["installedFrom"],
+            "https://registry.example/alpha"
+        );
+        assert_eq!(v["plugins"]["alpha"]["mcp"]["servers"][0], "s1");
+        assert_eq!(v["plugins"]["alpha"]["bundle"]["sha256"], "deadbeef");
+        assert_eq!(
+            v["plugins"]["alpha"]["installDir"],
+            "/home/u/.gemini/config/plugins/alpha"
+        );
+        assert_eq!(v["plugins"]["alpha"]["installProvenance"], "marketplace");
+        assert_eq!(v["plugins"]["beta"]["enabled"], false);
+        assert_eq!(v["plugins"]["beta"]["installedFrom"], "local");
+
+        // Empty string initializes cleanly
+        let created = set_plugin_enabled_in_config_json("", "builtin-helper", false).unwrap();
+        let cv: Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(cv["plugins"]["builtin-helper"]["enabled"], false);
+
+        // Lossless removal preserves sibling keys and other plugins
+        let removed = remove_plugin_from_config_json(&disabled, "alpha")
+            .unwrap()
+            .expect("expected updated config");
+        let rv: Value = serde_json::from_str(&removed).unwrap();
+        assert!(rv["plugins"].get("alpha").is_none());
+        assert_eq!(rv["plugins"]["beta"]["enabled"], false);
+        assert_eq!(rv["sidecars"]["browser"]["port"], 9999);
+        assert_eq!(rv["userSettings"]["locale"], "zh-CN");
+        assert_eq!(rv["conversationGroups"][0]["id"], "g1");
+        assert_eq!(rv["skills"]["custom"]["enabled"], true);
+
+        // Removing absent plugin returns Ok(None)
+        assert!(
+            remove_plugin_from_config_json(&removed, "nonexistent")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            remove_plugin_from_config_json("", "alpha")
+                .unwrap()
+                .is_none()
+        );
+
+        // Reject corrupt JSON and non-object roots / plugins / plugin entry
+        for bad in [
+            "{not valid json",
+            "[]",
+            "\"string\"",
+            r#"{"plugins": []}"#,
+            r#"{"plugins": null}"#,
+            r#"{"plugins": "invalid"}"#,
+        ] {
+            assert!(
+                set_plugin_enabled_in_config_json(bad, "alpha", false).is_err(),
+                "expected error for malformed config: {bad}"
+            );
+            assert!(
+                remove_plugin_from_config_json(bad, "alpha").is_err(),
+                "expected remove error for malformed config: {bad}"
+            );
+        }
+        assert!(
+            set_plugin_enabled_in_config_json(r#"{"plugins":{"alpha":"not-an-object"}}"#, "alpha", true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_and_merge_ls_plugins_merges_live_state_builtin_dedups_and_sorts() {
+        let mut plugins = vec![
+            CustomItem {
+                name: "Zeta Linked".to_owned(),
+                kind: "plugin".to_owned(),
+                path: "/home/u/.gemini/config/plugins/zeta-link".to_owned(),
+                description: String::new(),
+                enabled: true,
+                plugin_id: Some("zeta-link".to_owned()),
+                is_builtin: false,
+                is_symlink: true,
+                is_managed: false,
+                force_disabled: false,
+                disabled_reason: None,
+                version: None,
+            },
+            CustomItem {
+                name: "alpha-user".to_owned(),
+                kind: "plugin".to_owned(),
+                path: "/home/u/.gemini/config/plugins/alpha-user".to_owned(),
+                description: "Local desc".to_owned(),
+                enabled: true,
+                plugin_id: Some("alpha-user".to_owned()),
+                is_builtin: false,
+                is_symlink: false,
+                is_managed: false,
+                force_disabled: false,
+                disabled_reason: None,
+                version: Some("1.0.0".to_owned()),
+            },
+        ];
+
+        let huge_readme = "X".repeat(20_000);
+        let long_desc = "word ".repeat(80);
+        let resp = json!({
+            "plugins": [
+                {
+                    "name": "zeta-link",
+                    "displayName": "Zeta Linked",
+                    "path": "/home/u/.gemini/config/plugins/zeta-link/",
+                    "disabled": true,
+                    "forceDisabled": true,
+                    "disabledReason": "Disabled by enterprise policy",
+                    "description": long_desc,
+                    "version": "2.1.0",
+                    "isBuiltin": false,
+                    "readme": huge_readme,
+                    "skills": [{"content": huge_readme}]
+                },
+                {
+                    "name": "builtin-zeta",
+                    "displayName": "Builtin Zeta",
+                    "path": "/opt/antigravity/resources/builtin/plugins/builtin-zeta",
+                    "disabled": false,
+                    "description": "Built-in search tools",
+                    "version": "3.0.0",
+                    "isBuiltin": true,
+                    "readme": huge_readme
+                },
+                {
+                    "name": "builtin-alpha",
+                    "displayName": "Builtin Alpha",
+                    "path": "C:\\Program Files\\Antigravity\\builtin\\plugins\\builtin-alpha\\",
+                    "disabled": true,
+                    "description": "Built-in alpha tools"
+                },
+                {
+                    "name": "builtin-alpha",
+                    "displayName": "Builtin Alpha Duplicate",
+                    "path": "C:\\Program Files\\Antigravity\\builtin\\plugins\\builtin-alpha",
+                    "disabled": true
+                }
+            ]
+        });
+
+        parse_and_merge_ls_plugins(&mut plugins, &resp);
+
+        // Order: non-builtin first (alpha-user, Zeta Linked), then builtin (Builtin Alpha, Builtin Zeta)
+        let ids: Vec<&str> = plugins
+            .iter()
+            .map(|p| p.plugin_id.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["alpha-user", "zeta-link", "builtin-alpha", "builtin-zeta"]
+        );
+
+        let zeta = &plugins[1];
+        assert!(zeta.is_symlink, "must preserve disk is_symlink");
+        assert_eq!(zeta.path, "/home/u/.gemini/config/plugins/zeta-link");
+        assert!(!zeta.enabled);
+        assert!(zeta.force_disabled);
+        assert_eq!(
+            zeta.disabled_reason.as_deref(),
+            Some("Disabled by enterprise policy")
+        );
+        assert_eq!(zeta.version.as_deref(), Some("2.1.0"));
+        assert!(zeta.description.chars().count() <= MAX_DESC_CHARS + 3);
+
+        let b_alpha = &plugins[2];
+        assert!(b_alpha.is_builtin, "must detect Windows builtin path");
+        assert!(!b_alpha.enabled);
+        assert_eq!(b_alpha.plugin_id.as_deref(), Some("builtin-alpha"));
+
+        let b_zeta = &plugins[3];
+        assert!(b_zeta.is_builtin);
+        assert!(b_zeta.enabled);
+
+        // Verify camelCase serialization and absence of huge payloads
+        let serialized = serde_json::to_string(&plugins).unwrap();
+        assert!(serialized.len() < 4096);
+        assert!(serialized.contains("\"pluginId\""));
+        assert!(serialized.contains("\"isBuiltin\""));
+        assert!(serialized.contains("\"isSymlink\""));
+        assert!(serialized.contains("\"isManaged\""));
+        assert!(serialized.contains("\"forceDisabled\""));
+        assert!(serialized.contains("\"disabledReason\""));
+
+        let action_json = serde_json::to_value(LsPluginActionResult {
+            plugin_id: "zeta-link".to_owned(),
+            used_ls_rpc: true,
+            refreshed_mcp: true,
+            removed_symlink: false,
+        })
+        .unwrap();
+        assert_eq!(action_json["pluginId"], "zeta-link");
+        assert_eq!(action_json["usedLsRpc"], true);
+        assert_eq!(action_json["refreshedMcp"], true);
+        assert_eq!(action_json["removedSymlink"], false);
+
+        // Classify DeletePlugin responses
+        assert_eq!(
+            classify_delete_plugin_response(&json!({ "success": true })),
+            DeletePluginRpcOutcome::Success
+        );
+        assert_eq!(
+            classify_delete_plugin_response(&json!({})),
+            DeletePluginRpcOutcome::Success
+        );
+        assert!(matches!(
+            classify_delete_plugin_response(&json!({
+                "success": false,
+                "error": "Cannot delete builtin plugin"
+            })),
+            DeletePluginRpcOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_delete_plugin_response(&json!({
+                "success": false,
+                "message": "unimplemented"
+            })),
+            DeletePluginRpcOutcome::Fallback(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn toggle_ls_plugin_in_home_writes_atomic_0600_and_supports_builtin() {
+        let home = std::env::temp_dir().join(format!("agd-ls-plug-toggle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Works even when config.json and plugin directory do not exist (e.g. builtin plugin)
+        toggle_ls_plugin_in_home(&home, "builtin-web-search", false)
+            .await
+            .unwrap();
+        let cfg_path = home.join(".gemini/config/config.json");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(parsed["plugins"]["builtin-web-search"]["enabled"], false);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "config.json must be written with 0600 permissions, got {:o}",
+                mode
+            );
+        }
+
+        // Toggle back to true and verify unrelated keys are preserved
+        std::fs::write(
+            &cfg_path,
+            r#"{"userSettings":{"lang":"zh"},"plugins":{"builtin-web-search":{"enabled":false,"bundle":"v1"}}}"#,
+        )
+        .unwrap();
+        toggle_ls_plugin_in_home(&home, "builtin-web-search", true)
+            .await
+            .unwrap();
+        let parsed2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(parsed2["userSettings"]["lang"], "zh");
+        assert_eq!(parsed2["plugins"]["builtin-web-search"]["enabled"], true);
+        assert_eq!(parsed2["plugins"]["builtin-web-search"]["bundle"], "v1");
+
+        // Corrupt config.json must fail without overwriting
+        std::fs::write(&cfg_path, "{ broken!").unwrap();
+        assert!(
+            toggle_ls_plugin_in_home(&home, "builtin-web-search", false)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{ broken!");
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uninstall_ls_plugin_in_home_enforces_security_guards_and_unlinks_symlinks_safely() {
+        let home = std::env::temp_dir().join(format!("agd-ls-plug-uninst-{}", Uuid::new_v4()));
+        let cfg_dir = home.join(".gemini/config");
+        let cfg_plugins = cfg_dir.join("plugins");
+        let app_plugins = home.join(".gemini/antigravity/plugins");
+        std::fs::create_dir_all(cfg_plugins.join("normal-plug")).unwrap();
+        std::fs::create_dir_all(app_plugins.join("legacy-plug")).unwrap();
+        std::fs::create_dir_all(
+            cfg_plugins.join(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME),
+        )
+        .unwrap();
+
+        std::fs::write(
+            cfg_plugins.join("normal-plug/plugin.json"),
+            r#"{"name":"normal-plug"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_plugins.join("legacy-plug/plugin.json"),
+            r#"{"name":"legacy-plug"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            r#"{
+  "userSettings": {"keep": true},
+  "plugins": {
+    "normal-plug": {"enabled": true},
+    "legacy-plug": {"enabled": true},
+    "linked-plug": {"enabled": true},
+    "anticode-browser-routing": {"enabled": true}
+  }
+}"#,
+        )
+        .unwrap();
+
+        // 1. Reject managed plugin
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            cfg_plugins
+                .join(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME)
+                .is_dir()
+        );
+
+        // 2. Reject invalid plugin IDs
+        let too_long = "a".repeat(129);
+        for bad_id in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../foo",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "bad\0id",
+            "bad\nid",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_ls_plugin_id(bad_id).is_err(),
+                "expected invalid plugin_id error for {bad_id:?}"
+            );
+            assert!(
+                uninstall_ls_plugin_in_home(&home, "antigravity", bad_id, None, None)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // 3. Reject builtin paths, out-of-bounds paths, mismatched paths, and nonexistent plugins
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                "normal-plug",
+                Some("/opt/antigravity/builtin/plugins/normal-plug"),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                "normal-plug",
+                Some("C:\\Program Files\\Antigravity\\builtin\\plugins\\normal-plug"),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        let outside = home.join("outside/normal-plug");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                "normal-plug",
+                Some(&outside.to_string_lossy()),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(outside.is_dir(), "outside directory must never be touched");
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                "normal-plug",
+                Some(&cfg_plugins.join("other-plug").to_string_lossy()),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            uninstall_ls_plugin_in_home(&home, "antigravity", "builtin-only-plugin", None, None)
+                .await
+                .is_err()
+        );
+
+        // 4. Uninstall normal directory under ~/.gemini/config/plugins and clean config.json
+        let res_normal = uninstall_ls_plugin_in_home(
+            &home,
+            "antigravity",
+            "normal-plug",
+            Some(&cfg_plugins.join("normal-plug").to_string_lossy()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_normal.plugin_id, "normal-plug");
+        assert!(!res_normal.used_ls_rpc);
+        assert!(!res_normal.refreshed_mcp);
+        assert!(!res_normal.removed_symlink);
+        assert!(!cfg_plugins.join("normal-plug").exists());
+
+        // 5. Uninstall legacy directory under ~/.gemini/antigravity/plugins
+        let res_legacy = uninstall_ls_plugin_in_home(
+            &home,
+            "antigravity",
+            "legacy-plug",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!res_legacy.removed_symlink);
+        assert!(!app_plugins.join("legacy-plug").exists());
+
+        // 6. Symlink plugin: ONLY unlink the symlink; external source directory MUST remain intact
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external_src = home.join("external-source/my-plugin-repo");
+            std::fs::create_dir_all(&external_src).unwrap();
+            std::fs::write(external_src.join("keep.txt"), "precious data").unwrap();
+            let link_entry = cfg_plugins.join("linked-plug");
+            symlink(&external_src, &link_entry).unwrap();
+
+            let res_link = uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                "linked-plug",
+                Some(&link_entry.to_string_lossy()),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(res_link.removed_symlink);
+            assert!(!res_link.used_ls_rpc);
+            assert!(
+                std::fs::symlink_metadata(&link_entry).is_err(),
+                "symlink entry should be unlinked"
+            );
+            assert_eq!(
+                std::fs::read_to_string(external_src.join("keep.txt")).unwrap(),
+                "precious data",
+                "external symlink target directory MUST NOT be deleted"
+            );
+
+            // Remote inspect/remove shell scripts safety check (symlink unlink & rmdir guard)
+            let remote_link = cfg_plugins.join("remote-linked");
+            symlink(&external_src, &remote_link).unwrap();
+            let inspect_link = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_INSPECT_PLUGIN_SCRIPT,
+                    "sh",
+                    "antigravity",
+                    "remote-linked",
+                    &remote_link.to_string_lossy(),
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(inspect_link.status.success());
+            let inspect_stdout = String::from_utf8(inspect_link.stdout).unwrap();
+            assert!(
+                inspect_stdout.starts_with("OK:config\tSYMLINK\t"),
+                "unexpected inspect output: {inspect_stdout}"
+            );
+
+            // rmdir mode MUST refuse symlinks
+            let rmdir_on_link = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_REMOVE_PLUGIN_SCRIPT,
+                    "sh",
+                    "rmdir",
+                    "antigravity",
+                    "remote-linked",
+                    "config",
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                !rmdir_on_link.status.success(),
+                "remote rmdir script must refuse symlink targets"
+            );
+            assert!(std::fs::symlink_metadata(&remote_link).is_ok());
+
+            // unlink mode removes ONLY the symlink, leaving external source untouched
+            let unlink_out = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_REMOVE_PLUGIN_SCRIPT,
+                    "sh",
+                    "unlink",
+                    "antigravity",
+                    "remote-linked",
+                    "config",
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert!(unlink_out.status.success());
+            assert!(std::fs::symlink_metadata(&remote_link).is_err());
+            assert_eq!(
+                std::fs::read_to_string(external_src.join("keep.txt")).unwrap(),
+                "precious data"
+            );
+
+            // Remote inspect rejects outside path
+            let inspect_outside = hidden_command("/bin/sh")
+                .args([
+                    "-c",
+                    REMOTE_INSPECT_PLUGIN_SCRIPT,
+                    "sh",
+                    "antigravity",
+                    "normal-plug",
+                    &outside.to_string_lossy(),
+                ])
+                .env("HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(inspect_outside.stdout).unwrap().trim(),
+                "ERR:OUTSIDE_ALLOWED"
+            );
+
+            // Escaped parent plugins directory (symlinked outside ~/.gemini) must be rejected
+            let escaped_home =
+                std::env::temp_dir().join(format!("agd-ls-plug-esc-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(escaped_home.join(".gemini/config")).unwrap();
+            let escaped_target = escaped_home.join("outside_plugins");
+            std::fs::create_dir_all(escaped_target.join("victim")).unwrap();
+            symlink(&escaped_target, escaped_home.join(".gemini/config/plugins")).unwrap();
+            assert!(
+                uninstall_ls_plugin_in_home(&escaped_home, "antigravity", "victim", None, None)
+                    .await
+                    .is_err()
+            );
+            assert!(escaped_target.join("victim").is_dir());
+            std::fs::remove_dir_all(escaped_home).unwrap();
+        }
+
+        // Verify config.json cleaned uninstalled entries while preserving userSettings & managed plugin
+        let final_cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(final_cfg["userSettings"]["keep"], true);
+        assert!(final_cfg["plugins"].get("normal-plug").is_none());
+        assert!(final_cfg["plugins"].get("legacy-plug").is_none());
+        #[cfg(unix)]
+        assert!(final_cfg["plugins"].get("linked-plug").is_none());
+        assert_eq!(
+            final_cfg["plugins"][crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME]
+                ["enabled"],
+            true
+        );
+
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

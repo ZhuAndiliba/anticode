@@ -12,14 +12,30 @@ import {
   RefreshCw,
   Save,
   Sparkles,
+  Trash2,
   Wrench,
   X,
   XCircle,
 } from "lucide-solid";
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
+import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
-import { Badge, ICON_SIZE } from "./ui";
+import { Badge, ICON_SIZE, IconButton } from "./ui";
+import {
+  applyLsPluginToggle,
+  applyLsPluginUninstall,
+  buildLsPluginUninstallConfirm,
+  canToggleLsPlugin,
+  canUninstallLsPlugin,
+  formatLsPluginToggleNotice,
+  formatLsPluginUninstallNotice,
+  formatLsPluginVersion,
+  matchesLsPluginSearch,
+  resolveLsPluginId,
+  type CustomItem,
+  type LsPluginActionResult,
+} from "../lib/lsPlugins";
 import { commonText, settingsExtensionsTabText as zh } from "../locales/zh-CN";
 
 type McpServerItem = {
@@ -29,14 +45,6 @@ type McpServerItem = {
   enabled: boolean;
   sourcePath: string;
   statusNote: string;
-};
-
-type CustomItem = {
-  name: string;
-  kind: string;
-  path: string;
-  description: string;
-  enabled: boolean;
 };
 
 type CustomizationInventory = {
@@ -69,6 +77,8 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
   const [togglingName, setTogglingName] = createSignal<string | null>(null);
+  const [togglingPluginId, setTogglingPluginId] = createSignal<string | null>(null);
+  const [uninstallingPluginId, setUninstallingPluginId] = createSignal<string | null>(null);
   const [probingName, setProbingName] = createSignal<string | null>(null);
   const [probeResults, setProbeResults] = createSignal<Record<string, McpProbeResult>>({});
 
@@ -100,17 +110,22 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
     })),
   );
 
-  async function refreshInventory(host = selectedHost()) {
+  async function refreshInventory(host = selectedHost(), silent = false) {
     if (!host) return;
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const data = await invoke<CustomizationInventory>("list_customizations", { host });
+      if (selectedHost() !== host) return;
       setInventory(data);
     } catch (err) {
-      setError(zh.refreshInventory(String(err)));
+      if (!silent) {
+        setError(zh.refreshInventory(String(err)));
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
@@ -145,6 +160,88 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       setError(zh.handleToggleMcp3(String(err)));
     } finally {
       setTogglingName(null);
+    }
+  }
+
+  async function handleToggleLsPlugin(
+    item: CustomItem,
+    enabled: boolean,
+    inputEl?: HTMLInputElement,
+  ) {
+    const host = selectedHost();
+    if (!host) {
+      if (inputEl) inputEl.checked = item.enabled;
+      return;
+    }
+    const guard = canToggleLsPlugin(item);
+    if (!guard.allowed) {
+      if (inputEl) inputEl.checked = item.enabled;
+      if (guard.reason) setError(guard.reason);
+      return;
+    }
+    const pluginId = resolveLsPluginId(item);
+    setTogglingPluginId(pluginId);
+    setError(null);
+    try {
+      const result = await invoke<LsPluginActionResult>("toggle_ls_plugin", {
+        host,
+        pluginId,
+        enabled,
+      });
+      if (selectedHost() === host) {
+        setInventory((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            plugins: applyLsPluginToggle(prev.plugins, pluginId, enabled),
+          };
+        });
+      }
+      showBriefNotice(formatLsPluginToggleNotice(item, enabled, result));
+      void refreshInventory(host, true);
+    } catch (err) {
+      if (inputEl) inputEl.checked = item.enabled;
+      setError(zh.lsPluginToggleFailed(item.name, String(err)));
+    } finally {
+      setTogglingPluginId(null);
+    }
+  }
+
+  async function handleUninstallLsPlugin(item: CustomItem) {
+    const host = selectedHost();
+    if (!host) return;
+    const guard = canUninstallLsPlugin(item);
+    if (!guard.allowed) {
+      if (guard.reason) setError(guard.reason);
+      return;
+    }
+    const ok = await askConfirm(buildLsPluginUninstallConfirm(item));
+    if (!ok) return;
+
+    const pluginId = resolveLsPluginId(item);
+    setUninstallingPluginId(pluginId);
+    setError(null);
+    try {
+      const result = await invoke<LsPluginActionResult>("uninstall_ls_plugin", {
+        host,
+        pluginId,
+        path: item.path || null,
+      });
+      if (selectedHost() === host) {
+        setInventory((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            plugins: applyLsPluginUninstall(prev.plugins, pluginId),
+          };
+        });
+      }
+      showBriefNotice(formatLsPluginUninstallNotice(item, result));
+      void refreshInventory(host, true);
+    } catch (err) {
+      setError(zh.lsPluginUninstallFailed(item.name, String(err)));
+    } finally {
+      setUninstallingPluginId(null);
     }
   }
 
@@ -271,6 +368,13 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
     );
   }
 
+  const filteredPlugins = createMemo<CustomItem[]>(() => {
+    const list = inventory()?.plugins ?? [];
+    const q = query();
+    if (!q) return [...list];
+    return list.filter((it) => matchesLsPluginSearch(it, q));
+  });
+
   const currentItems = createMemo<CustomItem[]>(() => {
     const inv = inventory();
     if (!inv) return [];
@@ -281,8 +385,6 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         return filterCustomItems(inv.skills);
       case "workflows":
         return filterCustomItems(inv.workflows);
-      case "plugins":
-        return filterCustomItems(inv.plugins);
       default:
         return [];
     }
@@ -612,8 +714,120 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
         </div>
       </Show>
 
-      {/* Rules / Skills / Workflows / Plugins List */}
-      <Show when={subTab() !== "mcp"}>
+      {/* LS Plugins List */}
+      <Show when={subTab() === "plugins"}>
+        <div class="settings-card">
+          <Show
+            when={filteredPlugins().length > 0}
+            fallback={
+              <div class="ext-empty">
+                <Wrench size={ICON_SIZE.lg} />
+                <p>{loading() ? zh.p4 : query() ? zh.p5 : zh.lsPluginEmpty}</p>
+              </div>
+            }
+          >
+            <div class="ext-list">
+              <For each={filteredPlugins()}>
+                {(item) => {
+                  const pluginId = () => resolveLsPluginId(item);
+                  const busy = () =>
+                    togglingPluginId() === pluginId() || uninstallingPluginId() === pluginId();
+                  const toggleGuard = () => canToggleLsPlugin(item);
+                  const uninstallGuard = () => canUninstallLsPlugin(item);
+                  const switchDisabled = () => busy() || !toggleGuard().allowed;
+                  const versionLabel = () => formatLsPluginVersion(item.version);
+                  const showUninstallBtn = () => !item.isBuiltin && !item.isManaged;
+                  const uninstallActionLabel = () =>
+                    item.isSymlink
+                      ? zh.lsPluginUnlinkLabel(item.name)
+                      : zh.lsPluginUninstallLabel(item.name);
+
+                  return (
+                    <div class="ext-row" classList={{ "is-disabled": !item.enabled }}>
+                      <div class="ext-row-main">
+                        <div class="ext-row-title">
+                          <strong>{item.name}</strong>
+                          <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
+                            {item.enabled ? commonText.enabled : commonText.disabled}
+                          </span>
+                          <Show when={item.isBuiltin}>
+                            <Badge tone="accent">{zh.lsPluginBadgeBuiltin}</Badge>
+                          </Show>
+                          <Show when={item.isManaged}>
+                            <Badge tone="accent">{zh.lsPluginBadgeManaged}</Badge>
+                          </Show>
+                          <Show when={item.isSymlink}>
+                            <Badge tone="muted">{zh.lsPluginBadgeSymlink}</Badge>
+                          </Show>
+                          <Show when={versionLabel()}>
+                            {(ver) => <Badge tone="muted">{ver()}</Badge>}
+                          </Show>
+                          <Show when={item.forceDisabled}>
+                            <Badge tone="warn">{zh.lsPluginBadgeForceDisabled}</Badge>
+                          </Show>
+                        </div>
+                        <Show when={item.description}>
+                          <p class="ext-row-desc">{item.description}</p>
+                        </Show>
+                        <Show when={item.disabledReason}>
+                          <p class="ext-row-reason">
+                            {zh.lsPluginDisabledReasonPrefix}
+                            {item.disabledReason}
+                          </p>
+                        </Show>
+                        <Show when={item.path}>
+                          <div class="ext-row-path">{item.path}</div>
+                        </Show>
+                      </div>
+                      <div class="ext-row-actions">
+                        <Show when={showUninstallBtn()}>
+                          <IconButton
+                            size="sm"
+                            variant="danger"
+                            label={uninstallActionLabel()}
+                            title={uninstallGuard().reason || uninstallActionLabel()}
+                            disabled={busy() || !uninstallGuard().allowed}
+                            onClick={() => void handleUninstallLsPlugin(item)}
+                          >
+                            <Trash2 size={ICON_SIZE.sm} />
+                          </IconButton>
+                        </Show>
+                        <label
+                          class="switch"
+                          title={
+                            toggleGuard().reason ||
+                            (item.enabled
+                              ? zh.lsPluginDisableTitle(item.name)
+                              : zh.lsPluginEnableTitle(item.name))
+                          }
+                          aria-label={zh.lsPluginToggleAriaLabel(item.name)}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={item.enabled}
+                            disabled={switchDisabled()}
+                            onChange={(e) =>
+                              void handleToggleLsPlugin(
+                                item,
+                                e.currentTarget.checked,
+                                e.currentTarget,
+                              )
+                            }
+                          />
+                          <span class="switch-slider" />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Rules / Skills / Workflows List */}
+      <Show when={subTab() !== "mcp" && subTab() !== "plugins"}>
         <div class="settings-card">
           <Show
             when={currentItems().length > 0}

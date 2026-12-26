@@ -4660,7 +4660,11 @@ async fn list_customizations(
     Box::pin(async {
         let target = state.ssh.resolve_target(&host).await?;
         let data_dir_name = effective_data_dir_name(&state, &host).await?;
-        diagnostics::list_customizations(&target, data_dir_name).await
+        let mut inventory = diagnostics::list_customizations(&target, data_dir_name).await?;
+        if let Ok(active) = session(&state, &host).await {
+            diagnostics::merge_live_ls_plugins(&mut inventory.plugins, &active.remote).await;
+        }
+        Ok(inventory)
     })
     .await
     .map_err(error)
@@ -4677,6 +4681,52 @@ async fn toggle_mcp_server(
         let target = state.ssh.resolve_target(&host).await?;
         let data_dir_name = effective_data_dir_name(&state, &host).await?;
         diagnostics::toggle_mcp_server(&target, data_dir_name, &name, enabled).await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn toggle_ls_plugin(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    enabled: bool,
+) -> CommandResult<diagnostics::LsPluginActionResult> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let active = session(&state, &host).await.ok();
+        diagnostics::toggle_ls_plugin(
+            &target,
+            &plugin_id,
+            enabled,
+            active.as_ref().map(|s| &s.remote),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn uninstall_ls_plugin(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    path: Option<String>,
+) -> CommandResult<diagnostics::LsPluginActionResult> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        let data_dir_name = effective_data_dir_name(&state, &host).await?;
+        let active = session(&state, &host).await.ok();
+        diagnostics::uninstall_ls_plugin(
+            &target,
+            data_dir_name,
+            &plugin_id,
+            path.as_deref(),
+            active.as_ref().map(|s| &s.remote),
+        )
+        .await
     })
     .await
     .map_err(error)
@@ -7816,6 +7866,8 @@ fn main() {
             git_stash_drop,
             list_customizations,
             toggle_mcp_server,
+            toggle_ls_plugin,
+            uninstall_ls_plugin,
             read_customization_file,
             write_customization_file,
             create_customization_item,

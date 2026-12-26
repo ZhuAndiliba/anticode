@@ -1494,6 +1494,18 @@ export const diagnosticsPanelText = {
   sections10: (value: unknown) => `LS 版本：${value}`,
   sections11: (value: unknown) => `LS 进程：${value}`,
   sections12: (value: unknown) => `LS 内存 RSS：${value}`,
+  lsPluginBadgeBuiltin: "内置",
+  lsPluginBadgeManaged: "宿主托管",
+  lsPluginBadgeSymlink: "软链接",
+  lsPluginBadgeForceDisabled: "策略禁用",
+  lsPluginDisabledReasonPrefix: "禁用原因：",
+  lsPluginToggleAriaLabel: (name: unknown) => `切换 LS 插件 ${name}`,
+  lsPluginEnableTitle: (name: unknown) => `启用 LS 插件「${name}」`,
+  lsPluginDisableTitle: (name: unknown) => `停用 LS 插件「${name}」`,
+  lsPluginUninstallLabel: (name: unknown) => `卸载 LS 插件「${name}」`,
+  lsPluginUnlinkLabel: (name: unknown) => `解除软链接插件「${name}」`,
+  lsPluginToggleFailed: (name: unknown, err: unknown) => `切换 LS 插件「${name}」状态失败：${err}`,
+  lsPluginUninstallFailed: (name: unknown, err: unknown) => `卸载 LS 插件「${name}」失败：${err}`,
 };
 
 export const settingsExtensionsTabText = {
@@ -1538,6 +1550,19 @@ export const settingsExtensionsTabText = {
   secondary8: "编辑",
   handleToggleMcp4: (value: unknown, name: unknown) => `已${value} MCP 服务 ${name}`,
   mcpOAuthBadge: "需 OAuth",
+  lsPluginBadgeBuiltin: "内置",
+  lsPluginBadgeManaged: "宿主托管",
+  lsPluginBadgeSymlink: "软链接",
+  lsPluginBadgeForceDisabled: "策略禁用",
+  lsPluginDisabledReasonPrefix: "禁用原因：",
+  lsPluginToggleAriaLabel: (name: unknown) => `切换 LS 插件 ${name}`,
+  lsPluginEnableTitle: (name: unknown) => `启用 LS 插件「${name}」`,
+  lsPluginDisableTitle: (name: unknown) => `停用 LS 插件「${name}」`,
+  lsPluginUninstallLabel: (name: unknown) => `卸载 LS 插件「${name}」`,
+  lsPluginUnlinkLabel: (name: unknown) => `解除软链接插件「${name}」`,
+  lsPluginToggleFailed: (name: unknown, err: unknown) => `切换 LS 插件「${name}」状态失败：${err}`,
+  lsPluginUninstallFailed: (name: unknown, err: unknown) => `卸载 LS 插件「${name}」失败：${err}`,
+  lsPluginEmpty: "当前主机尚未检测到已安装的 LS 插件",
 };
 
 export const resizeHandleText = {
