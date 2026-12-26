@@ -4311,6 +4311,12 @@ export function SettingsView(props: SettingsViewProps) {
                   </div>
                 </div>
 
+                <Show when={remoteSession()?.connected}>
+                  <p class="settings-browser-feedback" role="status">
+                    {zh.browserEngineRemoteAutoNotice(remoteSession()!.hostName)}
+                  </p>
+                </Show>
+
                 <div class="data-dir-options" role="radiogroup" aria-label={zh.browserEngineRadioAria}>
                   <button
                     type="button"

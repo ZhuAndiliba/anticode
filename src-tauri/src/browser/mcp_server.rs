@@ -148,6 +148,7 @@ pub struct LiveMcpBrowserExecutor {
     pub security: BrowserSecurityGuard,
     pub refs: Arc<SnapshotRefStore>,
     pub ensure_browser: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
+    pub prefer_remote_chrome: Option<Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>>,
     pub on_ai_activity: Option<AiActivityCallback>,
 }
 
@@ -242,10 +243,17 @@ impl McpBrowserExecutor for LiveMcpBrowserExecutor {
                     .context("原生浏览器引擎当前不可用。")?;
                 return native.resolve_or_create_tab(Some(id)).await;
             }
-            if trimmed.is_none() && self.prefer_native()
-                && let Some(native) = self.native.as_ref()
-            {
-                return native.resolve_or_create_tab(None).await;
+            if trimmed.is_none() {
+                let force_remote_chrome = match &self.prefer_remote_chrome {
+                    Some(check) => check().await,
+                    None => false,
+                };
+                if !force_remote_chrome
+                    && self.prefer_native()
+                    && let Some(native) = self.native.as_ref()
+                {
+                    return native.resolve_or_create_tab(None).await;
+                }
             }
 
             (self.ensure_browser)().await?;
@@ -2280,6 +2288,7 @@ mod tests {
             security,
             refs,
             ensure_browser: Arc::new(|| Box::pin(async { Ok(()) })),
+            prefer_remote_chrome: None,
             on_ai_activity: None,
         };
         let err = executor
@@ -2369,6 +2378,7 @@ mod tests {
             security: BrowserSecurityGuard::default(),
             refs: Arc::new(SnapshotRefStore::default()),
             ensure_browser: Arc::new(|| Box::pin(async { Ok(()) })),
+            prefer_remote_chrome: None,
             on_ai_activity: Some(Arc::new(move |ev| {
                 received_clone.lock().unwrap().push(ev);
             })),
@@ -2387,6 +2397,46 @@ mod tests {
         assert_eq!(events[0].tab_id, "tab-demo");
         assert_eq!(events[0].session_key, "local::/demo::cascade-7");
         assert!(!events[0].should_reveal);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_executor_routes_to_chrome_when_remote_workspace_active_without_mutating_engine_mode()
+    {
+        let tmp = std::env::temp_dir().join(format!("anticode-mcp-remote-{}", Uuid::new_v4()));
+        let process = ChromeProcessManager::new(tmp.clone());
+        let engine_mode = Arc::new(StdRwLock::new(BrowserEngineMode::Native));
+        let remote_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let remote_flag = Arc::clone(&remote_active);
+        let ensure_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ensure_flag = Arc::clone(&ensure_called);
+
+        let executor = LiveMcpBrowserExecutor {
+            process,
+            native: None,
+            engine_mode: Arc::clone(&engine_mode),
+            security: BrowserSecurityGuard::default(),
+            refs: Arc::new(SnapshotRefStore::default()),
+            ensure_browser: Arc::new(move || {
+                let flag = Arc::clone(&ensure_flag);
+                Box::pin(async move {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    bail!("chrome-path-hit")
+                })
+            }),
+            prefer_remote_chrome: Some(Arc::new(move || {
+                let flag = Arc::clone(&remote_flag);
+                Box::pin(async move { flag.load(std::sync::atomic::Ordering::SeqCst) })
+            })),
+            on_ai_activity: None,
+        };
+
+        let err = executor.resolve_target_tab(None).await.unwrap_err();
+        assert!(err.to_string().contains("chrome-path-hit"));
+        assert!(ensure_called.load(std::sync::atomic::Ordering::SeqCst));
+        // Local persisted engine mode must stay Native.
+        assert_eq!(*engine_mode.read().unwrap(), BrowserEngineMode::Native);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

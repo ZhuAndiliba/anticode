@@ -61,6 +61,21 @@ export function normalizeBrowserEngineMode(raw?: string | null): BrowserEngineMo
   return (raw ?? "").trim().toLowerCase() === "chrome" ? "chrome" : "native";
 }
 
+/**
+ * Computes the effective browser engine without mutating the user's persisted local preference.
+ * When connected to a Remote Workspace, always routes to the remote host's headless Chrome
+ * engine so browser tabs, multi-port backend APIs, login state, and remote AI stay unified.
+ */
+export function resolveEffectiveBrowserEngineMode(params: {
+  preferredMode: BrowserEngineModeValue;
+  nativeSupported: boolean;
+  remoteWorkspaceConnected: boolean;
+}): BrowserEngineModeValue {
+  if (params.remoteWorkspaceConnected) return "chrome";
+  if (!params.nativeSupported) return "chrome";
+  return normalizeBrowserEngineMode(params.preferredMode);
+}
+
 export function resolveBrowserSetupPhase(params: {
   probing: boolean;
   status: BrowserRuntimeStatusLike | null;

@@ -36,7 +36,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, RwLock as StdRwLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -221,12 +221,16 @@ pub fn parse_quality_preset(raw: Option<&str>) -> StreamQualityPreset {
     }
 }
 
+type RemoteEventBroadcaster = Arc<dyn Fn(String, Value) + Send + Sync>;
+
 /// Top-level facade orchestrating Chrome runtime, process, screencast, security, MCP, and tunnels.
 ///
 /// Strictly lazy at startup: creating `BrowserManager` spawns zero Chrome processes, binds zero
 /// MCP ports, and touches zero `mcp_config.json` files.
 pub struct BrowserManager {
     app: Arc<StdRwLock<Option<tauri::AppHandle>>>,
+    remote_client_count: Arc<StdRwLock<Option<Arc<AtomicUsize>>>>,
+    remote_event_broadcaster: Arc<StdRwLock<Option<RemoteEventBroadcaster>>>,
     ssh: SshStore,
     runtime: Arc<BrowserRuntimeManager>,
     process: ChromeProcessManager,
@@ -271,6 +275,10 @@ impl BrowserManager {
         let engine_mode = Arc::new(StdRwLock::new(BrowserEngineMode::Native));
         let refs = Arc::new(SnapshotRefStore::default());
         let app_handle: Arc<StdRwLock<Option<tauri::AppHandle>>> = Arc::new(StdRwLock::new(None));
+        let remote_client_count: Arc<StdRwLock<Option<Arc<AtomicUsize>>>> =
+            Arc::new(StdRwLock::new(None));
+        let remote_event_broadcaster: Arc<StdRwLock<Option<RemoteEventBroadcaster>>> =
+            Arc::new(StdRwLock::new(None));
 
         // Wire CDP screencast frames directly into the drop-oldest multi-subscriber hub.
         {
@@ -315,12 +323,53 @@ impl BrowserManager {
         });
 
         let app_for_activity = Arc::clone(&app_handle);
+        let remote_count_for_activity = Arc::clone(&remote_client_count);
+        let remote_broadcaster_for_activity = Arc::clone(&remote_event_broadcaster);
         let on_ai_activity: mcp_server::AiActivityCallback = Arc::new(move |ev| {
             if let Ok(guard) = app_for_activity.read()
                 && let Some(app) = guard.as_ref()
             {
                 let _ = app.emit("browser-ai-activity", &ev);
             }
+            let has_remote_client = remote_count_for_activity
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.load(Ordering::SeqCst) > 0))
+                .unwrap_or(false);
+            if has_remote_client
+                && let Ok(guard) = remote_broadcaster_for_activity.read()
+                && let Some(broadcast) = guard.as_ref()
+                && let Ok(payload) = serde_json::to_value(&ev)
+            {
+                broadcast("browser-ai-activity".to_owned(), payload);
+            }
+        });
+
+        let remote_count_for_mcp = Arc::clone(&remote_client_count);
+        let ssh_for_remote_check = ssh.clone();
+        let runtime_for_remote_check = Arc::clone(&runtime);
+        let prefer_remote_chrome: Arc<
+            dyn Fn() -> mcp_server::BoxFuture<'static, bool> + Send + Sync,
+        > = Arc::new(move || {
+            let count_lock = Arc::clone(&remote_count_for_mcp);
+            let ssh = ssh_for_remote_check.clone();
+            let runtime = Arc::clone(&runtime_for_remote_check);
+            Box::pin(async move {
+                let has_remote_client = count_lock
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.load(Ordering::SeqCst) > 0))
+                    .unwrap_or(false);
+                if !has_remote_client {
+                    return false;
+                }
+                let opts = load_runtime_options(&ssh).await;
+                runtime
+                    .resolve_executable(opts.custom_executable_path.as_deref())
+                    .ok()
+                    .and_then(|(_, _, exe)| exe)
+                    .is_some()
+            })
         });
 
         let executor = Arc::new(LiveMcpBrowserExecutor {
@@ -330,6 +379,7 @@ impl BrowserManager {
             security: security.clone(),
             refs: Arc::clone(&refs),
             ensure_browser,
+            prefer_remote_chrome: Some(prefer_remote_chrome),
             on_ai_activity: Some(on_ai_activity),
         });
         let mcp_server = Arc::new(BrowserMcpServer::new(executor, control_lock.clone()));
@@ -347,6 +397,8 @@ impl BrowserManager {
 
         Arc::new(Self {
             app: app_handle,
+            remote_client_count,
+            remote_event_broadcaster,
             ssh,
             runtime,
             process,
@@ -374,6 +426,22 @@ impl BrowserManager {
             *g = Some(app.clone());
         }
         self.native.attach_app_handle(app);
+    }
+
+    /// Connects host-side Remote Workspace client presence and event broadcasting so AI MCP
+    /// calls automatically route to headless Chrome (and reveal the Browser tab on connected
+    /// remote desktops) while a Remote Workspace client is online, without mutating local settings.
+    pub fn attach_remote_workspace_hooks(
+        &self,
+        client_count: Arc<AtomicUsize>,
+        broadcaster: RemoteEventBroadcaster,
+    ) {
+        if let Ok(mut g) = self.remote_client_count.write() {
+            *g = Some(client_count);
+        }
+        if let Ok(mut g) = self.remote_event_broadcaster.write() {
+            *g = Some(broadcaster);
+        }
     }
 
     pub fn native_manager(&self) -> &Arc<NativeWebviewManager> {

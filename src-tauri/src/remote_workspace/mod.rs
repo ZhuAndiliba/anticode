@@ -35,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -256,6 +256,7 @@ pub struct RemoteWorkspaceManager {
     blocked_port_checker: RwLock<Option<BlockedPortChecker>>,
     on_status_change: RwLock<Option<StatusCallback>>,
     on_remote_event: RwLock<Option<RemoteEventCallback>>,
+    connected_client_count: Arc<AtomicUsize>,
     inner: Mutex<InnerState>,
 }
 
@@ -268,6 +269,7 @@ impl RemoteWorkspaceManager {
             blocked_port_checker: RwLock::new(None),
             on_status_change: RwLock::new(None),
             on_remote_event: RwLock::new(None),
+            connected_client_count: Arc::new(AtomicUsize::new(0)),
             inner: Mutex::new(InnerState {
                 loaded: false,
                 persisted: PersistedRemoteWorkspace::default(),
@@ -280,6 +282,10 @@ impl RemoteWorkspaceManager {
                 active_client: None,
             }),
         })
+    }
+
+    pub fn connected_client_count_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.connected_client_count)
     }
 
     pub async fn set_binary_handler(&self, handler: Option<Arc<dyn RemoteBinaryHandler>>) {
@@ -522,7 +528,10 @@ impl RemoteWorkspaceManager {
             let mut inner = self.inner.lock().await;
             inner.persisted.trusted_clients.retain(|c| c.id != client_id);
             self.persist_locked(&inner).await?;
-            inner.connected_clients.remove(client_id)
+            let removed = inner.connected_clients.remove(client_id);
+            self.connected_client_count
+                .store(inner.connected_clients.len(), Ordering::SeqCst);
+            removed
         };
         if let Some(conn) = kicked {
             let _ = conn.close_tx.send(true);
@@ -614,10 +623,9 @@ impl RemoteWorkspaceManager {
             inner.host_status = "offline".to_owned();
             inner.host_error = None;
             inner.active_pair = None;
-            (
-                inner.server.take(),
-                std::mem::take(&mut inner.connected_clients),
-            )
+            let clients = std::mem::take(&mut inner.connected_clients);
+            self.connected_client_count.store(0, Ordering::SeqCst);
+            (inner.server.take(), clients)
         };
         if let Some(s) = server {
             let _ = s.stop_tx.send(true);
@@ -786,6 +794,8 @@ impl RemoteWorkspaceManager {
                     close_tx,
                 },
             );
+            self.connected_client_count
+                .store(inner.connected_clients.len(), Ordering::SeqCst);
         }
         self.notify_ui().await;
 
@@ -1089,6 +1099,8 @@ impl RemoteWorkspaceManager {
         {
             let mut inner = self.inner.lock().await;
             inner.connected_clients.remove(&client_id);
+            self.connected_client_count
+                .store(inner.connected_clients.len(), Ordering::SeqCst);
         }
         self.notify_ui().await;
     }

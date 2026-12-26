@@ -7546,6 +7546,18 @@ fn main() {
             let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
             let browser_mgr = browser::BrowserManager::new(config_dir.clone(), ssh_store.clone());
             browser_mgr.attach_app_handle(app.handle().clone());
+            {
+                let rw_for_browser_events = Arc::clone(&remote_ws_mgr);
+                browser_mgr.attach_remote_workspace_hooks(
+                    remote_ws_mgr.connected_client_count_handle(),
+                    Arc::new(move |ev, payload| {
+                        let rw = Arc::clone(&rw_for_browser_events);
+                        tauri::async_runtime::spawn(async move {
+                            rw.broadcast_host_event(&ev, payload).await;
+                        });
+                    }),
+                );
+            }
             browser_mgr.set_engine_mode(browser::BrowserEngineMode::from_str_lossy(
                 &initial_settings.browser_engine_mode,
             ));

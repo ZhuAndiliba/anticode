@@ -8,6 +8,7 @@ import {
   normalizeBrowserMirrorMode,
   platformBrowserExecutablePlaceholder,
   resolveBrowserSetupPhase,
+  resolveEffectiveBrowserEngineMode,
   validateCustomBrowserPathDraft,
   validateCustomMirrorBase,
   validateDownloadProxy,
@@ -76,4 +77,51 @@ test("speed/ETA formatting and validators reject malformed inputs cleanly", () =
 
   assert.equal(formatBrowserPlatformLabel("linux-arm64"), "Linux ARM64");
   assert.match(platformBrowserExecutablePlaceholder("macos"), /Google Chrome/);
+});
+
+test("resolveEffectiveBrowserEngineMode auto-switches to remote Chrome and reverts to local preference", () => {
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+    }),
+    "native",
+  );
+  // Connecting Remote Workspace forces remote Chrome without changing local preference
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: true,
+    }),
+    "chrome",
+  );
+  // Disconnecting reverts cleanly to persisted native preference
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+    }),
+    "native",
+  );
+  // Platforms without native WebView always fall back to Chrome
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: false,
+      remoteWorkspaceConnected: false,
+    }),
+    "chrome",
+  );
+  // Explicit Chrome preference stays Chrome locally and remotely
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "chrome",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+    }),
+    "chrome",
+  );
 });

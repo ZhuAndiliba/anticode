@@ -1993,6 +1993,8 @@ export const settingsViewText = {
   browserSettingsDesc: "管理内置浏览器的渲染引擎、Chrome 调试内核下载与缓存数据。会话间独立隔离标签页，同时共享持久登录态。",
   browserEngineSectionTitle: "浏览引擎",
   browserEngineSectionDesc: "选择工作台内置浏览器的默认渲染引擎，切换后实时同步到工作台标签页。",
+  browserEngineRemoteAutoNotice: (host: string) =>
+    `当前已连接远程电脑「${host}」，远程工作区期间自动使用远端 Chrome 调试引擎，断开后恢复下方本机默认设置。`,
   browserEngineRadioAria: "内置浏览器渲染引擎选择",
   browserEngineNativeTitle: "系统原生引擎（推荐，0 MB）",
   browserEngineNativeDesc: "直接调用系统原生 WebView，免下载零体积、120Hz 原生滚动与原生中文输入法，支持 AI 调试与远程端口自动转发。",

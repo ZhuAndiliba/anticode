@@ -50,7 +50,10 @@ import {
   normalizeNativeSyncPayload,
   type NativeStageRect,
 } from "../lib/browserNativeOverlay";
-import { normalizeBrowserEngineMode } from "../lib/browserRuntimeView";
+import {
+  normalizeBrowserEngineMode,
+  resolveEffectiveBrowserEngineMode,
+} from "../lib/browserRuntimeView";
 import { browserPanelText as zh } from "../locales/zh-CN";
 import type {
   BrowserActionOverlayEvent,
@@ -124,9 +127,13 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let nativeStageEl: HTMLDivElement | undefined;
   let nativeHostEl: HTMLDivElement | undefined;
 
-  // Dual-engine mode (default: OS-native child WebView; configurable in Settings -> Browser)
+  // Dual-engine mode (default: OS-native child WebView locally; auto-switches to remote host Chrome while Remote Workspace is connected)
   const [engineMode, setEngineMode] = createSignal<BrowserEngineMode>(
-    normalizeBrowserEngineMode(props.preferredEngineMode),
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: normalizeBrowserEngineMode(props.preferredEngineMode),
+      nativeSupported: true,
+      remoteWorkspaceConnected: isRemoteWorkspaceConnected(),
+    }),
   );
   const [engineStatus, setEngineStatus] = createSignal<BrowserEngineStatus | null>(null);
   const [hasProbedEngine, setHasProbedEngine] = createSignal(false);
@@ -422,17 +429,42 @@ export function BrowserPanel(props: BrowserPanelProps) {
   async function applyExternalEngineMode(
     rawNextMode: BrowserEngineMode,
     nextStatus?: BrowserEngineStatus,
+    forceRuntimeReprobe = false,
   ) {
     if (nextStatus && !disposed) {
       setEngineStatus(nextStatus);
     }
     const nativeSupported = (nextStatus ?? engineStatus())?.nativeSupported !== false;
-    const nextMode: BrowserEngineMode =
-      rawNextMode === "native" && !nativeSupported ? "chrome" : normalizeBrowserEngineMode(rawNextMode);
+    const nextMode = resolveEffectiveBrowserEngineMode({
+      preferredMode: normalizeBrowserEngineMode(rawNextMode),
+      nativeSupported,
+      remoteWorkspaceConnected: isRemoteWorkspaceConnected(),
+    });
 
     if (nextMode === engineMode()) {
-      if (nextMode === "chrome" && !runtimeStatus()?.installed && !runtimeProbing()) {
+      if (nextMode === "chrome" && (forceRuntimeReprobe || (!runtimeStatus()?.installed && !runtimeProbing()))) {
+        if (forceRuntimeReprobe) {
+          setRuntimeStatus(null);
+        }
         await refreshRuntimeStatus();
+        if (
+          forceRuntimeReprobe &&
+          !disposed &&
+          engineMode() === "chrome" &&
+          runtimeStatus()?.installed
+        ) {
+          const expectedSession = currentSessionKey();
+          try {
+            const res = await browserInvoke<BrowserTabListView>("browser_session_set", {
+              sessionKey: expectedSession,
+            });
+            if (!disposed && engineMode() === "chrome" && currentSessionKey() === expectedSession) {
+              applyTabListResult(res, "chrome", expectedSession);
+            }
+          } catch {
+            await refreshTabList(false);
+          }
+        }
       }
       return;
     }
@@ -444,6 +476,9 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
     if (disposed) return;
     batch(() => {
+      if (forceRuntimeReprobe) {
+        setRuntimeStatus(null);
+      }
       setTabs([]);
       setActiveTabId("");
       setControlMode("idle");
@@ -570,12 +605,28 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   });
 
-  // Keep synced when preferredEngineMode setting changes externally
+  // Keep synced when preferredEngineMode setting or Remote Workspace connection state changes
+  let lastRemoteConnected = isRemoteWorkspaceConnected();
+  let lastRemoteHost = remoteHostName();
   createEffect(() => {
-    const preferred = props.preferredEngineMode;
-    if (!preferred || !hasProbedEngine()) return;
-    if (preferred !== untrack(engineMode)) {
-      void applyExternalEngineMode(preferred);
+    const remoteConnected = isRemoteWorkspaceConnected();
+    const currentRemoteHost = remoteHostName();
+    const preferred = normalizeBrowserEngineMode(
+      props.preferredEngineMode ?? engineStatus()?.mode ?? "native",
+    );
+    const remoteChanged =
+      remoteConnected !== lastRemoteConnected || currentRemoteHost !== lastRemoteHost;
+    lastRemoteConnected = remoteConnected;
+    lastRemoteHost = currentRemoteHost;
+
+    if (!remoteChanged && !hasProbedEngine()) return;
+    const targetMode = resolveEffectiveBrowserEngineMode({
+      preferredMode: preferred,
+      nativeSupported: engineStatus()?.nativeSupported !== false,
+      remoteWorkspaceConnected: remoteConnected,
+    });
+    if (remoteChanged || targetMode !== untrack(engineMode)) {
+      void applyExternalEngineMode(preferred, undefined, remoteChanged);
     }
   });
 
@@ -587,14 +638,6 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const alreadyInstalled = untrack(() => Boolean(runtimeStatus()?.installed));
     const currentlyProbing = untrack(() => runtimeProbing());
     if (!alreadyInstalled && !currentlyProbing) {
-      void refreshRuntimeStatus();
-    }
-  });
-
-  // Re-probe Chrome runtime when remote workspace session switches
-  createEffect(() => {
-    remoteHostName();
-    if ((props.visible || modalOpen()) && engineMode() === "chrome") {
       void refreshRuntimeStatus();
     }
   });
