@@ -15,7 +15,9 @@
 核心架构决策如下：
 
 1. **独立工作台 Tab**：在右侧工作台顶栏新增第 7 个标签页「浏览器」（紧邻「预览」），同时兼容 Agent 模式、IDE 模式与「宽屏展开 / 独立大窗」，默认收起且懒加载，未启用时对现有功能零退化。
-2. **按需下载官方完整内核，0 MB 打进安装包**：唯一默认内核为 Google 官方完整版 **Chrome for Testing**（`--headless=new`，不使用 `chrome-headless-shell` 以规避 Cloudflare/风控拦截）。安装包**不内置内核**，Release 体积净增 `< 0.25 MB`；通过国内多源竞速优选 + 4 路分块断点续传 + 客户端内置官方校验解决国内下载慢与供应链安全问题。
+2. **双引擎架构（默认 Tauri 2 原生子 WebView + 按需 Chrome for Testing 兜底），0 MB 打进安装包**：
+   - **默认「原生浏览器」引擎（[`native_webview.rs`](../src-tauri/src/browser/native_webview.rs)）**：基于 Tauri 2 官方 `Window::add_child(WebviewBuilder)` 挂载操作系统真浏览器视图（macOS WKWebView / Windows WebView2 / Linux WebKitGTK），**0 MB 安装包增量、免下载内核开箱即用**，提供 120Hz 原生滚动、原生字体、原生中文输入法与独立持久化 Profile（`~/.antigravity-desktop/browser/profiles/native`）。宿主 ACL 收紧至 `"webviews": ["main"]` 并配合 `on_navigation` 双重阻断外部网页访问任何宿主 IPC 或 L3 危险目标；通过纯 JS 调试探针（零 Tauri IPC）接入既有 13 个 MCP 工具与底部 Console / Network 抽屉，同时支持一键弹出原生 Web Inspector / DevTools，并在主界面出现遮挡弹窗或重叠菜单时自动临时隐藏避让。远程工作区 / SSH 下输入 `localhost:<PORT>` 会自动复用端口转发并在本地原生视图真渲染。
+   - **可选「Chrome 引擎」（按需下载官方完整版 Chrome for Testing）**：保留既有 `--headless=new` + CDP 二进制推帧与多源断点续传能力，用于公司远程访问家里电脑外网登录态、全量 CDP 网络抓包与像素级截图场景，可在浏览器顶栏一键切换。
 3. **懒启动 + 闲置休眠 + 隔离持久化 Profile**：默认 `Stopped` 零进程零内存；闲置 10 分钟优雅调用 `Browser.close` 刷盘退出；Profile 独立存放在 `~/.antigravity-desktop/browser/profiles/default`，保留外部站登录态且与用户日常 Chrome 物理隔离。
 4. **本地与远程零差异的二进制媒体流**：复用既有 9 字节 `BinaryPacket`（`MediaFrame = 1` / `MediaInput = 2` / `BinaryBlob = 3`），结合 Tauri 2 `Channel<InvokeResponseBody>` 的 `InvokeResponseBody::Raw` 零 Base64 直通与 `LatestFrameSlot` 单槽覆盖器，彻底杜绝延迟雪球与控制面阻塞。
 5. **宿主机内置轻量 Streamable HTTP MCP**：基于 Antigravity LS 2.43.0 实测验证的 Streamable HTTP MCP（纯 `http://127.0.0.1:<port>/mcp` + 256-bit Bearer Token），提供 **13 个读写彻底分离**的高内聚工具，并通过 Local / WSL2 NAT 零防火墙桥 / `russh 0.66.1` 双向端口转发统一打通三类开发环境。

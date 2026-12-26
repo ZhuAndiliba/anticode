@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bug,
+  Code2,
   ExternalLink,
   Globe,
   Hand,
@@ -34,6 +35,7 @@ import {
 import { browserPanelText as zh } from "../locales/zh-CN";
 import type {
   BrowserControlMode,
+  BrowserEngineMode,
   BrowserPortForwardResult,
   BrowserTabInfo,
 } from "../types";
@@ -47,6 +49,8 @@ export type BrowserToolbarProps = {
   canGoBack?: boolean;
   canGoForward?: boolean;
   controlMode: BrowserControlMode;
+  engineMode: BrowserEngineMode;
+  nativeEngineLabel?: string;
   remoteWorkspaceHostName?: string | null;
   targetHostKind?: "local" | "wsl" | "ssh";
   fps: number;
@@ -79,6 +83,8 @@ export type BrowserToolbarProps = {
   onToggleMobileRotate: () => void;
   onToggleScaleMode: () => void;
   onToggleDevtools: () => void;
+  onOpenNativeInspector?: () => void;
+  onChangeEngineMode: (mode: BrowserEngineMode) => void;
   onToggleExpanded: () => void;
   onToggleModal: () => void;
   onReturnFocusToCanvas?: () => void;
@@ -192,18 +198,44 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
         </div>
 
         <div class="brw-tabbar-meta">
-          <Show when={props.degraded}>
+          <Show when={props.engineMode === "chrome" && props.degraded}>
             <Pill tone="warn" title={metricsTip()}>
               {zh.degradedBanner}
             </Pill>
           </Show>
+          <div class="brw-engine-seg" role="group" aria-label={zh.engineSwitcherAria}>
+            <button
+              type="button"
+              class="brw-engine-btn"
+              classList={{ "is-active": props.engineMode === "native" }}
+              title={props.nativeEngineLabel ? `${props.nativeEngineLabel} · ${zh.engineNativeTip}` : zh.engineNativeTip}
+              aria-pressed={props.engineMode === "native"}
+              onClick={() => props.onChangeEngineMode("native")}
+            >
+              {zh.engineNativeShort}
+            </button>
+            <button
+              type="button"
+              class="brw-engine-btn"
+              classList={{ "is-active": props.engineMode === "chrome" }}
+              title={zh.engineChromeTip}
+              aria-pressed={props.engineMode === "chrome"}
+              onClick={() => props.onChangeEngineMode("chrome")}
+            >
+              {zh.engineChromeShort}
+            </button>
+          </div>
           <Pill
             tone={props.remoteWorkspaceHostName ? "accent" : "muted"}
-            title={metricsTip()}
+            title={props.engineMode === "native" ? (props.nativeEngineLabel || zh.engineNativeTip) : metricsTip()}
           >
-            {props.remoteWorkspaceHostName
-              ? zh.hostBadgeRemote(props.remoteWorkspaceHostName)
-              : zh.hostBadgeLocal}
+            {props.engineMode === "native"
+              ? (props.remoteWorkspaceHostName
+                  ? zh.hostBadgeNativeRemote(props.remoteWorkspaceHostName)
+                  : zh.hostBadgeNativeLocal)
+              : (props.remoteWorkspaceHostName
+                  ? zh.hostBadgeRemote(props.remoteWorkspaceHostName)
+                  : zh.hostBadgeLocal)}
           </Pill>
         </div>
       </div>
@@ -437,7 +469,7 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
             </IconButton>
           </Show>
 
-          <Show when={props.viewportPreset !== "fit"}>
+          <Show when={props.engineMode === "chrome" && props.viewportPreset !== "fit"}>
             <button
               type="button"
               class="brw-zoom-pill"
@@ -450,6 +482,18 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
             >
               {props.zoomPercent}%
             </button>
+          </Show>
+
+          <Show when={props.engineMode === "native" && props.onOpenNativeInspector}>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              label={zh.openNativeInspector}
+              disabled={!props.activeTabId}
+              onClick={() => props.onOpenNativeInspector?.()}
+            >
+              <Code2 size={ICON_SIZE.sm} />
+            </IconButton>
           </Show>
 
           <button
@@ -549,6 +593,20 @@ export function BrowserToolbar(props: BrowserToolbarProps) {
                 <span>{zh.viewportMobile}</span>
               </button>
               <div class="brw-overflow-divider" />
+              <Show when={props.engineMode === "native" && props.onOpenNativeInspector}>
+                <button
+                  type="button"
+                  class="brw-overflow-item"
+                  disabled={!props.activeTabId}
+                  onClick={() => {
+                    props.onOpenNativeInspector?.();
+                    setOverflowOpen(false);
+                  }}
+                >
+                  <Code2 size={ICON_SIZE.xs} />
+                  <span>{zh.openNativeInspector}</span>
+                </button>
+              </Show>
               <button
                 type="button"
                 class="brw-overflow-item"

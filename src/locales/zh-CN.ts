@@ -2742,7 +2742,22 @@ export const browserPanelText = {
   closeTab: "关闭标签页",
   untitledTab: "新标签页",
   hostBadgeLocal: "本机内核",
-  hostBadgeRemote: (host: string) => `远程 · ${host}`,
+  hostBadgeNativeLocal: "本机原生",
+  hostBadgeNativeRemote: (host: string) => `本地原生 · 远端 ${host}`,
+  hostBadgeRemote: (host: string) => `远程 Chrome · ${host}`,
+  engineSwitcherAria: "浏览器渲染引擎切换",
+  engineNativeShort: "原生",
+  engineChromeShort: "Chrome",
+  engineNativeTip: "系统原生真浏览器（0 MB 下载、120Hz 原生滚动与中文输入法，支持 AI 调试）",
+  engineChromeTip: "Chrome for Testing 引擎（支持远程电脑外网登录态与像素截图）",
+  openNativeInspector: "原生检查元素 (Web Inspector / DevTools)",
+  nativeHiddenByOverlayTitle: "浏览器已临时让位给弹出界面",
+  nativeHiddenByOverlayDesc: "页面保持运行与当前滚动位置，关闭弹窗或菜单后自动恢复真网页显示。",
+  nativeEmptyStageDesc:
+    "直接基于系统原生浏览器引擎（0 MB 额外下载，真字体/真滚动/真中文输入），并已接入 AI 调试工具。",
+  nativeAutoForwardToast: (remotePort: number, localPort: number) =>
+    `已通过端口转发在本地原生浏览器打开远端 :${remotePort}（本地 :${localPort}）`,
+  backToNativeEngineBtn: "返回原生浏览器（免下载直接用）",
   hostMetricsTip: (fps: number, rttMs: number | null, degraded: boolean) =>
     `${fps} fps${rttMs != null ? ` · ${rttMs}ms` : ""}${degraded ? " · 弱网降质中" : ""}`,
   back: "后退",

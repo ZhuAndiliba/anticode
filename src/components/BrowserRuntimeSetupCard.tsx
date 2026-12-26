@@ -45,6 +45,7 @@ export type BrowserRuntimeSetupCardProps = {
   onRefreshStatus: () => Promise<void> | void;
   onInstalled: (status: BrowserRuntimeStatus) => Promise<void> | void;
   onOpenSettings: () => void;
+  onSwitchToNative?: () => void;
 };
 
 const MIRROR_OPTIONS: readonly { value: BrowserMirrorMode; label: string }[] = [
@@ -491,6 +492,17 @@ export function BrowserRuntimeSetupCard(props: BrowserRuntimeSetupCardProps) {
             </Show>
 
             <div class="brs-secondary-row">
+              <Show when={props.onSwitchToNative}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy() === "install"}
+                  onClick={() => props.onSwitchToNative?.()}
+                >
+                  <Globe size={ICON_SIZE.xs} />
+                  {zh.backToNativeEngineBtn}
+                </Button>
+              </Show>
               <Button
                 variant="ghost"
                 size="sm"

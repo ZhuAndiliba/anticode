@@ -9,6 +9,7 @@
 //! - `tunnel`: Multi-environment `mcp_config.json` registration/leases, WSL2 NAT bridge & SSH tunnels.
 
 pub mod mcp_server;
+pub mod native_webview;
 pub mod process;
 pub mod runtime;
 pub mod screencast;
@@ -34,7 +35,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, RwLock as StdRwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
@@ -42,6 +43,10 @@ use std::{
 use tokio::{sync::Mutex, task::AbortHandle};
 
 pub use mcp_server::{BrowserMcpServer, LiveMcpBrowserExecutor, SnapshotRefStore};
+pub use native_webview::{
+    BrowserEngineMode, BrowserEngineStatus, NativeBounds, NativeWebviewManager, is_native_tab_id,
+    native_engine_platform_label,
+};
 pub use process::{
     BrowserLifecycleState, BrowserTabInfo, ChromeProcessManager, ConsoleEntry, DevtoolsEvent,
     KeyDispatchInput, MouseDispatchInput, NetworkBodyResult, NetworkEntry, ProfileClearMode,
@@ -217,6 +222,8 @@ pub struct BrowserManager {
     ssh: SshStore,
     runtime: Arc<BrowserRuntimeManager>,
     process: ChromeProcessManager,
+    native: Arc<NativeWebviewManager>,
+    engine_mode: Arc<StdRwLock<BrowserEngineMode>>,
     screencast: Arc<BrowserScreencastHub>,
     security: BrowserSecurityGuard,
     blocked_ports: BlockedLocalPorts,
@@ -238,11 +245,21 @@ impl BrowserManager {
         let profile_dir = runtime
             .default_profile_dir()
             .unwrap_or_else(|_| config_dir.join("browser").join("profiles").join("default"));
+        let native_profile_dir = runtime
+            .browser_root()
+            .map(|r| r.join("profiles").join("native"))
+            .unwrap_or_else(|_| config_dir.join("browser").join("profiles").join("native"));
         let blocked_ports = BlockedLocalPorts::new();
         let security = BrowserSecurityGuard::new(blocked_ports.clone());
         let process = ChromeProcessManager::with_security(profile_dir, security.clone());
         let screencast = Arc::new(BrowserScreencastHub::new());
         let control_lock = BrowserControlLock::new();
+        let native = NativeWebviewManager::new(
+            native_profile_dir,
+            security.clone(),
+            control_lock.clone(),
+        );
+        let engine_mode = Arc::new(StdRwLock::new(BrowserEngineMode::Native));
         let refs = Arc::new(SnapshotRefStore::default());
 
         // Wire CDP screencast frames directly into the drop-oldest multi-subscriber hub.
@@ -289,6 +306,8 @@ impl BrowserManager {
 
         let executor = Arc::new(LiveMcpBrowserExecutor {
             process: process.clone(),
+            native: Some(Arc::clone(&native)),
+            engine_mode: Arc::clone(&engine_mode),
             security: security.clone(),
             refs: Arc::clone(&refs),
             ensure_browser,
@@ -310,6 +329,8 @@ impl BrowserManager {
             ssh,
             runtime,
             process,
+            native,
+            engine_mode,
             screencast,
             security,
             blocked_ports,
@@ -324,6 +345,47 @@ impl BrowserManager {
             tracked_cdp_port: Mutex::new(None),
             tracked_mcp_port: Mutex::new(None),
         })
+    }
+
+    pub fn attach_app_handle(&self, app: tauri::AppHandle) {
+        self.native.attach_app_handle(app);
+    }
+
+    pub fn native_manager(&self) -> &Arc<NativeWebviewManager> {
+        &self.native
+    }
+
+    pub fn engine_mode(&self) -> BrowserEngineMode {
+        *self.engine_mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_engine_mode(&self, mode: BrowserEngineMode) -> BrowserEngineMode {
+        {
+            let mut g = self.engine_mode.write().unwrap_or_else(|e| e.into_inner());
+            *g = mode;
+        }
+        if mode == BrowserEngineMode::Chrome {
+            self.native.set_visible(false);
+        }
+        mode
+    }
+
+    pub async fn engine_status(&self) -> BrowserEngineStatus {
+        BrowserEngineStatus {
+            mode: self.engine_mode(),
+            native_supported: self.native.is_supported(),
+            native_engine_label: native_engine_platform_label().to_owned(),
+            chrome_installed: self.is_chrome_runtime_available().await,
+        }
+    }
+
+    pub fn native_sync_bounds(&self, bounds: NativeBounds, visible: bool) {
+        let should_show = visible && self.engine_mode() == BrowserEngineMode::Native;
+        self.native.sync_bounds(bounds, should_show);
+    }
+
+    pub fn native_open_devtools(&self, tab_id: Option<&str>) -> Result<()> {
+        self.native.open_devtools(tab_id)
     }
 
     pub fn browser_root_dir(&self) -> Option<PathBuf> {
@@ -406,6 +468,7 @@ impl BrowserManager {
 
     pub async fn profile_clear(&self, mode: &str) -> Result<ProfileClearResult> {
         let parsed = ProfileClearMode::from_str_strict(mode)?;
+        let _ = self.native.clear_browsing_data(parsed).await;
         let res = self.process.clear_profile(parsed).await?;
         self.clear_tracked_cdp_port().await;
         Ok(res)
@@ -438,14 +501,23 @@ impl BrowserManager {
     // MCP Server & Multi-Environment Tunnel Registration
     // -----------------------------------------------------------------------
 
-    /// Returns `true` when either a managed runtime or valid custom executable is ready.
-    pub async fn is_runtime_available(&self) -> bool {
+    /// Returns `true` when either a managed/custom Chrome executable is installed.
+    pub async fn is_chrome_runtime_available(&self) -> bool {
         let opts = self.runtime_options().await;
         self.runtime
             .resolve_executable(opts.custom_executable_path.as_deref())
             .ok()
             .and_then(|(_, _, exe)| exe)
             .is_some()
+    }
+
+    /// Returns `true` when either the OS-native child WebView engine is supported or a Chrome
+    /// runtime is installed.
+    pub async fn is_runtime_available(&self) -> bool {
+        if self.engine_mode() == BrowserEngineMode::Native && self.native.is_supported() {
+            return true;
+        }
+        self.is_chrome_runtime_available().await
     }
 
     /// Starts the built-in loopback HTTP MCP server on demand (no-op if already started).
@@ -518,8 +590,21 @@ impl BrowserManager {
         }
     }
 
-    /// Returns currently open tabs without waking Chrome if stopped/sleeping.
-    pub fn list_tabs(&self) -> BrowserTabListView {
+    /// Returns currently open tabs for a specific engine without waking Chrome.
+    pub fn list_tabs_for_engine(&self, engine: BrowserEngineMode) -> BrowserTabListView {
+        if engine == BrowserEngineMode::Native && self.native.is_supported() {
+            let active_id = self.native.active_tab_id();
+            let tabs = self
+                .native
+                .list_tabs()
+                .into_iter()
+                .map(|info| self.build_tab_view(info, active_id.as_deref()))
+                .collect();
+            return BrowserTabListView {
+                tabs,
+                active_tab_id: active_id,
+            };
+        }
         let active_id = self.process.active_tab_id();
         let tabs = self
             .process
@@ -533,8 +618,14 @@ impl BrowserManager {
         }
     }
 
-    pub async fn create_tab(
+    /// Returns currently open tabs for the active browser engine without waking Chrome.
+    pub fn list_tabs(&self) -> BrowserTabListView {
+        self.list_tabs_for_engine(self.engine_mode())
+    }
+
+    pub async fn create_tab_for_engine(
         &self,
+        engine: BrowserEngineMode,
         url: Option<String>,
         viewport: Option<TabViewportInput>,
     ) -> Result<BrowserTabView> {
@@ -543,6 +634,13 @@ impl BrowserManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("about:blank");
+
+        if engine == BrowserEngineMode::Native && self.native.is_supported() {
+            let info = self.native.create_tab(Some(target_url)).await?;
+            let active_id = self.native.active_tab_id();
+            return Ok(self.build_tab_view(info, active_id.as_deref()));
+        }
+
         let validated = self
             .security
             .validate_navigation_url_with_dns(target_url, &SystemDnsResolver)
@@ -559,7 +657,21 @@ impl BrowserManager {
         Ok(self.build_tab_view(info, active_id.as_deref()))
     }
 
+    pub async fn create_tab(
+        &self,
+        url: Option<String>,
+        viewport: Option<TabViewportInput>,
+    ) -> Result<BrowserTabView> {
+        self.create_tab_for_engine(self.engine_mode(), url, viewport)
+            .await
+    }
+
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabView> {
+        if is_native_tab_id(tab_id) {
+            let info = self.native.activate_tab(tab_id).await?;
+            let active_id = self.native.active_tab_id();
+            return Ok(self.build_tab_view(info, active_id.as_deref()));
+        }
         let info = self.process.activate_tab(tab_id).await?;
         let active_id = self.process.active_tab_id();
         Ok(self.build_tab_view(info, active_id.as_deref()))
@@ -568,6 +680,9 @@ impl BrowserManager {
     pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
         self.control_lock.remove_tab(tab_id);
         self.refs.clear_tab(tab_id);
+        if is_native_tab_id(tab_id) {
+            return self.native.close_tab(tab_id).await;
+        }
         self.process.close_tab(tab_id).await
     }
 
@@ -580,6 +695,15 @@ impl BrowserManager {
     ) -> Result<BrowserTabView> {
         self.control_lock
             .auto_preempt_if_ai_controlling(tab_id, owner_client_id);
+
+        if is_native_tab_id(tab_id) {
+            let info = self
+                .native
+                .navigate_tab(tab_id, action, url.as_deref())
+                .await?;
+            let active_id = self.native.active_tab_id();
+            return Ok(self.build_tab_view(info, active_id.as_deref()));
+        }
 
         let action_norm = action.trim().to_ascii_lowercase();
         if action_norm == "goto" || action_norm.is_empty() {
@@ -629,6 +753,14 @@ impl BrowserManager {
         dpr: f64,
         mobile: bool,
     ) -> Result<BrowserTabView> {
+        if is_native_tab_id(tab_id) {
+            let info = self
+                .native
+                .get_tab_info(tab_id)
+                .with_context(|| format!("找不到原生浏览器标签页：{tab_id}"))?;
+            let active_id = self.native.active_tab_id();
+            return Ok(self.build_tab_view(info, active_id.as_deref()));
+        }
         let dpr_x100 = (dpr.clamp(1.0, 2.0) * 100.0).round() as u16;
         let info = self
             .process
@@ -919,10 +1051,15 @@ impl BrowserManager {
         tab_id: &str,
         request_id: &str,
     ) -> Result<BrowserNetworkBodyView> {
-        let raw = self
-            .process
-            .get_network_response_body(tab_id, request_id, process::MAX_RESPONSE_BODY_BYTES)
-            .await?;
+        let raw = if is_native_tab_id(tab_id) {
+            self.native
+                .get_network_response_body(tab_id, request_id, process::MAX_RESPONSE_BODY_BYTES)
+                .await?
+        } else {
+            self.process
+                .get_network_response_body(tab_id, request_id, process::MAX_RESPONSE_BODY_BYTES)
+                .await?
+        };
         let sanitized = if raw.base64_encoded {
             raw.body
         } else {
@@ -984,10 +1121,20 @@ impl BrowserManager {
             "tabId": tab_id,
             "state": ctrl,
         }));
-        for entry in self.process.console_entries(tab_id, None, 0, 200) {
+        let console_items = if is_native_tab_id(tab_id) {
+            self.native.console_entries(tab_id, None, 0, 200)
+        } else {
+            self.process.console_entries(tab_id, None, 0, 200)
+        };
+        for entry in console_items {
             events.push(format_console_devtools_event(&entry));
         }
-        for entry in self.process.network_entries(tab_id, None, None, 200) {
+        let network_items = if is_native_tab_id(tab_id) {
+            self.native.network_entries(tab_id, None, None, 200)
+        } else {
+            self.process.network_entries(tab_id, None, None, 200)
+        };
+        for entry in network_items {
             events.extend(format_network_devtools_events(&entry, true));
         }
         events
@@ -1004,13 +1151,17 @@ impl BrowserManager {
             }
             DevtoolsEvent::Network { entry } => {
                 if entry.tab_id == filter_tab_id {
-                    format_network_devtools_events(&entry, false)
+                    format_network_devtools_events(&entry, is_native_tab_id(&entry.tab_id))
                 } else {
                     Vec::new()
                 }
             }
             DevtoolsEvent::TabUpdated { tab } => {
-                let active_id = self.process.active_tab_id();
+                let active_id = if is_native_tab_id(&tab.tab_id) {
+                    self.native.active_tab_id()
+                } else {
+                    self.process.active_tab_id()
+                };
                 let view = self.build_tab_view(tab, active_id.as_deref());
                 vec![json!({
                     "type": "tabUpdated",
@@ -1069,13 +1220,18 @@ impl BrowserManager {
         if !available {
             return None;
         }
-        let lifecycle = self.process.lifecycle_state();
-        let running = matches!(
-            lifecycle,
-            BrowserLifecycleState::Running | BrowserLifecycleState::Idle
-        );
-        let active_tab_id = self.process.active_tab_id();
-        let raw_tabs = self.process.list_tabs();
+        let use_native = self.engine_mode() == BrowserEngineMode::Native && self.native.is_supported();
+        let (running, active_tab_id, raw_tabs) = if use_native {
+            let tabs = self.native.list_tabs();
+            (!tabs.is_empty(), self.native.active_tab_id(), tabs)
+        } else {
+            let lifecycle = self.process.lifecycle_state();
+            let running = matches!(
+                lifecycle,
+                BrowserLifecycleState::Running | BrowserLifecycleState::Idle
+            );
+            (running, self.process.active_tab_id(), self.process.list_tabs())
+        };
         let tabs: Vec<BrowserObserveTab> = raw_tabs
             .iter()
             .map(|t| {
@@ -1100,7 +1256,12 @@ impl BrowserManager {
             .as_deref()
             .or_else(|| raw_tabs.first().map(|t| t.tab_id.as_str()))
         {
-            for entry in self.process.console_entries(target_tab, None, 0, 100) {
+            let entries = if use_native {
+                self.native.console_entries(target_tab, None, 0, 100)
+            } else {
+                self.process.console_entries(target_tab, None, 0, 100)
+            };
+            for entry in entries {
                 let lvl = entry.level.to_ascii_lowercase();
                 if lvl == "error" || lvl == "warn" || lvl == "warning" {
                     recent_console_errors.push(BrowserObserveConsoleError {
@@ -1384,6 +1545,7 @@ impl BrowserManager {
 
     pub async fn shutdown_all(&self, grace: Duration) {
         self.runtime.cancel_install();
+        self.native.shutdown_all();
         {
             let mut tasks = self.remote_stream_tasks.lock().await;
             for (_, handle) in tasks.drain() {

@@ -714,6 +714,15 @@ export type WorkspaceHandoffSnapshot = {
 export type BrowserRuntimeStatus = BrowserRuntimeStatusLike;
 export type BrowserInstallProgress = BrowserInstallProgressLike;
 
+export type BrowserEngineMode = "native" | "chrome";
+
+export type BrowserEngineStatus = {
+  mode: BrowserEngineMode;
+  nativeSupported: boolean;
+  nativeEngineLabel: string;
+  chromeInstalled: boolean;
+};
+
 export type BrowserTabInfo = {
   tabId: string;
   title: string;

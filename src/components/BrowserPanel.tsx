@@ -1,4 +1,5 @@
-import { Copy, MessageSquare } from "lucide-solid";
+import { listen } from "@tauri-apps/api/event";
+import { Copy, Globe, MessageSquare } from "lucide-solid";
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   Channel,
@@ -39,12 +40,21 @@ import {
   encodeWheelPayload,
   type DecodedMediaFrame,
 } from "../lib/browserMediaProtocol";
+import {
+  buildNativeSyncKey,
+  computeNativeVisibility,
+  detectHostOverlayObstruction,
+  normalizeNativeSyncPayload,
+  type NativeStageRect,
+} from "../lib/browserNativeOverlay";
 import { normalizeBrowserMirrorMode, type BrowserMirrorMode } from "../lib/browserRuntimeView";
 import { browserPanelText as zh } from "../locales/zh-CN";
 import type {
   BrowserActionOverlayEvent,
   BrowserControlMode,
   BrowserDevtoolsStreamEvent,
+  BrowserEngineMode,
+  BrowserEngineStatus,
   BrowserPortForwardResult,
   BrowserRuntimeStatus,
   BrowserTabInfo,
@@ -56,7 +66,7 @@ import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserViewportCanvas } from "./BrowserViewportCanvas";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./ContextMenu";
 import { SlotHost } from "../plugins/SlotHost";
-import { ICON_SIZE, ModalShell } from "./ui";
+import { Button, EmptyState, ICON_SIZE, ModalShell } from "./ui";
 import "./BrowserPanel.css";
 
 const STORAGE_DEVTOOLS_HEIGHT = "ag-browser-devtools-height";
@@ -110,8 +120,16 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let rootEl: HTMLElement | undefined;
   let addressInputEl: HTMLInputElement | undefined;
   let focusCanvasImeFn: (() => void) | undefined;
+  let nativeStageEl: HTMLDivElement | undefined;
+  let nativeHostEl: HTMLDivElement | undefined;
 
-  // Runtime state
+  // Dual-engine mode (default: OS-native child WebView; fallback/remote: Chrome CDP)
+  const [engineMode, setEngineMode] = createSignal<BrowserEngineMode>("native");
+  const [engineStatus, setEngineStatus] = createSignal<BrowserEngineStatus | null>(null);
+  const [hasProbedEngine, setHasProbedEngine] = createSignal(false);
+  const [nativeObstructed, setNativeObstructed] = createSignal(false);
+
+  // Chrome runtime state (probed lazily when using Chrome engine)
   const [runtimeStatus, setRuntimeStatus] = createSignal<BrowserRuntimeStatus | null>(null);
   const [runtimeProbing, setRuntimeProbing] = createSignal(false);
   const [runtimeError, setRuntimeError] = createSignal<string | null>(null);
@@ -161,10 +179,63 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let lastCloseTabSeq = props.closeActiveTabSeq ?? 0;
   let resizeSyncTimer: number | null = null;
   let lastSyncedResizeKey = "";
+  let nativeSyncRaf: number | null = null;
+  let lastNativeSyncKey = "";
   let decodingFrame = false;
   let pendingRawFrame: DecodedMediaFrame | null = null;
   let frameCountWindow = 0;
   let fpsTimer: number | null = null;
+
+  function browserInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    if (engineMode() === "native") {
+      return localInvoke<T>(command, args);
+    }
+    return invoke<T>(command, args);
+  }
+
+  function pushNativeBounds(rect: NativeStageRect | null, visible: boolean) {
+    const payload = normalizeNativeSyncPayload(rect, visible);
+    const key = buildNativeSyncKey(payload);
+    if (key === lastNativeSyncKey) return;
+    lastNativeSyncKey = key;
+    void localInvoke("browser_native_sync_bounds", payload).catch(() => {});
+  }
+
+  function syncNativeBoundsNow() {
+    if (disposed) return;
+    if (engineMode() !== "native") {
+      setNativeObstructed(false);
+      pushNativeBounds(null, false);
+      return;
+    }
+    const isPanelVisible = props.visible || modalOpen();
+    const hasTab = Boolean(activeTabId());
+    let stageRect: NativeStageRect | null = null;
+    if (nativeHostEl && isPanelVisible && hasTab) {
+      const r = nativeHostEl.getBoundingClientRect();
+      stageRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+    }
+    const obstructed =
+      isPanelVisible && hasTab ? detectHostOverlayObstruction(stageRect) : false;
+    setNativeObstructed(obstructed);
+    const visible = computeNativeVisibility({
+      panelVisible: isPanelVisible,
+      engineMode: engineMode(),
+      hasActiveTab: hasTab,
+      stageRect,
+      hasBlockingOverlay: obstructed,
+      documentHidden: typeof document !== "undefined" ? document.hidden : false,
+    });
+    pushNativeBounds(stageRect, visible);
+  }
+
+  function scheduleNativeBoundsSync() {
+    if (disposed || nativeSyncRaf !== null) return;
+    nativeSyncRaf = window.requestAnimationFrame(() => {
+      nativeSyncRaf = null;
+      syncNativeBoundsNow();
+    });
+  }
 
   const remoteHostName = createMemo(() =>
     isRemoteWorkspaceConnected() ? remoteSession()?.hostName || "远程电脑" : null,
@@ -209,7 +280,32 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   });
 
-  // Probe runtime lazily when panel becomes visible
+  const isWorkspaceReady = createMemo(() => {
+    if (engineMode() === "native") {
+      return engineStatus()?.nativeSupported !== false;
+    }
+    return Boolean(runtimeStatus()?.installed);
+  });
+
+  // Probe local native engine capability lazily when panel becomes visible
+  async function refreshEngineStatus() {
+    try {
+      const st = await localInvoke<BrowserEngineStatus>("browser_engine_status");
+      if (disposed) return;
+      setEngineStatus(st);
+      setHasProbedEngine(true);
+      if (!st.nativeSupported && engineMode() === "native") {
+        setEngineMode("chrome");
+      }
+    } catch {
+      if (!disposed) {
+        setHasProbedEngine(true);
+        setEngineMode("chrome");
+      }
+    }
+  }
+
+  // Probe Chrome runtime lazily when Chrome engine is active
   async function refreshRuntimeStatus() {
     setRuntimeProbing(true);
     setRuntimeError(null);
@@ -231,7 +327,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
 
   async function refreshTabList(ensureOne = false) {
     try {
-      const res = await invoke<{ tabs: BrowserTabInfo[]; activeTabId?: string | null }>(
+      const res = await browserInvoke<{ tabs: BrowserTabInfo[]; activeTabId?: string | null }>(
         "browser_tab_list",
       );
       if (disposed) return;
@@ -241,34 +337,103 @@ export function BrowserPanel(props: BrowserPanelProps) {
         setActiveTabId(res.activeTabId);
       } else if (list.length > 0 && !list.some((t) => t.tabId === activeTabId())) {
         setActiveTabId(list[0].tabId);
-      } else if (list.length === 0 && ensureOne) {
-        await createTab();
+      } else if (list.length === 0) {
+        setActiveTabId("");
+        if (ensureOne) {
+          await createTab();
+        }
       }
+      scheduleNativeBoundsSync();
     } catch {
       // Backend might be stopped/sleeping until first tab creation
     }
   }
 
+  async function switchEngineMode(nextMode: BrowserEngineMode) {
+    if (nextMode === engineMode()) return;
+    if (nextMode === "native" && engineStatus()?.nativeSupported === false) {
+      return;
+    }
+    // Always hide native child WebViews before switching away
+    if (engineMode() === "native") {
+      pushNativeBounds(null, false);
+    }
+    setTabs([]);
+    setActiveTabId("");
+    setControlMode("idle");
+    if (!preserveLog()) {
+      setConsoleEntries([]);
+      setNetworkEntries([]);
+    }
+    setEngineMode(nextMode);
+    try {
+      const st = await localInvoke<BrowserEngineStatus>("browser_engine_set", {
+        mode: nextMode,
+      });
+      if (!disposed) setEngineStatus(st);
+    } catch {
+      // Non-fatal if engine status refresh fails
+    }
+    if (nextMode === "chrome") {
+      await refreshRuntimeStatus();
+      if (!disposed && runtimeStatus()?.installed) {
+        await refreshTabList(false);
+      }
+    } else {
+      await refreshTabList(false);
+      scheduleNativeBoundsSync();
+    }
+  }
+
   createEffect(() => {
-    if (!props.visible) return;
-    if (!hasProbedOnce() && !runtimeProbing()) {
+    if (!props.visible && !modalOpen()) return;
+    if (!hasProbedEngine()) {
+      void refreshEngineStatus();
+    }
+  });
+
+  createEffect(() => {
+    if (!props.visible && !modalOpen()) return;
+    if (engineMode() === "chrome" && !hasProbedOnce() && !runtimeProbing()) {
       void refreshRuntimeStatus();
     }
   });
 
-  // Re-probe when remote workspace session switches
+  // Re-probe Chrome runtime when remote workspace session switches
   createEffect(() => {
     remoteHostName();
-    if (props.visible) {
+    if ((props.visible || modalOpen()) && engineMode() === "chrome") {
       void refreshRuntimeStatus();
     }
   });
 
-  // Load tabs once runtime is installed and panel is visible
+  // Load tabs once active engine is ready and panel is visible
   createEffect(() => {
-    if (props.visible && runtimeStatus()?.installed) {
+    const mode = engineMode();
+    if ((props.visible || modalOpen()) && isWorkspaceReady()) {
+      void mode;
       void refreshTabList(false);
     }
+  });
+
+  // Listen for AI-opened native tabs so the toolbar and native bounds stay synchronized
+  createEffect(() => {
+    let unlistenFn: (() => void) | null = null;
+    void listen("browser-native-tab-activity", () => {
+      if (disposed || engineMode() !== "native") return;
+      void refreshTabList(false);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenFn = fn;
+        }
+      })
+      .catch(() => {});
+    onCleanup(() => {
+      unlistenFn?.();
+    });
   });
 
   // Respond to Mod+W from main.tsx
@@ -277,9 +442,74 @@ export function BrowserPanel(props: BrowserPanelProps) {
     if (seq === lastCloseTabSeq) return;
     lastCloseTabSeq = seq;
     const id = activeTabId();
-    if (id && props.visible && runtimeStatus()?.installed) {
+    if (id && props.visible && isWorkspaceReady()) {
       void closeTab(id);
     }
+  });
+
+  // Keep native child WebView bounds & overlay obstruction avoidance continuously synchronized
+  createEffect(() => {
+    const mode = engineMode();
+    const isVisible = props.visible || modalOpen();
+    const tabId = activeTabId();
+    // Subscribe to reactive layout signals that can shift the native host rect
+    preset();
+    mobileRotated();
+    devtoolsOpen();
+    devtoolsHeight();
+    props.expanded;
+    contextAnchor();
+
+    scheduleNativeBoundsSync();
+
+    if (mode !== "native" || !isVisible || !tabId) {
+      return;
+    }
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (nativeStageEl) {
+              const sr = nativeStageEl.getBoundingClientRect();
+              if (sr.width > 0 && sr.height > 0) {
+                setContainerSize({ width: Math.round(sr.width), height: Math.round(sr.height) });
+              }
+            }
+            scheduleNativeBoundsSync();
+          })
+        : null;
+    if (ro && nativeStageEl) ro.observe(nativeStageEl);
+    if (ro && nativeHostEl) ro.observe(nativeHostEl);
+
+    const onWindowLayout = () => scheduleNativeBoundsSync();
+    window.addEventListener("resize", onWindowLayout);
+    window.addEventListener("scroll", onWindowLayout, true);
+    window.addEventListener("transitionend", onWindowLayout, true);
+    document.addEventListener("visibilitychange", onWindowLayout);
+
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            scheduleNativeBoundsSync();
+          })
+        : null;
+    if (mo && document.body) {
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "hidden", "aria-hidden"],
+      });
+    }
+
+    onCleanup(() => {
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener("resize", onWindowLayout);
+      window.removeEventListener("scroll", onWindowLayout, true);
+      window.removeEventListener("transitionend", onWindowLayout, true);
+      document.removeEventListener("visibilitychange", onWindowLayout);
+    });
   });
 
   // FPS sampling interval while streaming
@@ -372,12 +602,13 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   }
 
-  // Subscribe to MediaFrame binary stream + DevTools JSON stream whenever visible + tab active
+  // Subscribe to MediaFrame binary stream (Chrome only) + DevTools JSON stream (both engines)
   createEffect(() => {
+    const mode = engineMode();
     const isVisible = props.visible || modalOpen();
-    const installed = Boolean(runtimeStatus()?.installed);
+    const ready = isWorkspaceReady();
     const tabId = activeTabId();
-    if (!isVisible || !installed || !tabId) {
+    if (!isVisible || !ready || !tabId) {
       return;
     }
 
@@ -386,7 +617,6 @@ export function BrowserPanel(props: BrowserPanelProps) {
     let unsubscribedStream = false;
     let devtoolsSubId = 0;
     let unsubscribedDevtools = false;
-    setStreamConnecting(true);
 
     const unsubscribeStreamOnce = (sid: number) => {
       if (sid <= 0 || unsubscribedStream) return;
@@ -397,41 +627,45 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const unsubscribeDevtoolsOnce = (subId: number) => {
       if (subId <= 0 || unsubscribedDevtools) return;
       unsubscribedDevtools = true;
-      void invoke("browser_devtools_unsubscribe", { subscriptionId: subId }).catch(() => {});
+      void browserInvoke("browser_devtools_unsubscribe", { subscriptionId: subId }).catch(() => {});
     };
 
-    const qualityPreset = isRemoteWorkspaceConnected() ? "remote" : "local";
-
-    void openBinaryStream<{ streamId?: number } | number>(
-      "browser_stream_subscribe",
-      { tabId, qualityPreset },
-      (rawBytes) => {
-        if (cancelled || disposed) return;
-        const frame = decodeMediaFramePacket(rawBytes);
-        if (!frame) return;
-        const effectiveStreamId = subscribedStreamId || frame.streamId;
-        if (effectiveStreamId > 0 && subscribedStreamId !== effectiveStreamId) {
-          subscribedStreamId = effectiveStreamId;
-          setStreamId(effectiveStreamId);
-        }
-        setStreamConnecting(false);
-        void processIncomingFrame(effectiveStreamId, frame);
-      },
-    )
-      .then((res) => {
-        const sid = typeof res === "number" ? res : res?.streamId ?? 0;
-        if (cancelled || disposed) {
-          unsubscribeStreamOnce(sid);
-          return;
-        }
-        if (sid > 0) {
-          subscribedStreamId = sid;
-          setStreamId(sid);
-        }
-      })
-      .catch(() => {
-        if (!cancelled && !disposed) setStreamConnecting(false);
-      });
+    if (mode === "chrome") {
+      setStreamConnecting(true);
+      const qualityPreset = isRemoteWorkspaceConnected() ? "remote" : "local";
+      void openBinaryStream<{ streamId?: number } | number>(
+        "browser_stream_subscribe",
+        { tabId, qualityPreset },
+        (rawBytes) => {
+          if (cancelled || disposed) return;
+          const frame = decodeMediaFramePacket(rawBytes);
+          if (!frame) return;
+          const effectiveStreamId = subscribedStreamId || frame.streamId;
+          if (effectiveStreamId > 0 && subscribedStreamId !== effectiveStreamId) {
+            subscribedStreamId = effectiveStreamId;
+            setStreamId(effectiveStreamId);
+          }
+          setStreamConnecting(false);
+          void processIncomingFrame(effectiveStreamId, frame);
+        },
+      )
+        .then((res) => {
+          const sid = typeof res === "number" ? res : res?.streamId ?? 0;
+          if (cancelled || disposed) {
+            unsubscribeStreamOnce(sid);
+            return;
+          }
+          if (sid > 0) {
+            subscribedStreamId = sid;
+            setStreamId(sid);
+          }
+        })
+        .catch(() => {
+          if (!cancelled && !disposed) setStreamConnecting(false);
+        });
+    } else {
+      setStreamConnecting(false);
+    }
 
     // Subscribe to DevTools / cursor / caret / control / AI overlay events
     const devtoolsChannel = new Channel<BrowserDevtoolsStreamEvent>();
@@ -439,7 +673,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
       if (cancelled || disposed) return;
       handleDevtoolsEvent(evt);
     };
-    void invoke<{ subscriptionId?: number } | number>("browser_devtools_subscribe", {
+    void browserInvoke<{ subscriptionId?: number } | number>("browser_devtools_subscribe", {
       tabId,
       onEvent: devtoolsChannel,
     })
@@ -456,7 +690,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
       .catch(() => {});
 
     // Fetch current control status
-    void invoke<{ mode?: BrowserControlMode }>("browser_control_status", { tabId })
+    void browserInvoke<{ mode?: BrowserControlMode }>("browser_control_status", { tabId })
       .then((st) => {
         if (!cancelled && !disposed && st?.mode) {
           setControlMode(st.mode);
@@ -477,12 +711,13 @@ export function BrowserPanel(props: BrowserPanelProps) {
     });
   });
 
-  // Sync viewport size to Chrome with 150ms debounce
+  // Sync viewport size to Chrome with 150ms debounce (Chrome engine only)
   createEffect(() => {
+    const mode = engineMode();
     const tabId = activeTabId();
     const installed = Boolean(runtimeStatus()?.installed);
     const isVisible = props.visible || modalOpen();
-    if (!tabId || !installed || !isVisible) return;
+    if (mode !== "chrome" || !tabId || !installed || !isVisible) return;
     const layout = viewportLayout();
     const key = `${tabId}:${layout.remoteWidth}x${layout.remoteHeight}@${layout.effectiveDpr}:${layout.mobile ? 1 : 0}`;
     if (key === lastSyncedResizeKey) return;
@@ -504,7 +739,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
   onCleanup(() => {
     disposed = true;
     if (resizeSyncTimer !== null) window.clearTimeout(resizeSyncTimer);
+    if (nativeSyncRaf !== null) window.cancelAnimationFrame(nativeSyncRaf);
     if (fpsTimer !== null) window.clearInterval(fpsTimer);
+    void localInvoke("browser_native_sync_bounds", {
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+    }).catch(() => {});
     latestBitmap()?.close();
   });
 
@@ -622,7 +865,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     setControlMode("human_takeover");
     props.onNotify?.(zh.takeoverInterruptedToast, "info");
     try {
-      await invoke("browser_control_takeover", { tabId, reason });
+      await browserInvoke("browser_control_takeover", { tabId, reason });
     } catch {
       // Ignore takeover race
     }
@@ -634,17 +877,76 @@ export function BrowserPanel(props: BrowserPanelProps) {
     setControlMode("idle");
     props.onNotify?.(zh.releasedToAiToast, "success");
     try {
-      await invoke("browser_control_release", { tabId });
+      await browserInvoke("browser_control_release", { tabId });
     } catch {
       // Ignore release error
+    }
+  }
+
+  /**
+   * When using the local OS-native WebView while connected to a Remote Workspace or SSH host,
+   * automatically forward `localhost:<port>` over WSS/SSH so the local native browser renders
+   * the remote dev server directly with zero pixel streaming.
+   */
+  async function resolveNativeNavigationUrl(rawUrl: string): Promise<string> {
+    if (engineMode() !== "native") return rawUrl;
+    const info = classifyBrowserUrl(rawUrl);
+    if (!info.canForward || info.port == null) return rawUrl;
+    const isRemoteWs = isRemoteWorkspaceConnected();
+    const isSshHost = !isRemoteWs && props.hostKind === "ssh";
+    if (!isRemoteWs && !isSshHost) return rawUrl;
+
+    const remotePort = info.port;
+    const existing = activeForward();
+    if (existing && existing.remotePort === remotePort) {
+      return rewriteLoopbackUrlPort(info.normalized, existing.localPort);
+    }
+
+    setForwardBusy(true);
+    try {
+      if (isRemoteWs) {
+        const fwd = await localInvoke<BrowserPortForwardResult>(
+          "remote_workspace_tcp_forward_open",
+          { remotePort },
+        );
+        const mapped = rewriteLoopbackUrlPort(info.normalized, fwd.localPort);
+        setActiveForward({
+          remotePort,
+          localPort: fwd.localPort,
+          localUrl: mapped,
+          kind: "remote_workspace",
+        });
+        props.onNotify?.(zh.nativeAutoForwardToast(remotePort, fwd.localPort), "success");
+        return mapped;
+      }
+      const fwd = await invoke<BrowserPortForwardResult>("browser_ssh_forward_open", {
+        host: props.host,
+        remotePort,
+      });
+      const mapped = rewriteLoopbackUrlPort(info.normalized, fwd.localPort);
+      setActiveForward({
+        remotePort,
+        localPort: fwd.localPort,
+        localUrl: mapped,
+        host: props.host,
+        kind: "ssh",
+      });
+      props.onNotify?.(zh.nativeAutoForwardToast(remotePort, fwd.localPort), "success");
+      return mapped;
+    } finally {
+      if (!disposed) setForwardBusy(false);
     }
   }
 
   async function createTab(initialUrl?: string) {
     const layout = viewportLayout();
     try {
-      const created = await invoke<BrowserTabInfo>("browser_tab_create", {
-        url: initialUrl || "about:blank",
+      const targetUrl =
+        initialUrl && initialUrl !== "about:blank"
+          ? await resolveNativeNavigationUrl(initialUrl)
+          : initialUrl || "about:blank";
+      const created = await browserInvoke<BrowserTabInfo>("browser_tab_create", {
+        url: targetUrl,
         viewport: {
           width: layout.remoteWidth,
           height: layout.remoteHeight,
@@ -661,6 +963,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
         setConsoleEntries([]);
         setNetworkEntries([]);
       }
+      scheduleNativeBoundsSync();
     } catch (err) {
       props.onNotify?.(err instanceof Error ? err.message : String(err), "error");
     }
@@ -676,7 +979,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
       setNetworkEntries([]);
     }
     try {
-      await invoke("browser_tab_activate", { tabId });
+      await browserInvoke("browser_tab_activate", { tabId });
+      scheduleNativeBoundsSync();
     } catch {
       // Ignore activate error
     }
@@ -689,13 +993,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
       setActiveTabId(remaining[0]?.tabId ?? "");
     }
     try {
-      await invoke("browser_tab_close", { tabId });
+      await browserInvoke("browser_tab_close", { tabId });
+      scheduleNativeBoundsSync();
     } catch {
       // Ignore close error
     }
   }
 
   async function navigate(action: "goto" | "back" | "forward" | "reload" | "hardReload" | "stop", url?: string) {
+    let effectiveUrl = url;
     if (action === "goto" && url) {
       const info = classifyBrowserUrl(url);
       if (info.kind === "blocked") {
@@ -704,6 +1010,12 @@ export function BrowserPanel(props: BrowserPanelProps) {
       }
       if (!activeTabId()) {
         await createTab(info.normalized);
+        return;
+      }
+      try {
+        effectiveUrl = await resolveNativeNavigationUrl(info.normalized);
+      } catch (err) {
+        props.onNotify?.(zh.forwardFailedToast(String(err)), "error");
         return;
       }
     }
@@ -717,10 +1029,10 @@ export function BrowserPanel(props: BrowserPanelProps) {
       setNetworkEntries([]);
     }
     try {
-      await invoke("browser_tab_navigate", {
+      await browserInvoke("browser_tab_navigate", {
         tabId,
         action,
-        url: url ?? null,
+        url: effectiveUrl ?? null,
       });
     } catch (err) {
       props.onNotify?.(err instanceof Error ? err.message : String(err), "error");
@@ -815,7 +1127,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const tabId = activeTabId();
     if (!tabId) return null;
     try {
-      const res = await invoke<{ body: string; truncated?: boolean }>("browser_network_body", {
+      const res = await browserInvoke<{ body: string; truncated?: boolean }>("browser_network_body", {
         tabId,
         requestId,
       });
@@ -969,6 +1281,91 @@ export function BrowserPanel(props: BrowserPanelProps) {
     },
   ]);
 
+  async function handleOpenNativeInspector() {
+    const tabId = activeTabId();
+    if (!tabId) return;
+    try {
+      await localInvoke("browser_native_open_devtools", { tabId });
+    } catch (err) {
+      props.onNotify?.(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
+  function renderNativeStage() {
+    const framed = () => preset() !== "fit";
+    return (
+      <div
+        ref={(el) => {
+          nativeStageEl = el;
+          scheduleNativeBoundsSync();
+        }}
+        class="brw-stage"
+        classList={{ "is-framed": framed() }}
+      >
+        <Show
+          when={Boolean(activeTabId())}
+          fallback={
+            <EmptyState
+              icon={<Globe size={ICON_SIZE.lg} />}
+              title={zh.emptyStageTitle}
+              description={zh.nativeEmptyStageDesc}
+              actions={
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void createTab("http://localhost:3000")}
+                  >
+                    {zh.quickOpenLocalhost}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void createTab("about:blank")}
+                  >
+                    {zh.openFirstTab}
+                  </Button>
+                </>
+              }
+            />
+          }
+        >
+          <div
+            class="brw-canvas-frame"
+            classList={{
+              "is-desktop-frame": preset() === "desktop",
+              "is-mobile-frame": preset() === "mobile",
+            }}
+            style={
+              framed()
+                ? {
+                    width: `${viewportLayout().displayCssWidth}px`,
+                    height: `${viewportLayout().displayCssHeight}px`,
+                  }
+                : { width: "100%", height: "100%" }
+            }
+          >
+            <div
+              ref={(el) => {
+                nativeHostEl = el;
+                scheduleNativeBoundsSync();
+              }}
+              class="brw-native-host"
+            >
+              <Show when={nativeObstructed()}>
+                <div class="brw-native-paused-note" role="status" aria-live="polite">
+                  <Globe size={ICON_SIZE.lg} />
+                  <p class="brw-native-paused-title">{zh.nativeHiddenByOverlayTitle}</p>
+                  <p class="brw-native-paused-desc">{zh.nativeHiddenByOverlayDesc}</p>
+                </div>
+              </Show>
+            </div>
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
   function renderWorkspaceBody(isModalView: boolean) {
     return (
       <div class="brw-workspace-body">
@@ -980,6 +1377,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
           canGoBack={activeTab()?.canGoBack}
           canGoForward={activeTab()?.canGoForward}
           controlMode={controlMode()}
+          engineMode={engineMode()}
+          nativeEngineLabel={engineStatus()?.nativeEngineLabel}
           remoteWorkspaceHostName={remoteHostName()}
           targetHostKind={props.hostKind}
           fps={fps()}
@@ -1016,43 +1415,52 @@ export function BrowserPanel(props: BrowserPanelProps) {
             setScaleMode((m) => (m === "contain" ? "actual" : "contain"))
           }
           onToggleDevtools={() => setDevtoolsOpen((o) => !o)}
+          onOpenNativeInspector={() => void handleOpenNativeInspector()}
+          onChangeEngineMode={(mode) => void switchEngineMode(mode)}
           onToggleExpanded={props.onToggleExpanded}
           onToggleModal={() => setModalOpen((o) => !o)}
           onReturnFocusToCanvas={() => focusCanvasImeFn?.()}
         />
 
-        <BrowserViewportCanvas
-          tabId={activeTabId()}
-          hasActiveTab={Boolean(activeTabId())}
-          connecting={streamConnecting()}
-          layout={viewportLayout()}
-          preset={preset()}
-          cursor={cursor()}
-          caretRect={caretRect()}
-          rttMs={rttMs()}
-          overlays={overlays()}
-          latestBitmap={latestBitmap()}
-          frameVersion={frameVersion()}
-          registerFocusIme={(fn) => {
-            focusCanvasImeFn = fn;
-          }}
-          onContainerResize={(w, h) => setContainerSize({ width: w, height: h })}
-          onHumanInteract={() => {
-            if (controlMode() === "ai_controlling") {
-              void triggerHumanTakeover("canvas_input");
-            }
-          }}
-          onPointerMove={handlePointerMoveBinary}
-          onMouseButton={handleMouseButton}
-          onWheel={handleWheelBinary}
-          onInsertText={handleInsertText}
-          onDispatchKey={handleDispatchKey}
-          onClipboardCommand={(cmd) => void handleClipboardCommand(cmd)}
-          onBrowserShortcutAction={handleBrowserShortcutAction}
-          onContextShortcutMenu={(anchor) => setContextAnchor(anchor)}
-          onQuickOpenLocalhost={() => void createTab("http://localhost:3000")}
-          onCreateBlankTab={() => void createTab("about:blank")}
-        />
+        <Show
+          when={engineMode() === "native"}
+          fallback={
+            <BrowserViewportCanvas
+              tabId={activeTabId()}
+              hasActiveTab={Boolean(activeTabId())}
+              connecting={streamConnecting()}
+              layout={viewportLayout()}
+              preset={preset()}
+              cursor={cursor()}
+              caretRect={caretRect()}
+              rttMs={rttMs()}
+              overlays={overlays()}
+              latestBitmap={latestBitmap()}
+              frameVersion={frameVersion()}
+              registerFocusIme={(fn) => {
+                focusCanvasImeFn = fn;
+              }}
+              onContainerResize={(w, h) => setContainerSize({ width: w, height: h })}
+              onHumanInteract={() => {
+                if (controlMode() === "ai_controlling") {
+                  void triggerHumanTakeover("canvas_input");
+                }
+              }}
+              onPointerMove={handlePointerMoveBinary}
+              onMouseButton={handleMouseButton}
+              onWheel={handleWheelBinary}
+              onInsertText={handleInsertText}
+              onDispatchKey={handleDispatchKey}
+              onClipboardCommand={(cmd) => void handleClipboardCommand(cmd)}
+              onBrowserShortcutAction={handleBrowserShortcutAction}
+              onContextShortcutMenu={(anchor) => setContextAnchor(anchor)}
+              onQuickOpenLocalhost={() => void createTab("http://localhost:3000")}
+              onCreateBlankTab={() => void createTab("about:blank")}
+            />
+          }
+        >
+          {renderNativeStage()}
+        </Show>
 
         <BrowserDevtoolsDrawer
           open={devtoolsOpen()}
@@ -1088,7 +1496,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
       aria-label={zh.panelAriaLabel}
     >
       <Show
-        when={runtimeStatus()?.installed}
+        when={isWorkspaceReady()}
         fallback={
           <BrowserRuntimeSetupCard
             status={runtimeStatus()}
@@ -1105,6 +1513,11 @@ export function BrowserPanel(props: BrowserPanelProps) {
               void refreshTabList(true);
             }}
             onOpenSettings={props.onOpenBrowserSettings}
+            onSwitchToNative={
+              engineStatus()?.nativeSupported !== false
+                ? () => void switchEngineMode("native")
+                : undefined
+            }
           />
         }
       >

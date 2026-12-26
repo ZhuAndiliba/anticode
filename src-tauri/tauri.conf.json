@@ -23,7 +23,7 @@
       "csp": "default-src 'self'; script-src 'self' http://agplugin.localhost https://agplugin.localhost agplugin:; style-src 'self' 'unsafe-inline' http://agplugin.localhost https://agplugin.localhost agplugin:; worker-src 'self'; font-src 'self' http://agplugin.localhost https://agplugin.localhost agplugin:; img-src 'self' data: blob: http://agplugin.localhost https://agplugin.localhost agplugin:; frame-src 'self' http://agpreview.localhost https://agpreview.localhost agpreview: data: blob:; connect-src ipc: http://ipc.localhost http://agplugin.localhost https://agplugin.localhost agplugin:",
       "capabilities": [{
         "identifier": "desktop-updates",
-        "windows": ["main"],
+        "webviews": ["main"],
         "permissions": ["core:event:default", "core:window:default", "core:window:allow-start-dragging", "core:path:allow-resolve-directory", "dialog:allow-open", "updater:default", "process:allow-restart"]
       }]
     }

@@ -780,10 +780,23 @@ async fn dispatch_inner(
         "browser_profile_clear" => {
             to_json(browser_profile_clear(state, arg(args, "mode")?).await)
         }
-        "browser_tab_list" => to_json(browser_tab_list(state).await),
-        "browser_tab_create" => to_json(
-            browser_tab_create(state, opt_arg(args, "url")?, opt_arg(args, "viewport")?).await,
-        ),
+        // Remote workspace clients always stream headless Chrome tabs from the host rather than
+        // opening OS-native child WebViews on the host's physical display.
+        "browser_tab_list" => Ok(serde_json::to_value(
+            state
+                .browser
+                .list_tabs_for_engine(crate::browser::BrowserEngineMode::Chrome),
+        )?),
+        "browser_tab_create" => {
+            let url: Option<String> = opt_arg(args, "url")?;
+            let viewport: Option<crate::browser::TabViewportInput> = opt_arg(args, "viewport")?;
+            let tab = state
+                .browser
+                .create_tab_for_engine(crate::browser::BrowserEngineMode::Chrome, url, viewport)
+                .await?;
+            register_browser_mcp_for_connected_hosts(&state).await;
+            Ok(serde_json::to_value(tab)?)
+        }
         "browser_tab_close" => to_json(browser_tab_close(state, arg(args, "tabId")?).await),
         "browser_tab_activate" => to_json(browser_tab_activate(state, arg(args, "tabId")?).await),
         "browser_tab_navigate" => to_json(

@@ -13,6 +13,7 @@
 use crate::{
     approval_policy::{BROWSER_MCP_SERVER_NAME, classify_browser_mcp_tool},
     browser::{
+        native_webview::{BrowserEngineMode, NativeWebviewManager, is_native_tab_id},
         process::{
             ChromeProcessManager, KeyDispatchInput, MouseDispatchInput, ViewportSpec,
         },
@@ -96,21 +97,61 @@ pub trait McpBrowserExecutor: Send + Sync {
     ) -> BoxFuture<'_, Result<Value>>;
 }
 
-/// Production executor backed by `ChromeProcessManager` + `BrowserSecurityGuard`.
+/// Production executor routing between OS-native child WebViews (`NativeWebviewManager`)
+/// and headless `ChromeProcessManager` according to the active engine mode and tab prefix.
 pub struct LiveMcpBrowserExecutor {
     pub process: ChromeProcessManager,
+    pub native: Option<Arc<NativeWebviewManager>>,
+    pub engine_mode: Arc<StdRwLock<BrowserEngineMode>>,
     pub security: BrowserSecurityGuard,
     pub refs: Arc<SnapshotRefStore>,
     pub ensure_browser: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
+}
+
+impl LiveMcpBrowserExecutor {
+    fn prefer_native(&self) -> bool {
+        let mode = *self.engine_mode.read().unwrap_or_else(|e| e.into_inner());
+        if mode != BrowserEngineMode::Native {
+            return false;
+        }
+        let Some(native) = self.native.as_ref() else {
+            return false;
+        };
+        if !native.is_supported() {
+            return false;
+        }
+        // If a remote workspace client opened Chrome tabs on this host while no local native tabs
+        // exist, route MCP calls to those active Chrome tabs so remote AI debugging stays in sync.
+        if native.list_tabs().is_empty() && !self.process.list_tabs().is_empty() {
+            return false;
+        }
+        true
+    }
 }
 
 impl McpBrowserExecutor for LiveMcpBrowserExecutor {
     fn resolve_target_tab(&self, requested_tab_id: Option<&str>) -> BoxFuture<'_, Result<String>> {
         let req = requested_tab_id.map(str::to_owned);
         Box::pin(async move {
+            let trimmed = req.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(id) = trimmed
+                && is_native_tab_id(id)
+            {
+                let native = self
+                    .native
+                    .as_ref()
+                    .context("原生浏览器引擎当前不可用。")?;
+                return native.resolve_or_create_tab(Some(id)).await;
+            }
+            if trimmed.is_none() && self.prefer_native()
+                && let Some(native) = self.native.as_ref()
+            {
+                return native.resolve_or_create_tab(None).await;
+            }
+
             (self.ensure_browser)().await?;
             let tabs = self.process.list_tabs();
-            if let Some(id) = req.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(id) = trimmed {
                 if tabs.iter().any(|t| t.tab_id == id) {
                     return Ok(id.to_owned());
                 }
@@ -135,6 +176,13 @@ impl McpBrowserExecutor for LiveMcpBrowserExecutor {
         tool_name: String,
         arguments: Value,
     ) -> BoxFuture<'_, Result<Value>> {
+        if is_native_tab_id(&tab_id)
+            && let Some(native) = self.native.clone()
+        {
+            return Box::pin(async move {
+                native.execute_mcp_tool(&tab_id, &tool_name, &arguments).await
+            });
+        }
         let process = self.process.clone();
         let security = self.security.clone();
         let refs = Arc::clone(&self.refs);
@@ -2088,6 +2136,8 @@ mod tests {
         let refs = Arc::new(SnapshotRefStore::default());
         let executor = LiveMcpBrowserExecutor {
             process,
+            native: None,
+            engine_mode: Arc::new(StdRwLock::new(BrowserEngineMode::Chrome)),
             security,
             refs,
             ensure_browser: Arc::new(|| Box::pin(async { Ok(()) })),

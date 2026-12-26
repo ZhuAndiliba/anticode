@@ -6767,6 +6767,63 @@ async fn register_browser_mcp_for_connected_hosts(state: &AppState) {
 }
 
 #[tauri::command]
+async fn browser_engine_status(
+    state: State<'_, AppState>,
+) -> CommandResult<browser::BrowserEngineStatus> {
+    let status = state.browser.engine_status().await;
+    if status.native_supported && status.mode == browser::BrowserEngineMode::Native {
+        register_browser_mcp_for_connected_hosts(&state).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn browser_engine_set(
+    state: State<'_, AppState>,
+    mode: String,
+) -> CommandResult<browser::BrowserEngineStatus> {
+    let parsed = browser::BrowserEngineMode::from_str_lossy(&mode);
+    state.browser.set_engine_mode(parsed);
+    let status = state.browser.engine_status().await;
+    if status.native_supported || status.chrome_installed {
+        register_browser_mcp_for_connected_hosts(&state).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn browser_native_sync_bounds(
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> CommandResult<()> {
+    state.browser.native_sync_bounds(
+        browser::NativeBounds {
+            x,
+            y,
+            width,
+            height,
+        },
+        visible,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_native_open_devtools(
+    state: State<'_, AppState>,
+    tab_id: Option<String>,
+) -> CommandResult<()> {
+    state
+        .browser
+        .native_open_devtools(tab_id.as_deref())
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn browser_runtime_status(
     state: State<'_, AppState>,
 ) -> CommandResult<browser::BrowserRuntimeStatus> {
@@ -7044,12 +7101,27 @@ async fn browser_devtools_subscribe(
     }
     let subscription_id = state.browser.allocate_devtools_subscription_id();
     let mut devtools_rx = state.browser.process_manager().subscribe_devtools();
+    let mut native_devtools_rx = state.browser.native_manager().subscribe_devtools();
     let mut control_rx = state.browser.control_lock().subscribe_events();
     let browser_mgr = Arc::clone(&state.browser);
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
                 res = devtools_rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            for mapped in browser_mgr.map_devtools_event(&tab_id, ev) {
+                                if on_event.send(mapped).is_err() {
+                                    browser_mgr.remove_devtools_subscription_entry(subscription_id).await;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                res = native_devtools_rx.recv() => {
                     match res {
                         Ok(ev) => {
                             for mapped in browser_mgr.map_devtools_event(&tab_id, ev) {
@@ -7244,6 +7316,7 @@ fn main() {
             let mobile_link_mgr = mobile_link::MobileLinkManager::new(config_dir.clone());
             let remote_ws_mgr = remote_workspace::RemoteWorkspaceManager::new(config_dir.clone());
             let browser_mgr = browser::BrowserManager::new(config_dir.clone(), ssh_store.clone());
+            browser_mgr.attach_app_handle(app.handle().clone());
             let window_state_mgr = Arc::new(window_state::WindowStateManager::load(
                 config_dir.clone(),
             ));
@@ -7633,6 +7706,10 @@ fn main() {
             remote_workspace_get_handoff_snapshot,
             remote_workspace_save_handoff_snapshot,
             open_external_url,
+            browser_engine_status,
+            browser_engine_set,
+            browser_native_sync_bounds,
+            browser_native_open_devtools,
             browser_runtime_status,
             browser_runtime_install,
             browser_runtime_cancel_install,
