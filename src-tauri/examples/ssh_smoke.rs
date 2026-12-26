@@ -13,8 +13,15 @@ async fn main() -> anyhow::Result<()> {
     let target = store.resolve_target(&alias).await?;
     let custom_path = ls.custom_path(&alias).await?;
     let settings = store.get_settings().await?;
-    let remote =
-        Remote::connect_target(target, &ls, custom_path.as_deref(), settings.data_dir_mode).await?;
+    let ls_proxy = settings.effective_ls_proxy(&alias);
+    let remote = Remote::connect_target(
+        target,
+        &ls,
+        custom_path.as_deref(),
+        settings.effective_data_dir_mode(&alias),
+        &ls_proxy,
+    )
+    .await?;
     for _ in 0..40 {
         if let Some(url) = remote.oauth_url() {
             println!("OAuth: {url}");

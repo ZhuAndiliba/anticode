@@ -12,7 +12,22 @@ version=$4
 latest=$5
 custom_path=$6
 app_data_dir=${7:-antigravity}
-shift 7
+proxy_via_stdin=${8:-0}
+shift 8
+if [ "$proxy_via_stdin" = 1 ]; then
+    IFS= read -r agd_pmode || agd_pmode=
+    IFS= read -r agd_purl || agd_purl=
+    IFS= read -r agd_pnoproxy || agd_pnoproxy=
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AGY_LLM_GATEWAY_PROXY_URL
+    if [ "$agd_pmode" = direct ]; then
+        export NO_PROXY='*' no_proxy='*'
+    elif [ "$agd_pmode" = custom ] && [ -n "$agd_purl" ]; then
+        export HTTP_PROXY="$agd_purl" HTTPS_PROXY="$agd_purl" ALL_PROXY="$agd_purl" \
+               http_proxy="$agd_purl" https_proxy="$agd_purl" all_proxy="$agd_purl" \
+               NO_PROXY="$agd_pnoproxy" no_proxy="$agd_pnoproxy"
+    fi
+    unset agd_pmode agd_purl agd_pnoproxy
+fi
 marker="$base/installed-version"
 record_version() {
     mkdir -p "$base"

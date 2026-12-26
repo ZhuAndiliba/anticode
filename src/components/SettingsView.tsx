@@ -63,6 +63,8 @@ import {
   type HostSessionState,
   type KnownHostRecord,
   type LsInstallProgress,
+  type LsProxyConfig,
+  type LsProxyMode,
   type LsReleaseItem,
   type LsStatus,
   type OfficialConflict,
@@ -124,6 +126,13 @@ import {
   needsLocalLsSetup,
   resolveImportedMatchedVersion,
 } from "../lib/lsVersionView";
+import {
+  hostLsProxyConfig,
+  isLoopbackProxyUrl,
+  isLsProxyPendingRestart,
+  normalizeNoProxyList,
+  validateLsProxyUrl,
+} from "../lib/lsProxyView";
 import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import {
   captureOverlayTrigger,
@@ -376,6 +385,7 @@ export type SettingsViewProps = {
   onDisconnect: (alias: string) => Promise<void>;
   onStopConflict: (alias: string, conflict: OfficialConflict) => Promise<void>;
   onSetHostMode: (alias: string, mode: DataDirMode | "default", connectNow?: boolean) => Promise<void>;
+  onSetHostProxy?: (alias: string, config: LsProxyConfig) => Promise<void>;
   stoppingConflictHost?: string;
   onRefreshHosts: () => Promise<void>;
   onAddSshHost: () => void;
@@ -415,6 +425,20 @@ export function SettingsView(props: SettingsViewProps) {
     onAction?: () => void;
   } | null>(null);
   const [reconnectingHost, setReconnectingHost] = createSignal<string | null>(null);
+  const [restartingProxyHost, setRestartingProxyHost] = createSignal<string | null>(null);
+  const [proxyDrafts, setProxyDrafts] = createStore<
+    Record<
+      string,
+      {
+        mode?: LsProxyMode;
+        url?: string;
+        noProxy?: string;
+        advancedOpen?: boolean;
+        saving?: boolean;
+        error?: string;
+      }
+    >
+  >({});
   const [diagHostAlias, setDiagHostAlias] = createSignal(
     props.activeHost || props.hosts[0]?.alias || "local",
   );
@@ -722,6 +746,12 @@ export function SettingsView(props: SettingsViewProps) {
     },
   ]);
 
+  const hostLsProxyModeOptions = [
+    { value: "system", label: zh.clientProxyModeSystem },
+    { value: "direct", label: zh.clientProxyModeDirect },
+    { value: "custom", label: zh.clientProxyModeCustom },
+  ] as const;
+
   const selectedLsHost = createMemo(() => props.hosts.find((h) => h.alias === lsHostAlias()));
   const selectedLsStatus = createMemo(() => {
     const alias = lsHostAlias();
@@ -839,6 +869,60 @@ export function SettingsView(props: SettingsViewProps) {
     } finally {
       if (reconnectingHost() === alias) {
         setReconnectingHost(null);
+      }
+    }
+  }
+
+  async function saveHostProxyConfig(alias: string, config: LsProxyConfig) {
+    const key = hostKey(alias);
+    setProxyDrafts(key, { saving: true, error: "" });
+    try {
+      if (props.onSetHostProxy) {
+        await props.onSetHostProxy(alias, config);
+      } else {
+        const nextMap: Record<string, LsProxyConfig> = { ...(props.settings.hostLsProxies ?? {}) };
+        if (config.mode === "system" && !config.url?.trim() && !config.noProxy?.trim()) {
+          delete nextMap[alias];
+        } else {
+          nextMap[alias] = config;
+        }
+        await updateSettings({ hostLsProxies: nextMap });
+      }
+      setProxyDrafts(key, {
+        mode: config.mode,
+        url: config.url ?? "",
+        noProxy: config.noProxy ?? "",
+        saving: false,
+        error: "",
+      });
+    } catch (err) {
+      setProxyDrafts(key, {
+        saving: false,
+        error: zh.clientProxySaveFailed(String(err)),
+      });
+    }
+  }
+
+  async function restartHostLsForProxy(alias: string) {
+    if (restartingProxyHost() === alias) return;
+    if ((props.activeStreamCount ?? 0) > 0) {
+      const confirmed = await askConfirm({
+        title: zh.clientProxyRestartStreamConfirmTitle,
+        message: zh.clientProxyRestartStreamConfirmMessage,
+        confirmLabel: zh.clientProxyRestartStreamConfirmAction,
+        tone: "default",
+      });
+      if (!confirmed) return;
+    }
+    setRestartingProxyHost(alias);
+    try {
+      await invoke("restart_ls_smoothly", { host: alias, force: true });
+      await props.onLsRestarted?.(alias);
+    } catch (err) {
+      showNotice("error", zh.clientProxyRestartFailed(String(err)));
+    } finally {
+      if (restartingProxyHost() === alias) {
+        setRestartingProxyHost(null);
       }
     }
   }
@@ -2000,6 +2084,264 @@ export function SettingsView(props: SettingsViewProps) {
                                       {isReconnecting()
                                         ? zh.clientModeReconnecting
                                         : zh.clientModeReconnectNow}
+                                    </button>
+                                  </div>
+                                </Show>
+                              </div>
+                            );
+                          })()}
+
+                          {(() => {
+                            const savedProxy = () => hostLsProxyConfig(props.settings, host.alias);
+                            const draft = () => proxyDrafts[key];
+                            const uiMode = (): LsProxyMode => draft()?.mode ?? savedProxy().mode;
+                            const draftUrl = () => draft()?.url ?? savedProxy().url ?? "";
+                            const draftNoProxy = () => draft()?.noProxy ?? savedProxy().noProxy ?? "";
+                            const isSavingProxy = () => Boolean(draft()?.saving);
+                            const isAdvancedOpen = () =>
+                              draft()?.advancedOpen !== undefined
+                                ? Boolean(draft()?.advancedOpen)
+                                : draftNoProxy().trim().length > 0;
+                            const urlCheck = createMemo(() => validateLsProxyUrl(draftUrl()));
+                            const isCustomDirty = () => {
+                              const saved = savedProxy();
+                              if (saved.mode !== "custom") return true;
+                              return (
+                                (saved.url ?? "") !== draftUrl().trim() ||
+                                (saved.noProxy ?? "") !== normalizeNoProxyList(draftNoProxy())
+                              );
+                            };
+                            const pendingProxyRestart = () =>
+                              isLsProxyPendingRestart(phase(), sess().lsProxy, savedProxy());
+                            const isRestartingProxy = () => restartingProxyHost() === host.alias;
+                            const showWslLoopbackHint = () =>
+                              host.kind === "wsl" &&
+                              uiMode() === "custom" &&
+                              isLoopbackProxyUrl(draftUrl());
+
+                            const handleSelectProxyMode = (nextMode: LsProxyMode) => {
+                              const currentUrl = draftUrl().trim();
+                              const currentNoProxy = normalizeNoProxyList(draftNoProxy());
+                              if (nextMode === "custom") {
+                                setProxyDrafts(key, {
+                                  mode: "custom",
+                                  url: draftUrl(),
+                                  noProxy: draftNoProxy(),
+                                  error: "",
+                                });
+                                if (validateLsProxyUrl(currentUrl).valid) {
+                                  void saveHostProxyConfig(host.alias, {
+                                    mode: "custom",
+                                    url: currentUrl,
+                                    noProxy: currentNoProxy,
+                                  });
+                                }
+                                return;
+                              }
+                              setProxyDrafts(key, {
+                                mode: nextMode,
+                                url: draftUrl(),
+                                noProxy: draftNoProxy(),
+                                error: "",
+                              });
+                              void saveHostProxyConfig(host.alias, {
+                                mode: nextMode,
+                                url: currentUrl,
+                                noProxy: currentNoProxy,
+                              });
+                            };
+
+                            const handleSaveCustomProxy = () => {
+                              const check = validateLsProxyUrl(draftUrl());
+                              if (!check.valid) {
+                                setProxyDrafts(key, {
+                                  error:
+                                    check.reason === "empty"
+                                      ? zh.clientProxyUrlEmpty
+                                      : zh.clientProxyUrlInvalid,
+                                });
+                                return;
+                              }
+                              const cleanedNoProxy = normalizeNoProxyList(draftNoProxy());
+                              void saveHostProxyConfig(host.alias, {
+                                mode: "custom",
+                                url: check.trimmed,
+                                noProxy: cleanedNoProxy,
+                              });
+                            };
+
+                            return (
+                              <div class="client-mode-block">
+                                <div class="client-mode-row">
+                                  <span class="client-mode-label">{zh.clientProxyLabel}</span>
+                                  <CustomSelect
+                                    class="client-mode-select"
+                                    compact
+                                    ariaLabel={zh.clientProxyAria(host.label)}
+                                    value={uiMode()}
+                                    options={hostLsProxyModeOptions}
+                                    disabled={isSavingProxy()}
+                                    onChange={(value) => handleSelectProxyMode(value as LsProxyMode)}
+                                  />
+                                  <span
+                                    class="client-mode-pill"
+                                    classList={{
+                                      "is-muted": uiMode() === "system",
+                                      "is-direct": uiMode() === "direct",
+                                    }}
+                                  >
+                                    {uiMode() === "system"
+                                      ? zh.clientProxyPillSystem
+                                      : uiMode() === "direct"
+                                        ? zh.clientProxyPillDirect
+                                        : zh.clientProxyPillCustom}
+                                  </span>
+                                </div>
+
+                                <Show when={uiMode() === "custom"}>
+                                  <div class="client-proxy-editor">
+                                    <div class="client-proxy-input-row">
+                                      <input
+                                        type="text"
+                                        class="client-proxy-input"
+                                        classList={{
+                                          "is-invalid":
+                                            draftUrl().trim().length > 0 && !urlCheck().valid,
+                                        }}
+                                        aria-label={zh.clientProxyUrlAria(host.label)}
+                                        placeholder={zh.clientProxyUrlPlaceholder}
+                                        value={draftUrl()}
+                                        disabled={isSavingProxy()}
+                                        onInput={(e) =>
+                                          setProxyDrafts(key, {
+                                            mode: "custom",
+                                            url: e.currentTarget.value,
+                                            error: "",
+                                          })
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter" && !isCompositionKey(e)) {
+                                            e.preventDefault();
+                                            handleSaveCustomProxy();
+                                          }
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        class={isCustomDirty() ? "primary compact" : "secondary compact"}
+                                        disabled={isSavingProxy() || !isCustomDirty()}
+                                        onClick={handleSaveCustomProxy}
+                                      >
+                                        {commonText.save}
+                                      </button>
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      class="client-proxy-advanced-toggle"
+                                      aria-expanded={isAdvancedOpen()}
+                                      onClick={() =>
+                                        setProxyDrafts(key, {
+                                          advancedOpen: !isAdvancedOpen(),
+                                        })
+                                      }
+                                    >
+                                      <Show
+                                        when={isAdvancedOpen()}
+                                        fallback={<ChevronRight size={ICON_SIZE.xs} />}
+                                      >
+                                        <ChevronDown size={ICON_SIZE.xs} />
+                                      </Show>
+                                      <span>{zh.clientProxyNoProxyToggle}</span>
+                                    </button>
+
+                                    <Show when={isAdvancedOpen()}>
+                                      <input
+                                        type="text"
+                                        class="client-proxy-input"
+                                        aria-label={zh.clientProxyNoProxyAria(host.label)}
+                                        placeholder={zh.clientProxyNoProxyPlaceholder}
+                                        value={draftNoProxy()}
+                                        disabled={isSavingProxy()}
+                                        onInput={(e) =>
+                                          setProxyDrafts(key, {
+                                            mode: "custom",
+                                            noProxy: e.currentTarget.value,
+                                            error: "",
+                                          })
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter" && !isCompositionKey(e)) {
+                                            e.preventDefault();
+                                            handleSaveCustomProxy();
+                                          }
+                                        }}
+                                      />
+                                    </Show>
+
+                                    <Show when={draft()?.error}>
+                                      {(err) => (
+                                        <p class="client-proxy-error" role="alert">
+                                          {err()}
+                                        </p>
+                                      )}
+                                    </Show>
+                                    <Show
+                                      when={
+                                        !draft()?.error &&
+                                        draftUrl().trim().length > 0 &&
+                                        !urlCheck().valid
+                                      }
+                                    >
+                                      <p class="client-proxy-error" role="alert">
+                                        {zh.clientProxyUrlInvalid}
+                                      </p>
+                                    </Show>
+                                    <Show when={showWslLoopbackHint()}>
+                                      <p class="client-proxy-warn">{zh.clientProxyWslLoopbackHint}</p>
+                                    </Show>
+                                  </div>
+                                </Show>
+
+                                <p class="client-mode-desc">
+                                  {uiMode() === "system"
+                                    ? zh.clientProxyModeSystemDesc
+                                    : uiMode() === "direct"
+                                      ? zh.clientProxyModeDirectDesc
+                                      : zh.clientProxyModeCustomDesc}
+                                </p>
+
+                                <Show when={uiMode() !== "custom" && draft()?.error}>
+                                  {(err) => (
+                                    <p class="client-proxy-error" role="alert">
+                                      {err()}
+                                    </p>
+                                  )}
+                                </Show>
+
+                                <Show when={pendingProxyRestart()}>
+                                  <div class="client-reconnect-bar" role="status">
+                                    <span class="client-reconnect-text">
+                                      <AlertTriangle size={ICON_SIZE.xs} />
+                                      {zh.clientProxyPendingRestart}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="secondary compact"
+                                      disabled={
+                                        isRestartingProxy() ||
+                                        reconnectingHost() === host.alias ||
+                                        isBusyConnecting()
+                                      }
+                                      onClick={() => void restartHostLsForProxy(host.alias)}
+                                    >
+                                      <RefreshCw
+                                        size={ICON_SIZE.xs}
+                                        classList={{ spin: isRestartingProxy() }}
+                                      />
+                                      {isRestartingProxy()
+                                        ? zh.clientProxyRestarting
+                                        : zh.clientProxyRestartNow}
                                     </button>
                                   </div>
                                 </Show>

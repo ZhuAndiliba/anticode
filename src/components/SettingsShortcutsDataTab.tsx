@@ -17,6 +17,7 @@ import {
   type CacheClearResult,
   type StorageStats,
 } from "../types";
+import { redactSettingsForExport } from "../lib/lsProxyView";
 import { askConfirm } from "./ConfirmDialog";
 import { Button, ICON_SIZE } from "./ui";
 import { commonText, settingsShortcutsDataTabText as zh } from "../locales/zh-CN";
@@ -190,7 +191,7 @@ export function SettingsShortcutsDataTab(props: SettingsShortcutsDataTabProps) {
       schema: "antigravity-desktop-settings-v1",
       exportedAt: new Date().toISOString(),
       note: zh.payloadNote,
-      settings: props.settings,
+      settings: redactSettingsForExport(props.settings),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json;charset=utf-8",

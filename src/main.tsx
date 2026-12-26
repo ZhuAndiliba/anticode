@@ -327,6 +327,7 @@ import {
   type BtwSideThread,
   type ConversationSummary,
   type DataDirMode,
+  type LsProxyConfig,
   type EditResendResult,
   type ErrorDiagnosis,
   type ForkResult,
@@ -4316,6 +4317,7 @@ function App() {
       conflict: null,
       runtimeConflict: null,
       dataDirMode: undefined,
+      lsProxy: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
       upgrading: false,
@@ -5235,6 +5237,7 @@ function App() {
       models: undefined,
       model: undefined,
       dataDirMode: undefined,
+      lsProxy: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
     });
@@ -5296,6 +5299,20 @@ function App() {
       setSessions(hostKey(host), "conflict", null);
       await connect(host);
     }
+  }
+
+  async function setHostLsProxy(host: string, config: LsProxyConfig) {
+    const currentSettings = settings();
+    const nextMap: Record<string, LsProxyConfig> = { ...(currentSettings.hostLsProxies ?? {}) };
+    if (config.mode === "system" && !config.url?.trim() && !config.noProxy?.trim()) {
+      delete nextMap[host];
+    } else {
+      nextMap[host] = config;
+    }
+    const saved = await invoke<AppSettings>("save_app_settings", {
+      settings: normalizeAppSettings({ ...currentSettings, hostLsProxies: nextMap }),
+    });
+    setSettings(normalizeAppSettings(saved));
   }
 
   async function upgradeLanguageServer(host: string) {
@@ -8957,6 +8974,7 @@ function App() {
                   onDisconnect={(alias) => disconnect(alias)}
                   onStopConflict={(alias, conflict) => stopOfficialConflictAndConnect(alias, conflict)}
                   onSetHostMode={(alias, mode, connectNow) => setHostDataDirMode(alias, mode, connectNow)}
+                  onSetHostProxy={(alias, config) => setHostLsProxy(alias, config)}
                   stoppingConflictHost={stoppingConflictHost()}
                   onRefreshHosts={refresh}
                   onAddSshHost={openAddSshModal}

@@ -70,6 +70,285 @@ impl DataDirMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LsProxyMode {
+    #[default]
+    System,
+    Direct,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LsProxyConfig {
+    pub mode: LsProxyMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_proxy: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LsProxyRuntimeState {
+    pub mode: LsProxyMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_proxy: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LsProxyEnvPlan {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+}
+
+const LOOPBACK_NO_PROXY_ENTRIES: [&str; 4] = ["127.0.0.1", "localhost", "::1", ".localhost"];
+
+const MANAGED_PROXY_ENV_KEYS: [&str; 9] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "AGY_LLM_GATEWAY_PROXY_URL",
+];
+
+pub fn validate_ls_proxy_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("独立代理地址不能为空。");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("代理地址不能包含空格或控制字符。");
+    }
+    if trimmed.chars().count() > 512 {
+        bail!("代理地址过长（最多 512 个字符）。");
+    }
+    let parsed = url::Url::parse(trimmed).context("代理地址不是合法 URL。")?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        bail!("代理协议仅支持 http://、https://、socks5:// 或 socks5h://。");
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        bail!("代理地址缺少主机名。");
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn normalize_no_proxy_list(raw: &str) -> String {
+    let cleaned = sanitize_single_line_setting(raw, 1024);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for token in cleaned.split(|c: char| c == ',' || c.is_whitespace()) {
+        let item = token.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let key = item.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(item.to_owned());
+        }
+    }
+    out.join(",")
+}
+
+pub fn merge_no_proxy_with_loopback(raw: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in LOOPBACK_NO_PROXY_ENTRIES {
+        seen.insert(item.to_ascii_lowercase());
+        out.push(item.to_owned());
+    }
+    let user = normalize_no_proxy_list(raw);
+    if !user.is_empty() {
+        for item in user.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out.join(",")
+}
+
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+            let mut rendered: String = parsed.into();
+            // Keep canonical non-trailing-slash style if input had no path
+            if !trimmed.ends_with('/')
+                && let Some(stripped) = rendered.strip_suffix('/')
+                && url::Url::parse(stripped).is_ok()
+            {
+                rendered = stripped.to_owned();
+            }
+            return rendered;
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((userinfo, host_part)) = rest.rsplit_once('@')
+    {
+        if let Some((user, _)) = userinfo.split_once(':') {
+            return format!("{scheme}://{user}:***@{host_part}");
+        }
+        return format!("{scheme}://***@{host_part}");
+    }
+    trimmed.to_owned()
+}
+
+fn fnv1a64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+impl LsProxyConfig {
+    pub fn sanitize(&mut self) {
+        self.url = sanitize_single_line_setting(&self.url, 512);
+        self.no_proxy = normalize_no_proxy_list(&self.no_proxy);
+    }
+
+    pub fn is_empty_default(&self) -> bool {
+        self.mode == LsProxyMode::System && self.url.is_empty() && self.no_proxy.is_empty()
+    }
+
+    /// Returns the effective proxy mode & values actually applied when spawning LS or downloading.
+    /// If `Custom` has an invalid/empty URL (e.g. from hand-edited JSON), falls back safely to `System`.
+    pub fn effective(&self) -> Self {
+        match self.mode {
+            LsProxyMode::System => Self {
+                mode: LsProxyMode::System,
+                url: String::new(),
+                no_proxy: String::new(),
+            },
+            LsProxyMode::Direct => Self {
+                mode: LsProxyMode::Direct,
+                url: String::new(),
+                no_proxy: String::new(),
+            },
+            LsProxyMode::Custom => match validate_ls_proxy_url(&self.url) {
+                Ok(valid_url) => Self {
+                    mode: LsProxyMode::Custom,
+                    url: valid_url,
+                    no_proxy: normalize_no_proxy_list(&self.no_proxy),
+                },
+                Err(_) => Self {
+                    mode: LsProxyMode::System,
+                    url: String::new(),
+                    no_proxy: String::new(),
+                },
+            },
+        }
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let eff = self.effective();
+        let canonical = match eff.mode {
+            LsProxyMode::System => "system".to_owned(),
+            LsProxyMode::Direct => "direct".to_owned(),
+            LsProxyMode::Custom => format!("custom\n{}\n{}", eff.url, eff.no_proxy),
+        };
+        fnv1a64_hex(&canonical)
+    }
+
+    pub fn runtime_state(&self) -> LsProxyRuntimeState {
+        let eff = self.effective();
+        LsProxyRuntimeState {
+            mode: eff.mode,
+            display_url: match eff.mode {
+                LsProxyMode::Custom => redact_proxy_url(&eff.url),
+                _ => String::new(),
+            },
+            no_proxy: match eff.mode {
+                LsProxyMode::Custom => eff.no_proxy.clone(),
+                _ => String::new(),
+            },
+            fingerprint: self.fingerprint(),
+        }
+    }
+
+    pub fn env_plan(&self) -> LsProxyEnvPlan {
+        let eff = self.effective();
+        match eff.mode {
+            LsProxyMode::System => LsProxyEnvPlan::default(),
+            LsProxyMode::Direct => LsProxyEnvPlan {
+                unset: MANAGED_PROXY_ENV_KEYS
+                    .iter()
+                    .filter(|&&k| !k.eq_ignore_ascii_case("NO_PROXY"))
+                    .map(|&k| k.to_owned())
+                    .collect(),
+                set: vec![
+                    ("NO_PROXY".to_owned(), "*".to_owned()),
+                    ("no_proxy".to_owned(), "*".to_owned()),
+                ],
+            },
+            LsProxyMode::Custom => {
+                let merged_no_proxy = merge_no_proxy_with_loopback(&eff.no_proxy);
+                LsProxyEnvPlan {
+                    unset: vec!["AGY_LLM_GATEWAY_PROXY_URL".to_owned()],
+                    set: vec![
+                        ("HTTP_PROXY".to_owned(), eff.url.clone()),
+                        ("HTTPS_PROXY".to_owned(), eff.url.clone()),
+                        ("ALL_PROXY".to_owned(), eff.url.clone()),
+                        ("http_proxy".to_owned(), eff.url.clone()),
+                        ("https_proxy".to_owned(), eff.url.clone()),
+                        ("all_proxy".to_owned(), eff.url),
+                        ("NO_PROXY".to_owned(), merged_no_proxy.clone()),
+                        ("no_proxy".to_owned(), merged_no_proxy),
+                    ],
+                }
+            }
+        }
+    }
+
+    /// Encodes the proxy override as a 3-line POSIX `sh` stdin control payload
+    /// (`mode\nurl\nno_proxy\n`) so WSL2/SSH can apply proxy env without exposing
+    /// credentials in remote `ps` argv or relying on `WSLENV`/`SendEnv`.
+    /// Returns `None` for `System` mode (no stdin header read/written).
+    pub fn stdin_control_payload(&self) -> Option<Vec<u8>> {
+        let eff = self.effective();
+        match eff.mode {
+            LsProxyMode::System => None,
+            LsProxyMode::Direct => Some(b"direct\n\n*\n".to_vec()),
+            LsProxyMode::Custom => {
+                let merged_no_proxy = merge_no_proxy_with_loopback(&eff.no_proxy);
+                Some(format!("custom\n{}\n{}\n", eff.url, merged_no_proxy).into_bytes())
+            }
+        }
+    }
+
+    pub fn log_summary(&self) -> String {
+        let eff = self.effective();
+        match eff.mode {
+            LsProxyMode::System => "system".to_owned(),
+            LsProxyMode::Direct => "direct".to_owned(),
+            LsProxyMode::Custom => format!("custom({})", redact_proxy_url(&eff.url)),
+        }
+    }
+}
+
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
@@ -194,6 +473,8 @@ pub struct AppSettings {
     pub data_dir_mode: DataDirMode,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub host_data_dir_modes: BTreeMap<String, DataDirMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_ls_proxies: BTreeMap<String, LsProxyConfig>,
     pub hidden_projects: BTreeMap<String, Vec<String>>,
     pub pinned_projects: BTreeMap<String, Vec<String>>,
     pub project_aliases: BTreeMap<String, BTreeMap<String, String>>,
@@ -542,6 +823,24 @@ impl AppSettings {
             .unwrap_or(self.data_dir_mode)
     }
 
+    pub fn effective_ls_proxy(&self, host: &str) -> LsProxyConfig {
+        self.host_ls_proxies
+            .get(host)
+            .cloned()
+            .unwrap_or_default()
+            .effective()
+    }
+
+    pub fn validate_for_save(&self) -> Result<()> {
+        for (host, cfg) in &self.host_ls_proxies {
+            if cfg.mode == LsProxyMode::Custom {
+                validate_ls_proxy_url(&cfg.url)
+                    .with_context(|| format!("宿主 '{host}' 的独立代理地址无效"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_project_hidden(&self, host: &str, path: &str) -> bool {
         let host = host.trim();
         let target_key = normalize_project_path_key(path);
@@ -599,6 +898,17 @@ impl AppSettings {
             .filter_map(|(k, v)| {
                 let k = k.trim();
                 (!k.is_empty()).then(|| (k.to_owned(), v))
+            })
+            .collect();
+        self.host_ls_proxies = std::mem::take(&mut self.host_ls_proxies)
+            .into_iter()
+            .filter_map(|(k, mut v)| {
+                let k = k.trim();
+                if k.is_empty() {
+                    return None;
+                }
+                v.sanitize();
+                (!v.is_empty_default()).then(|| (k.to_owned(), v))
             })
             .collect();
         self.hidden_projects = sanitize_project_list_map(std::mem::take(&mut self.hidden_projects));
@@ -677,6 +987,7 @@ impl Default for AppSettings {
             default_target: LOCAL_ALIAS.to_owned(),
             data_dir_mode: DataDirMode::Shared,
             host_data_dir_modes: BTreeMap::new(),
+            host_ls_proxies: BTreeMap::new(),
             hidden_projects: BTreeMap::new(),
             pinned_projects: BTreeMap::new(),
             project_aliases: BTreeMap::new(),
@@ -1613,6 +1924,7 @@ impl SshStore {
     pub async fn save_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
         let _guard = self.io_lock.lock().await;
         settings.sanitize();
+        settings.validate_for_save()?;
         let bytes = serde_json::to_vec_pretty(&settings)?;
         write_atomic(&self.settings_path(), &bytes, 0o644, false).await?;
         Ok(settings)
@@ -1625,8 +1937,33 @@ impl SshStore {
     ) -> Result<()> {
         let _guard = self.io_lock.lock().await;
         let mut settings = self.read_settings_unlocked().await?;
+        let mut changed = false;
         if settings.default_target == old_target {
             settings.default_target = new_target.to_owned();
+            changed = true;
+        }
+        if old_target != new_target && new_target != LOCAL_ALIAS {
+            if let Some(mode) = settings.host_data_dir_modes.remove(old_target) {
+                settings
+                    .host_data_dir_modes
+                    .insert(new_target.to_owned(), mode);
+                changed = true;
+            }
+            if let Some(proxy) = settings.host_ls_proxies.remove(old_target) {
+                settings
+                    .host_ls_proxies
+                    .insert(new_target.to_owned(), proxy);
+                changed = true;
+            }
+        } else if new_target == LOCAL_ALIAS && old_target != LOCAL_ALIAS {
+            if settings.host_data_dir_modes.remove(old_target).is_some() {
+                changed = true;
+            }
+            if settings.host_ls_proxies.remove(old_target).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
             let bytes = serde_json::to_vec_pretty(&settings)?;
             write_atomic(&self.settings_path(), &bytes, 0o644, false).await?;
         }
@@ -2821,6 +3158,14 @@ mod tests {
             default_target: "wsl:Ubuntu-24.04".into(),
             data_dir_mode: DataDirMode::Isolated,
             host_data_dir_modes: BTreeMap::from([("local".into(), DataDirMode::Shared)]),
+            host_ls_proxies: BTreeMap::from([(
+                "local".into(),
+                LsProxyConfig {
+                    mode: LsProxyMode::Custom,
+                    url: "http://127.0.0.1:7890".into(),
+                    no_proxy: "internal.corp".into(),
+                },
+            )]),
             hidden_projects: BTreeMap::from([(
                 "local".into(),
                 vec![r"C:\Users\Alice\Secret".into()],
@@ -3492,5 +3837,150 @@ mod tests {
         s.notification_sound = "NONE".into();
         s.sanitize();
         assert_eq!(s.notification_sound, "none");
+    }
+
+    #[tokio::test]
+    async fn ls_proxy_config_validation_env_plan_redaction_and_host_migration() {
+        assert_eq!(
+            validate_ls_proxy_url("  http://127.0.0.1:7890  ").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            validate_ls_proxy_url("socks5h://u:p@127.0.0.1:7891").unwrap(),
+            "socks5h://u:p@127.0.0.1:7891"
+        );
+        assert!(validate_ls_proxy_url("").is_err());
+        assert!(validate_ls_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_ls_proxy_url("http://127.0.0.1:7890 bad").is_err());
+        assert!(validate_ls_proxy_url("http://127.0.0.1:7890\nfoo").is_err());
+
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@127.0.0.1:7890"),
+            "http://alice:***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5h://bob:p@ss@proxy.local:1080"),
+            "socks5h://bob:***@proxy.local:1080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+
+        assert_eq!(
+            merge_no_proxy_with_loopback(" *.corp.local , localhost, 10.0.0.0/8, *.CORP.LOCAL "),
+            "127.0.0.1,localhost,::1,.localhost,*.corp.local,10.0.0.0/8"
+        );
+
+        let sys_cfg = LsProxyConfig::default();
+        assert!(sys_cfg.env_plan().set.is_empty());
+        assert!(sys_cfg.env_plan().unset.is_empty());
+        assert!(sys_cfg.stdin_control_payload().is_none());
+
+        let direct_cfg = LsProxyConfig {
+            mode: LsProxyMode::Direct,
+            url: String::new(),
+            no_proxy: String::new(),
+        };
+        let direct_plan = direct_cfg.env_plan();
+        assert!(direct_plan.unset.contains(&"HTTP_PROXY".to_owned()));
+        assert!(direct_plan.unset.contains(&"HTTPS_PROXY".to_owned()));
+        assert!(direct_plan.unset.contains(&"ALL_PROXY".to_owned()));
+        assert!(direct_plan.unset.contains(&"AGY_LLM_GATEWAY_PROXY_URL".to_owned()));
+        assert!(direct_plan.set.contains(&("NO_PROXY".to_owned(), "*".to_owned())));
+        assert!(direct_plan.set.contains(&("no_proxy".to_owned(), "*".to_owned())));
+        assert_eq!(
+            direct_cfg.stdin_control_payload().as_deref(),
+            Some(&b"direct\n\n*\n"[..])
+        );
+
+        let custom_cfg = LsProxyConfig {
+            mode: LsProxyMode::Custom,
+            url: "socks5h://u:secret@127.0.0.1:7891".into(),
+            no_proxy: "internal.corp".into(),
+        };
+        let custom_plan = custom_cfg.env_plan();
+        assert!(custom_plan.unset.contains(&"AGY_LLM_GATEWAY_PROXY_URL".to_owned()));
+        assert!(custom_plan.set.contains(&(
+            "HTTPS_PROXY".to_owned(),
+            "socks5h://u:secret@127.0.0.1:7891".to_owned()
+        )));
+        assert!(custom_plan.set.contains(&(
+            "NO_PROXY".to_owned(),
+            "127.0.0.1,localhost,::1,.localhost,internal.corp".to_owned()
+        )));
+        let rt = custom_cfg.runtime_state();
+        assert_eq!(rt.mode, LsProxyMode::Custom);
+        assert_eq!(rt.display_url, "socks5h://u:***@127.0.0.1:7891");
+        assert!(!rt.display_url.contains("secret"));
+        assert_eq!(
+            custom_cfg.log_summary(),
+            "custom(socks5h://u:***@127.0.0.1:7891)"
+        );
+
+        // Changing only password must change fingerprint while display_url stays redacted
+        let custom_cfg2 = LsProxyConfig {
+            mode: LsProxyMode::Custom,
+            url: "socks5h://u:secret2@127.0.0.1:7891".into(),
+            no_proxy: "internal.corp".into(),
+        };
+        assert_ne!(custom_cfg.fingerprint(), custom_cfg2.fingerprint());
+        assert_eq!(
+            custom_cfg.runtime_state().display_url,
+            custom_cfg2.runtime_state().display_url
+        );
+
+        // Cross-language FNV-1a vectors match src/lib/lsProxyView.ts
+        assert_eq!(sys_cfg.fingerprint(), "bfb559c71c56b4fc");
+        assert_eq!(direct_cfg.fingerprint(), "1ef2d34570fda3fc");
+        assert_eq!(
+            LsProxyConfig {
+                mode: LsProxyMode::Custom,
+                url: "http://127.0.0.1:7890".into(),
+                no_proxy: "internal.corp".into(),
+            }
+            .fingerprint(),
+            "b9a751138b88a96c"
+        );
+
+        // Store validation & host alias rename migration
+        let dir = std::env::temp_dir().join(format!("anticode-ls-proxy-test-{}", Uuid::new_v4()));
+        let store = SshStore::new(dir.clone());
+        let mut invalid = AppSettings::default();
+        invalid.host_ls_proxies.insert(
+            "local".into(),
+            LsProxyConfig {
+                mode: LsProxyMode::Custom,
+                url: "not-a-valid-url".into(),
+                no_proxy: String::new(),
+            },
+        );
+        assert!(store.save_settings(invalid).await.is_err());
+
+        let mut valid = AppSettings::default();
+        valid.default_target = "old-box".into();
+        valid.host_ls_proxies.insert("old-box".into(), custom_cfg.clone());
+        let saved = store.save_settings(valid).await.unwrap();
+        assert_eq!(saved.effective_ls_proxy("old-box"), custom_cfg);
+
+        store
+            .update_default_target_if_matches("old-box", "new-box")
+            .await
+            .unwrap();
+        let migrated = store.get_settings().await.unwrap();
+        assert_eq!(migrated.default_target, "new-box");
+        assert_eq!(migrated.effective_ls_proxy("old-box").mode, LsProxyMode::System);
+        assert_eq!(migrated.effective_ls_proxy("new-box"), custom_cfg);
+
+        // Deleting host migrates default_target back to local and removes host override
+        store
+            .update_default_target_if_matches("new-box", LOCAL_ALIAS)
+            .await
+            .unwrap();
+        let cleaned = store.get_settings().await.unwrap();
+        assert_eq!(cleaned.default_target, LOCAL_ALIAS);
+        assert!(!cleaned.host_ls_proxies.contains_key("new-box"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

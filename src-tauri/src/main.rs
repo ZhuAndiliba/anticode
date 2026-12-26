@@ -276,6 +276,7 @@ struct HostReadiness {
     language_server_version: String,
     language_server_update: Option<&'static str>,
     data_dir_mode: ssh::DataDirMode,
+    ls_proxy: ssh::LsProxyRuntimeState,
     issue: Option<HostReadinessIssue>,
 }
 
@@ -288,6 +289,7 @@ impl HostReadiness {
             language_server_version: version,
             language_server_update: update,
             data_dir_mode: remote.data_dir_mode(),
+            ls_proxy: remote.ls_proxy_runtime_state(),
             phase,
             files_ready,
             issue: None,
@@ -889,8 +891,20 @@ async fn ls_status(state: State<'_, AppState>, host: String) -> CommandResult<ls
 }
 
 #[tauri::command]
-async fn ls_fetch_official_releases() -> CommandResult<Vec<ls::LsReleaseItem>> {
-    Box::pin(ls::fetch_official_releases()).await.map_err(error)
+async fn ls_fetch_official_releases(
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<ls::LsReleaseItem>> {
+    Box::pin(async {
+        let proxy = state
+            .ssh
+            .get_settings()
+            .await
+            .map(|s| s.effective_ls_proxy(ssh::LOCAL_ALIAS))
+            .unwrap_or_default();
+        ls::fetch_official_releases(&proxy).await
+    })
+    .await
+    .map_err(error)
 }
 
 #[tauri::command]
@@ -904,12 +918,19 @@ async fn ls_install(
     Box::pin(async {
         logging::info(&format!("ls_install host={host} version={version}"));
         let target = state.ssh.resolve_target(&host).await?;
+        let proxy = state
+            .ssh
+            .get_settings()
+            .await
+            .map(|s| s.effective_ls_proxy(&host))
+            .unwrap_or_default();
         state
             .ls
             .install(
                 &target,
                 &version,
                 execution_id.as_deref(),
+                &proxy,
                 move |progress| {
                     let _ = on_progress.send(progress);
                 },
@@ -980,6 +1001,13 @@ async fn switch_connected_version(
 
     let prev_version = previous.remote.version().to_owned();
     let prev_mode = previous.remote.data_dir_mode();
+    let prev_proxy = previous.remote.ls_proxy().clone();
+    let next_proxy = state
+        .ssh
+        .get_settings()
+        .await
+        .map(|s| s.effective_ls_proxy(host))
+        .unwrap_or_else(|_| prev_proxy.clone());
     let prev_custom_path = state.ls.custom_path(host).await.ok().flatten();
     let mut stopping = false;
 
@@ -996,6 +1024,7 @@ async fn switch_connected_version(
             target_version,
             None,
             prev_mode,
+            &next_proxy,
         )
         .await?;
 
@@ -1065,6 +1094,7 @@ async fn switch_connected_version(
                     rollback_ver,
                     prev_custom_path.as_deref(),
                     prev_mode,
+                    &prev_proxy,
                 )
                 .await
                 .ok()
@@ -1505,8 +1535,21 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         (target, endpoint)
     };
     let custom_path = state.ls.custom_path(host).await.ok().flatten();
+    let ls_proxy = state
+        .ssh
+        .get_settings()
+        .await
+        .map(|s| s.effective_ls_proxy(host))
+        .unwrap_or_default();
     let target_for_browser = target.clone();
-    let result = Remote::connect_target(target, &state.ls, custom_path.as_deref(), mode).await;
+    let result = Remote::connect_target(
+        target,
+        &state.ls,
+        custom_path.as_deref(),
+        mode,
+        &ls_proxy,
+    )
+    .await;
     let opened_session = {
         let mut hosts = state.hosts.lock().await;
         if !hosts
@@ -1518,9 +1561,10 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         match result {
             Ok(remote) => {
                 logging::info(&format!(
-                    "connect ok host={host} ls_version={} mode={:?}",
+                    "connect ok host={host} ls_version={} mode={:?} proxy={}",
                     remote.version(),
-                    remote.data_dir_mode()
+                    remote.data_dir_mode(),
+                    remote.ls_proxy().log_summary()
                 ));
                 let sess = Arc::new(HostSession::new(remote, false));
                 hosts.insert(

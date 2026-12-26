@@ -22,8 +22,17 @@ import {
   type BrowserMirrorMode,
   type BrowserRuntimeStatusLike,
 } from "./lib/browserRuntimeView";
+import {
+  normalizeHostLsProxies,
+  type LsProxyConfig,
+  type LsProxyMode,
+  type LsProxyRuntimeState,
+} from "./lib/lsProxyView";
 export type {
   BrowserMirrorMode,
+  LsProxyConfig,
+  LsProxyMode,
+  LsProxyRuntimeState,
   NotificationEvents,
   NotificationWhen,
   ReplySuggestionSource,
@@ -62,6 +71,7 @@ export type AppSettings = {
   defaultTarget: string;
   dataDirMode: DataDirMode;
   hostDataDirModes?: Record<string, DataDirMode>;
+  hostLsProxies?: Record<string, LsProxyConfig>;
   hiddenProjects?: Record<string, string[]>;
   pinnedProjects?: Record<string, string[]>;
   projectAliases?: Record<string, Record<string, string>>;
@@ -111,6 +121,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultTarget: "local",
   dataDirMode: "shared",
   hostDataDirModes: {},
+  hostLsProxies: {},
   hiddenProjects: {},
   pinnedProjects: {},
   projectAliases: {},
@@ -163,6 +174,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
       ? raw.browserDownloadProxy.trim()
       : "",
     hostDataDirModes: { ...(raw?.hostDataDirModes ?? {}) },
+    hostLsProxies: normalizeHostLsProxies(raw?.hostLsProxies),
     hiddenProjects: { ...(raw?.hiddenProjects ?? {}) },
     pinnedProjects: { ...(raw?.pinnedProjects ?? {}) },
     projectAliases: { ...(raw?.projectAliases ?? {}) },
@@ -409,6 +421,7 @@ export type HostReadiness = {
   languageServerVersion: string;
   languageServerUpdate: string | null;
   dataDirMode?: DataDirMode;
+  lsProxy?: LsProxyRuntimeState;
   issue: "httpsUnavailable" | "notSignedIn" | "modelCatalog" | "sharedDataConflict" | null;
 };
 

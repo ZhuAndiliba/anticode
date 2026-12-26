@@ -1301,6 +1301,7 @@ fn setup_args(
     csrf: &str,
     custom_path: &str,
     app_data_dir: &str,
+    proxy_via_stdin: bool,
 ) -> Vec<String> {
     let mut command = vec![
         "sh".to_owned(),
@@ -1314,6 +1315,11 @@ fn setup_args(
         latest_version().to_owned(),
         custom_path.to_owned(),
         app_data_dir.to_owned(),
+        if proxy_via_stdin {
+            "1".to_owned()
+        } else {
+            "0".to_owned()
+        },
     ];
     for &(ver, build, checksum, _) in ls::VERIFIED_RELEASES {
         command.extend([
@@ -1335,8 +1341,16 @@ fn setup_command(
     csrf: &str,
     custom_path: &str,
     app_data_dir: &str,
+    proxy_via_stdin: bool,
 ) -> String {
-    shell_words::join(setup_args(action, version, csrf, custom_path, app_data_dir))
+    shell_words::join(setup_args(
+        action,
+        version,
+        csrf,
+        custom_path,
+        app_data_dir,
+        proxy_via_stdin,
+    ))
 }
 
 #[derive(Default)]
@@ -1411,6 +1425,7 @@ pub struct Remote {
     remote_port: u16,
     version: String,
     data_dir_mode: DataDirMode,
+    ls_proxy: ssh::LsProxyConfig,
     managed_pid: AtomicU32,
 }
 
@@ -1880,6 +1895,7 @@ impl Remote {
             remote_port: 0,
             version: String::new(),
             data_dir_mode: DataDirMode::default(),
+            ls_proxy: ssh::LsProxyConfig::default(),
             managed_pid: AtomicU32::new(0),
         }
     }
@@ -1889,8 +1905,17 @@ impl Remote {
         ls_manager: &LsManager,
         custom_path: Option<&str>,
         data_dir_mode: DataDirMode,
+        ls_proxy: &ssh::LsProxyConfig,
     ) -> Result<Self> {
-        Self::connect_target_version(target, ls_manager, "", custom_path, data_dir_mode).await
+        Self::connect_target_version(
+            target,
+            ls_manager,
+            "",
+            custom_path,
+            data_dir_mode,
+            ls_proxy,
+        )
+        .await
     }
 
     pub async fn connect_target_version(
@@ -1899,8 +1924,10 @@ impl Remote {
         version: &str,
         custom_path: Option<&str>,
         data_dir_mode: DataDirMode,
+        ls_proxy: &ssh::LsProxyConfig,
     ) -> Result<Self> {
         let host_alias = target.host.alias.clone();
+        let effective_proxy = ls_proxy.effective();
         match target.transport {
             TargetTransport::Local => {
                 Box::pin(Self::connect_local(
@@ -1909,6 +1936,7 @@ impl Remote {
                     version,
                     custom_path,
                     data_dir_mode,
+                    effective_proxy,
                 ))
                 .await
             }
@@ -1919,6 +1947,7 @@ impl Remote {
                     version,
                     custom_path,
                     data_dir_mode,
+                    effective_proxy,
                 ))
                 .await
             }
@@ -1928,6 +1957,7 @@ impl Remote {
                     version,
                     custom_path,
                     data_dir_mode,
+                    effective_proxy,
                 ))
                 .await
             }
@@ -1940,6 +1970,7 @@ impl Remote {
         version: &str,
         custom_path: Option<&str>,
         data_dir_mode: DataDirMode,
+        ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
         if data_dir_mode == DataDirMode::Shared
             && let Some(process) = detect_official_conflict_local(None, false).await
@@ -1949,16 +1980,23 @@ impl Remote {
 
         let requested = (!version.trim().is_empty()).then_some(version.trim());
         let (binary_path, resolved_version) = ls_manager
-            .resolve_local_launch_binary(requested, custom_path)
+            .resolve_local_launch_binary(requested, custom_path, &ls_proxy)
             .await?;
 
         let csrf = Uuid::new_v4().to_string();
         let override_version = ide_version_for_launch(&resolved_version);
+        let env_plan = ls_proxy.env_plan();
 
         for attempt in 0..2 {
             // LS >= 2.42.0 treats `--https_server_port=0` as "disable HTTPS"; pass a free non-zero loopback port.
             let https_port = pick_local_https_port()?;
             let mut cmd = hidden_command(&binary_path.to_string_lossy());
+            for key in &env_plan.unset {
+                cmd.env_remove(key);
+            }
+            for (key, value) in &env_plan.set {
+                cmd.env(key, value);
+            }
             cmd.args([
                 "--standalone",
                 "--headless",
@@ -2013,6 +2051,7 @@ impl Remote {
                         remote_port,
                         version,
                         data_dir_mode,
+                        ls_proxy,
                         managed_pid: AtomicU32::new(child_pid),
                     });
                 }
@@ -2059,6 +2098,7 @@ impl Remote {
         version: &str,
         custom_path: Option<&str>,
         data_dir_mode: DataDirMode,
+        ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
         if data_dir_mode == DataDirMode::Shared
             && let Some(process) = detect_official_conflict_wsl(&distro, None).await
@@ -2067,12 +2107,14 @@ impl Remote {
         }
 
         let csrf = Uuid::new_v4().to_string();
+        let proxy_payload = ls_proxy.stdin_control_payload();
         let args = setup_args(
             "launch",
             version,
             &csrf,
             custom_path.unwrap_or(""),
             data_dir_mode.app_data_dir_name(),
+            proxy_payload.is_some(),
         );
         let mut cmd = hidden_command("wsl.exe");
         cmd.args(["-d", &distro, "--exec"])
@@ -2095,6 +2137,9 @@ impl Remote {
         let reader = spawn_child_monitor(stdout, stderr, None, state.clone(), port_tx);
 
         let stdin = RemoteStdin::Child(Arc::new(AsyncMutex::new(Some(stdin))));
+        if let Some(payload) = proxy_payload {
+            let _ = stdin.send_bytes(payload).await;
+        }
         let (remote_port, version) = match timeout(Duration::from_secs(380), port_rx).await {
             Ok(Ok(launch)) => launch,
             result => {
@@ -2128,6 +2173,7 @@ impl Remote {
             remote_port,
             version,
             data_dir_mode,
+            ls_proxy,
             managed_pid: AtomicU32::new(0),
         })
     }
@@ -2137,6 +2183,7 @@ impl Remote {
         version: &str,
         custom_path: Option<&str>,
         data_dir_mode: DataDirMode,
+        ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
         let host_alias = settings.host.alias.clone();
         let ssh = Arc::new(
@@ -2154,6 +2201,7 @@ impl Remote {
         }
         let channel = ssh.channel_open_session().await?;
         let csrf = Uuid::new_v4().to_string();
+        let proxy_payload = ls_proxy.stdin_control_payload();
         channel
             .exec(
                 true,
@@ -2163,6 +2211,7 @@ impl Remote {
                     &csrf,
                     custom_path.unwrap_or(""),
                     data_dir_mode.app_data_dir_name(),
+                    proxy_payload.is_some(),
                 ),
             )
             .await?;
@@ -2203,6 +2252,9 @@ impl Remote {
         });
 
         let stdin = RemoteStdin::Ssh(stdin);
+        if let Some(payload) = proxy_payload {
+            let _ = stdin.send_bytes(payload).await;
+        }
         let (remote_port, version) = match timeout(Duration::from_secs(380), port_rx).await {
             Ok(Ok(launch)) => launch,
             result => {
@@ -2263,6 +2315,7 @@ impl Remote {
             remote_port,
             version,
             data_dir_mode,
+            ls_proxy,
             managed_pid: AtomicU32::new(0),
         })
     }
@@ -2339,6 +2392,14 @@ impl Remote {
 
     pub fn data_dir_mode(&self) -> DataDirMode {
         self.data_dir_mode
+    }
+
+    pub fn ls_proxy(&self) -> &ssh::LsProxyConfig {
+        &self.ls_proxy
+    }
+
+    pub fn ls_proxy_runtime_state(&self) -> ssh::LsProxyRuntimeState {
+        self.ls_proxy.runtime_state()
     }
 
     pub fn app_data_dir(&self) -> &'static str {
@@ -2714,12 +2775,27 @@ impl Remote {
 
     async fn setup(&self, action: &str, version: &str) -> Result<()> {
         let app_data_dir = self.app_data_dir();
+        let proxy_payload = self.ls_proxy.stdin_control_payload();
         match &self.transport {
             RemoteTransport::Ssh { ssh, .. } => timeout(Duration::from_secs(380), async {
                 let mut channel = ssh.channel_open_session().await?;
                 channel
-                    .exec(true, setup_command(action, version, "", "", app_data_dir))
+                    .exec(
+                        true,
+                        setup_command(
+                            action,
+                            version,
+                            "",
+                            "",
+                            app_data_dir,
+                            proxy_payload.is_some(),
+                        ),
+                    )
                     .await?;
+                if let Some(payload) = proxy_payload {
+                    let _ = channel.data(&payload[..]).await;
+                    let _ = channel.eof().await;
+                }
                 let mut errors = Vec::new();
                 while let Some(event) = channel.wait().await {
                     match event {
@@ -2745,17 +2821,45 @@ impl Remote {
             .await
             .context("Timed out preparing the language server upgrade")?,
             RemoteTransport::Wsl { distro, .. } => {
-                let args = setup_args(action, version, "", "", app_data_dir);
-                let output = timeout(
-                    Duration::from_secs(380),
-                    hidden_command("wsl.exe")
-                        .args(["-d", distro, "--exec"])
+                let args = setup_args(
+                    action,
+                    version,
+                    "",
+                    "",
+                    app_data_dir,
+                    proxy_payload.is_some(),
+                );
+                let output = if let Some(payload) = proxy_payload {
+                    let mut cmd = hidden_command("wsl.exe");
+                    cmd.args(["-d", distro, "--exec"])
                         .args(&args)
-                        .kill_on_drop(true)
-                        .output(),
-                )
-                .await
-                .context("Timed out preparing WSL language server upgrade")??;
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    let mut child = cmd
+                        .spawn()
+                        .context("Launching wsl.exe for language server upgrade")?;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&payload).await;
+                        let _ = stdin.flush().await;
+                        drop(stdin);
+                    }
+                    timeout(Duration::from_secs(380), child.wait_with_output())
+                        .await
+                        .context("Timed out preparing WSL language server upgrade")??
+                } else {
+                    timeout(
+                        Duration::from_secs(380),
+                        hidden_command("wsl.exe")
+                            .args(["-d", distro, "--exec"])
+                            .args(&args)
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await
+                    .context("Timed out preparing WSL language server upgrade")??
+                };
                 if output.status.success() {
                     return Ok(());
                 }
@@ -2779,7 +2883,7 @@ impl Remote {
         match &self.transport {
             RemoteTransport::Local { .. } => {
                 ls_manager
-                    .resolve_local_launch_binary(Some(latest_version()), None)
+                    .resolve_local_launch_binary(Some(latest_version()), None, &self.ls_proxy)
                     .await?;
                 Ok(())
             }
@@ -3961,7 +4065,7 @@ RssAnon:\t 200000 kB
             normalize_unix_script("set -eu\recho ok\r"),
             "set -eu\necho ok\n"
         );
-        let args = setup_args("launch", "", "fake-csrf", "", "antigravity");
+        let args = setup_args("launch", "", "fake-csrf", "", "antigravity", false);
         assert!(!args[2].contains('\r'), "install.sh must use LF line endings");
         assert!(args[2].starts_with("set -eu\n"));
         assert!(!args[4].contains('\r'), "supervise.py must use LF line endings");
@@ -4053,5 +4157,106 @@ RssAnon:\t 200000 kB
         assert!(state.board_jsonl.contains("\"agent\":\"w1\""));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_sh_proxy_header_applies_direct_and_custom_and_preserves_remaining_stdin() {
+        use std::io::Write as _;
+
+        // Extract the exact proxy_via_stdin parsing snippet from install.sh and run it
+        // in front of a tiny python child that prints env + remaining stdin bytes.
+        let install = install_script();
+        let start = install
+            .find("if [ \"$proxy_via_stdin\" = 1 ]; then")
+            .expect("install.sh must contain proxy_via_stdin block");
+        let end = install[start..]
+            .find("\nfi\n")
+            .map(|rel| start + rel + 4)
+            .expect("install.sh proxy block must terminate with fi");
+        let proxy_block = &install[start..end];
+
+        let harness = format!(
+            "set -eu\nproxy_via_stdin=\"$1\"\n{proxy_block}\nexec python3 -c 'import json, os, sys; print(json.dumps({{\"HTTP_PROXY\": os.environ.get(\"HTTP_PROXY\"), \"HTTPS_PROXY\": os.environ.get(\"HTTPS_PROXY\"), \"ALL_PROXY\": os.environ.get(\"ALL_PROXY\"), \"NO_PROXY\": os.environ.get(\"NO_PROXY\"), \"no_proxy\": os.environ.get(\"no_proxy\"), \"AGY_LLM_GATEWAY_PROXY_URL\": os.environ.get(\"AGY_LLM_GATEWAY_PROXY_URL\"), \"stdin\": sys.stdin.read()}}))'\n"
+        );
+
+        // 1. Direct mode strips polluted proxy vars, sets NO_PROXY=*, and preserves trailing stdin
+        let direct_payload = ssh::LsProxyConfig {
+            mode: ssh::LsProxyMode::Direct,
+            url: String::new(),
+            no_proxy: String::new(),
+        }
+        .stdin_control_payload()
+        .unwrap();
+        let mut direct_child = std::process::Command::new("sh")
+            .args(["-c", &harness, "agd-test", "1"])
+            .env("HTTP_PROXY", "http://polluted:8080")
+            .env("HTTPS_PROXY", "http://polluted:8080")
+            .env("ALL_PROXY", "socks5://polluted:1080")
+            .env("AGY_LLM_GATEWAY_PROXY_URL", "http://bad:9999")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = direct_child.stdin.take().unwrap();
+            stdin.write_all(&direct_payload).unwrap();
+            stdin.write_all(b"oauth-callback-payload\n").unwrap();
+        }
+        let out = direct_child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "direct sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let direct_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(direct_json["HTTP_PROXY"].is_null());
+        assert!(direct_json["HTTPS_PROXY"].is_null());
+        assert!(direct_json["ALL_PROXY"].is_null());
+        assert!(direct_json["AGY_LLM_GATEWAY_PROXY_URL"].is_null());
+        assert_eq!(direct_json["NO_PROXY"], "*");
+        assert_eq!(direct_json["no_proxy"], "*");
+        assert_eq!(direct_json["stdin"], "oauth-callback-payload\n");
+
+        // 2. Custom mode with shell-special chars in password injects verbatim without shell expansion
+        let custom_url = "socks5h://u:p$HOME'quote@127.0.0.1:7891";
+        let custom_payload = ssh::LsProxyConfig {
+            mode: ssh::LsProxyMode::Custom,
+            url: custom_url.into(),
+            no_proxy: "*.corp.local".into(),
+        }
+        .stdin_control_payload()
+        .unwrap();
+        let mut custom_child = std::process::Command::new("sh")
+            .args(["-c", &harness, "agd-test", "1"])
+            .env("HTTP_PROXY", "http://polluted:8080")
+            .env("AGY_LLM_GATEWAY_PROXY_URL", "http://bad:9999")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = custom_child.stdin.take().unwrap();
+            stdin.write_all(&custom_payload).unwrap();
+            stdin.write_all(b"second-line-callback\n").unwrap();
+        }
+        let out2 = custom_child.wait_with_output().unwrap();
+        assert!(
+            out2.status.success(),
+            "custom sh failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let custom_json: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+        assert_eq!(custom_json["HTTP_PROXY"], custom_url);
+        assert_eq!(custom_json["HTTPS_PROXY"], custom_url);
+        assert_eq!(custom_json["ALL_PROXY"], custom_url);
+        assert!(custom_json["AGY_LLM_GATEWAY_PROXY_URL"].is_null());
+        assert_eq!(
+            custom_json["NO_PROXY"],
+            "127.0.0.1,localhost,::1,.localhost,*.corp.local"
+        );
+        assert_eq!(custom_json["stdin"], "second-line-callback\n");
     }
 }

@@ -602,10 +602,32 @@ pub fn merge_official_releases(raw: &Value) -> Vec<LsReleaseItem> {
     items
 }
 
-pub async fn fetch_official_releases() -> Result<Vec<LsReleaseItem>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
+fn apply_ls_proxy_to_client_builder(
+    builder: reqwest::ClientBuilder,
+    proxy: &ssh::LsProxyConfig,
+) -> Result<reqwest::ClientBuilder> {
+    let eff = proxy.effective();
+    match eff.mode {
+        ssh::LsProxyMode::System => Ok(builder),
+        ssh::LsProxyMode::Direct => Ok(builder.no_proxy()),
+        ssh::LsProxyMode::Custom => {
+            let mut reqwest_proxy =
+                reqwest::Proxy::all(&eff.url).context("配置语言服务器独立代理失败")?;
+            let merged = ssh::merge_no_proxy_with_loopback(&eff.no_proxy);
+            if let Some(np) = reqwest::NoProxy::from_string(&merged) {
+                reqwest_proxy = reqwest_proxy.no_proxy(Some(np));
+            }
+            Ok(builder.no_proxy().proxy(reqwest_proxy))
+        }
+    }
+}
+
+pub async fn fetch_official_releases(proxy: &ssh::LsProxyConfig) -> Result<Vec<LsReleaseItem>> {
+    let client = apply_ls_proxy_to_client_builder(
+        reqwest::Client::builder().timeout(Duration::from_secs(15)),
+        proxy,
+    )?
+    .build()?;
     let response = client
         .get(OFFICIAL_RELEASES_URL)
         .send()
@@ -1162,6 +1184,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         target: &ResolvedTarget,
         version: &str,
         execution_id: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
         on_progress: impl Fn(LsInstallProgress) + Send + Sync + 'static,
     ) -> Result<LsStatus> {
         let version = validate_version(version)?;
@@ -1202,6 +1225,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                         &version,
                         &win_url,
                         win_sha,
+                        proxy,
                         on_progress.clone(),
                     ))
                     .await?;
@@ -1214,6 +1238,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                         &version,
                         &mac_url,
                         mac_sha,
+                        proxy,
                         on_progress.clone(),
                     ))
                     .await?;
@@ -1226,6 +1251,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                         &version,
                         &mac_url,
                         mac_sha,
+                        proxy,
                         on_progress.clone(),
                     ))
                     .await?;
@@ -1236,6 +1262,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                         &version,
                         &arm64_url,
                         arm64_sha,
+                        proxy,
                         on_progress.clone(),
                     ))
                     .await?;
@@ -1251,6 +1278,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                         &version,
                         &x64_url,
                         expected_sha.as_deref(),
+                        proxy,
                         on_progress.clone(),
                     ))
                     .await?;
@@ -1264,6 +1292,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                     expected_sha.as_deref(),
                     &arm64_url,
                     arm64_sha,
+                    proxy,
                     on_progress.clone(),
                 ))
                 .await?;
@@ -1276,6 +1305,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
                     expected_sha.as_deref(),
                     &arm64_url,
                     arm64_sha,
+                    proxy,
                     on_progress.clone(),
                 ))
                 .await?;
@@ -1309,6 +1339,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         version: &str,
         url: &str,
         expected_sha256: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
         on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
     ) -> Result<PathBuf> {
         let (platform, supported, reason) =
@@ -1327,9 +1358,11 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         let final_path = version_dir.join(Self::local_bin_name());
 
         let result: Result<()> = async {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .build()?;
+            let client = apply_ls_proxy_to_client_builder(
+                reqwest::Client::builder().connect_timeout(Duration::from_secs(15)),
+                proxy,
+            )?
+            .build()?;
             let mut response = client
                 .get(url)
                 .send()
@@ -1433,6 +1466,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         version: &str,
         url: &str,
         expected_sha256: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
         on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
     ) -> Result<PathBuf> {
         let base = self.local_base()?;
@@ -1443,9 +1477,11 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         let final_path = version_dir.join("language_server.exe");
 
         let result: Result<()> = async {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .build()?;
+            let client = apply_ls_proxy_to_client_builder(
+                reqwest::Client::builder().connect_timeout(Duration::from_secs(15)),
+                proxy,
+            )?
+            .build()?;
             let mut response = client
                 .get(url)
                 .send()
@@ -1592,6 +1628,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         version: &str,
         url: &str,
         expected_sha256: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
         on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
     ) -> Result<PathBuf> {
         let base = self.local_base()?;
@@ -1602,9 +1639,11 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         let final_path = version_dir.join("language_server");
 
         let result: Result<()> = async {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .build()?;
+            let client = apply_ls_proxy_to_client_builder(
+                reqwest::Client::builder().connect_timeout(Duration::from_secs(15)),
+                proxy,
+            )?
+            .build()?;
 
             match download_macos_ls_single_entry_zip(
                 &client,
@@ -1725,6 +1764,7 @@ scan_root "Antigravity Server" "$HOME/.antigravity-server"
         x64_sha256: Option<&str>,
         arm64_url: &str,
         arm64_sha256: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
         on_progress: Arc<dyn Fn(LsInstallProgress) + Send + Sync>,
     ) -> Result<()> {
         let script = r#"
@@ -1737,6 +1777,21 @@ for cmd in curl sha256sum awk wc; do
     command -v "$cmd" >/dev/null || { echo "AGD_ERROR: 目标主机缺少命令 $cmd。" >&2; exit 1; }
 done
 version="$1"
+proxy_via_stdin="${6:-0}"
+if [ "$proxy_via_stdin" = 1 ]; then
+    IFS= read -r agd_pmode || agd_pmode=
+    IFS= read -r agd_purl || agd_purl=
+    IFS= read -r agd_pnoproxy || agd_pnoproxy=
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AGY_LLM_GATEWAY_PROXY_URL
+    if [ "$agd_pmode" = direct ]; then
+        export NO_PROXY='*' no_proxy='*'
+    elif [ "$agd_pmode" = custom ] && [ -n "$agd_purl" ]; then
+        export HTTP_PROXY="$agd_purl" HTTPS_PROXY="$agd_purl" ALL_PROXY="$agd_purl" \
+               http_proxy="$agd_purl" https_proxy="$agd_purl" all_proxy="$agd_purl" \
+               NO_PROXY="$agd_pnoproxy" no_proxy="$agd_pnoproxy"
+    fi
+    unset agd_pmode agd_purl agd_pnoproxy
+fi
 case "$arch" in
     x86_64|amd64)
         url="$2"
@@ -1801,10 +1856,20 @@ trap - EXIT HUP INT TERM
         let version_owned = version.to_owned();
         let x64_sha_arg = x64_sha256.unwrap_or("");
         let arm64_sha_arg = arm64_sha256.unwrap_or("");
+        let proxy_payload = proxy.stdin_control_payload();
+        let proxy_flag = if proxy_payload.is_some() { "1" } else { "0" };
         run_remote_shell_streaming(
             target,
             script,
-            &[version, x64_url, x64_sha_arg, arm64_url, arm64_sha_arg],
+            &[
+                version,
+                x64_url,
+                x64_sha_arg,
+                arm64_url,
+                arm64_sha_arg,
+                proxy_flag,
+            ],
+            proxy_payload.as_deref(),
             Duration::from_secs(660),
             move |line| {
                 if let Some(rest) = line.strip_prefix("AGD_PROGRESS ") {
@@ -2121,6 +2186,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
         &self,
         requested_version: Option<&str>,
         custom_path: Option<&str>,
+        proxy: &ssh::LsProxyConfig,
     ) -> Result<(PathBuf, String)> {
         if requested_version.is_none_or(|v| v.trim().is_empty())
             && let Some(custom) = custom_path.map(str::trim).filter(|s| !s.is_empty())
@@ -2188,6 +2254,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                         &version,
                         &url,
                         windows_verified_sha256(&version),
+                        proxy,
                         Arc::new(|_| {}),
                     ))
                     .await?;
@@ -2206,6 +2273,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                         &version,
                         &url,
                         macos_arm64_verified_sha256(&version),
+                        proxy,
                         Arc::new(|_| {}),
                     ))
                     .await?;
@@ -2224,6 +2292,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                         &version,
                         &url,
                         macos_x64_verified_sha256(&version),
+                        proxy,
                         Arc::new(|_| {}),
                     ))
                     .await?;
@@ -2241,6 +2310,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                     &version,
                     &url,
                     linux_arm64_verified_sha256(&version),
+                    proxy,
                     Arc::new(|_| {}),
                 ))
                 .await?;
@@ -2261,6 +2331,7 @@ printf 'AGD_IMPORTED: %s\n' "$ver"
                     &version,
                     &url,
                     Some(sha),
+                    proxy,
                     Arc::new(|_| {}),
                 ))
                 .await?;
@@ -3436,6 +3507,7 @@ async fn run_remote_shell_streaming(
     target: RemoteShellTarget<'_>,
     script: &str,
     args: &[&str],
+    stdin_payload: Option<&[u8]>,
     limit: Duration,
     on_stdout_line: impl Fn(&str) + Send + 'static,
 ) -> Result<()> {
@@ -3444,10 +3516,22 @@ async fn run_remote_shell_streaming(
             let mut cmd = hidden_command("wsl.exe");
             cmd.args(["-d", distro, "--exec", "sh", "-c", script, "antigravity-ls"])
                 .args(args)
+                .stdin(if stdin_payload.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             let mut child = cmd.spawn().context("Launching wsl.exe")?;
+            if let Some(payload) = stdin_payload
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(payload).await;
+                let _ = stdin.flush().await;
+                drop(stdin);
+            }
             let stdout = child.stdout.take().context("Missing WSL stdout")?;
             let stderr = child.stderr.take().context("Missing WSL stderr")?;
             let stdout_task = tokio::spawn(async move {
@@ -3494,6 +3578,10 @@ async fn run_remote_shell_streaming(
             let run_result = timeout(limit, async {
                 let mut channel = handle.channel_open_session().await?;
                 channel.exec(true, cmd).await?;
+                if let Some(payload) = stdin_payload {
+                    let _ = channel.data(payload).await;
+                    let _ = channel.eof().await;
+                }
                 let mut stdout_buf = Vec::new();
                 let mut stderr_buf = Vec::new();
                 let mut exit_code: Option<u32> = None;
@@ -3857,12 +3945,14 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         let url = format!("http://{addr}/language_server-linux-x64");
 
         // Wrong checksum fails
+        let default_proxy = ssh::LsProxyConfig::default();
         assert!(
             manager
                 .install_local_from_url(
                     "2.40.1",
                     &url,
                     Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                    &default_proxy,
                     Arc::new(|_| {})
                 )
                 .await
@@ -3877,6 +3967,7 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
                 "2.40.1",
                 &url,
                 Some(&expected_sha),
+                &default_proxy,
                 Arc::new(move |p| events_cb.lock().unwrap().push(p)),
             )
             .await
@@ -4233,12 +4324,14 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         let range_url = format!("http://{range_addr}/darwin-arm/Antigravity.zip");
 
         // Wrong checksum must fail cleanly without leaving final binary
+        let default_proxy = ssh::LsProxyConfig::default();
         assert!(
             manager
                 .install_local_macos_archive(
                     "2.40.1",
                     &range_url,
                     Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                    &default_proxy,
                     Arc::new(|_| {}),
                 )
                 .await
@@ -4258,6 +4351,7 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
                 "2.40.1",
                 &range_url,
                 Some(&expected_sha),
+                &default_proxy,
                 Arc::new(move |p| events_cb.lock().unwrap().push(p)),
             )
             .await
@@ -4291,7 +4385,13 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
             spawn_zip_server(zip_bytes.clone(), false).await;
         let full_url = format!("http://{full_addr}/darwin-arm/Antigravity.zip");
         let fallback_path = manager
-            .install_local_macos_archive("2.40.0", &full_url, Some(&expected_sha), Arc::new(|_| {}))
+            .install_local_macos_archive(
+                "2.40.0",
+                &full_url,
+                Some(&expected_sha),
+                &default_proxy,
+                Arc::new(|_| {}),
+            )
             .await
             .unwrap();
         assert_eq!(full_bytes.load(Ordering::Relaxed), full_zip_len);
@@ -4318,6 +4418,7 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
                 "2.40.1",
                 &url,
                 expected_sha,
+                &ssh::LsProxyConfig::default(),
                 Arc::new(move |p| stages_cb.lock().unwrap().push(p.stage)),
             )
             .await
@@ -4354,5 +4455,34 @@ CANDIDATE\tAntigravity Hub Server\t/home/u/.antigravity-hub-server/bin/language_
         assert!(bytes > 100 * 1024 * 1024);
         assert!(progress_calls > 0);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn apply_ls_proxy_builds_reqwest_clients_for_system_direct_http_and_socks5h() {
+        for cfg in [
+            ssh::LsProxyConfig::default(),
+            ssh::LsProxyConfig {
+                mode: ssh::LsProxyMode::Direct,
+                url: String::new(),
+                no_proxy: String::new(),
+            },
+            ssh::LsProxyConfig {
+                mode: ssh::LsProxyMode::Custom,
+                url: "http://127.0.0.1:7890".into(),
+                no_proxy: "internal.corp".into(),
+            },
+            ssh::LsProxyConfig {
+                mode: ssh::LsProxyMode::Custom,
+                url: "socks5h://u:p@127.0.0.1:7891".into(),
+                no_proxy: String::new(),
+            },
+        ] {
+            let client = apply_ls_proxy_to_client_builder(
+                reqwest::Client::builder().timeout(Duration::from_secs(5)),
+                &cfg,
+            )
+            .and_then(|b| b.build().map_err(anyhow::Error::from));
+            assert!(client.is_ok(), "failed to build reqwest client for {cfg:?}: {client:?}");
+        }
     }
 }

@@ -97,7 +97,7 @@ async fn dispatch_inner(
 
         // LS management
         "ls_status" => to_json(ls_status(state, arg(args, "host")?).await),
-        "ls_fetch_official_releases" => to_json(ls_fetch_official_releases().await),
+        "ls_fetch_official_releases" => to_json(ls_fetch_official_releases(state).await),
         "ls_install" => to_json(
             ls_install(
                 state,
