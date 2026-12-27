@@ -124,4 +124,74 @@ test("resolveEffectiveBrowserEngineMode auto-switches to remote Chrome and rever
     }),
     "chrome",
   );
+  // Host with inbound remote clients temporarily switches to collaborative Chrome view
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+      hasInboundRemoteClients: true,
+      hostLocalOverrideNative: false,
+      localChromeInstalled: true,
+    }),
+    "chrome",
+  );
+  // Default localChromeInstalled (undefined) also allows collaborative Chrome view
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+      hasInboundRemoteClients: true,
+    }),
+    "chrome",
+  );
+  // Host temporary override back to local native honors preferredMode
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+      hasInboundRemoteClients: true,
+      hostLocalOverrideNative: true,
+      localChromeInstalled: true,
+    }),
+    "native",
+  );
+  // Host without local Chrome installed stays on preferredMode instead of stranding on setup screen
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+      hasInboundRemoteClients: true,
+      hostLocalOverrideNative: false,
+      localChromeInstalled: false,
+    }),
+    "native",
+  );
+  // All remote clients disconnected automatically reverts to preferredMode
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: false,
+      hasInboundRemoteClients: false,
+      hostLocalOverrideNative: false,
+      localChromeInstalled: true,
+    }),
+    "native",
+  );
+  // Remote workspace client always takes precedence over hostLocalOverrideNative / localChromeInstalled
+  assert.equal(
+    resolveEffectiveBrowserEngineMode({
+      preferredMode: "native",
+      nativeSupported: true,
+      remoteWorkspaceConnected: true,
+      hasInboundRemoteClients: false,
+      hostLocalOverrideNative: true,
+      localChromeInstalled: false,
+    }),
+    "chrome",
+  );
 });

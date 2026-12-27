@@ -540,6 +540,36 @@ impl RemoteWorkspaceManager {
         self.status().await
     }
 
+    /// Gently disconnects one specific online remote client (`Some(id)`) or all currently online
+    /// remote clients (`None`) WITHOUT deleting `trusted_clients`, so previously paired devices
+    /// can reconnect later without re-pairing.
+    pub async fn disconnect_client(
+        self: &Arc<Self>,
+        client_id: Option<&str>,
+    ) -> Result<RemoteWorkspaceStatus> {
+        self.ensure_loaded().await?;
+        let target_id = client_id.map(str::trim).filter(|s| !s.is_empty());
+        let disconnected: Vec<ConnectedClientHandle> = {
+            let mut inner = self.inner.lock().await;
+            let list = match target_id {
+                Some(id) => inner.connected_clients.remove(id).into_iter().collect(),
+                None => inner
+                    .connected_clients
+                    .drain()
+                    .map(|(_, handle)| handle)
+                    .collect(),
+            };
+            self.connected_client_count
+                .store(inner.connected_clients.len(), Ordering::SeqCst);
+            list
+        };
+        for conn in disconnected {
+            let _ = conn.close_tx.send(true);
+        }
+        self.notify_ui().await;
+        self.status().await
+    }
+
     pub async fn get_handoff_snapshot(&self) -> Result<Option<WorkspaceHandoffSnapshot>> {
         self.ensure_loaded().await?;
         let inner = self.inner.lock().await;
@@ -773,6 +803,8 @@ impl RemoteWorkspaceManager {
         let media_slots: Arc<Mutex<HashMap<u32, Arc<LatestFrameSlot>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (close_tx, mut close_rx) = watch::channel(false);
+        let close_tx_id = close_tx.clone();
+        let mut reader_close_rx = close_rx.clone();
 
         {
             let mut inner = self.inner.lock().await;
@@ -800,7 +832,7 @@ impl RemoteWorkspaceManager {
         self.notify_ui().await;
 
         // Writer loop strictly prioritizes control frames > reliable binary tunnels > droppable media frames
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
@@ -837,7 +869,20 @@ impl RemoteWorkspaceManager {
         let host_tunnels: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        while let Some(Ok(frame)) = ws_stream.next().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = reader_close_rx.changed() => {
+                    if *reader_close_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                next_msg = ws_stream.next() => match next_msg {
+                    Some(Ok(frame)) => frame,
+                    _ => break,
+                },
+            };
             match frame {
                 WsMessage::Text(txt) => {
                     if txt.len() > protocol::MAX_CONTROL_FRAME_BYTES {
@@ -1095,10 +1140,21 @@ impl RemoteWorkspaceManager {
             slot.close();
         }
         host_tunnels.lock().await.clear();
-        writer_task.abort();
+        if tokio::time::timeout(Duration::from_millis(200), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
         {
             let mut inner = self.inner.lock().await;
-            inner.connected_clients.remove(&client_id);
+            if inner
+                .connected_clients
+                .get(&client_id)
+                .is_some_and(|cur| cur.close_tx.same_channel(&close_tx_id))
+            {
+                inner.connected_clients.remove(&client_id);
+            }
             self.connected_client_count
                 .store(inner.connected_clients.len(), Ordering::SeqCst);
         }
@@ -2498,5 +2554,141 @@ mod tests {
         host_mgr.stop_host_server().await;
         let _ = std::fs::remove_dir_all(host_dir);
         let _ = std::fs::remove_dir_all(client_dir);
+    }
+
+    #[tokio::test]
+    async fn disconnect_client_preserves_trusted_clients_and_allows_reconnect_without_repairing() {
+        let host_dir =
+            std::env::temp_dir().join(format!("anticode-rw-disc-host-{}", Uuid::new_v4()));
+        let cli1_dir =
+            std::env::temp_dir().join(format!("anticode-rw-disc-cli1-{}", Uuid::new_v4()));
+        let cli2_dir =
+            std::env::temp_dir().join(format!("anticode-rw-disc-cli2-{}", Uuid::new_v4()));
+
+        let host_mgr = RemoteWorkspaceManager::new(host_dir.clone());
+        let cli1_mgr = RemoteWorkspaceManager::new(cli1_dir.clone());
+        let cli2_mgr = RemoteWorkspaceManager::new(cli2_dir.clone());
+        host_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+        cli1_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+        cli2_mgr
+            .attach(Arc::new(EchoDispatcher), None, None)
+            .await;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        host_mgr
+            .update_host_config(RemoteHostConfig {
+                enabled: true,
+                port: host_port,
+                bind_host: "127.0.0.1".into(),
+                public_address: format!("127.0.0.1:{host_port}"),
+                host_name: "家里主机".into(),
+                allow_snapshot_handoff: true,
+            })
+            .await
+            .unwrap();
+
+        // Pair and connect client 1
+        let invite1 = host_mgr
+            .create_pairing_invite()
+            .await
+            .unwrap()
+            .active_invite
+            .unwrap();
+        let c1_st = cli1_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: None,
+                invite_uri: Some(invite1.uri),
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: Some("公司电脑A".into()),
+            })
+            .await
+            .unwrap();
+        let c1_profile_id = c1_st.client_session.unwrap().profile_id;
+
+        // Pair and connect client 2
+        let invite2 = host_mgr
+            .create_pairing_invite()
+            .await
+            .unwrap()
+            .active_invite
+            .unwrap();
+        cli2_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: None,
+                invite_uri: Some(invite2.uri),
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: Some("公司电脑B".into()),
+            })
+            .await
+            .unwrap();
+
+        let before = host_mgr.status().await.unwrap();
+        assert_eq!(before.connected_clients.len(), 2);
+        assert_eq!(before.trusted_clients.len(), 2);
+        assert_eq!(
+            host_mgr.connected_client_count_handle().load(Ordering::SeqCst),
+            2
+        );
+
+        let c1_id = before
+            .connected_clients
+            .iter()
+            .find(|c| c.name == "公司电脑A")
+            .unwrap()
+            .id
+            .clone();
+
+        // 1. Gently disconnect ONLY client 1 -> client 2 remains connected, both trusted_clients stay
+        let after_one = host_mgr.disconnect_client(Some(&c1_id)).await.unwrap();
+        assert_eq!(after_one.connected_clients.len(), 1);
+        assert_eq!(after_one.connected_clients[0].name, "公司电脑B");
+        assert_eq!(after_one.trusted_clients.len(), 2);
+        assert_eq!(
+            host_mgr.connected_client_count_handle().load(Ordering::SeqCst),
+            1
+        );
+
+        // 2. Client 1 can reconnect immediately using its saved profile (no re-pairing required)
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reconnected = cli1_mgr
+            .connect_remote(RemoteConnectInput {
+                profile_id: Some(c1_profile_id),
+                invite_uri: None,
+                address: None,
+                pair_code: None,
+                fingerprint: None,
+                client_name: None,
+            })
+            .await
+            .unwrap();
+        assert!(reconnected.client_session.is_some());
+        assert_eq!(host_mgr.status().await.unwrap().connected_clients.len(), 2);
+
+        // 3. disconnect_client(None) disconnects ALL online clients while keeping ALL trusted_clients
+        let after_all = host_mgr.disconnect_client(None).await.unwrap();
+        assert!(after_all.connected_clients.is_empty());
+        assert_eq!(after_all.trusted_clients.len(), 2);
+        assert_eq!(
+            host_mgr.connected_client_count_handle().load(Ordering::SeqCst),
+            0
+        );
+
+        cli1_mgr.disconnect_remote().await;
+        cli2_mgr.disconnect_remote().await;
+        host_mgr.stop_host_server().await;
+        let _ = std::fs::remove_dir_all(host_dir);
+        let _ = std::fs::remove_dir_all(cli1_dir);
+        let _ = std::fs::remove_dir_all(cli2_dir);
     }
 }

@@ -50,6 +50,8 @@ export type EnvironmentSwitcherPillProps = {
   onRefreshRemote: () => void | Promise<void>;
   onOpenManageRemote: () => void;
   onChangeStartupMode: (mode: RemoteStartupMode) => void | Promise<void>;
+  onDisconnectClient?: (clientId?: string) => void | Promise<void>;
+  disconnectingClientId?: string | null;
 };
 
 export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
@@ -61,6 +63,17 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
 
   const isRemote = () => Boolean(props.remoteSession?.connected);
   const isBusy = () => Boolean(props.switchingId);
+  const inboundClients = createMemo(() =>
+    !isRemote() ? (props.remoteStatus?.connectedClients ?? []) : [],
+  );
+  const hasInboundClients = () => inboundClients().length > 0;
+  const disconnectingId = () => props.disconnectingClientId?.trim() || "";
+  const isDisconnectingAny = () => Boolean(disconnectingId());
+  const isDisconnectingAll = createMemo(() => {
+    const id = disconnectingId();
+    if (!id) return false;
+    return !inboundClients().some((client) => client.id === id);
+  });
   const startupMode = () => normalizeRemoteStartupMode(props.remoteStatus?.startupMode);
   const profiles = createMemo(() =>
     sortRemoteProfilesForPicker(
@@ -122,6 +135,9 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
     if (sess?.connected) {
       return t.pillTitleRemote(sess.hostName, sess.address);
     }
+    if (hasInboundClients()) {
+      return t.pillTitleHostInbound(inboundClients().length);
+    }
     return t.pillTitleLocal;
   };
 
@@ -133,6 +149,7 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
         class="env-switcher-pill"
         classList={{
           "is-remote": isRemote(),
+          "is-inbound": hasInboundClients(),
           "is-open": open(),
           "is-busy": isBusy(),
         }}
@@ -147,7 +164,7 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
           fallback={<Loader2 size={ICON_SIZE.xs} class="spin env-switcher-icon" />}
         >
           <Show
-            when={isRemote()}
+            when={isRemote() || hasInboundClients()}
             fallback={<Monitor size={ICON_SIZE.xs} class="env-switcher-icon" />}
           >
             <span class="env-switcher-live-dot" aria-hidden="true" />
@@ -160,7 +177,11 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
           >
             <Show
               when={props.remoteSession?.connected}
-              fallback={t.localLabel}
+              fallback={
+                <Show when={hasInboundClients()} fallback={t.localLabel}>
+                  {t.inboundBadge(inboundClients().length)}
+                </Show>
+              }
             >
               {`${t.remotePrefix} · ${props.remoteSession!.hostName}`}
             </Show>
@@ -175,6 +196,7 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
             <div
               ref={menuRef}
               role="menu"
+              data-ag-overlay="floating"
               aria-label={t.ariaSwitchEnv}
               class="env-switcher-popover"
               style={{
@@ -223,6 +245,85 @@ export function EnvironmentSwitcherPill(props: EnvironmentSwitcherPillProps) {
                     <Show when={sess()}>{null}</Show>
                   </div>
                 )}
+              </Show>
+
+              <Show when={hasInboundClients()}>
+                <div class="env-popover-inbound-banner">
+                  <div class="env-popover-inbound-head">
+                    <div class="env-popover-inbound-title">
+                      <span class="env-switcher-live-dot" aria-hidden="true" />
+                      <strong>{t.inboundSectionTitle}</strong>
+                      <Badge tone="success">{inboundClients().length}</Badge>
+                    </div>
+                    <Show when={inboundClients().length > 1 && props.onDisconnectClient}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        class="env-popover-disconnect-all"
+                        loading={isDisconnectingAll()}
+                        disabled={isDisconnectingAny() || isBusy()}
+                        onClick={() => void props.onDisconnectClient?.()}
+                      >
+                        <Show
+                          when={isDisconnectingAll()}
+                          fallback={<Unplug size={ICON_SIZE.xs} />}
+                        >
+                          <Loader2 size={ICON_SIZE.xs} class="spin" />
+                        </Show>
+                        {isDisconnectingAll() ? t.inboundDisconnecting : t.inboundDisconnectAllBtn}
+                      </Button>
+                    </Show>
+                  </div>
+                  <div class="env-popover-inbound-list">
+                    <For each={inboundClients()}>
+                      {(client) => {
+                        const disconnectingThis = () => disconnectingId() === client.id;
+                        const deviceLabel = () =>
+                          client.name?.trim() || client.remoteIp?.trim() || client.id;
+                        const deviceSub = () => {
+                          const parts: string[] = [];
+                          if (client.system?.trim()) parts.push(client.system.trim());
+                          if (client.remoteIp?.trim()) parts.push(client.remoteIp.trim());
+                          return parts.join(" · ");
+                        };
+                        return (
+                          <div class="env-popover-inbound-row">
+                            <div class="env-popover-inbound-info">
+                              <span class="env-popover-inbound-name" title={deviceLabel()}>
+                                {deviceLabel()}
+                              </span>
+                              <Show when={deviceSub()}>
+                                {(sub) => (
+                                  <span class="env-popover-inbound-sub" title={sub()}>
+                                    {sub()}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+                            <Show when={props.onDisconnectClient}>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                class="env-popover-inbound-disconnect"
+                                loading={disconnectingThis()}
+                                disabled={isDisconnectingAny() || isBusy()}
+                                onClick={() => void props.onDisconnectClient?.(client.id)}
+                              >
+                                <Show
+                                  when={disconnectingThis()}
+                                  fallback={<Unplug size={ICON_SIZE.xs} />}
+                                >
+                                  <Loader2 size={ICON_SIZE.xs} class="spin" />
+                                </Show>
+                                {disconnectingThis() ? t.inboundDisconnecting : t.inboundDisconnectBtn}
+                              </Button>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
               </Show>
 
               <div class="env-popover-section">

@@ -142,6 +142,7 @@ export type AssistantTimelineProps = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenInBrowser?: (url: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
   mermaidLabels?: MermaidBlockLabels;
   /** 2.3 预留：点击子智能体委派/消息行时打开单层侧滑层 */
@@ -1245,6 +1246,7 @@ export function AssistantTimeline(props: AssistantTimelineProps): JSX.Element {
                         onFileLinkContextMenu={props.onFileLinkContextMenu}
                         onOpenSwarm={props.onOpenSwarm}
                         onOpenConversation={props.onOpenConversation}
+                        onOpenInBrowser={props.onOpenInBrowser}
                         onOpenLightbox={props.onOpenLightbox}
                         mermaidLabels={props.mermaidLabels}
                         onForkHere={isLastText() && !suppressTailActions() ? props.onForkHere : undefined}

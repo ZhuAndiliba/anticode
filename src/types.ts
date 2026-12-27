@@ -798,6 +798,25 @@ export type BrowserPortForwardResult = {
   kind?: "ssh" | "remote_workspace" | "local";
 };
 
+export type BrowserPickedElementRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type BrowserPickedElement = {
+  selector: string;
+  tagName: string;
+  id?: string | null;
+  classes?: string[];
+  text?: string | null;
+  htmlSnippet?: string | null;
+  rect?: BrowserPickedElementRect | null;
+  url?: string | null;
+  title?: string | null;
+};
+
 export type BrowserDevtoolsStreamEvent =
   | {
       type: "console";
@@ -868,6 +887,16 @@ export type BrowserDevtoolsStreamEvent =
       sessionKey?: string;
       tabs: BrowserTabInfo[];
       activeTabId?: string | null;
+    }
+  | {
+      type: "elementPicked";
+      tabId: string;
+      element: BrowserPickedElement;
+    }
+  | {
+      type: "pickerState";
+      tabId: string;
+      active: boolean;
     };
 
 export function formatBytes(bytes: number): string {

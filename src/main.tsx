@@ -7,6 +7,7 @@ import {
   localInvoke,
   refreshRemoteWorkspaceSession,
   remoteSession,
+  setRemoteHostClients,
   setRemoteWorkspaceSession,
 } from "./lib/backend";
 import { resolveRemoteStartupAction } from "./lib/remoteStartup";
@@ -274,10 +275,12 @@ import { locale, t as reviewText, ui } from "./i18n";
 import {
   assistantTimelineText,
   backgroundTasksText,
+  browserPanelText,
   commonText,
   closeGuard,
   diffReviewText,
   editorText,
+  environmentSwitcherText,
   gitWorkbenchText,
   lightboxText,
   mermaidBlockText,
@@ -376,7 +379,16 @@ import {
   type BrowserAiActivityEvent,
   type BrowserTabListView,
 } from "./types";
-import type { BrowserWorkbenchBadgeState } from "./components/BrowserPanel";
+import {
+  extractLocalServerUrls,
+  mergeDetectedLocalServers,
+  type DetectedLocalServer,
+} from "./lib/browserLocalPorts";
+import { normalizeBrowserMirrorMode } from "./lib/browserRuntimeView";
+import type {
+  BrowserOpenUrlRequest,
+  BrowserWorkbenchBadgeState,
+} from "./components/BrowserPanel";
 // Heavy panels are split out of the startup bundle and loaded on first use.
 const BrowserPanel = lazy(() => import("./components/BrowserPanel").then((m) => ({ default: m.BrowserPanel })));
 const DiffReview = lazy(() => import("./components/DiffReview").then((m) => ({ default: m.DiffReview })));
@@ -1152,6 +1164,7 @@ function App() {
   const [settingsLsTarget, setSettingsLsTarget] = createSignal("");
   const [settingsInitialTab, setSettingsInitialTab] = createSignal<SettingsTab | undefined>(undefined);
   const [remoteStatus, setRemoteStatus] = createSignal<RemoteWorkspaceStatus | null>(null);
+  const [disconnectingClientId, setDisconnectingClientId] = createSignal<string | null>(null);
   const [envModalMode, setEnvModalMode] = createSignal<"startup" | "switch" | null>(null);
   const [envSwitchingId, setEnvSwitchingId] = createSignal<string | null>(null);
   const [envSwitchError, setEnvSwitchError] = createSignal<string | null>(null);
@@ -1283,6 +1296,11 @@ function App() {
   });
   const [browserActivated, setBrowserActivated] = createSignal(false);
   const [browserAiActivitySeq, setBrowserAiActivitySeq] = createSignal(0);
+  let browserOpenUrlNonce = 0;
+  const [browserOpenUrlRequest, setBrowserOpenUrlRequest] = createSignal<BrowserOpenUrlRequest | null>(null);
+  const [terminalServersByScope, setTerminalServersByScope] = createSignal<
+    Record<string, DetectedLocalServer[]>
+  >({});
   let userDismissedBrowserRevealSession: string | null = null;
   let hasAutoRevealedBrowserSession: string | null = null;
   const pendingBrowserMigrations = new Map<string, Promise<void>>();
@@ -1326,6 +1344,69 @@ function App() {
 
   function waitForBrowserSessionMigration(): Promise<void> {
     return browserSessionMigrationTail;
+  }
+
+  function openUrlInBuiltInBrowser(rawUrl: string) {
+    const trimmed = (rawUrl ?? "").trim();
+    if (!trimmed) return;
+    setView("workspace");
+    userDismissedBrowserRevealSession = null;
+    setBrowserActivated(true);
+    selectPanel("Browser");
+    setBrowserOpenUrlRequest({ url: trimmed, nonce: ++browserOpenUrlNonce });
+  }
+
+  function prefillChatPromptInComposer(prompt: string) {
+    const trimmed = (prompt ?? "").trim();
+    if (!trimmed) return;
+    const key = chatKey();
+    const draft = readComposerDraft(key);
+    const existing = draft.rawText.trim();
+    const joined = existing ? `${draft.rawText.trimEnd()}\n\n${trimmed}` : trimmed;
+    writeComposerDraft(key, updateDraftText(draft, joined, "append"));
+    setView("workspace");
+    if (isCompactRail() && workspaceMode() === "agent" && inspector()) {
+      setInspector(false);
+    }
+    queueMicrotask(() => {
+      if (chatKey() === key) composerInputRef?.focus();
+    });
+  }
+
+  async function releaseBrowserHumanTakeoverForSession(sessionKey: string) {
+    const normalized = normalizeBrowserSessionKey(sessionKey);
+    if (!normalized) return;
+    let released = 0;
+    const localCount = await localInvoke<number>("browser_control_release_session", {
+      sessionKey: normalized,
+    }).catch(() => 0);
+    if (typeof localCount === "number" && Number.isFinite(localCount)) {
+      released += localCount;
+    }
+    if (isRemoteWorkspaceConnected()) {
+      const remoteCount = await invoke<number>("browser_control_release_session", {
+        sessionKey: normalized,
+      }).catch(() => 0);
+      if (typeof remoteCount === "number" && Number.isFinite(remoteCount)) {
+        released += remoteCount;
+      }
+    }
+    if (released > 0) {
+      showToast(browserPanelText.interlockAutoReleasedToast, "info");
+    }
+  }
+
+  function endBrowserAiLeaseForSession(sessionKey: string) {
+    const normalized = normalizeBrowserSessionKey(sessionKey);
+    if (!normalized) return;
+    void localInvoke<number>("browser_control_end_ai_lease", {
+      sessionKey: normalized,
+    }).catch(() => {});
+    if (isRemoteWorkspaceConnected()) {
+      void invoke<number>("browser_control_end_ai_lease", {
+        sessionKey: normalized,
+      }).catch(() => {});
+    }
   }
   const [ideChatWidth, setIdeChatWidth] = createSignal<number>(
     readStoredWidth(STORAGE_IDE_CHAT_WIDTH, DEFAULT_IDE_CHAT_WIDTH, 380, 680),
@@ -3110,8 +3191,28 @@ function App() {
 
   async function syncLocalRemoteStatus(): Promise<RemoteWorkspaceStatus | null> {
     const st = await refreshRemoteWorkspaceSession();
-    if (st) setRemoteStatus(st);
+    if (st) {
+      setRemoteStatus(st);
+      setRemoteHostClients(st.connectedClients ?? []);
+    }
     return st;
+  }
+
+  async function handleDisconnectRemoteClient(clientId?: string) {
+    if (disconnectingClientId()) return;
+    setDisconnectingClientId(clientId ?? "__all__");
+    try {
+      const st = await localInvoke<RemoteWorkspaceStatus>(
+        "remote_workspace_disconnect_client",
+        { clientId: clientId ?? null },
+      );
+      setRemoteStatus(st);
+      setRemoteHostClients(st?.connectedClients ?? []);
+    } catch (err) {
+      showToast(environmentSwitcherText.inboundDisconnectFailedToast(String(err)), "error");
+    } finally {
+      setDisconnectingClientId(null);
+    }
   }
 
   async function handleRemoteConnectionChanged(connected: boolean) {
@@ -3155,6 +3256,7 @@ function App() {
       if (wasConnected) {
         const disconnected = await localInvoke<RemoteWorkspaceStatus>("remote_workspace_disconnect");
         setRemoteStatus(disconnected);
+        setRemoteHostClients(disconnected.connectedClients ?? []);
         setRemoteWorkspaceSession(disconnected.clientSession ?? null);
       }
       const updated = await localInvoke<RemoteWorkspaceStatus>(
@@ -3163,6 +3265,7 @@ function App() {
       ).catch(() => null);
       if (updated) {
         setRemoteStatus(updated);
+        setRemoteHostClients(updated.connectedClients ?? []);
         setRemoteWorkspaceSession(updated.clientSession ?? null);
       }
       setEnvModalMode(null);
@@ -3192,6 +3295,7 @@ function App() {
         input: { profileId: profile.id },
       });
       setRemoteStatus(st);
+      setRemoteHostClients(st.connectedClients ?? []);
       setRemoteWorkspaceSession(st.clientSession ?? null);
       setEnvModalMode(null);
       await handleRemoteConnectionChanged(true);
@@ -3255,6 +3359,7 @@ function App() {
 
   onMount(() => {
     let wasRemoteConnected = false;
+    let prevInboundClientCount = 0;
     let unlistenRemoteStatus: UnlistenFn | null = null;
     let unlistenOpenEnvSwitcher: UnlistenFn | null = null;
     let unlistenSwitchLocalEnv: UnlistenFn | null = null;
@@ -3262,6 +3367,7 @@ function App() {
     void syncLocalRemoteStatus()
       .then((st) => {
         wasRemoteConnected = Boolean(st?.clientSession?.connected);
+        prevInboundClientCount = st?.connectedClients?.length ?? 0;
         const decision = resolveRemoteStartupAction(st);
         if (decision.kind === "ask") {
           setEnvSwitchError(null);
@@ -3281,6 +3387,17 @@ function App() {
     void listen("remote-workspace-status-changed", () => {
       void syncLocalRemoteStatus().then((st) => {
         const nowConnected = Boolean(st?.clientSession?.connected);
+        const nextClients = st?.connectedClients ?? [];
+        const nextInboundCount = nextClients.length;
+        if (!nowConnected) {
+          if (prevInboundClientCount === 0 && nextInboundCount > 0) {
+            const deviceName = nextClients[0]?.name || nextClients[0]?.remoteIp || "远程设备";
+            showToast(environmentSwitcherText.inboundConnectedToast(deviceName), "info");
+          } else if (prevInboundClientCount > 0 && nextInboundCount === 0) {
+            showToast(environmentSwitcherText.inboundAllDisconnectedToast, "info");
+          }
+        }
+        prevInboundClientCount = nextInboundCount;
         if (!envSwitchingActive && wasRemoteConnected && !nowConnected) {
           wasRemoteConnected = false;
           void handleRemoteConnectionChanged(false);
@@ -4252,6 +4369,7 @@ function App() {
         }
 
         if (transitionedToIdle) {
+          endBrowserAiLeaseForSession(finalKey);
           void loadHistory(host, epoch);
           void refreshHostQuota(host);
           window.setTimeout(() => void refreshHostUsageDashboard(host, true), 1200);
@@ -7729,6 +7847,8 @@ function App() {
     if (params.revealPrompt !== false) startPromptFollow(activeKey);
     if (chatKey() === activeKey) scroll();
 
+    void releaseBrowserHumanTakeoverForSession(activeKey);
+
     try {
       const ws =
         host === selectedHost() && activeWorkspace() && normalizePath(activeWorkspace()!.primaryPath) === normalizePath(project)
@@ -7869,6 +7989,7 @@ function App() {
     setResendingKeys((keys) => new Set([...keys, sourceKey]));
     // Keep the source transcript intact until the server confirms where the edit runs.
     setChats(sourceKey, { pending: true, stopping: false, error: undefined, lastErrorDiagnosis: null });
+    void releaseBrowserHumanTakeoverForSession(sourceKey);
     let targetStarted = false;
     let finalCascadeId = cascadeId;
     let wasCancelled = false;
@@ -8197,6 +8318,33 @@ function App() {
   const activeBackgroundTasks = createMemo(() =>
     summarizeSessionBackgroundTasks(chat()?.messages),
   );
+
+  function recordTerminalDetectedServers(
+    items: Array<{ url: string; port: number; label?: string }>,
+  ) {
+    if (!items || items.length === 0) return;
+    const scope = activeProjectScope() || hostKey(selectedHost()) || "local";
+    setTerminalServersByScope((prev) => ({
+      ...prev,
+      [scope]: mergeDetectedLocalServers(prev[scope] ?? [], items, "terminal"),
+    }));
+  }
+
+  const detectedLocalServers = createMemo<DetectedLocalServer[]>(() => {
+    const scope = activeProjectScope() || hostKey(selectedHost()) || "local";
+    let merged: DetectedLocalServer[] = terminalServersByScope()[scope] ?? [];
+    const bgTasks = activeBackgroundTasks().tasks;
+    for (let i = bgTasks.length - 1; i >= 0; i -= 1) {
+      const task = bgTasks[i];
+      const text = [task.command, task.output].filter(Boolean).join("\n");
+      if (!text) continue;
+      const found = extractLocalServerUrls(text);
+      if (found.length > 0) {
+        merged = mergeDetectedLocalServers(merged, found, "task");
+      }
+    }
+    return merged;
+  });
 
   const activeSlashCommands = createMemo<readonly SlashCommandItem[]>(
     () => slashCommandsByScope[activeProjectScope()] ?? slashCommandsByScope[makeProjectScopeKey(selectedHost(), "")] ?? [],
@@ -9250,11 +9398,13 @@ function App() {
                   remoteSession={remoteSession()}
                   remoteStatus={remoteStatus()}
                   switchingId={envSwitchingId()}
+                  disconnectingClientId={disconnectingClientId()}
                   onSelectLocal={() => void switchToLocalEnvironment()}
                   onSelectProfile={(profile) => void switchToRemoteProfile(profile)}
                   onRefreshRemote={() => void refresh()}
                   onOpenManageRemote={openManageRemoteFromSwitcher}
                   onChangeStartupMode={(mode) => void updateRemoteStartupMode(mode)}
+                  onDisconnectClient={(clientId) => void handleDisconnectRemoteClient(clientId)}
                 />
                 <Show when={current() && current()!.kind !== "local"}>
                   <span class="slash">/</span>
@@ -9943,6 +10093,7 @@ function App() {
                                                                     onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                                     onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                                    onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                     onOpenLightbox={setLightboxItem}
                                                                     mermaidLabels={mermaidBlockText}
                                                                     onForkHere={
@@ -10102,6 +10253,7 @@ function App() {
                                                                               onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                                               onOpenSwarm={() => selectPanel("Swarm")}
                                                                               onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                              onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                               onOpenLightbox={setLightboxItem}
                                                                               mermaidLabels={mermaidBlockText}
                                                                               onForkHere={!canShowTurnFooter() && canForkTurn() ? forkTurn : undefined}
@@ -10130,6 +10282,7 @@ function App() {
                                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                                         onOpenSwarm={() => selectPanel("Swarm")}
                                                                         onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                        onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                         onOpenLightbox={setLightboxItem}
                                                                         mermaidLabels={mermaidBlockText}
                                                                         onForkHere={canForkTurn() ? forkTurn : undefined}
@@ -10170,6 +10323,7 @@ function App() {
                                                 slashCommands={activeSlashCommands()}
                                                 showSuggestions={false}
                                                 showActions={false}
+                                                onOpenInBrowser={openUrlInBuiltInBrowser}
                                                 onOpenLightbox={setLightboxItem}
                                                 mermaidLabels={mermaidBlockText}
                                               />
@@ -10400,6 +10554,7 @@ function App() {
                                                   onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                   onOpenSwarm={() => selectPanel("Swarm")}
                                                   onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                  onOpenInBrowser={openUrlInBuiltInBrowser}
                                                   onOpenLightbox={setLightboxItem}
                                                   mermaidLabels={mermaidBlockText}
                                                 />
@@ -10436,6 +10591,7 @@ function App() {
                                                 onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                 onOpenSwarm={() => selectPanel("Swarm")}
                                                 onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                onOpenInBrowser={openUrlInBuiltInBrowser}
                                                 onOpenLightbox={setLightboxItem}
                                                 mermaidLabels={mermaidBlockText}
                                               />
@@ -10468,6 +10624,7 @@ function App() {
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                       onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                       onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                      onOpenInBrowser={openUrlInBuiltInBrowser}
                                                       onOpenLightbox={setLightboxItem}
                                                       mermaidLabels={mermaidBlockText}
                                                     />
@@ -10503,6 +10660,7 @@ function App() {
                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                         onOpenSwarm={() => selectPanel("Swarm")}
                                                         onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                        onOpenInBrowser={openUrlInBuiltInBrowser}
                                                         onOpenLightbox={setLightboxItem}
                                                         mermaidLabels={mermaidBlockText}
                                                       />
@@ -10521,6 +10679,7 @@ function App() {
                                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                     onOpenSwarm={() => selectPanel("Swarm")}
                                                     onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                    onOpenInBrowser={openUrlInBuiltInBrowser}
                                                     onOpenLightbox={setLightboxItem}
                                                     mermaidLabels={mermaidBlockText}
                                                   />
@@ -10825,16 +10984,30 @@ function App() {
                   <BrowserPanel
                     visible={panelOpen() && tab() === "Browser"}
                     sessionKey={chatKey()}
+                    workspaceScopeKey={activeProjectScope() || chatKey()}
                     host={selectedHost()}
                     hostKind={current()?.kind}
                     preferredEngineMode={normalizeBrowserEngineMode(settings().browserEngineMode)}
                     expanded={browserExpanded()}
                     closeActiveTabSeq={closeBrowserTabSeq()}
                     aiActivitySeq={browserAiActivitySeq()}
+                    browserMirrorPrefs={{
+                      mirrorMode: normalizeBrowserMirrorMode(settings().browserMirrorMode),
+                      customMirrorBase: settings().browserCustomMirrorBase ?? "",
+                      downloadProxy: settings().browserDownloadProxy ?? "",
+                    }}
+                    detectedLocalServers={detectedLocalServers()}
+                    openUrlRequest={browserOpenUrlRequest()}
+                    disconnectingRemote={Boolean(disconnectingClientId())}
                     consumeSessionMigration={consumeBrowserSessionMigration}
                     waitForSessionMigration={waitForBrowserSessionMigration}
                     onToggleExpanded={() => setBrowserWideExpanded(!browserExpanded())}
                     onOpenBrowserSettings={() => openSettings("", "browser")}
+                    onSaveBrowserMirrorPrefs={(patch) => void patchAppSettings(patch)}
+                    onSwitchToLocalEnv={() => void switchToLocalEnvironment()}
+                    onDisconnectRemoteClients={(clientId) => void handleDisconnectRemoteClient(clientId)}
+                    onSendPromptToChat={(prompt) => void send(prompt)}
+                    onPrefillChatPrompt={prefillChatPromptInComposer}
                     onCiteDebugContext={(citation) => appendBrowserDebugCitation(citation)}
                     onOpenSourceLocation={(sourceUrl, line, col) => {
                       if (!isConfiguredProject()) return;
@@ -11041,6 +11214,8 @@ function App() {
                   selectedTaskRequest={terminalTaskReq()}
                   onJumpToMessage={(msgIdx) => jumpToMessage(msgIdx)}
                   onStopBackgroundTasks={() => void stopBackgroundTasks()}
+                  onDetectLocalServers={recordTerminalDetectedServers}
+                  onOpenInBrowser={openUrlInBuiltInBrowser}
                 />
 
                 {/* Usage & Overview */}

@@ -1,5 +1,5 @@
 import { Globe, Loader2 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import {
   clientToRemotePoint,
   computeModifierMask,
@@ -21,7 +21,7 @@ import {
 import type { ViewportLayoutResult } from "../lib/browserLayout";
 import { detectHostPlatform } from "../lib/hotkeys";
 import { browserPanelText as zh } from "../locales/zh-CN";
-import type { BrowserActionOverlayEvent } from "../types";
+import type { BrowserActionOverlayEvent, BrowserControlMode } from "../types";
 import { Button, EmptyState, ICON_SIZE } from "./ui";
 
 export type BrowserViewportCanvasProps = {
@@ -30,6 +30,8 @@ export type BrowserViewportCanvasProps = {
   connecting: boolean;
   layout: ViewportLayoutResult;
   preset: "fit" | "desktop" | "mobile";
+  controlMode?: BrowserControlMode;
+  pickerActive?: boolean;
   cursor: string;
   caretRect: RemoteBox | null;
   rttMs: number | null;
@@ -65,6 +67,7 @@ export type BrowserViewportCanvasProps = {
   onContextShortcutMenu?: (anchor: { x: number; y: number }) => void;
   onQuickOpenLocalhost?: () => void;
   onCreateBlankTab?: () => void;
+  emptyFallback?: JSX.Element;
 };
 
 export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
@@ -108,18 +111,24 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
     getIntervalMs: () => ((props.rttMs ?? 0) > 60 ? 28 : 16),
   });
 
+  function notifyHumanInteract() {
+    if (!props.pickerActive) {
+      props.onHumanInteract();
+    }
+  }
+
   const imeController = createBrowserImeController({
     platform,
     onInsertText: (text) => {
-      props.onHumanInteract();
+      notifyHumanInteract();
       props.onInsertText(text);
     },
     onDispatchKey: (payload) => {
-      props.onHumanInteract();
+      notifyHumanInteract();
       props.onDispatchKey(payload);
     },
     onClipboardCommand: (cmd) => {
-      props.onHumanInteract();
+      notifyHumanInteract();
       props.onClipboardCommand(cmd);
     },
     onBrowserAction: (action) => props.onBrowserShortcutAction(action),
@@ -128,7 +137,9 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
     },
   });
 
-  const safeCursor = createMemo(() => sanitizeCssCursor(props.cursor));
+  const safeCursor = createMemo(() =>
+    props.pickerActive ? "crosshair" : sanitizeCssCursor(props.cursor),
+  );
 
   const imeAnchor = createMemo(() => {
     const caretCss = props.caretRect
@@ -205,7 +216,7 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
         // Swallow desktop WebView pinch-zoom to protect AntiCode layout
         return;
       }
-      props.onHumanInteract();
+      notifyHumanInteract();
       const rect = canvasEl.getBoundingClientRect();
       const pt = clientToRemotePoint(event.clientX, event.clientY, rect, {
         width: props.layout.remoteWidth,
@@ -256,7 +267,7 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
   function handlePointerDown(event: PointerEvent & { currentTarget: HTMLCanvasElement }) {
     if (!props.hasActiveTab) return;
     event.preventDefault();
-    props.onHumanInteract();
+    notifyHumanInteract();
     focusImeProxy();
 
     if (event.button === 3) {
@@ -345,25 +356,27 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
       <Show
         when={props.hasActiveTab}
         fallback={
-          <EmptyState
-            icon={<Globe size={ICON_SIZE.lg} />}
-            title={zh.emptyStageTitle}
-            description={zh.emptyStageDesc}
-            actions={
-              <>
-                <Show when={props.onQuickOpenLocalhost}>
-                  <Button variant="primary" size="md" onClick={props.onQuickOpenLocalhost}>
-                    {zh.quickOpenLocalhost}
-                  </Button>
-                </Show>
-                <Show when={props.onCreateBlankTab}>
-                  <Button variant="secondary" size="md" onClick={props.onCreateBlankTab}>
-                    {zh.openFirstTab}
-                  </Button>
-                </Show>
-              </>
-            }
-          />
+          props.emptyFallback ?? (
+            <EmptyState
+              icon={<Globe size={ICON_SIZE.lg} />}
+              title={zh.emptyStageTitle}
+              description={zh.emptyStageDesc}
+              actions={
+                <>
+                  <Show when={props.onQuickOpenLocalhost}>
+                    <Button variant="primary" size="md" onClick={props.onQuickOpenLocalhost}>
+                      {zh.quickOpenLocalhost}
+                    </Button>
+                  </Show>
+                  <Show when={props.onCreateBlankTab}>
+                    <Button variant="secondary" size="md" onClick={props.onCreateBlankTab}>
+                      {zh.openFirstTab}
+                    </Button>
+                  </Show>
+                </>
+              }
+            />
+          )
         }
       >
         <div
@@ -371,6 +384,9 @@ export function BrowserViewportCanvas(props: BrowserViewportCanvasProps) {
           classList={{
             "is-desktop-frame": props.preset === "desktop",
             "is-mobile-frame": props.preset === "mobile",
+            "is-ai-controlling": props.controlMode === "ai_controlling",
+            "is-human-takeover": props.controlMode === "human_takeover",
+            "is-picker-active": Boolean(props.pickerActive),
           }}
           style={{
             width: `${props.layout.displayCssWidth}px`,

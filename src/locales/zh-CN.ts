@@ -1221,6 +1221,18 @@ export const environmentSwitcherText = {
   lastConnectedPrefix: "上次连接：",
   relativeJustNow: "刚刚",
   relativeUnknown: "未知",
+  inboundBadge: (count: number) => `远程已接入 (${count})`,
+  pillTitleHostInbound: (count: number) =>
+    `当前为本机工作区 · 已有 ${count} 台远程设备接入，点击查看或断开`,
+  inboundSectionTitle: "已接入本机的远程设备",
+  inboundDisconnectBtn: "断开",
+  inboundDisconnectAllBtn: "全部断开",
+  inboundDisconnecting: "正在断开…",
+  inboundEmpty: "当前没有远程设备接入本机",
+  inboundConnectedToast: (name: string) =>
+    `远程设备「${name}」已接入本机，浏览器已自动切换为 Chrome 协同视图`,
+  inboundAllDisconnectedToast: "远程设备已全部断开，浏览器已恢复为本机原生模式",
+  inboundDisconnectFailedToast: (detail: string) => `断开远程设备失败：${detail}`,
 };
 
 export const backgroundTasksText = {
@@ -2978,4 +2990,78 @@ export const browserPanelText = {
   setupStageCancelled: "已取消下载（已下载分片已保留，下次可断点续传）",
   setupStageError: "下载未完成",
   setupResumedTag: (bytes: string) => `已续传 ${bytes}`,
+  // Remote symmetric collaboration banners & channel popover
+  hostCollabBanner: (clientName: string, extraCount?: number) =>
+    extraCount && extraCount > 0
+      ? `「${clientName}」等 ${extraCount + 1} 台设备已连接 · 当前同步远程 Chrome 视图（断开后自动恢复原生）`
+      : `「${clientName}」已连接 · 当前同步远程 Chrome 视图（断开后自动恢复原生）`,
+  hostCollabTemporarilyLocalBtn: "暂回本地",
+  hostCollabOverrideBanner: (clientName: string) =>
+    `「${clientName}」仍在线（远程与 AI 当前在 Chrome 运行）`,
+  hostCollabResumeBtn: "切回协同视图",
+  hostCollabMissingChromeBanner: (clientName: string) =>
+    `「${clientName}」已连接 · 安装 Chrome 内核即可同步查看远程画面`,
+  hostCollabInstallChromeBtn: "安装 Chrome 内核",
+  hostCollabDisconnectBtn: "断开远程",
+  hostCollabDisconnecting: "正在断开…",
+  clientRemoteBanner: (hostName: string) =>
+    `已连接「${hostName}」· 当前运行于远端 Chrome（保证远端服务与 AI 同步）`,
+  clientSwitchToLocalBtn: "切回本机",
+  clientSwitchToLocalTitle: "断开当前远程工作区并自动恢复本机原生浏览器",
+  channelCollabChromeShort: "协同 · Chrome",
+  channelPopoverAria: "浏览器运行模式与连接状态",
+  channelPopoverTitleNative: "本机原生浏览器",
+  channelPopoverTitleCollab: "本机 Chrome 协同视图",
+  channelPopoverTitleRemote: (hostName: string) => `远端 Chrome · ${hostName}`,
+  channelPopoverTitleChromeLocal: "本机 Chrome 调试引擎",
+  channelPopoverDescNative:
+    "当前直接在本机系统原生 WebView 中运行，零额外下载，支持 120Hz 原生滚动与输入法。",
+  channelPopoverDescCollab:
+    "检测到远程设备接入本机，已临时同步至 Chrome 协同视图；不会改动默认原生偏好，断开后自动恢复。",
+  channelPopoverDescRemote: (hostName: string) =>
+    `当前所有网页与 AI 调试均在远程电脑「${hostName}」的 Chrome 内核运行，本地端口、登录态与 AI 操作保持实时一致。`,
+  channelPopoverDescChromeLocal:
+    "当前使用本机 Chrome for Testing 内核运行，支持完整页面截图与远程协同能力。",
+  channelPopoverMoreSettingsBtn: "更多浏览器设置",
+  // Smart empty stage & address bar dropdown
+  urlDropdownAria: "本地运行服务与最近访问建议",
+  urlDropdownRunningGroup: "运行中的本地端口",
+  urlDropdownRecentGroup: "最近访问",
+  urlDropdownEmpty: "输入 localhost:端口 或任意网址，按 Enter 打开",
+  emptyRunningServicesHeading: "检测到运行中的本地服务",
+  emptyOpenRunningBtn: (hostPort: string, label?: string) =>
+    label && label !== "Local"
+      ? `打开运行中的 ${hostPort} (${label})`
+      : `打开运行中的 ${hostPort}`,
+  emptyFocusUrlBtn: "输入网址",
+  emptyAskAiStartBtn: "让 AI 启动并预览项目",
+  emptyAskAiStartPrompt: "请启动当前项目的开发服务器，并在内置浏览器中打开本地预览页面。",
+  emptyAskAiInspectBtn: "让 AI 巡检页面报错",
+  emptyAskAiInspectPrompt:
+    "请检查当前内置浏览器页面的控制台报错、失败网络请求与界面状态，汇总根因并直接修复。",
+  // Element picker, cite current page & bottom error banner
+  pickElementBtn: "点选元素",
+  pickElementTitle: "点选页面元素并引用到对话（Esc 取消）",
+  pickElementActiveTitle: "正在点选页面元素，点击页面目标即可引用（点击按钮或按 Esc 取消）",
+  pickElementCancelBtn: "取消点选",
+  pickElementBannerHint: "移动鼠标高亮页面元素，左键点击即可引用到对话，按 Esc 取消",
+  pickElementCitedToast: (label: string) => `已引用 ${label} 到对话输入框`,
+  pickElementFailedToast: (detail: string) => `无法启动元素拾取：${detail}`,
+  citeCurrentPageBtn: "引用当前页",
+  citeCurrentPageTitle: "将当前页面标题与网址引用到对话输入框",
+  citeCurrentPageCitedToast: "已引用当前页面到对话输入框",
+  errorBannerText: (count: number) => `捕获到 ${count} 个页面异常`,
+  errorBannerViewLogsBtn: "查看日志",
+  errorBannerFixWithAiBtn: "一键发给 AI 修复",
+  errorBannerDismissAria: "忽略当前异常提示",
+  errorBannerFixPrompt:
+    "请结合上述浏览器捕获的页面控制台报错与失败网络请求，定位根因并直接修复问题。",
+  // Human-AI interlock banner & safe tab close
+  interlockAiActiveText: "AI 正在操作页面 · 点击画面或输入可随时暂停接管",
+  interlockTakeoverNowBtn: "立即接管",
+  interlockHumanActiveText: "已人工接管（AI 已暂停）· 在对话发新消息将自动恢复交还 AI",
+  interlockReleaseToAiBtn: "交还 AI",
+  interlockAutoReleasedToast: "已自动解除浏览器人工接管，交还控制权给 AI",
+  interlockCloseAiTabTip: "关闭此标签页（将先安全中止当前 AI 页面操作）",
+  interlockCloseAiTabToast: "已中止该标签页的 AI 操作并关闭标签页",
 } as const;

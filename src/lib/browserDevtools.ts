@@ -1,3 +1,5 @@
+import type { BrowserPickedElement } from "../types";
+
 export const CONSOLE_BUFFER_LIMIT = 500;
 export const NETWORK_BUFFER_LIMIT = 300;
 export const MAX_CITATION_CHARS = 4000;
@@ -42,7 +44,7 @@ export type ConsoleLevelFilter = "all" | "error" | "warn" | "log";
 export type NetworkKindFilter = "all" | "fetch" | "doc" | "asset" | "failed";
 
 export type BrowserDebugCitation = {
-  kind: "console" | "network" | "console-batch";
+  kind: "console" | "network" | "console-batch" | "element";
   label: string;
   markdownBody: string;
 };
@@ -769,4 +771,72 @@ export function formatRecentErrorsCitation(
     label: `Browser 近期报错 (${errors.length} 控制台 / ${failedReqs.length} 网络)`,
     markdownBody: truncateText(lines.join("\n")),
   };
+}
+
+export function formatElementCitation(picked: BrowserPickedElement): BrowserDebugCitation {
+  const tag = (picked.tagName || "element").trim().toLowerCase();
+  const selector = (picked.selector || tag).trim();
+  const id = (picked.id ?? "").trim();
+  const classes = Array.isArray(picked.classes)
+    ? picked.classes.map((c) => c.trim()).filter(Boolean)
+    : [];
+  const text = picked.text ? redactSensitiveText(picked.text).replace(/\s+/g, " ").trim() : "";
+  const htmlSnippet = picked.htmlSnippet ? redactSensitiveText(picked.htmlSnippet).trim() : "";
+  const url = (picked.url ?? "").trim();
+  const title = (picked.title ?? "").trim();
+  const rect = picked.rect;
+
+  const tagSignature = `<${tag}${id ? `#${id}` : classes.length > 0 ? `.${classes[0]}` : ""}>`;
+  const labelTarget = text
+    ? `${tagSignature} "${shortLabelSlice(text, 24)}"`
+    : shortLabelSlice(selector, 40);
+
+  const lines: string[] = ["# 页面元素引用"];
+  if (url || title) {
+    lines.push(`- 页面：${title && url ? `${title} (${url})` : url || title}`);
+  }
+  lines.push(`- 选择器：\`${selector}\``);
+
+  const tagMetaParts = [`<${tag}>`];
+  if (id) tagMetaParts.push(`#${id}`);
+  if (classes.length > 0) tagMetaParts.push(classes.map((c) => `.${c}`).join(""));
+  lines.push(`- 标签：${tagMetaParts.join(" ")}`);
+
+  if (
+    rect &&
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height)
+  ) {
+    lines.push(
+      `- 位置尺寸：(${Math.round(rect.x)}, ${Math.round(rect.y)}) · ${Math.round(rect.width)}×${Math.round(rect.height)}`,
+    );
+  }
+  if (text) {
+    lines.push(`- 文本内容：${text}`);
+  }
+  if (htmlSnippet) {
+    const fence = htmlSnippet.includes("```") ? "````" : "```";
+    lines.push("", `${fence}html`, htmlSnippet, fence);
+  }
+
+  return {
+    kind: "element",
+    label: `页面元素 ${shortLabelSlice(labelTarget, 48)}`,
+    markdownBody: truncateText(lines.join("\n")),
+  };
+}
+
+export function shouldShowBrowserErrorBanner(params: {
+  devtoolsOpen: boolean;
+  totalErrors: number;
+  dismissedAtCount: number;
+  hasActiveTab: boolean;
+}): boolean {
+  if (!params.hasActiveTab) return false;
+  if (params.devtoolsOpen) return false;
+  if (!Number.isFinite(params.totalErrors) || params.totalErrors <= 0) return false;
+  const dismissed = Number.isFinite(params.dismissedAtCount) ? params.dismissedAtCount : 0;
+  return params.totalErrors > dismissed;
 }

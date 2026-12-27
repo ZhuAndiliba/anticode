@@ -1,12 +1,26 @@
 import { listen } from "@tauri-apps/api/event";
-import { Copy, Globe, MessageSquare, RefreshCw, SlidersHorizontal } from "lucide-solid";
-import { Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Crosshair,
+  Globe,
+  Hand,
+  MessageSquare,
+  Play,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-solid";
+import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import {
   Channel,
   invoke,
   isRemoteWorkspaceConnected,
   localInvoke,
   openBinaryStream,
+  remoteHostClients,
   remoteSession,
   sendBinaryPacket,
 } from "../lib/backend";
@@ -18,8 +32,10 @@ import {
   appendConsoleEntry,
   doesDevtoolsEventBelongToActiveTab,
   doesTabBelongToSession,
+  formatElementCitation,
   isNetworkEntryFailed,
   normalizeBrowserSessionKey,
+  shouldShowBrowserErrorBanner,
   upsertNetworkEntry,
   type BrowserConsoleEntry,
   type BrowserDebugCitation,
@@ -29,12 +45,18 @@ import type { BrowserDispatchedKeyPayload } from "../lib/browserIme";
 import {
   DEVTOOLS_DEFAULT_HEIGHT,
   classifyBrowserUrl,
+  normalizeBrowserUrlInput,
   resolveDevtoolsDrawerHeight,
   resolveViewportLayout,
   rewriteLoopbackUrlPort,
   type BrowserScaleMode,
   type BrowserViewportPreset,
 } from "../lib/browserLayout";
+import {
+  loadRecentBrowserUrls,
+  recordRecentBrowserUrl,
+  type DetectedLocalServer,
+} from "../lib/browserLocalPorts";
 import {
   BINARY_CHANNEL_KIND,
   decodeMediaFramePacket,
@@ -52,7 +74,9 @@ import {
 } from "../lib/browserNativeOverlay";
 import {
   normalizeBrowserEngineMode,
+  normalizeBrowserMirrorMode,
   resolveEffectiveBrowserEngineMode,
+  type BrowserMirrorMode,
 } from "../lib/browserRuntimeView";
 import { browserPanelText as zh } from "../locales/zh-CN";
 import type {
@@ -69,11 +93,12 @@ import type {
   TargetKind,
 } from "../types";
 import { BrowserDevtoolsDrawer } from "./BrowserDevtoolsDrawer";
+import { BrowserRuntimeSetupCard } from "./BrowserRuntimeSetupCard";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserViewportCanvas } from "./BrowserViewportCanvas";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuEntry } from "./ContextMenu";
 import { SlotHost } from "../plugins/SlotHost";
-import { Button, EmptyState, ICON_SIZE, ModalShell } from "./ui";
+import { Badge, Button, Card, ICON_SIZE, IconButton, ModalShell } from "./ui";
 import "./BrowserPanel.css";
 
 const STORAGE_DEVTOOLS_HEIGHT = "ag-browser-devtools-height";
@@ -84,24 +109,88 @@ export type BrowserWorkbenchBadgeState = {
   unreadErrors: number;
 };
 
+export type BrowserOpenUrlRequest = {
+  url: string;
+  nonce: number;
+};
+
+export type BrowserMirrorPrefs = {
+  mirrorMode: BrowserMirrorMode;
+  customMirrorBase: string;
+  downloadProxy: string;
+};
+
 export type BrowserPanelProps = {
   visible: boolean;
   sessionKey: string;
+  workspaceScopeKey?: string;
   host: string;
   hostKind?: TargetKind;
   preferredEngineMode?: BrowserEngineMode;
   expanded: boolean;
   closeActiveTabSeq?: number;
   aiActivitySeq?: number;
+  browserMirrorPrefs?: BrowserMirrorPrefs;
+  detectedLocalServers?: readonly DetectedLocalServer[];
+  openUrlRequest?: BrowserOpenUrlRequest | null;
+  disconnectingRemote?: boolean;
   consumeSessionMigration?: (fromSessionKey: string, toSessionKey: string) => Promise<void> | null;
   waitForSessionMigration?: () => Promise<void>;
   onToggleExpanded: () => void;
   onOpenBrowserSettings: () => void;
+  onSaveBrowserMirrorPrefs?: (patch: {
+    browserMirrorMode?: BrowserMirrorMode;
+    browserCustomMirrorBase?: string;
+    browserDownloadProxy?: string;
+  }) => Promise<void> | void;
+  onSwitchToLocalEnv?: () => void | Promise<void>;
+  onDisconnectRemoteClients?: (clientId?: string) => void | Promise<void>;
+  onSendPromptToChat?: (prompt: string) => void | Promise<unknown>;
+  onPrefillChatPrompt?: (prompt: string) => void;
   onCiteDebugContext: (citation: BrowserDebugCitation) => void;
   onOpenSourceLocation?: (sourceUrl: string, line?: number | null, col?: number | null) => void;
   onNotify?: (text: string, kind?: "info" | "success" | "error") => void;
   onBadgeStateChange?: (state: BrowserWorkbenchBadgeState) => void;
 };
+
+function canonicalUrlKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}${parsed.hash}`.toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
+}
+
+function formatHostPortLabel(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.host || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function rewriteWildcardLoopbackHost(rawUrl: string): string {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return trimmed;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "0.0.0.0" || host === "::" || host === "[::]") {
+      parsed.hostname = "localhost";
+      const suffix =
+        parsed.pathname === "/" && !parsed.search && !parsed.hash
+          ? ""
+          : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      return `${parsed.protocol}//${parsed.host}${suffix}`;
+    }
+    return trimmed;
+  } catch {
+    return trimmed;
+  }
+}
 
 function readStoredDevtoolsHeight(): number {
   try {
@@ -127,12 +216,30 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let nativeStageEl: HTMLDivElement | undefined;
   let nativeHostEl: HTMLDivElement | undefined;
 
-  // Dual-engine mode (default: OS-native child WebView locally; auto-switches to remote host Chrome while Remote Workspace is connected)
+  // Dual-engine mode (default: OS-native child WebView locally; auto-switches to remote/collab Chrome while Remote Workspace is active)
+  const [hostLocalOverrideNative, setHostLocalOverrideNative] = createSignal(false);
+  const [inlineChromeInstallerOpen, setInlineChromeInstallerOpen] = createSignal(false);
+  const [clientBannerCollapsed, setClientBannerCollapsed] = createSignal(false);
+
+  const inboundClients = createMemo(() =>
+    isRemoteWorkspaceConnected() ? [] : remoteHostClients(),
+  );
+  const hasInboundClients = createMemo(() => inboundClients().length > 0);
+  const primaryInboundClientName = createMemo(
+    () => inboundClients()[0]?.name || inboundClients()[0]?.remoteIp || "远程设备",
+  );
+  const extraInboundClientCount = createMemo(() => Math.max(0, inboundClients().length - 1));
+  const inboundClientNames = createMemo(() =>
+    inboundClients().map((c) => c.name || c.remoteIp || c.id),
+  );
+
   const [engineMode, setEngineMode] = createSignal<BrowserEngineMode>(
     resolveEffectiveBrowserEngineMode({
       preferredMode: normalizeBrowserEngineMode(props.preferredEngineMode),
       nativeSupported: true,
       remoteWorkspaceConnected: isRemoteWorkspaceConnected(),
+      hasInboundRemoteClients: !isRemoteWorkspaceConnected() && remoteHostClients().length > 0,
+      hostLocalOverrideNative: false,
     }),
   );
   const [engineStatus, setEngineStatus] = createSignal<BrowserEngineStatus | null>(null);
@@ -148,6 +255,12 @@ export function BrowserPanel(props: BrowserPanelProps) {
   const [tabs, setTabs] = createSignal<BrowserTabInfo[]>([]);
   const [activeTabId, setActiveTabId] = createSignal("");
   const [controlMode, setControlMode] = createSignal<BrowserControlMode>("idle");
+
+  // Element picker, recent URLs, external open URL request & bottom error banner
+  const [pickerActive, setPickerActive] = createSignal(false);
+  const [errorBannerDismissedAt, setErrorBannerDismissedAt] = createSignal(0);
+  const [recentUrls, setRecentUrls] = createSignal<string[]>([]);
+  const [pendingOpenUrl, setPendingOpenUrl] = createSignal<string | null>(null);
 
   // Viewport & layout
   const [preset, setPreset] = createSignal<BrowserViewportPreset>("fit");
@@ -187,6 +300,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let clientPacketSeq = 1;
   let lastCloseTabSeq = props.closeActiveTabSeq ?? 0;
   let lastAiActivitySeq = props.aiActivitySeq ?? 0;
+  let lastOpenUrlNonce = 0;
   let resizeSyncTimer: number | null = null;
   let lastSyncedResizeKey = "";
   let nativeSyncRaf: number | null = null;
@@ -196,9 +310,67 @@ export function BrowserPanel(props: BrowserPanelProps) {
   let frameCountWindow = 0;
   let fpsTimer: number | null = null;
   let sessionSyncToken = 0;
+  let tabListRequestSeq = 0;
   let lastSessionKey: string | null = null;
 
   const currentSessionKey = () => normalizeBrowserSessionKey(props.sessionKey);
+  const recentScopeKey = createMemo(() => props.workspaceScopeKey || currentSessionKey());
+
+  const localChromeInstalled = createMemo<boolean | undefined>(() => {
+    if (isRemoteWorkspaceConnected()) return undefined;
+    const rt = runtimeStatus();
+    if (rt) return Boolean(rt.installed);
+    const eng = engineStatus();
+    if (eng) return Boolean(eng.chromeInstalled);
+    return undefined;
+  });
+
+  const isHostCollabActive = createMemo(
+    () =>
+      !isRemoteWorkspaceConnected() &&
+      hasInboundClients() &&
+      engineMode() === "chrome" &&
+      !hostLocalOverrideNative() &&
+      localChromeInstalled() !== false,
+  );
+
+  const isHostOverrideNative = createMemo(
+    () =>
+      !isRemoteWorkspaceConnected() &&
+      hasInboundClients() &&
+      hostLocalOverrideNative() &&
+      localChromeInstalled() !== false,
+  );
+
+  const isHostMissingChrome = createMemo(
+    () =>
+      !isRemoteWorkspaceConnected() &&
+      hasInboundClients() &&
+      localChromeInstalled() === false,
+  );
+
+  function noteRecentUrl(rawUrl?: string | null) {
+    if (!rawUrl || rawUrl === "about:blank") return;
+    setRecentUrls(recordRecentBrowserUrl(recentScopeKey(), rawUrl));
+  }
+
+  createEffect(() => {
+    setRecentUrls(loadRecentBrowserUrls(recentScopeKey()));
+  });
+
+  // Automatically clear temporary local override & inline installer once all inbound remote clients disconnect
+  createEffect(() => {
+    if (!hasInboundClients()) {
+      setHostLocalOverrideNative(false);
+      setInlineChromeInstallerOpen(false);
+    }
+  });
+
+  createEffect(() => {
+    if (!isRemoteWorkspaceConnected()) {
+      setClientBannerCollapsed(false);
+    }
+  });
 
   function isTabMatchingEngine(tabId: string, mode: BrowserEngineMode): boolean {
     if (!tabId) return false;
@@ -223,7 +395,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
 
   function syncNativeBoundsNow() {
     if (disposed) return;
-    if (engineMode() !== "native") {
+    if (engineMode() !== "native" || showInlineSetup()) {
       setNativeObstructed(false);
       pushNativeBounds(null, false);
       return;
@@ -296,6 +468,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
     return cErr + nErr;
   });
 
+  const showErrorBanner = createMemo(() =>
+    shouldShowBrowserErrorBanner({
+      devtoolsOpen: devtoolsOpen(),
+      totalErrors: devtoolsErrorCount(),
+      dismissedAtCount: errorBannerDismissedAt(),
+      hasActiveTab: Boolean(activeTabId()),
+    }),
+  );
+
   // Notify parent workbench tab badge
   createEffect(() => {
     props.onBadgeStateChange?.({
@@ -317,6 +498,10 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
     return Boolean(runtimeStatus()?.installed);
   });
+
+  const showInlineSetup = createMemo(
+    () => !isWorkspaceReady() || inlineChromeInstallerOpen(),
+  );
 
   // Probe local native engine capability and persisted engine mode when panel becomes visible
   async function refreshEngineStatus() {
@@ -378,13 +563,19 @@ export function BrowserPanel(props: BrowserPanelProps) {
     batch(() => {
       setTabs(list);
       setActiveTabId(nextActive);
-      if (nextActive !== prevActive && !preserveLog()) {
-        setConsoleEntries([]);
-        setNetworkEntries([]);
-        setUnreadErrors(0);
+      if (nextActive !== prevActive) {
+        setPickerActive(false);
+        setErrorBannerDismissedAt(0);
+        if (!preserveLog()) {
+          setConsoleEntries([]);
+          setNetworkEntries([]);
+          setUnreadErrors(0);
+        }
       }
       if (!nextActive) {
         setControlMode("idle");
+        setPickerActive(false);
+        setErrorBannerDismissedAt(0);
         setCaretRect(null);
         setCursor("default");
         setOverlays([]);
@@ -395,34 +586,40 @@ export function BrowserPanel(props: BrowserPanelProps) {
     return list;
   }
 
-  async function refreshTabList(ensureOne = false) {
+  async function refreshTabList(ensureOne = false): Promise<BrowserTabInfo[]> {
     const expectedMode = engineMode();
     const expectedSession = currentSessionKey();
+    const reqSeq = ++tabListRequestSeq;
     try {
       await props.waitForSessionMigration?.();
       if (
         disposed ||
+        reqSeq !== tabListRequestSeq ||
         engineMode() !== expectedMode ||
         currentSessionKey() !== expectedSession
       ) {
-        return;
+        return [];
       }
       const res = await browserInvoke<BrowserTabListView>("browser_tab_list", {
         sessionKey: expectedSession,
+        engine: expectedMode,
       });
       if (
         disposed ||
+        reqSeq !== tabListRequestSeq ||
         engineMode() !== expectedMode ||
         currentSessionKey() !== expectedSession
       ) {
-        return;
+        return [];
       }
       const list = applyTabListResult(res, expectedMode, expectedSession);
       if (list.length === 0 && ensureOne) {
         await createTab();
       }
+      return list;
     } catch {
       // Backend might be stopped/sleeping until first tab creation
+      return [];
     }
   }
 
@@ -435,10 +632,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
       setEngineStatus(nextStatus);
     }
     const nativeSupported = (nextStatus ?? engineStatus())?.nativeSupported !== false;
+    const nextLocalChromeInstalled = isRemoteWorkspaceConnected()
+      ? undefined
+      : nextStatus
+        ? Boolean(nextStatus.chromeInstalled)
+        : localChromeInstalled();
     const nextMode = resolveEffectiveBrowserEngineMode({
       preferredMode: normalizeBrowserEngineMode(rawNextMode),
       nativeSupported,
       remoteWorkspaceConnected: isRemoteWorkspaceConnected(),
+      hasInboundRemoteClients: hasInboundClients(),
+      hostLocalOverrideNative: hostLocalOverrideNative(),
+      localChromeInstalled: nextLocalChromeInstalled,
     });
 
     if (nextMode === engineMode()) {
@@ -454,11 +659,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
           runtimeStatus()?.installed
         ) {
           const expectedSession = currentSessionKey();
+          const reqSeq = ++tabListRequestSeq;
           try {
             const res = await browserInvoke<BrowserTabListView>("browser_session_set", {
               sessionKey: expectedSession,
+              engine: "chrome",
             });
-            if (!disposed && engineMode() === "chrome" && currentSessionKey() === expectedSession) {
+            if (
+              !disposed &&
+              reqSeq === tabListRequestSeq &&
+              engineMode() === "chrome" &&
+              currentSessionKey() === expectedSession
+            ) {
               applyTabListResult(res, "chrome", expectedSession);
             }
           } catch {
@@ -475,6 +687,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
       pushNativeBounds(null, false);
     }
     if (disposed) return;
+    tabListRequestSeq += 1;
     batch(() => {
       if (forceRuntimeReprobe) {
         setRuntimeStatus(null);
@@ -482,6 +695,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
       setTabs([]);
       setActiveTabId("");
       setControlMode("idle");
+      setPickerActive(false);
+      setErrorBannerDismissedAt(0);
       setCaretRect(null);
       setCursor("default");
       setOverlays([]);
@@ -500,12 +715,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
         currentSessionKey() === expectedSession &&
         runtimeStatus()?.installed
       ) {
+        const reqSeq = ++tabListRequestSeq;
         try {
           const res = await browserInvoke<BrowserTabListView>("browser_session_set", {
             sessionKey: expectedSession,
+            engine: "chrome",
           });
           if (
             !disposed &&
+            reqSeq === tabListRequestSeq &&
             engineMode() === "chrome" &&
             currentSessionKey() === expectedSession
           ) {
@@ -516,12 +734,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
         }
       }
     } else {
+      const reqSeq = ++tabListRequestSeq;
       try {
         const res = await browserInvoke<BrowserTabListView>("browser_session_set", {
           sessionKey: expectedSession,
+          engine: "native",
         });
         if (
           !disposed &&
+          reqSeq === tabListRequestSeq &&
           engineMode() === "native" &&
           currentSessionKey() === expectedSession
         ) {
@@ -560,6 +781,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
         setNetworkEntries([]);
         setUnreadErrors(0);
         setControlMode("idle");
+        setPickerActive(false);
+        setErrorBannerDismissedAt(0);
         setCaretRect(null);
         setCursor("default");
         setOverlays([]);
@@ -577,12 +800,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
           return;
         }
         const modeAtCall = engineMode();
+        const reqSeq = ++tabListRequestSeq;
         const res = await browserInvoke<BrowserTabListView>("browser_session_set", {
           sessionKey: nextSession,
+          engine: modeAtCall,
         });
         if (
           disposed ||
           token !== sessionSyncToken ||
+          reqSeq !== tabListRequestSeq ||
           currentSessionKey() !== nextSession ||
           engineMode() !== modeAtCall
         ) {
@@ -599,18 +825,21 @@ export function BrowserPanel(props: BrowserPanelProps) {
   });
 
   createEffect(() => {
-    if (!props.visible && !modalOpen()) return;
+    if (!props.visible && !modalOpen() && !hasInboundClients()) return;
     if (!hasProbedEngine()) {
       void refreshEngineStatus();
     }
   });
 
-  // Keep synced when preferredEngineMode setting or Remote Workspace connection state changes
+  // Keep synced when preferredEngineMode, Remote Workspace connection, or inbound host collaboration changes
   let lastRemoteConnected = isRemoteWorkspaceConnected();
   let lastRemoteHost = remoteHostName();
   createEffect(() => {
     const remoteConnected = isRemoteWorkspaceConnected();
     const currentRemoteHost = remoteHostName();
+    const inboundActive = hasInboundClients();
+    const overrideNative = hostLocalOverrideNative();
+    const chromeReady = localChromeInstalled();
     const preferred = normalizeBrowserEngineMode(
       props.preferredEngineMode ?? engineStatus()?.mode ?? "native",
     );
@@ -624,6 +853,9 @@ export function BrowserPanel(props: BrowserPanelProps) {
       preferredMode: preferred,
       nativeSupported: engineStatus()?.nativeSupported !== false,
       remoteWorkspaceConnected: remoteConnected,
+      hasInboundRemoteClients: inboundActive,
+      hostLocalOverrideNative: overrideNative,
+      localChromeInstalled: chromeReady,
     });
     if (remoteChanged || targetMode !== untrack(engineMode)) {
       void applyExternalEngineMode(preferred, undefined, remoteChanged);
@@ -634,12 +866,41 @@ export function BrowserPanel(props: BrowserPanelProps) {
   createEffect(() => {
     const isVisible = props.visible || modalOpen();
     const mode = engineMode();
-    if (!isVisible || mode !== "chrome") return;
+    const inlineInstall = inlineChromeInstallerOpen();
+    if (!isVisible || (mode !== "chrome" && !inlineInstall)) return;
     const alreadyInstalled = untrack(() => Boolean(runtimeStatus()?.installed));
     const currentlyProbing = untrack(() => runtimeProbing());
     if (!alreadyInstalled && !currentlyProbing) {
       void refreshRuntimeStatus();
     }
+  });
+
+  // Capture incoming external open-in-browser URL requests (from terminal, background tasks, or chat links)
+  createEffect(() => {
+    const req = props.openUrlRequest;
+    if (!req || !req.url || req.nonce === lastOpenUrlNonce) return;
+    lastOpenUrlNonce = req.nonce;
+    setPendingOpenUrl(req.url);
+  });
+
+  createEffect(() => {
+    const targetUrl = pendingOpenUrl();
+    const isVisible = props.visible || modalOpen();
+    if (!targetUrl || !isVisible || !isWorkspaceReady() || showInlineSetup()) return;
+    setPendingOpenUrl(null);
+    void openOrFocusUrl(targetUrl);
+  });
+
+  // Allow Escape anywhere in the window to exit active element picking cleanly
+  createEffect(() => {
+    if (!pickerActive()) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        void handleToggleElementPicker(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
   });
 
   // Load tabs once active engine is ready and panel is visible
@@ -782,6 +1043,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const mode = engineMode();
     const isVisible = props.visible || modalOpen();
     const tabId = activeTabId();
+    const setupBlocking = showInlineSetup();
     // Subscribe to reactive layout signals that can shift the native host rect
     preset();
     mobileRotated();
@@ -789,10 +1051,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
     devtoolsHeight();
     props.expanded;
     contextAnchor();
+    controlMode();
+    pickerActive();
+    showErrorBanner();
+    isRemoteWorkspaceConnected();
+    clientBannerCollapsed();
+    hasInboundClients();
+    hostLocalOverrideNative();
+    localChromeInstalled();
 
     scheduleNativeBoundsSync();
 
-    if (mode !== "native" || !isVisible || !tabId) {
+    if (mode !== "native" || !isVisible || !tabId || setupBlocking) {
       return;
     }
 
@@ -1211,12 +1481,27 @@ export function BrowserPanel(props: BrowserPanelProps) {
         if (!doesDevtoolsEventBelongToActiveTab(evt.overlay?.tabId, curActiveTabId)) break;
         pushOverlay(evt.overlay);
         break;
+      case "elementPicked": {
+        if (!doesDevtoolsEventBelongToActiveTab(evt.tabId, curActiveTabId)) break;
+        setPickerActive(false);
+        const citation = formatElementCitation(evt.element);
+        props.onCiteDebugContext(citation);
+        props.onNotify?.(zh.pickElementCitedToast(citation.label), "success");
+        break;
+      }
+      case "pickerState":
+        if (!doesDevtoolsEventBelongToActiveTab(evt.tabId, curActiveTabId)) break;
+        setPickerActive(Boolean(evt.active));
+        break;
       case "tabUpdated":
         if (
           !isTabMatchingEngine(evt.tab.tabId, curMode) ||
           !doesTabBelongToSession(evt.tab, curSession)
         ) {
           break;
+        }
+        if (evt.tab.url && evt.tab.url !== "about:blank") {
+          noteRecentUrl(evt.tab.url);
         }
         setTabs((prev) => {
           const exists = prev.some((t) => t.tabId === evt.tab.tabId);
@@ -1324,11 +1609,19 @@ export function BrowserPanel(props: BrowserPanelProps) {
     const layout = viewportLayout();
     const expectedMode = engineMode();
     const expectedSession = currentSessionKey();
+    const safeInitialUrl =
+      initialUrl && initialUrl !== "about:blank"
+        ? rewriteWildcardLoopbackHost(initialUrl)
+        : initialUrl;
+    tabListRequestSeq += 1;
     try {
+      if (safeInitialUrl && safeInitialUrl !== "about:blank") {
+        noteRecentUrl(safeInitialUrl);
+      }
       const targetUrl =
-        initialUrl && initialUrl !== "about:blank"
-          ? await resolveNativeNavigationUrl(initialUrl)
-          : initialUrl || "about:blank";
+        safeInitialUrl && safeInitialUrl !== "about:blank"
+          ? await resolveNativeNavigationUrl(safeInitialUrl)
+          : safeInitialUrl || "about:blank";
       if (
         disposed ||
         engineMode() !== expectedMode ||
@@ -1345,6 +1638,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
           mobile: layout.mobile,
         },
         sessionKey: expectedSession,
+        engine: expectedMode,
       });
       if (
         disposed ||
@@ -1356,11 +1650,14 @@ export function BrowserPanel(props: BrowserPanelProps) {
       ) {
         return;
       }
+      tabListRequestSeq += 1;
       batch(() => {
         setTabs((prev) =>
           prev.some((t) => t.tabId === created.tabId) ? prev : [...prev, created],
         );
         setActiveTabId(created.tabId);
+        setPickerActive(false);
+        setErrorBannerDismissedAt(0);
         if (!preserveLog()) {
           setConsoleEntries([]);
           setNetworkEntries([]);
@@ -1378,12 +1675,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
 
   async function selectTab(tabId: string) {
     if (tabId === activeTabId()) return;
+    tabListRequestSeq += 1;
     batch(() => {
       setActiveTabId(tabId);
       setCaretRect(null);
       setCursor("default");
       setOverlays([]);
       setControlMode("idle");
+      setPickerActive(false);
+      setErrorBannerDismissedAt(0);
       if (!preserveLog()) {
         setConsoleEntries([]);
         setNetworkEntries([]);
@@ -1401,6 +1701,27 @@ export function BrowserPanel(props: BrowserPanelProps) {
 
   async function closeTab(tabId: string) {
     const wasActive = activeTabId() === tabId;
+    const targetTab = tabs().find((t) => t.tabId === tabId);
+    const isAiTab =
+      Boolean(targetTab?.aiControlling) ||
+      (wasActive && controlMode() === "ai_controlling");
+
+    if (isAiTab) {
+      if (wasActive) {
+        setControlMode("human_takeover");
+      }
+      try {
+        await browserInvoke("browser_control_takeover", {
+          tabId,
+          reason: "close_tab",
+        });
+      } catch {
+        // Ignore takeover race before close
+      }
+      props.onNotify?.(zh.interlockCloseAiTabToast, "info");
+    }
+
+    tabListRequestSeq += 1;
     const remaining = tabs().filter((t) => t.tabId !== tabId);
     const nextActiveId = wasActive ? remaining[0]?.tabId ?? "" : activeTabId();
     batch(() => {
@@ -1411,6 +1732,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
         setCursor("default");
         setOverlays([]);
         setControlMode("idle");
+        setPickerActive(false);
+        setErrorBannerDismissedAt(0);
         if (!preserveLog()) {
           setConsoleEntries([]);
           setNetworkEntries([]);
@@ -1430,14 +1753,53 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   }
 
+  async function openOrFocusUrl(rawUrl: string) {
+    const normalized = rewriteWildcardLoopbackHost(normalizeBrowserUrlInput(rawUrl));
+    if (!normalized) return;
+    const info = classifyBrowserUrl(normalized);
+    if (info.kind === "blocked") {
+      props.onNotify?.(zh.blockedUrlNotice, "error");
+      return;
+    }
+    const expectedMode = engineMode();
+    const expectedSession = currentSessionKey();
+    if (tabs().length === 0) {
+      await refreshTabList(false);
+      if (
+        disposed ||
+        engineMode() !== expectedMode ||
+        currentSessionKey() !== expectedSession
+      ) {
+        return;
+      }
+    }
+    const targetKey = canonicalUrlKey(info.normalized);
+    const existing = tabs().find((t) => canonicalUrlKey(t.url) === targetKey);
+    if (existing) {
+      await selectTab(existing.tabId);
+      return;
+    }
+    if (!activeTabId()) {
+      await createTab(info.normalized);
+      return;
+    }
+    if (!activeUrl() || activeUrl() === "about:blank") {
+      await navigate("goto", info.normalized);
+      return;
+    }
+    await createTab(info.normalized);
+  }
+
   async function navigate(action: "goto" | "back" | "forward" | "reload" | "hardReload" | "stop", url?: string) {
     let effectiveUrl = url;
     if (action === "goto" && url) {
-      const info = classifyBrowserUrl(url);
+      const safeUrl = rewriteWildcardLoopbackHost(url);
+      const info = classifyBrowserUrl(safeUrl);
       if (info.kind === "blocked") {
         props.onNotify?.(zh.blockedUrlNotice, "error");
         return;
       }
+      noteRecentUrl(info.normalized);
       if (!activeTabId()) {
         await createTab(info.normalized);
         return;
@@ -1451,12 +1813,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
     const tabId = activeTabId();
     if (!tabId) return;
+    if (pickerActive()) {
+      setPickerActive(false);
+    }
     if (controlMode() === "ai_controlling") {
       void triggerHumanTakeover("user_navigate");
     }
-    if (action === "goto" && !preserveLog()) {
-      setConsoleEntries([]);
-      setNetworkEntries([]);
+    if (action === "goto") {
+      setErrorBannerDismissedAt(0);
+      if (!preserveLog()) {
+        setConsoleEntries([]);
+        setNetworkEntries([]);
+      }
     }
     try {
       await browserInvoke("browser_tab_navigate", {
@@ -1711,6 +2079,116 @@ export function BrowserPanel(props: BrowserPanelProps) {
     },
   ]);
 
+  async function handleToggleElementPicker(force?: boolean) {
+    const tabId = activeTabId();
+    if (!tabId) return;
+    const nextEnabled = force ?? !pickerActive();
+    try {
+      const active = await browserInvoke<boolean>("browser_element_picker_set", {
+        tabId,
+        enabled: nextEnabled,
+      });
+      if (!disposed) {
+        setPickerActive(Boolean(active));
+        if (active && engineMode() === "chrome") {
+          focusCanvasImeFn?.();
+        }
+      }
+    } catch (err) {
+      if (!disposed) {
+        setPickerActive(false);
+        props.onNotify?.(
+          zh.pickElementFailedToast(err instanceof Error ? err.message : String(err)),
+          "error",
+        );
+      }
+    }
+  }
+
+  function handleCiteCurrentPage() {
+    const url = activeUrl().trim();
+    if (!url || url === "about:blank") return;
+    const title = activeTab()?.title?.trim() || "";
+    const errCount = devtoolsErrorCount();
+    const lines = ["# Browser Active Page", `URL: ${url}`];
+    if (title) lines.push(`Title: ${title}`);
+    if (errCount > 0) lines.push(`Captured Errors: ${errCount}`);
+    props.onCiteDebugContext({
+      kind: "console",
+      label: `Browser 页面 ${title || formatHostPortLabel(url)}`,
+      markdownBody: lines.join("\n"),
+    });
+    props.onNotify?.(zh.citeCurrentPageCitedToast, "success");
+  }
+
+  function handleFixErrorsWithAi() {
+    const consoleErrs = consoleEntries()
+      .filter((e) => e.level === "error")
+      .slice(-8);
+    const failedReqs = networkEntries()
+      .filter((e) => isNetworkEntryFailed(e))
+      .slice(-6);
+    const url = activeUrl().trim();
+    const lines: string[] = [
+      `# Browser Page Errors (${devtoolsErrorCount()})`,
+      ...(url && url !== "about:blank" ? [`URL: ${url}`] : []),
+    ];
+    if (consoleErrs.length > 0) {
+      lines.push("", "## Console Errors");
+      for (const item of consoleErrs) {
+        const loc = item.sourceUrl
+          ? ` (${item.sourceUrl}${item.lineNumber != null ? `:${item.lineNumber}` : ""})`
+          : "";
+        lines.push(`- ${item.text}${loc}`);
+        if (item.stack) {
+          lines.push(`  \`\`\`\n  ${item.stack.slice(0, 600)}\n  \`\`\``);
+        }
+      }
+    }
+    if (failedReqs.length > 0) {
+      lines.push("", "## Failed Network Requests");
+      for (const req of failedReqs) {
+        const status = req.status != null ? `${req.status} ${req.statusText ?? ""}`.trim() : req.errorText || "FAILED";
+        lines.push(`- ${req.method} ${req.url} → ${status}`);
+      }
+    }
+    props.onCiteDebugContext({
+      kind: "console-batch",
+      label: zh.errorBannerText(devtoolsErrorCount()),
+      markdownBody: lines.join("\n"),
+    });
+    props.onPrefillChatPrompt?.(zh.errorBannerFixPrompt);
+  }
+
+  function handleAskAiPrompt(prompt: string) {
+    if (props.onSendPromptToChat) {
+      void props.onSendPromptToChat(prompt);
+    } else {
+      props.onPrefillChatPrompt?.(prompt);
+    }
+  }
+
+  async function handleSwitchBackToNative() {
+    setInlineChromeInstallerOpen(false);
+    if (isRemoteWorkspaceConnected()) return;
+    if (hasInboundClients()) {
+      setHostLocalOverrideNative(true);
+      return;
+    }
+    try {
+      const st = await localInvoke<BrowserEngineStatus>("browser_engine_set", {
+        mode: "native",
+      });
+      if (!disposed) {
+        await applyExternalEngineMode("native", st);
+      }
+    } catch (err) {
+      if (!disposed) {
+        props.onNotify?.(err instanceof Error ? err.message : String(err), "error");
+      }
+    }
+  }
+
   async function handleOpenNativeInspector() {
     const tabId = activeTabId();
     if (!tabId) return;
@@ -1719,6 +2197,353 @@ export function BrowserPanel(props: BrowserPanelProps) {
     } catch (err) {
       props.onNotify?.(err instanceof Error ? err.message : String(err), "error");
     }
+  }
+
+  function renderSmartEmptyStage() {
+    const servers = () => props.detectedLocalServers ?? [];
+    const primaryServer = () => servers()[0] ?? null;
+    const secondaryServers = () => servers().slice(1, 5);
+    const recentShortcuts = () => recentUrls().slice(0, 3);
+
+    return (
+      <div class="brw-smart-empty">
+        <div class="brw-smart-empty-icon" aria-hidden="true">
+          <Globe size={ICON_SIZE.lg} />
+        </div>
+        <h3 class="brw-smart-empty-title">{zh.emptyStageTitle}</h3>
+        <p class="brw-smart-empty-desc">
+          {engineMode() === "native" ? zh.nativeEmptyStageDesc : zh.emptyStageDesc}
+        </p>
+
+        <Show when={primaryServer()}>
+          {(srv) => (
+            <div class="brw-smart-empty-primary">
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => void openOrFocusUrl(srv().url)}
+              >
+                <span class="brw-status-dot is-online" aria-hidden="true" />
+                {zh.emptyOpenRunningBtn(formatHostPortLabel(srv().url), srv().label)}
+              </Button>
+            </div>
+          )}
+        </Show>
+
+        <Show when={secondaryServers().length > 0}>
+          <div class="brw-smart-empty-pills" aria-label={zh.emptyRunningServicesHeading}>
+            <For each={secondaryServers()}>
+              {(srv) => (
+                <button
+                  type="button"
+                  class="brw-smart-pill"
+                  title={srv.url}
+                  onClick={() => void openOrFocusUrl(srv.url)}
+                >
+                  <span class="brw-status-dot is-online" aria-hidden="true" />
+                  <span class="brw-smart-pill-text">{formatHostPortLabel(srv.url)}</span>
+                  <Show when={srv.label && srv.label !== "Local"}>
+                    <Badge tone="success">{srv.label}</Badge>
+                  </Show>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <div class="brw-smart-empty-actions">
+          <Button
+            variant={primaryServer() ? "secondary" : "primary"}
+            size="sm"
+            onClick={() => {
+              addressInputEl?.focus();
+              addressInputEl?.select();
+            }}
+          >
+            <Globe size={ICON_SIZE.xs} />
+            {zh.emptyFocusUrlBtn}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => handleAskAiPrompt(zh.emptyAskAiStartPrompt)}
+          >
+            <Sparkles size={ICON_SIZE.xs} />
+            {zh.emptyAskAiStartBtn}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => handleAskAiPrompt(zh.emptyAskAiInspectPrompt)}
+          >
+            <AlertTriangle size={ICON_SIZE.xs} />
+            {zh.emptyAskAiInspectBtn}
+          </Button>
+        </div>
+
+        <Show when={recentShortcuts().length > 0}>
+          <div class="brw-smart-empty-pills" aria-label={zh.urlDropdownRecentGroup}>
+            <For each={recentShortcuts()}>
+              {(url) => (
+                <button
+                  type="button"
+                  class="brw-smart-pill"
+                  title={url}
+                  onClick={() => void openOrFocusUrl(url)}
+                >
+                  <span class="brw-smart-pill-text">{formatHostPortLabel(url)}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
+  function renderRemoteStatusStrip() {
+    return (
+      <>
+        {/* Client side connected to a Remote Workspace */}
+        <Show when={isRemoteWorkspaceConnected() && remoteHostName()}>
+          <Show
+            when={!clientBannerCollapsed()}
+            fallback={
+              <div class="brw-strip brw-strip--remote is-compact" role="status">
+                <div class="brw-strip-main">
+                  <span class="brw-status-dot is-accent" aria-hidden="true" />
+                  <span class="brw-strip-text">{zh.hostBadgeRemote(remoteHostName()!)}</span>
+                </div>
+                <div class="brw-strip-actions">
+                  <Show when={props.onSwitchToLocalEnv}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      title={zh.clientSwitchToLocalTitle}
+                      onClick={() => void props.onSwitchToLocalEnv?.()}
+                    >
+                      {zh.clientSwitchToLocalBtn}
+                    </Button>
+                  </Show>
+                  <IconButton
+                    size="sm"
+                    variant="ghost"
+                    label={zh.channelPopoverAria}
+                    onClick={() => setClientBannerCollapsed(false)}
+                  >
+                    <ChevronDown size={ICON_SIZE.xs} />
+                  </IconButton>
+                </div>
+              </div>
+            }
+          >
+            <div class="brw-strip brw-strip--remote" role="status">
+              <div class="brw-strip-main">
+                <span class="brw-status-dot is-accent" aria-hidden="true" />
+                <span class="brw-strip-text" title={zh.clientRemoteBanner(remoteHostName()!)}>
+                  {zh.clientRemoteBanner(remoteHostName()!)}
+                </span>
+              </div>
+              <div class="brw-strip-actions">
+                <Show when={props.onSwitchToLocalEnv}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    title={zh.clientSwitchToLocalTitle}
+                    onClick={() => void props.onSwitchToLocalEnv?.()}
+                  >
+                    {zh.clientSwitchToLocalBtn}
+                  </Button>
+                </Show>
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  label={zh.channelPopoverAria}
+                  onClick={() => setClientBannerCollapsed(true)}
+                >
+                  <ChevronUp size={ICON_SIZE.xs} />
+                </IconButton>
+              </div>
+            </div>
+          </Show>
+        </Show>
+
+        {/* Host side: active Chrome collaborative view */}
+        <Show when={isHostCollabActive()}>
+          <div class="brw-strip brw-strip--collab" role="status">
+            <div class="brw-strip-main">
+              <span class="brw-status-dot is-online" aria-hidden="true" />
+              <span
+                class="brw-strip-text"
+                title={zh.hostCollabBanner(primaryInboundClientName(), extraInboundClientCount())}
+              >
+                {zh.hostCollabBanner(primaryInboundClientName(), extraInboundClientCount())}
+              </span>
+            </div>
+            <div class="brw-strip-actions">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setHostLocalOverrideNative(true)}
+              >
+                {zh.hostCollabTemporarilyLocalBtn}
+              </Button>
+              <Show when={props.onDisconnectRemoteClients}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={Boolean(props.disconnectingRemote)}
+                  onClick={() => void props.onDisconnectRemoteClients?.()}
+                >
+                  {props.disconnectingRemote
+                    ? zh.hostCollabDisconnecting
+                    : zh.hostCollabDisconnectBtn}
+                </Button>
+              </Show>
+            </div>
+          </div>
+        </Show>
+
+        {/* Host side: temporarily overridden back to local native view */}
+        <Show when={isHostOverrideNative()}>
+          <div class="brw-strip brw-strip--warn" role="status">
+            <div class="brw-strip-main">
+              <span class="brw-status-dot is-warn" aria-hidden="true" />
+              <span
+                class="brw-strip-text"
+                title={zh.hostCollabOverrideBanner(primaryInboundClientName())}
+              >
+                {zh.hostCollabOverrideBanner(primaryInboundClientName())}
+              </span>
+            </div>
+            <div class="brw-strip-actions">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => setHostLocalOverrideNative(false)}
+              >
+                {zh.hostCollabResumeBtn}
+              </Button>
+              <Show when={props.onDisconnectRemoteClients}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={Boolean(props.disconnectingRemote)}
+                  onClick={() => void props.onDisconnectRemoteClients?.()}
+                >
+                  {props.disconnectingRemote
+                    ? zh.hostCollabDisconnecting
+                    : zh.hostCollabDisconnectBtn}
+                </Button>
+              </Show>
+            </div>
+          </div>
+        </Show>
+
+        {/* Host side: inbound remote client connected, but local Chrome kernel is missing */}
+        <Show when={isHostMissingChrome()}>
+          <div class="brw-strip brw-strip--warn" role="status">
+            <div class="brw-strip-main">
+              <span class="brw-status-dot is-warn" aria-hidden="true" />
+              <span
+                class="brw-strip-text"
+                title={zh.hostCollabMissingChromeBanner(primaryInboundClientName())}
+              >
+                {zh.hostCollabMissingChromeBanner(primaryInboundClientName())}
+              </span>
+            </div>
+            <div class="brw-strip-actions">
+              <Show when={!inlineChromeInstallerOpen()}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    setInlineChromeInstallerOpen(true);
+                    void refreshRuntimeStatus();
+                  }}
+                >
+                  {zh.hostCollabInstallChromeBtn}
+                </Button>
+              </Show>
+              <Show when={props.onDisconnectRemoteClients}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={Boolean(props.disconnectingRemote)}
+                  onClick={() => void props.onDisconnectRemoteClients?.()}
+                >
+                  {props.disconnectingRemote
+                    ? zh.hostCollabDisconnecting
+                    : zh.hostCollabDisconnectBtn}
+                </Button>
+              </Show>
+            </div>
+          </div>
+        </Show>
+      </>
+    );
+  }
+
+  function renderInterlockAndPickerStrips() {
+    return (
+      <>
+        <Show when={controlMode() === "ai_controlling"}>
+          <div class="brw-strip brw-strip--ai" role="status" aria-live="polite">
+            <div class="brw-strip-main">
+              <span class="brw-ai-dot" aria-hidden="true" />
+              <span class="brw-strip-text">{zh.interlockAiActiveText}</span>
+            </div>
+            <div class="brw-strip-actions">
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => void triggerHumanTakeover("toolbar_button")}
+              >
+                <Hand size={ICON_SIZE.xs} />
+                {zh.interlockTakeoverNowBtn}
+              </Button>
+            </div>
+          </div>
+        </Show>
+
+        <Show when={controlMode() === "human_takeover"}>
+          <div class="brw-strip brw-strip--warn" role="status" aria-live="polite">
+            <div class="brw-strip-main">
+              <span class="brw-status-dot is-warn" aria-hidden="true" />
+              <span class="brw-strip-text">{zh.interlockHumanActiveText}</span>
+            </div>
+            <div class="brw-strip-actions">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void releaseToAi()}
+              >
+                <Play size={ICON_SIZE.xs} />
+                {zh.interlockReleaseToAiBtn}
+              </Button>
+            </div>
+          </div>
+        </Show>
+
+        <Show when={pickerActive()}>
+          <div class="brw-strip brw-strip--picker" role="status" aria-live="polite">
+            <div class="brw-strip-main">
+              <Crosshair size={ICON_SIZE.xs} />
+              <span class="brw-strip-text">{zh.pickElementBannerHint}</span>
+            </div>
+            <div class="brw-strip-actions">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void handleToggleElementPicker(false)}
+              >
+                {zh.pickElementCancelBtn}
+              </Button>
+            </div>
+          </div>
+        </Show>
+      </>
+    );
   }
 
   function renderNativeStage() {
@@ -1734,37 +2559,16 @@ export function BrowserPanel(props: BrowserPanelProps) {
       >
         <Show
           when={Boolean(activeTabId())}
-          fallback={
-            <EmptyState
-              icon={<Globe size={ICON_SIZE.lg} />}
-              title={zh.emptyStageTitle}
-              description={zh.nativeEmptyStageDesc}
-              actions={
-                <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() => void createTab("http://localhost:3000")}
-                  >
-                    {zh.quickOpenLocalhost}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void createTab("about:blank")}
-                  >
-                    {zh.openFirstTab}
-                  </Button>
-                </>
-              }
-            />
-          }
+          fallback={renderSmartEmptyStage()}
         >
           <div
             class="brw-canvas-frame"
             classList={{
               "is-desktop-frame": preset() === "desktop",
               "is-mobile-frame": preset() === "mobile",
+              "is-ai-controlling": controlMode() === "ai_controlling",
+              "is-human-takeover": controlMode() === "human_takeover",
+              "is-picker-active": pickerActive(),
             }}
             style={
               framed()
@@ -1811,6 +2615,15 @@ export function BrowserPanel(props: BrowserPanelProps) {
           nativeEngineLabel={engineStatus()?.nativeEngineLabel}
           remoteWorkspaceHostName={remoteHostName()}
           targetHostKind={props.hostKind}
+          isHostCollabActive={isHostCollabActive()}
+          inboundClientCount={inboundClients().length}
+          inboundClientNames={inboundClientNames()}
+          hostLocalOverrideNative={isHostOverrideNative()}
+          hostMissingChrome={isHostMissingChrome()}
+          disconnectingRemote={props.disconnectingRemote}
+          detectedLocalServers={props.detectedLocalServers}
+          recentUrls={recentUrls()}
+          pickerActive={pickerActive()}
           fps={fps()}
           rttMs={rttMs()}
           degraded={degraded()}
@@ -1837,6 +2650,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
           onStopLoading={() => void navigate("stop")}
           onTakeover={() => void triggerHumanTakeover("toolbar_button")}
           onReleaseToAi={() => void releaseToAi()}
+          onTogglePicker={() => void handleToggleElementPicker()}
+          onCiteCurrentPage={handleCiteCurrentPage}
           onOpenExternalOrForward={() => void handleOpenExternalOrForward()}
           onStopForward={() => void handleStopForward()}
           onChangeViewportPreset={(p) => setPreset(p)}
@@ -1847,10 +2662,25 @@ export function BrowserPanel(props: BrowserPanelProps) {
           onToggleDevtools={() => setDevtoolsOpen((o) => !o)}
           onOpenNativeInspector={() => void handleOpenNativeInspector()}
           onOpenBrowserSettings={props.onOpenBrowserSettings}
+          onSwitchToLocalEnv={props.onSwitchToLocalEnv ? () => void props.onSwitchToLocalEnv?.() : undefined}
+          onToggleHostLocalOverride={(overrideNative) => setHostLocalOverrideNative(overrideNative)}
+          onInstallHostChrome={() => {
+            setInlineChromeInstallerOpen(true);
+            void refreshRuntimeStatus();
+          }}
+          onDisconnectRemoteClients={
+            props.onDisconnectRemoteClients
+              ? () => void props.onDisconnectRemoteClients?.()
+              : undefined
+          }
           onToggleExpanded={props.onToggleExpanded}
           onToggleModal={() => setModalOpen((o) => !o)}
           onReturnFocusToCanvas={() => focusCanvasImeFn?.()}
+          onOverlayStateChange={() => scheduleNativeBoundsSync()}
         />
+
+        {renderRemoteStatusStrip()}
+        {renderInterlockAndPickerStrips()}
 
         <Show
           when={engineMode() === "native"}
@@ -1861,6 +2691,8 @@ export function BrowserPanel(props: BrowserPanelProps) {
               connecting={streamConnecting()}
               layout={viewportLayout()}
               preset={preset()}
+              controlMode={controlMode()}
+              pickerActive={pickerActive()}
               cursor={cursor()}
               caretRect={caretRect()}
               rttMs={rttMs()}
@@ -1872,7 +2704,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
               }}
               onContainerResize={(w, h) => setContainerSize({ width: w, height: h })}
               onHumanInteract={() => {
-                if (controlMode() === "ai_controlling") {
+                if (!pickerActive() && controlMode() === "ai_controlling") {
                   void triggerHumanTakeover("canvas_input");
                 }
               }}
@@ -1884,12 +2716,47 @@ export function BrowserPanel(props: BrowserPanelProps) {
               onClipboardCommand={(cmd) => void handleClipboardCommand(cmd)}
               onBrowserShortcutAction={handleBrowserShortcutAction}
               onContextShortcutMenu={(anchor) => setContextAnchor(anchor)}
-              onQuickOpenLocalhost={() => void createTab("http://localhost:3000")}
-              onCreateBlankTab={() => void createTab("about:blank")}
+              emptyFallback={renderSmartEmptyStage()}
             />
           }
         >
           {renderNativeStage()}
+        </Show>
+
+        <Show when={showErrorBanner()}>
+          <div class="brw-error-banner" role="status" aria-live="polite">
+            <div class="brw-error-banner-main">
+              <AlertTriangle size={ICON_SIZE.xs} class="brw-error-banner-icon" />
+              <span class="brw-error-banner-text">
+                {zh.errorBannerText(devtoolsErrorCount())}
+              </span>
+            </div>
+            <div class="brw-error-banner-actions">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setDevtoolsOpen(true)}
+              >
+                {zh.errorBannerViewLogsBtn}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={handleFixErrorsWithAi}
+              >
+                <Sparkles size={ICON_SIZE.xs} />
+                {zh.errorBannerFixWithAiBtn}
+              </Button>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                label={zh.errorBannerDismissAria}
+                onClick={() => setErrorBannerDismissedAt(devtoolsErrorCount())}
+              >
+                <X size={ICON_SIZE.xs} />
+              </IconButton>
+            </div>
+          </div>
         </Show>
 
         <BrowserDevtoolsDrawer
@@ -1900,8 +2767,14 @@ export function BrowserPanel(props: BrowserPanelProps) {
           networkEntries={networkEntries()}
           preserveLog={preserveLog()}
           onTogglePreserveLog={setPreserveLog}
-          onClearConsole={() => setConsoleEntries([])}
-          onClearNetwork={() => setNetworkEntries([])}
+          onClearConsole={() => {
+            setConsoleEntries([]);
+            setErrorBannerDismissedAt(0);
+          }}
+          onClearNetwork={() => {
+            setNetworkEntries([]);
+            setErrorBannerDismissedAt(0);
+          }}
           onFetchNetworkBody={handleFetchNetworkBody}
           onCiteToComposer={(citation) => {
             props.onCiteDebugContext(citation);
@@ -1926,40 +2799,66 @@ export function BrowserPanel(props: BrowserPanelProps) {
       aria-label={zh.panelAriaLabel}
     >
       <Show
-        when={isWorkspaceReady()}
+        when={!showInlineSetup()}
         fallback={
-          <div class="brw-stage">
-            <EmptyState
-              icon={<Globe size={ICON_SIZE.lg} />}
-              title={runtimeProbing() ? zh.chromeProbingTitle : zh.chromeMissingTitle}
-              description={
-                remoteHostName()
-                  ? zh.chromeMissingDescRemote(remoteHostName()!)
-                  : zh.chromeMissingDescLocal
-              }
-              actions={
-                <>
+          <div class="brw-workspace-body">
+            {renderRemoteStatusStrip()}
+            <div class="brw-setup-inline-wrap">
+              <Card variant="default" class="brw-setup-inline-card">
+                <div class="brw-setup-inline-head">
+                  <Globe size={ICON_SIZE.md} />
+                  <h3 class="brw-setup-inline-title">
+                    {runtimeProbing() ? zh.chromeProbingTitle : zh.chromeMissingTitle}
+                  </h3>
+                </div>
+                <BrowserRuntimeSetupCard
+                  embedded={true}
+                  status={runtimeStatus()}
+                  probing={runtimeProbing()}
+                  remoteHostName={remoteHostName()}
+                  mirrorMode={normalizeBrowserMirrorMode(props.browserMirrorPrefs?.mirrorMode)}
+                  customMirrorBase={props.browserMirrorPrefs?.customMirrorBase ?? ""}
+                  downloadProxy={props.browserMirrorPrefs?.downloadProxy ?? ""}
+                  onSaveMirrorPrefs={props.onSaveBrowserMirrorPrefs}
+                  onRefreshStatus={refreshRuntimeStatus}
+                  onInstalled={async (updated) => {
+                    setRuntimeStatus(updated);
+                    setInlineChromeInstallerOpen(false);
+                    await refreshEngineStatus();
+                    await refreshRuntimeStatus();
+                    if (isWorkspaceReady()) {
+                      await refreshTabList(!pendingOpenUrl());
+                    }
+                  }}
+                  onOpenSettings={props.onOpenBrowserSettings}
+                  onSwitchToNative={
+                    !isRemoteWorkspaceConnected()
+                      ? () => void handleSwitchBackToNative()
+                      : undefined
+                  }
+                />
+                <div class="brw-setup-inline-footer">
+                  <Show when={!isRemoteWorkspaceConnected()}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleSwitchBackToNative()}
+                    >
+                      <Globe size={ICON_SIZE.xs} />
+                      {zh.backToNativeEngineBtn}
+                    </Button>
+                  </Show>
                   <Button
-                    variant="primary"
-                    size="md"
+                    size="sm"
+                    variant="ghost"
                     onClick={props.onOpenBrowserSettings}
                   >
-                    <SlidersHorizontal size={ICON_SIZE.sm} />
-                    {zh.chromeMissingActionBtn}
+                    <SlidersHorizontal size={ICON_SIZE.xs} />
+                    {zh.setupCustomPathLink}
                   </Button>
-                  <Button
-                    variant="secondary"
-                    size="md"
-                    loading={runtimeProbing()}
-                    disabled={runtimeProbing()}
-                    onClick={() => void refreshRuntimeStatus()}
-                  >
-                    <RefreshCw size={ICON_SIZE.sm} />
-                    {zh.setupRecheckBtn}
-                  </Button>
-                </>
-              }
-            />
+                </div>
+              </Card>
+            </div>
           </div>
         }
       >

@@ -923,6 +923,15 @@ async fn dispatch_inner(
         "browser_control_status" => {
             to_json(browser_control_status(state, arg(args, "tabId")?).await)
         }
+        "browser_control_release_session" => {
+            to_json(browser_control_release_session(state, arg(args, "sessionKey")?).await)
+        }
+        "browser_control_end_ai_lease" => {
+            to_json(browser_control_end_ai_lease(state, arg(args, "sessionKey")?).await)
+        }
+        "browser_element_picker_set" => to_json(
+            browser_element_picker_set(state, arg(args, "tabId")?, arg(args, "enabled")?).await,
+        ),
         "browser_ssh_forward_open" => to_json(
             browser_ssh_forward_open(state, arg(args, "host")?, arg(args, "remotePort")?).await,
         ),
@@ -1025,6 +1034,9 @@ mod tests {
             "browser_devtools_unsubscribe",
             "browser_control_takeover",
             "browser_control_release",
+            "browser_control_release_session",
+            "browser_control_end_ai_lease",
+            "browser_element_picker_set",
             "browser_ssh_forward_open",
         ] {
             assert!(
@@ -1036,6 +1048,14 @@ mod tests {
                 "main.rs invoke_handler! is missing required command '{required}'"
             );
         }
+        assert!(
+            !seen.contains("remote_workspace_disconnect_client"),
+            "remote_workspace_disconnect_client must remain host-local only"
+        );
+        assert!(
+            registered.contains("remote_workspace_disconnect_client"),
+            "main.rs invoke_handler! is missing remote_workspace_disconnect_client"
+        );
 
         // Every dispatched command (except host-internal remote helpers) must exist in invoke_handler!
         let internal_only: HashSet<&str> = [

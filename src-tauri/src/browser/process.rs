@@ -2,7 +2,13 @@
 //! (Unix `--remote-debugging-pipe` / Windows ephemeral loopback WebSocket),
 //! single-process multi-tab multiplexing, DevTools ring buffers, and profile hygiene.
 
-use crate::browser::security::{BrowserSecurityGuard, HostDnsResolver, SystemDnsResolver};
+use crate::browser::{
+    picker_script::{
+        PickerScriptEvent, build_picker_disable_script, build_picker_enable_script,
+        parse_picker_console_message,
+    },
+    security::{BrowserSecurityGuard, HostDnsResolver, SystemDnsResolver},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -200,6 +206,14 @@ pub enum DevtoolsEvent {
         y: f64,
         width: f64,
         height: f64,
+    },
+    ElementPicked {
+        tab_id: String,
+        element: Value,
+    },
+    PickerStateChanged {
+        tab_id: String,
+        active: bool,
     },
 }
 
@@ -717,6 +731,7 @@ struct TabRecord {
     next_console_seq: u64,
     next_network_seq: u64,
     screencast_active: bool,
+    picker_nonce: Option<String>,
 }
 
 impl TabRecord {
@@ -1595,6 +1610,7 @@ impl ChromeProcessManager {
                     next_console_seq: 0,
                     next_network_seq: 0,
                     screencast_active: false,
+                    picker_nonce: None,
                 },
             );
             order.push(tab_id.clone());
@@ -2216,11 +2232,103 @@ impl ChromeProcessManager {
                 Duration::from_secs(5),
             )
             .await;
+        if rec.picker_nonce.is_some() {
+            let _ = self.shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: false,
+            });
+        }
         let _ = self.shared.devtools_tx.send(DevtoolsEvent::TabClosed {
             tab_id: tab_id.to_owned(),
             session_key: Some(removed_session),
         });
         Ok(())
+    }
+
+    pub fn is_element_picker_active(&self, tab_id: &str) -> bool {
+        self.shared
+            .tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tab_id)
+            .is_some_and(|rec| rec.picker_nonce.is_some())
+    }
+
+    pub fn active_picker_tab_ids(&self) -> Vec<String> {
+        self.shared
+            .tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(id, rec)| rec.picker_nonce.as_ref().map(|_| id.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_tab_for_session(&self, tab_id: &str, session_key: &str) {
+        tests::insert_mock_chrome_tab(self, tab_id, session_key, 10);
+    }
+
+    pub async fn set_element_picker(&self, tab_id: &str, enabled: bool) -> Result<bool> {
+        self.mark_activity();
+        if enabled {
+            let session = self.require_session().await?;
+            let sid = self.tab_cdp_session_id(tab_id)?;
+            let nonce = Uuid::new_v4().simple().to_string();
+            {
+                let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+                let rec = tabs
+                    .get_mut(tab_id)
+                    .with_context(|| format!("找不到浏览器标签页：{tab_id}"))?;
+                rec.picker_nonce = Some(nonce.clone());
+            }
+            let expr = build_picker_enable_script("cdp", Some(&nonce));
+            if let Err(err) = session
+                .send_cdp(
+                    Some(&sid),
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": true }),
+                    Duration::from_secs(5),
+                )
+                .await
+            {
+                let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = tabs.get_mut(tab_id) {
+                    rec.picker_nonce = None;
+                }
+                return Err(err);
+            }
+            let _ = self.shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: true,
+            });
+            Ok(true)
+        } else {
+            {
+                let mut tabs = self.shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = tabs.get_mut(tab_id) {
+                    rec.picker_nonce = None;
+                }
+            }
+            if let Ok(session) = self.require_session().await
+                && let Ok(sid) = self.tab_cdp_session_id(tab_id)
+            {
+                let expr = build_picker_disable_script(true);
+                let _ = session
+                    .send_cdp(
+                        Some(&sid),
+                        "Runtime.evaluate",
+                        json!({ "expression": expr, "returnByValue": true }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            }
+            let _ = self.shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: false,
+            });
+            Ok(false)
+        }
     }
 
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabInfo> {
@@ -3481,6 +3589,7 @@ fn handle_cdp_state_event(
                     next_console_seq: 0,
                     next_network_seq: 0,
                     screencast_active: false,
+                    picker_nonce: None,
                 },
             );
             order.push(tab_id.clone());
@@ -3560,11 +3669,24 @@ fn handle_cdp_state_event(
         }
         "Page.frameNavigated" => {
             // Only track top-level frame navigation (parentId is absent).
-            if params.pointer("/frame/parentId").is_none()
-                && let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
-                && let Some(tab) = update_tab_info(shared, &tab_id, |i| i.url = url.to_owned())
-            {
-                let _ = shared.devtools_tx.send(DevtoolsEvent::TabUpdated { tab });
+            if params.pointer("/frame/parentId").is_none() {
+                let cleared_picker = {
+                    let mut tabs = shared.tabs.write().unwrap_or_else(|e| e.into_inner());
+                    tabs.get_mut(&tab_id)
+                        .and_then(|rec| rec.picker_nonce.take())
+                        .is_some()
+                };
+                if cleared_picker {
+                    let _ = shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                        tab_id: tab_id.clone(),
+                        active: false,
+                    });
+                }
+                if let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
+                    && let Some(tab) = update_tab_info(shared, &tab_id, |i| i.url = url.to_owned())
+                {
+                    let _ = shared.devtools_tx.send(DevtoolsEvent::TabUpdated { tab });
+                }
             }
         }
         "Page.navigatedWithinDocument" => {
@@ -3590,6 +3712,54 @@ fn handle_cdp_state_event(
                         .join(" ")
                 })
                 .unwrap_or_default();
+            let expected_nonce = shared
+                .tabs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&tab_id)
+                .and_then(|rec| rec.picker_nonce.clone());
+            if let Some(maybe_picker_ev) =
+                parse_picker_console_message(&text, expected_nonce.as_deref())
+            {
+                if let Some(ev) = maybe_picker_ev {
+                    match ev {
+                        PickerScriptEvent::ElementPicked(element) => {
+                            if let Some(rec) = shared
+                                .tabs
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_mut(&tab_id)
+                            {
+                                rec.picker_nonce = None;
+                            }
+                            let _ = shared.devtools_tx.send(DevtoolsEvent::ElementPicked {
+                                tab_id: tab_id.clone(),
+                                element,
+                            });
+                            let _ = shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                                tab_id: tab_id.clone(),
+                                active: false,
+                            });
+                        }
+                        PickerScriptEvent::PickerStateChanged(active) => {
+                            if !active
+                                && let Some(rec) = shared
+                                    .tabs
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(&tab_id)
+                            {
+                                rec.picker_nonce = None;
+                            }
+                            let _ = shared.devtools_tx.send(DevtoolsEvent::PickerStateChanged {
+                                tab_id: tab_id.clone(),
+                                active,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
             let stack_frames = extract_stack_frames(params.get("stackTrace"));
             let (source_url, line_number) = extract_top_location(params.get("stackTrace"));
             let entry = ConsoleEntry {
@@ -4017,6 +4187,7 @@ mod tests {
             next_console_seq: 0,
             next_network_seq: 0,
             screencast_active: false,
+            picker_nonce: None,
         };
 
         for i in 0..600 {
@@ -4174,7 +4345,7 @@ mod tests {
         );
     }
 
-    fn insert_mock_chrome_tab(
+    pub(super) fn insert_mock_chrome_tab(
         mgr: &ChromeProcessManager,
         tab_id: &str,
         session_key: &str,
@@ -4229,6 +4400,7 @@ mod tests {
                 next_console_seq: 0,
                 next_network_seq: 0,
                 screencast_active: false,
+                picker_nonce: None,
             },
         );
         order.push(tab_id.to_owned());
@@ -4458,5 +4630,96 @@ mod tests {
         assert_eq!(reconciled_2.session_key.as_deref(), Some("sess-a"));
         assert_eq!(mgr.active_tab_id(), None);
         assert!(mgr.list_tabs_for_session(Some("sess-empty")).is_empty());
+    }
+
+    #[test]
+    fn cdp_picker_console_messages_dispatch_events_without_polluting_console_logs() {
+        let dir = std::env::temp_dir().join(format!("anticode-chrome-picker-{}", Uuid::new_v4()));
+        let mgr = ChromeProcessManager::new(dir);
+        insert_mock_chrome_tab(&mgr, "tab-p1", "sess-a", 10);
+        mgr.shared
+            .session_to_tab
+            .write()
+            .unwrap()
+            .insert("sid-tab-p1".into(), "tab-p1".into());
+        mgr.shared
+            .tabs
+            .write()
+            .unwrap()
+            .get_mut("tab-p1")
+            .unwrap()
+            .picker_nonce = Some("nonce42".into());
+
+        let mut rx = mgr.subscribe_devtools();
+
+        // 1. Forged picker console message (wrong nonce) must be dropped AND excluded from Console
+        let forged = format!(
+            "{}badnonce:{}",
+            crate::browser::picker_script::PICKER_CONSOLE_PREFIX,
+            json!({ "kind": "pickerState", "active": false })
+        );
+        handle_cdp_state_event(
+            &mgr.shared,
+            Some("sid-tab-p1"),
+            "Runtime.consoleAPICalled",
+            &json!({ "type": "debug", "args": [{ "type": "string", "value": forged }] }),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(mgr.console_entries("tab-p1", None, 0, 50).is_empty());
+        assert!(mgr.is_element_picker_active("tab-p1"));
+
+        // 2. Valid elementPicked message emits ElementPicked + PickerStateChanged(false), clears nonce, zero Console pollution
+        let picked = format!(
+            "{}nonce42:{}",
+            crate::browser::picker_script::PICKER_CONSOLE_PREFIX,
+            json!({
+                "kind": "elementPicked",
+                "element": {
+                    "selector": "button.cta",
+                    "tagName": "button",
+                    "id": "",
+                    "classes": ["cta"],
+                    "text": "Buy now",
+                    "htmlSnippet": "<button class=\"cta\">Buy now</button>",
+                    "rect": { "x": 1, "y": 2, "width": 80, "height": 30 },
+                    "url": "http://localhost:5173/",
+                    "title": "App"
+                }
+            })
+        );
+        handle_cdp_state_event(
+            &mgr.shared,
+            Some("sid-tab-p1"),
+            "Runtime.consoleAPICalled",
+            &json!({ "type": "debug", "args": [{ "type": "string", "value": picked }] }),
+        );
+        match rx.try_recv().unwrap() {
+            DevtoolsEvent::ElementPicked { tab_id, element } => {
+                assert_eq!(tab_id, "tab-p1");
+                assert_eq!(element["selector"], "button.cta");
+                assert_eq!(element["text"], "Buy now");
+            }
+            other => panic!("expected ElementPicked, got {other:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            DevtoolsEvent::PickerStateChanged { tab_id, active } => {
+                assert_eq!(tab_id, "tab-p1");
+                assert!(!active);
+            }
+            other => panic!("expected PickerStateChanged(false), got {other:?}"),
+        }
+        assert!(!mgr.is_element_picker_active("tab-p1"));
+        assert!(mgr.console_entries("tab-p1", None, 0, 50).is_empty());
+
+        // 3. Normal console log still works cleanly
+        handle_cdp_state_event(
+            &mgr.shared,
+            Some("sid-tab-p1"),
+            "Runtime.consoleAPICalled",
+            &json!({ "type": "log", "args": [{ "type": "string", "value": "normal log" }] }),
+        );
+        let logs = mgr.console_entries("tab-p1", None, 0, 50);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].text, "normal log");
     }
 }

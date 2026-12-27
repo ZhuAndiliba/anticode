@@ -1,4 +1,5 @@
 import { invoke, localInvoke } from "../lib/backend";
+import { isLocalLoopbackUrl } from "../lib/browserLocalPorts";
 import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
@@ -65,6 +66,7 @@ export type MarkdownMessageProps = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenInBrowser?: (url: string) => void;
   showActions?: boolean;
   onCopyMarkdown?: (text: string) => void;
   onQuote?: (text: string) => void;
@@ -1448,6 +1450,7 @@ type FileLinkHandlers = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenInBrowser?: (url: string) => void;
   images?: readonly MessageImage[];
   onOpenLightbox?: (item: LightboxItem) => void;
   mermaidLabels?: MermaidBlockLabels;
@@ -2000,7 +2003,16 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
                   const href = n().href;
                   if (/^https?:\/\//i.test(href)) {
                     e.preventDefault();
-                    void localInvoke("open_external_url", { url: href }).catch(() => {});
+                    if (
+                      isLocalLoopbackUrl(href) &&
+                      !e.metaKey &&
+                      !e.ctrlKey &&
+                      handlers?.onOpenInBrowser
+                    ) {
+                      handlers.onOpenInBrowser(href);
+                    } else {
+                      void localInvoke("open_external_url", { url: href }).catch(() => {});
+                    }
                   }
                 }}
               >
@@ -2721,6 +2733,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     get onFileLinkContextMenu() { return props.onFileLinkContextMenu; },
     get onOpenSwarm() { return props.onOpenSwarm; },
     get onOpenConversation() { return props.onOpenConversation; },
+    get onOpenInBrowser() { return props.onOpenInBrowser; },
     get images() { return props.images; },
     get onOpenLightbox() { return handleOpenLightbox; },
     get mermaidLabels() { return props.mermaidLabels; },

@@ -1,6 +1,6 @@
-import { Channel, invoke } from "../lib/backend";
+import { Channel, invoke, localInvoke } from "../lib/backend";
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
+import { Terminal as XTerm, type IDisposable, type ILink, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import {
   Box,
@@ -26,6 +26,7 @@ import {
   resolveTerminalTaskSelection,
   type SessionBackgroundTask,
 } from "../lib/backgroundTasks";
+import { extractLocalServerUrls, isLocalLoopbackUrl } from "../lib/browserLocalPorts";
 import { terminalFileLocations } from "../lib/paths";
 import { matchesShortcutCombo } from "../lib/hotkeys";
 import { buildXTermOptions, type EditorTerminalSettingsInput } from "../lib/editorTerminalSettings";
@@ -69,7 +70,10 @@ type MountedTerm = {
   term: XTerm;
   fit: FitAddon;
   observer: ResizeObserver;
+  disposables: IDisposable[];
   resizeTimer?: ReturnType<typeof setTimeout>;
+  scanTimer?: ReturnType<typeof setTimeout>;
+  pendingOutputBuf?: string;
   backendId?: string;
   // Bumped per startSession so a closed session's late events cannot clobber its successor.
   session?: number;
@@ -84,6 +88,8 @@ type Props = {
   onCountChange?: (count: number) => void;
   onHostKeyPrompt?: (parsed: ParsedHostKeyError) => Promise<boolean>;
   onOpenLocation?: (host: string, project: string, location: { path: string; startLine?: number; endLine?: number; column?: number }) => void;
+  onDetectLocalServers?: (items: Array<{ url: string; port: number; label?: string }>) => void;
+  onOpenInBrowser?: (url: string) => void;
   terminalSettings?: EditorTerminalSettingsInput;
   closeActiveTabSeq?: number;
   backgroundTasks?: readonly SessionBackgroundTask[];
@@ -92,6 +98,28 @@ type Props = {
   onJumpToMessage?: (messageIndex: number) => void;
   onStopBackgroundTasks?: () => void;
 };
+
+const TERMINAL_URL_RE = /https?:\/\/[^\s"'<>)\]]+/g;
+const TERMINAL_URL_TRAILING_PUNCT_RE = /[.,;:!?]+$/;
+const LOCAL_SERVER_SCAN_DEBOUNCE_MS = 120;
+const LOCAL_SERVER_SCAN_MAX_BUF = 8192;
+const LOCAL_SERVER_SCAN_TAIL_KEEP = 256;
+const LOCAL_SERVER_DEDUP_WINDOW_MS = 1500;
+
+function readTerminalLineCells(term: XTerm, y: number): { text: string; cellIndex: number[] } | null {
+  const line = term.buffer.active.getLine(y - 1);
+  if (!line) return null;
+  const cellIndex: number[] = [];
+  let text = "";
+  for (let x = 0; x < line.length; x++) {
+    const cell = line.getCell(x);
+    if (!cell || cell.getWidth() === 0) continue;
+    const chars = cell.getChars() || " ";
+    text += chars;
+    for (let i = 0; i < chars.length; i++) cellIndex.push(x + 1);
+  }
+  return { text, cellIndex };
+}
 
 function resolveLiveXtermTheme(modeHint?: ThemePolarity): ITheme {
   const mode = detectDocumentThemePolarity(modeHint);
@@ -122,8 +150,62 @@ export function TerminalPanel(props: Props) {
   const [editingTabId, setEditingTabId] = createSignal<string>("");
   const [editingTitle, setEditingTitle] = createSignal<string>("");
   const mounted = new Map<string, MountedTerm>();
+  const recentDetectedServers = new Map<string, number>();
   let nextIndex = 1;
   let lastTaskReqNonce = 0;
+
+  function flushLocalServerScan(localId: string) {
+    const entry = mounted.get(localId);
+    if (!entry) return;
+    entry.scanTimer = undefined;
+    const raw = entry.pendingOutputBuf ?? "";
+    const lastBreak = Math.max(raw.lastIndexOf("\n"), raw.lastIndexOf("\r"));
+    const tail = lastBreak >= 0 ? raw.slice(lastBreak + 1) : raw;
+    entry.pendingOutputBuf =
+      tail.length > LOCAL_SERVER_SCAN_TAIL_KEEP
+        ? tail.slice(-LOCAL_SERVER_SCAN_TAIL_KEEP)
+        : tail;
+    if (!raw || !props.onDetectLocalServers) return;
+    const found = extractLocalServerUrls(raw);
+    if (found.length === 0) return;
+
+    const now = Date.now();
+    const fresh: Array<{ url: string; port: number; label?: string }> = [];
+    for (const item of found) {
+      const key = `${item.url}|${item.port}|${item.label ?? ""}`;
+      const lastTs = recentDetectedServers.get(key);
+      if (lastTs !== undefined && now - lastTs < LOCAL_SERVER_DEDUP_WINDOW_MS) {
+        continue;
+      }
+      recentDetectedServers.set(key, now);
+      fresh.push(item);
+    }
+    if (recentDetectedServers.size > 64) {
+      for (const [k, ts] of recentDetectedServers.entries()) {
+        if (now - ts >= LOCAL_SERVER_DEDUP_WINDOW_MS) {
+          recentDetectedServers.delete(k);
+        }
+      }
+    }
+    if (fresh.length > 0) {
+      props.onDetectLocalServers?.(fresh);
+    }
+  }
+
+  function enqueueLocalServerScan(localId: string, chunk: string) {
+    if (!props.onDetectLocalServers || !chunk) return;
+    const entry = mounted.get(localId);
+    if (!entry) return;
+    const combined = (entry.pendingOutputBuf ?? "") + chunk;
+    entry.pendingOutputBuf =
+      combined.length > LOCAL_SERVER_SCAN_MAX_BUF
+        ? combined.slice(-LOCAL_SERVER_SCAN_MAX_BUF)
+        : combined;
+    if (entry.scanTimer !== undefined) return;
+    entry.scanTimer = setTimeout(() => {
+      flushLocalServerScan(localId);
+    }, LOCAL_SERVER_SCAN_DEBOUNCE_MS);
+  }
 
   const activeTab = createMemo(() => tabs.find((tab) => tab.localId === activeId()));
   const xtermOptions = createMemo(() => buildXTermOptions(props.terminalSettings));
@@ -244,13 +326,18 @@ export function TerminalPanel(props: Props) {
   onCleanup(() => {
     for (const [localId, entry] of mounted.entries()) {
       clearTimeout(entry.resizeTimer);
+      clearTimeout(entry.scanTimer);
       entry.observer.disconnect();
+      for (const disposable of entry.disposables) {
+        disposable.dispose();
+      }
       entry.term.dispose();
       if (entry.backendId) {
         void invoke("terminal_close", { id: entry.backendId }).catch(() => {});
       }
       mounted.delete(localId);
     }
+    recentDetectedServers.clear();
   });
 
   function updateTab(localId: string, patch: Partial<TerminalTab>) {
@@ -320,12 +407,16 @@ export function TerminalPanel(props: Props) {
 
     const sessionToken = (entry.session ?? 0) + 1;
     entry.session = sessionToken;
+    clearTimeout(entry.scanTimer);
+    entry.scanTimer = undefined;
+    entry.pendingOutputBuf = undefined;
     const channel = new Channel<TerminalEvent>();
     channel.onmessage = (event) => {
       const current = mounted.get(localId);
       if (!current || current.session !== sessionToken) return;
       if (event.type === "output") {
         current.term.write(event.data);
+        enqueueLocalServerScan(localId, event.data);
       } else if (event.type === "exit") {
         current.backendId = undefined;
         const exitInfo = event.reason
@@ -396,26 +487,56 @@ export function TerminalPanel(props: Props) {
 
     const links = term.registerLinkProvider({
       provideLinks(y, callback) {
-        const line = term.buffer.active.getLine(y - 1);
-        if (!line || !props.onOpenLocation) return callback(undefined);
-        const cellIndex: number[] = [];
-        let text = "";
-        for (let x = 0; x < line.length; x++) {
-          const cell = line.getCell(x);
-          if (!cell || cell.getWidth() === 0) continue;
-          const chars = cell.getChars() || " ";
-          text += chars;
-          for (let i = 0; i < chars.length; i++) cellIndex.push(x + 1);
-        }
-        callback(terminalFileLocations(text).map((location) => ({
+        if (!props.onOpenLocation) return callback(undefined);
+        const lineData = readTerminalLineCells(term, y);
+        if (!lineData) return callback(undefined);
+        const { text, cellIndex } = lineData;
+        const found = terminalFileLocations(text).map((location) => ({
           range: { start: { x: cellIndex[location.start], y }, end: { x: cellIndex[location.end - 1], y } },
           text: location.text,
-          activate(event) {
+          activate(event: MouseEvent) {
             if (!event.ctrlKey && !event.metaKey) return;
             event.preventDefault();
             props.onOpenLocation?.(host, cwd, location);
           },
-        })));
+        }));
+        callback(found.length > 0 ? found : undefined);
+      },
+    });
+
+    const urlLinks = term.registerLinkProvider({
+      provideLinks(y, callback) {
+        const lineData = readTerminalLineCells(term, y);
+        if (!lineData) return callback(undefined);
+        const { text, cellIndex } = lineData;
+        const found: ILink[] = [];
+        TERMINAL_URL_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = TERMINAL_URL_RE.exec(text)) !== null) {
+          const url = match[0].replace(TERMINAL_URL_TRAILING_PUNCT_RE, "");
+          if (!url) continue;
+          const startX = cellIndex[match.index];
+          const endX = cellIndex[match.index + url.length - 1];
+          if (!startX || !endX) continue;
+          found.push({
+            range: { start: { x: startX, y }, end: { x: endX, y } },
+            text: url,
+            activate(event) {
+              event.preventDefault();
+              if (
+                isLocalLoopbackUrl(url) &&
+                !event.metaKey &&
+                !event.ctrlKey &&
+                props.onOpenInBrowser
+              ) {
+                props.onOpenInBrowser(url);
+              } else {
+                void localInvoke("open_external_url", { url }).catch(() => {});
+              }
+            },
+          });
+        }
+        callback(found.length > 0 ? found : undefined);
       },
     });
 
@@ -468,15 +589,18 @@ export function TerminalPanel(props: Props) {
     });
     observer.observe(el);
 
-    mounted.set(localId, { term, fit, observer });
+    mounted.set(localId, { term, fit, observer, disposables: [links, urlLinks] });
     void startSession(localId, host, cwd);
 
     onCleanup(() => {
       const entry = mounted.get(localId);
       if (!entry) return;
       clearTimeout(entry.resizeTimer);
+      clearTimeout(entry.scanTimer);
       entry.observer.disconnect();
-      links.dispose();
+      for (const disposable of entry.disposables) {
+        disposable.dispose();
+      }
       entry.term.dispose();
       if (entry.backendId) {
         void invoke("terminal_close", { id: entry.backendId }).catch(() => {});

@@ -8,11 +8,13 @@ import {
   filterConsoleEntries,
   filterNetworkEntries,
   formatConsoleCitation,
+  formatElementCitation,
   formatNetworkCitation,
   formatRecentErrorsCitation,
   networkStatusTone,
   normalizeBrowserSessionKey,
   redactSensitiveHeaders,
+  shouldShowBrowserErrorBanner,
   stripConsoleStyleSpecifiers,
   upsertNetworkEntry,
 } from "./browserDevtools.ts";
@@ -241,4 +243,92 @@ test("session and active-tab isolation guards prevent cross-session and cross-ta
   assert.equal(doesDevtoolsEventBelongToActiveTab("nat-1", ""), false);
   assert.equal(doesDevtoolsEventBelongToActiveTab("", "nat-1"), false);
   assert.equal(doesDevtoolsEventBelongToActiveTab(undefined, "nat-1"), false);
+});
+
+test("formatElementCitation formats element details in Chinese Markdown, redacts tokens, and clamps length", () => {
+  const cite = formatElementCitation({
+    selector: "main > button#submit-btn.primary",
+    tagName: "BUTTON",
+    id: "submit-btn",
+    classes: ["primary", "lg"],
+    text: "提交订单 Bearer secret_token_123456",
+    htmlSnippet: '<button id="submit-btn" class="primary lg">提交订单</button>',
+    rect: { x: 120.4, y: 240.6, width: 96.2, height: 36.8 },
+    url: "http://localhost:5173/checkout",
+    title: "结账页",
+  });
+  assert.equal(cite.kind, "element");
+  assert.match(cite.label, /^页面元素 <button#submit-btn>/);
+  assert.ok(cite.markdownBody.includes("# 页面元素引用"));
+  assert.ok(cite.markdownBody.includes("结账页 (http://localhost:5173/checkout)"));
+  assert.ok(cite.markdownBody.includes("`main > button#submit-btn.primary`"));
+  assert.ok(cite.markdownBody.includes("<button> #submit-btn .primary.lg"));
+  assert.ok(cite.markdownBody.includes("(120, 241) · 96×37"));
+  assert.ok(cite.markdownBody.includes("```html"));
+  assert.ok(!cite.markdownBody.includes("secret_token_123456"));
+  assert.ok(cite.markdownBody.includes("Bearer [REDACTED]"));
+
+  const huge = formatElementCitation({
+    selector: "div.huge",
+    tagName: "div",
+    htmlSnippet: `<div>${"a".repeat(6000)}</div>`,
+  });
+  assert.ok(huge.markdownBody.length <= MAX_CITATION_CHARS);
+});
+
+test("shouldShowBrowserErrorBanner shows only when active tab exists, devtools closed, and errors exceed dismissed count", () => {
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: true,
+      devtoolsOpen: false,
+      totalErrors: 3,
+      dismissedAtCount: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: true,
+      devtoolsOpen: false,
+      totalErrors: 3,
+      dismissedAtCount: 3,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: true,
+      devtoolsOpen: false,
+      totalErrors: 4,
+      dismissedAtCount: 3,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: true,
+      devtoolsOpen: true,
+      totalErrors: 5,
+      dismissedAtCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: false,
+      devtoolsOpen: false,
+      totalErrors: 5,
+      dismissedAtCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowBrowserErrorBanner({
+      hasActiveTab: true,
+      devtoolsOpen: false,
+      totalErrors: 0,
+      dismissedAtCount: 0,
+    }),
+    false,
+  );
 });

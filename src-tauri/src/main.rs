@@ -6715,6 +6715,18 @@ async fn remote_workspace_revoke_client(
 }
 
 #[tauri::command]
+async fn remote_workspace_disconnect_client(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+) -> CommandResult<remote_workspace::RemoteWorkspaceStatus> {
+    state
+        .remote_workspace
+        .disconnect_client(client_id.as_deref())
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn remote_workspace_connect(
     state: State<'_, AppState>,
     input: remote_workspace::RemoteConnectInput,
@@ -7080,12 +7092,29 @@ async fn browser_profile_clear(
     state.browser.profile_clear(&mode).await.map_err(error)
 }
 
+fn resolve_browser_engine_override(
+    browser: &browser::BrowserManager,
+    engine: Option<&str>,
+) -> browser::BrowserEngineMode {
+    match engine.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => browser::BrowserEngineMode::from_str_lossy(raw),
+        None => browser.engine_mode(),
+    }
+}
+
 #[tauri::command]
 async fn browser_session_set(
     state: State<'_, AppState>,
     session_key: String,
+    engine: Option<String>,
 ) -> CommandResult<browser::BrowserTabListView> {
-    Ok(state.browser.set_active_session(&session_key))
+    match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Ok(state.browser.set_active_session_for_engine(
+            browser::BrowserEngineMode::from_str_lossy(raw),
+            &session_key,
+        )),
+        None => Ok(state.browser.set_active_session(&session_key)),
+    }
 }
 
 #[tauri::command]
@@ -7093,18 +7122,26 @@ async fn browser_session_migrate(
     state: State<'_, AppState>,
     from_session_key: String,
     to_session_key: String,
+    engine: Option<String>,
 ) -> CommandResult<browser::BrowserTabListView> {
-    Ok(state
-        .browser
-        .migrate_session(&from_session_key, &to_session_key))
+    let target_engine = resolve_browser_engine_override(&state.browser, engine.as_deref());
+    Ok(state.browser.migrate_session_for_engine(
+        target_engine,
+        &from_session_key,
+        &to_session_key,
+    ))
 }
 
 #[tauri::command]
 async fn browser_tab_list(
     state: State<'_, AppState>,
     session_key: Option<String>,
+    engine: Option<String>,
 ) -> CommandResult<browser::BrowserTabListView> {
-    Ok(state.browser.list_tabs_for_session(session_key.as_deref()))
+    let target_engine = resolve_browser_engine_override(&state.browser, engine.as_deref());
+    Ok(state
+        .browser
+        .list_tabs_for_engine(target_engine, session_key.as_deref()))
 }
 
 #[tauri::command]
@@ -7113,10 +7150,12 @@ async fn browser_tab_create(
     url: Option<String>,
     viewport: Option<browser::TabViewportInput>,
     session_key: Option<String>,
+    engine: Option<String>,
 ) -> CommandResult<browser::BrowserTabView> {
+    let target_engine = resolve_browser_engine_override(&state.browser, engine.as_deref());
     let tab = state
         .browser
-        .create_tab_for_session(url, viewport, session_key)
+        .create_tab_for_engine(target_engine, url, viewport, session_key)
         .await
         .map_err(error)?;
     register_browser_mcp_for_connected_hosts(&state).await;
@@ -7436,6 +7475,35 @@ async fn browser_control_status(
     tab_id: String,
 ) -> CommandResult<browser::BrowserControlStateView> {
     Ok(state.browser.control_status(&tab_id))
+}
+
+#[tauri::command]
+async fn browser_control_release_session(
+    state: State<'_, AppState>,
+    session_key: String,
+) -> CommandResult<usize> {
+    Ok(state.browser.control_release_session(&session_key))
+}
+
+#[tauri::command]
+async fn browser_control_end_ai_lease(
+    state: State<'_, AppState>,
+    session_key: String,
+) -> CommandResult<usize> {
+    Ok(state.browser.control_end_ai_lease_session(&session_key))
+}
+
+#[tauri::command]
+async fn browser_element_picker_set(
+    state: State<'_, AppState>,
+    tab_id: String,
+    enabled: bool,
+) -> CommandResult<bool> {
+    state
+        .browser
+        .set_element_picker(&tab_id, enabled)
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -7939,6 +8007,7 @@ fn main() {
             remote_workspace_create_invite,
             remote_workspace_cancel_invite,
             remote_workspace_revoke_client,
+            remote_workspace_disconnect_client,
             remote_workspace_connect,
             remote_workspace_disconnect,
             remote_workspace_remove_profile,
@@ -7982,6 +8051,9 @@ fn main() {
             browser_control_takeover,
             browser_control_release,
             browser_control_status,
+            browser_control_release_session,
+            browser_control_end_ai_lease,
+            browser_element_picker_set,
             browser_ssh_forward_open,
             browser_ssh_forward_stop,
             notifications::send_desktop_notification,

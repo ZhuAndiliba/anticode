@@ -39,6 +39,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub const ERR_HUMAN_TAKEOVER: &str = "ERR_HUMAN_TAKEOVER";
+pub const AI_LEASE_TTL_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "camelCase")]
@@ -709,6 +710,8 @@ impl std::error::Error for ControlLockError {}
 struct TabControlEntry {
     state: BrowserControlState,
     active_ops: HashMap<String, watch::Sender<bool>>,
+    ai_lease_until_ms: Option<u64>,
+    ai_lease_gen: u64,
 }
 
 impl Default for TabControlEntry {
@@ -716,7 +719,23 @@ impl Default for TabControlEntry {
         Self {
             state: BrowserControlState::Idle,
             active_ops: HashMap::new(),
+            ai_lease_until_ms: None,
+            ai_lease_gen: 0,
         }
+    }
+}
+
+impl TabControlEntry {
+    fn is_ai_lease_expired(&self, now_ms: u64) -> bool {
+        self.active_ops.is_empty()
+            && matches!(self.state, BrowserControlState::AiControlling { .. })
+            && self.ai_lease_until_ms.is_some_and(|until| now_ms >= until)
+    }
+
+    fn clear_ai_lease_to_idle(&mut self) {
+        self.state = BrowserControlState::Idle;
+        self.ai_lease_until_ms = None;
+        self.ai_lease_gen = self.ai_lease_gen.wrapping_add(1);
     }
 }
 
@@ -761,6 +780,7 @@ impl Drop for AiActionGuard {
 pub struct BrowserControlLock {
     tabs: Arc<RwLock<HashMap<String, TabControlEntry>>>,
     events_tx: broadcast::Sender<BrowserControlStatusView>,
+    ai_lease_ttl_ms: u64,
 }
 
 impl Default for BrowserControlLock {
@@ -771,10 +791,15 @@ impl Default for BrowserControlLock {
 
 impl BrowserControlLock {
     pub fn new() -> Self {
+        Self::with_ai_lease_ttl_ms(AI_LEASE_TTL_MS)
+    }
+
+    pub fn with_ai_lease_ttl_ms(ai_lease_ttl_ms: u64) -> Self {
         let (events_tx, _) = broadcast::channel(64);
         Self {
             tabs: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
+            ai_lease_ttl_ms,
         }
     }
 
@@ -783,15 +808,44 @@ impl BrowserControlLock {
     }
 
     pub fn status(&self, tab_id: &str) -> BrowserControlStatusView {
-        let state = self
-            .tabs
-            .read()
-            .ok()
-            .and_then(|map| map.get(tab_id).map(|e| e.state.clone()))
-            .unwrap_or(BrowserControlState::Idle);
-        BrowserControlStatusView {
-            tab_id: tab_id.to_owned(),
-            control: state,
+        let now = now_epoch_ms();
+        let fast_check = self.tabs.read().ok().and_then(|map| {
+            map.get(tab_id)
+                .map(|e| (e.is_ai_lease_expired(now), e.state.clone()))
+        });
+        match fast_check {
+            None => BrowserControlStatusView {
+                tab_id: tab_id.to_owned(),
+                control: BrowserControlState::Idle,
+            },
+            Some((false, state)) => BrowserControlStatusView {
+                tab_id: tab_id.to_owned(),
+                control: state,
+            },
+            Some((true, _)) => {
+                let (state, expired_view) = {
+                    let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+                    match map.get_mut(tab_id) {
+                        Some(entry) if entry.is_ai_lease_expired(now_epoch_ms()) => {
+                            entry.clear_ai_lease_to_idle();
+                            let view = BrowserControlStatusView {
+                                tab_id: tab_id.to_owned(),
+                                control: BrowserControlState::Idle,
+                            };
+                            (BrowserControlState::Idle, Some(view))
+                        }
+                        Some(entry) => (entry.state.clone(), None),
+                        None => (BrowserControlState::Idle, None),
+                    }
+                };
+                if let Some(view) = expired_view {
+                    let _ = self.events_tx.send(view);
+                }
+                BrowserControlStatusView {
+                    tab_id: tab_id.to_owned(),
+                    control: state,
+                }
+            }
         }
     }
 
@@ -844,6 +898,8 @@ impl BrowserControlLock {
                 });
             }
             entry.active_ops.insert(op_id.clone(), cancel_tx);
+            entry.ai_lease_until_ms = None;
+            entry.ai_lease_gen = entry.ai_lease_gen.wrapping_add(1);
             entry.state = BrowserControlState::AiControlling {
                 cascade_id,
                 op_id: op_id.clone(),
@@ -865,7 +921,7 @@ impl BrowserControlLock {
         })
     }
 
-    /// Atomically preempts any in-flight AI action and switches the tab to `HumanTakeover`.
+    /// Atomically preempts any in-flight AI action (or active AI lease) and switches the tab to `HumanTakeover`.
     pub fn preempt_by_human(
         &self,
         tab_id: &str,
@@ -879,6 +935,8 @@ impl BrowserControlLock {
             for (_, tx) in entry.active_ops.drain() {
                 let _ = tx.send(true);
             }
+            entry.ai_lease_until_ms = None;
+            entry.ai_lease_gen = entry.ai_lease_gen.wrapping_add(1);
             entry.state = BrowserControlState::HumanTakeover {
                 owner_client_id: owner,
                 reason,
@@ -893,18 +951,61 @@ impl BrowserControlLock {
         view
     }
 
-    /// Called on user canvas/navigation input: if AI is currently controlling the tab,
-    /// atomically preempts AI and enters `HumanTakeover`. Returns `Some(view)` if preemption fired.
+    /// Called on user canvas/navigation input: if AI is currently controlling the tab
+    /// (including within an active AI control lease window), atomically preempts AI and enters
+    /// `HumanTakeover`. Returns `Some(view)` if preemption fired.
     pub fn auto_preempt_if_ai_controlling(
         &self,
         tab_id: &str,
         owner_client_id: impl Into<String>,
     ) -> Option<BrowserControlStatusView> {
-        let is_ai = self.is_ai_controlling(tab_id);
-        if !is_ai {
+        let owner = owner_client_id.into();
+        let now = now_epoch_ms();
+        let (preempted_view, expired_idle_view) = {
+            let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let entry = map.get_mut(tab_id)?;
+            if !matches!(entry.state, BrowserControlState::AiControlling { .. }) {
+                return None;
+            }
+            if entry.is_ai_lease_expired(now) {
+                entry.clear_ai_lease_to_idle();
+                (
+                    None,
+                    Some(BrowserControlStatusView {
+                        tab_id: tab_id.to_owned(),
+                        control: BrowserControlState::Idle,
+                    }),
+                )
+            } else {
+                for (_, tx) in entry.active_ops.drain() {
+                    let _ = tx.send(true);
+                }
+                entry.ai_lease_until_ms = None;
+                entry.ai_lease_gen = entry.ai_lease_gen.wrapping_add(1);
+                entry.state = BrowserControlState::HumanTakeover {
+                    owner_client_id: owner,
+                    reason: Some("user_input".to_owned()),
+                    since_ms: now,
+                };
+                (
+                    Some(BrowserControlStatusView {
+                        tab_id: tab_id.to_owned(),
+                        control: entry.state.clone(),
+                    }),
+                    None,
+                )
+            }
+        };
+
+        if let Some(idle) = expired_idle_view {
+            let _ = self.events_tx.send(idle);
             return None;
         }
-        Some(self.preempt_by_human(tab_id, owner_client_id, Some("user_input".to_owned())))
+        if let Some(view) = preempted_view {
+            let _ = self.events_tx.send(view.clone());
+            return Some(view);
+        }
+        None
     }
 
     /// Explicitly hands control back from `HumanTakeover` to `Idle`.
@@ -913,7 +1014,7 @@ impl BrowserControlLock {
             let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
             let entry = map.entry(tab_id.to_owned()).or_default();
             if matches!(entry.state, BrowserControlState::HumanTakeover { .. }) {
-                entry.state = BrowserControlState::Idle;
+                entry.clear_ai_lease_to_idle();
             }
             BrowserControlStatusView {
                 tab_id: tab_id.to_owned(),
@@ -922,6 +1023,99 @@ impl BrowserControlLock {
         };
         let _ = self.events_tx.send(view.clone());
         view
+    }
+
+    /// Batch-releases `HumanTakeover` locks for the specified tab IDs back to `Idle`, emitting
+    /// an event for each tab that transitioned and returning the number of released tabs.
+    pub fn release_human_takeovers(&self, tab_ids: &[String]) -> usize {
+        if tab_ids.is_empty() {
+            return 0;
+        }
+        let mut seen = HashSet::with_capacity(tab_ids.len());
+        let views: Vec<BrowserControlStatusView> = {
+            let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let mut released = Vec::new();
+            for tab_id in tab_ids {
+                if !seen.insert(tab_id.as_str()) {
+                    continue;
+                }
+                if let Some(entry) = map.get_mut(tab_id)
+                    && matches!(entry.state, BrowserControlState::HumanTakeover { .. })
+                {
+                    entry.clear_ai_lease_to_idle();
+                    released.push(BrowserControlStatusView {
+                        tab_id: tab_id.clone(),
+                        control: BrowserControlState::Idle,
+                    });
+                }
+            }
+            released
+        };
+        let count = views.len();
+        for view in views {
+            let _ = self.events_tx.send(view);
+        }
+        count
+    }
+
+    /// Immediately ends an active AI control lease (when no in-flight AI op remains) and restores
+    /// `Idle`, emitting a status event. Never disturbs `HumanTakeover` or in-flight AI actions.
+    pub fn end_ai_lease(&self, tab_id: &str) -> bool {
+        let maybe_view = {
+            let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            map.get_mut(tab_id).and_then(|entry| {
+                if entry.active_ops.is_empty()
+                    && matches!(entry.state, BrowserControlState::AiControlling { .. })
+                {
+                    entry.clear_ai_lease_to_idle();
+                    Some(BrowserControlStatusView {
+                        tab_id: tab_id.to_owned(),
+                        control: BrowserControlState::Idle,
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(view) = maybe_view {
+            let _ = self.events_tx.send(view);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Batch-ends active AI control leases across `tab_ids`, returning how many transitioned to `Idle`.
+    pub fn end_ai_leases(&self, tab_ids: &[String]) -> usize {
+        if tab_ids.is_empty() {
+            return 0;
+        }
+        let mut seen = HashSet::with_capacity(tab_ids.len());
+        let views: Vec<BrowserControlStatusView> = {
+            let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            let mut ended = Vec::new();
+            for tab_id in tab_ids {
+                if !seen.insert(tab_id.as_str()) {
+                    continue;
+                }
+                if let Some(entry) = map.get_mut(tab_id)
+                    && entry.active_ops.is_empty()
+                    && matches!(entry.state, BrowserControlState::AiControlling { .. })
+                {
+                    entry.clear_ai_lease_to_idle();
+                    ended.push(BrowserControlStatusView {
+                        tab_id: tab_id.clone(),
+                        control: BrowserControlState::Idle,
+                    });
+                }
+            }
+            ended
+        };
+        let count = views.len();
+        for view in views {
+            let _ = self.events_tx.send(view);
+        }
+        count
     }
 
     pub fn remove_tab(&self, tab_id: &str) {
@@ -934,8 +1128,32 @@ impl BrowserControlLock {
         }
     }
 
-    fn finish_ai_action(&self, tab_id: &str, op_id: &str) {
+    fn expire_ai_lease_if_unchanged(&self, tab_id: &str, expected_gen: u64) {
         let maybe_view = {
+            let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+            map.get_mut(tab_id).and_then(|entry| {
+                if entry.active_ops.is_empty()
+                    && matches!(entry.state, BrowserControlState::AiControlling { .. })
+                    && entry.ai_lease_gen == expected_gen
+                    && entry.ai_lease_until_ms.is_some()
+                {
+                    entry.clear_ai_lease_to_idle();
+                    Some(BrowserControlStatusView {
+                        tab_id: tab_id.to_owned(),
+                        control: BrowserControlState::Idle,
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(view) = maybe_view {
+            let _ = self.events_tx.send(view);
+        }
+    }
+
+    fn finish_ai_action(&self, tab_id: &str, op_id: &str) {
+        let (immediate_idle, scheduled_lease_gen) = {
             let mut map = self.tabs.write().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map.get_mut(tab_id) else {
                 return;
@@ -944,17 +1162,40 @@ impl BrowserControlLock {
             if entry.active_ops.is_empty()
                 && matches!(entry.state, BrowserControlState::AiControlling { .. })
             {
-                entry.state = BrowserControlState::Idle;
-                Some(BrowserControlStatusView {
-                    tab_id: tab_id.to_owned(),
-                    control: BrowserControlState::Idle,
-                })
+                if self.ai_lease_ttl_ms == 0 {
+                    entry.clear_ai_lease_to_idle();
+                    (
+                        Some(BrowserControlStatusView {
+                            tab_id: tab_id.to_owned(),
+                            control: BrowserControlState::Idle,
+                        }),
+                        None,
+                    )
+                } else {
+                    entry.ai_lease_until_ms =
+                        Some(now_epoch_ms().saturating_add(self.ai_lease_ttl_ms));
+                    entry.ai_lease_gen = entry.ai_lease_gen.wrapping_add(1);
+                    (None, Some(entry.ai_lease_gen))
+                }
             } else {
-                None
+                (None, None)
             }
         };
-        if let Some(view) = maybe_view {
+
+        if let Some(view) = immediate_idle {
             let _ = self.events_tx.send(view);
+            return;
+        }
+        if let Some(lease_gen) = scheduled_lease_gen
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let lock = self.clone();
+            let tab_id_owned = tab_id.to_owned();
+            let ttl = std::time::Duration::from_millis(self.ai_lease_ttl_ms);
+            handle.spawn(async move {
+                tokio::time::sleep(ttl).await;
+                lock.expire_ai_lease_if_unchanged(&tab_id_owned, lease_gen);
+            });
         }
     }
 }
@@ -1179,5 +1420,132 @@ mod tests {
         assert_eq!(truncate_utf8("你好世界", 6), "你好...[truncated]");
         assert_eq!(sensitive_domain_category("console.aws.amazon.com"), Some("cloud_console"));
         assert_eq!(sensitive_domain_category("alipay.com"), Some("payment"));
+    }
+
+    #[test]
+    fn ai_lease_stays_active_without_tokio_runtime_and_lazily_expires_on_read() {
+        // Pure synchronous test (no Tokio runtime): finish_ai_action must NEVER panic.
+        let lock = BrowserControlLock::with_ai_lease_ttl_ms(60);
+        let mut rx = lock.subscribe_events();
+
+        let guard = lock
+            .begin_ai_action(
+                "tab-sync",
+                "cascade-1",
+                "browser_navigate",
+                BrowserToolRiskTier::L1Interact,
+            )
+            .unwrap();
+        let start_ev = rx.try_recv().unwrap();
+        assert!(matches!(
+            start_ev.control,
+            BrowserControlState::AiControlling { .. }
+        ));
+
+        // Dropping the last active op enters lease window instead of clearing immediately
+        drop(guard);
+        assert!(lock.is_ai_controlling("tab-sync"));
+        assert!(
+            rx.try_recv().is_err(),
+            "Idle must not be emitted immediately when lease starts"
+        );
+
+        // Wait past lease TTL and verify lazy expiration on status()/is_ai_controlling()
+        std::thread::sleep(std::time::Duration::from_millis(85));
+        assert!(!lock.is_ai_controlling("tab-sync"));
+        assert_eq!(lock.status("tab-sync").control, BrowserControlState::Idle);
+        let idle_ev = rx.try_recv().unwrap();
+        assert_eq!(idle_ev.tab_id, "tab-sync");
+        assert_eq!(idle_ev.control, BrowserControlState::Idle);
+    }
+
+    #[tokio::test]
+    async fn ai_lease_timer_expires_and_preemption_or_explicit_end_works() {
+        let lock = BrowserControlLock::with_ai_lease_ttl_ms(80);
+        let mut rx = lock.subscribe_events();
+
+        // 1. Timer auto-expires to Idle and broadcasts Idle event
+        let g1 = lock
+            .begin_ai_action("tab-timer", "c1", "browser_click", BrowserToolRiskTier::L1Interact)
+            .unwrap();
+        let _ = rx.recv().await.unwrap();
+        drop(g1);
+        assert!(lock.is_ai_controlling("tab-timer"));
+
+        let expired = tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv())
+            .await
+            .expect("lease timer should fire")
+            .unwrap();
+        assert_eq!(expired.tab_id, "tab-timer");
+        assert_eq!(expired.control, BrowserControlState::Idle);
+        assert!(!lock.is_ai_controlling("tab-timer"));
+
+        // 2. Human input during AI lease preempts immediately to HumanTakeover and clears lease
+        let g2 = lock
+            .begin_ai_action("tab-preempt", "c1", "browser_type", BrowserToolRiskTier::L1Interact)
+            .unwrap();
+        let _ = rx.recv().await.unwrap();
+        drop(g2);
+        assert!(lock.is_ai_controlling("tab-preempt"));
+        let preempted = lock
+            .auto_preempt_if_ai_controlling("tab-preempt", "local-desktop")
+            .expect("auto_preempt must fire during AI lease");
+        assert!(matches!(
+            preempted.control,
+            BrowserControlState::HumanTakeover { .. }
+        ));
+        let _ = rx.recv().await.unwrap();
+        // Wait past original lease TTL: HumanTakeover must remain intact
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(lock.is_human_takeover("tab-preempt"));
+
+        // 3. end_ai_lease & end_ai_leases immediately end lease without touching HumanTakeover or live ops
+        let g3 = lock
+            .begin_ai_action("tab-end-a", "c1", "browser_state", BrowserToolRiskTier::L0ReadOnly)
+            .unwrap();
+        let g4 = lock
+            .begin_ai_action("tab-end-b", "c1", "browser_state", BrowserToolRiskTier::L0ReadOnly)
+            .unwrap();
+        let g_live = lock
+            .begin_ai_action("tab-live", "c1", "browser_click", BrowserToolRiskTier::L1Interact)
+            .unwrap();
+        drop(g3);
+        drop(g4);
+        assert!(lock.end_ai_lease("tab-end-a"));
+        assert_eq!(lock.status("tab-end-a").control, BrowserControlState::Idle);
+        assert!(!lock.end_ai_lease("tab-end-a")); // already Idle
+        assert!(!lock.end_ai_lease("tab-preempt")); // HumanTakeover untouched
+        assert!(!lock.end_ai_lease("tab-live")); // active op still running
+
+        let ended_count = lock.end_ai_leases(&[
+            "tab-end-b".into(),
+            "tab-end-b".into(),
+            "tab-preempt".into(),
+            "tab-live".into(),
+        ]);
+        assert_eq!(ended_count, 1);
+        assert_eq!(lock.status("tab-end-b").control, BrowserControlState::Idle);
+        assert!(lock.is_human_takeover("tab-preempt"));
+        assert!(lock.is_ai_controlling("tab-live"));
+        drop(g_live);
+
+        // 4. release_human_takeovers batch releases only HumanTakeover tabs and emits events
+        lock.preempt_by_human("tab-h2", "remote:c2", Some("click".into()));
+        while rx.try_recv().is_ok() {}
+        let released = lock.release_human_takeovers(&[
+            "tab-preempt".into(),
+            "tab-h2".into(),
+            "tab-h2".into(),
+            "tab-live".into(),
+            "tab-missing".into(),
+        ]);
+        assert_eq!(released, 2);
+        assert_eq!(lock.status("tab-preempt").control, BrowserControlState::Idle);
+        assert_eq!(lock.status("tab-h2").control, BrowserControlState::Idle);
+        assert!(lock.is_ai_controlling("tab-live"));
+        let ev1 = rx.try_recv().unwrap();
+        let ev2 = rx.try_recv().unwrap();
+        assert_eq!(ev1.control, BrowserControlState::Idle);
+        assert_eq!(ev2.control, BrowserControlState::Idle);
     }
 }

@@ -10,6 +10,7 @@
 
 pub mod mcp_server;
 pub mod native_webview;
+pub mod picker_script;
 pub mod process;
 pub mod runtime;
 pub mod screencast;
@@ -66,9 +67,9 @@ pub use screencast::{
     StreamQualityPreset, SubscribedStreamInfo,
 };
 pub use security::{
-    BlockedLocalPorts, BrowserControlLock, BrowserControlState, BrowserControlStatusView,
-    BrowserSecurityGuard, ERR_HUMAN_TAKEOVER, SystemDnsResolver, redact_headers,
-    redact_secret_text, truncate_utf8,
+    AI_LEASE_TTL_MS, BlockedLocalPorts, BrowserControlLock, BrowserControlState,
+    BrowserControlStatusView, BrowserSecurityGuard, ERR_HUMAN_TAKEOVER, SystemDnsResolver,
+    redact_headers, redact_secret_text, truncate_utf8,
 };
 pub use tunnel::{BrowserPortForwardResult, BrowserTunnelManager};
 
@@ -844,6 +845,15 @@ impl BrowserManager {
     /// Migrates tabs and remembered active tab ownership from a temporary draft session key
     /// to a promoted real `cascadeId` session key across both engines.
     pub fn migrate_session(&self, from_key: &str, to_key: &str) -> BrowserTabListView {
+        self.migrate_session_for_engine(self.engine_mode(), from_key, to_key)
+    }
+
+    pub fn migrate_session_for_engine(
+        &self,
+        engine: BrowserEngineMode,
+        from_key: &str,
+        to_key: &str,
+    ) -> BrowserTabListView {
         let from = normalize_session_key(Some(from_key));
         let to = normalize_session_key(Some(to_key));
         {
@@ -857,31 +867,6 @@ impl BrowserManager {
         }
         let _ = self.native.migrate_session(&from, &to);
         let _ = self.process.migrate_session(&from, &to);
-        self.list_tabs_for_session(Some(&to))
-    }
-
-    pub fn migrate_session_for_engine(
-        &self,
-        engine: BrowserEngineMode,
-        from_key: &str,
-        to_key: &str,
-    ) -> BrowserTabListView {
-        let from = normalize_session_key(Some(from_key));
-        let to = normalize_session_key(Some(to_key));
-        if engine == BrowserEngineMode::Native {
-            let _ = self.migrate_session(&from, &to);
-        } else {
-            let _ = self.process.migrate_session(&from, &to);
-            if self.engine_mode() == BrowserEngineMode::Chrome {
-                let mut g = self
-                    .active_session_key
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if *g == from {
-                    *g = to.clone();
-                }
-            }
-        }
         self.list_tabs_for_engine(engine, Some(&to))
     }
 
@@ -996,6 +981,7 @@ impl BrowserManager {
     }
 
     pub async fn activate_tab(&self, tab_id: &str) -> Result<BrowserTabView> {
+        self.disable_all_element_pickers(None).await;
         if is_native_tab_id(tab_id) {
             let info = self.native.activate_tab(tab_id).await?;
             let active_id = info
@@ -1020,6 +1006,9 @@ impl BrowserManager {
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
+        if self.is_element_picker_active(tab_id) {
+            let _ = self.set_element_picker(tab_id, false).await;
+        }
         self.control_lock.remove_tab(tab_id);
         self.refs.clear_tab(tab_id);
         if is_native_tab_id(tab_id) {
@@ -1318,7 +1307,7 @@ impl BrowserManager {
         owner_client_id: &str,
         input: MouseDispatchInput,
     ) -> Result<()> {
-        if input.event_type != "mouseMoved" {
+        if input.event_type != "mouseMoved" && !self.is_element_picker_active(tab_id) {
             self.control_lock
                 .auto_preempt_if_ai_controlling(tab_id, owner_client_id);
         }
@@ -1331,8 +1320,10 @@ impl BrowserManager {
         owner_client_id: &str,
         input: KeyDispatchInput,
     ) -> Result<()> {
-        self.control_lock
-            .auto_preempt_if_ai_controlling(tab_id, owner_client_id);
+        if !self.is_element_picker_active(tab_id) {
+            self.control_lock
+                .auto_preempt_if_ai_controlling(tab_id, owner_client_id);
+        }
         self.process.dispatch_key(tab_id, input).await
     }
 
@@ -1386,6 +1377,74 @@ impl BrowserManager {
     pub fn control_status(&self, tab_id: &str) -> BrowserControlStateView {
         let view = self.control_lock.status(tab_id);
         BrowserControlStateView::from_status_view(&view)
+    }
+
+    /// Collects all open tab IDs (both Native WebView and Chrome) belonging to `session_key`.
+    pub fn collect_session_tab_ids(&self, session_key: &str) -> Vec<String> {
+        let target = if session_key.trim().is_empty() {
+            self.active_session_key()
+        } else {
+            normalize_session_key(Some(session_key))
+        };
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tab in self.native.list_tabs_for_session(Some(&target)) {
+            if seen.insert(tab.tab_id.clone()) {
+                ids.push(tab.tab_id);
+            }
+        }
+        for tab in self.process.list_tabs_for_session(Some(&target)) {
+            if seen.insert(tab.tab_id.clone()) {
+                ids.push(tab.tab_id);
+            }
+        }
+        ids
+    }
+
+    /// Batch-releases `HumanTakeover` locks across all Native + Chrome tabs in `session_key`.
+    pub fn control_release_session(&self, session_key: &str) -> usize {
+        let tab_ids = self.collect_session_tab_ids(session_key);
+        self.control_lock.release_human_takeovers(&tab_ids)
+    }
+
+    /// Immediately ends active AI control leases across all Native + Chrome tabs in `session_key`.
+    pub fn control_end_ai_lease_session(&self, session_key: &str) -> usize {
+        let tab_ids = self.collect_session_tab_ids(session_key);
+        self.control_lock.end_ai_leases(&tab_ids)
+    }
+
+    pub fn is_element_picker_active(&self, tab_id: &str) -> bool {
+        if is_native_tab_id(tab_id) {
+            self.native.is_element_picker_active(tab_id)
+        } else {
+            self.process.is_element_picker_active(tab_id)
+        }
+    }
+
+    pub async fn disable_all_element_pickers(&self, except_tab_id: Option<&str>) {
+        for id in self.native.active_picker_tab_ids() {
+            if except_tab_id == Some(id.as_str()) {
+                continue;
+            }
+            let _ = self.native.set_element_picker(&id, false).await;
+        }
+        for id in self.process.active_picker_tab_ids() {
+            if except_tab_id == Some(id.as_str()) {
+                continue;
+            }
+            let _ = self.process.set_element_picker(&id, false).await;
+        }
+    }
+
+    pub async fn set_element_picker(&self, tab_id: &str, enabled: bool) -> Result<bool> {
+        if enabled {
+            self.disable_all_element_pickers(Some(tab_id)).await;
+        }
+        if is_native_tab_id(tab_id) {
+            self.native.set_element_picker(tab_id, enabled).await
+        } else {
+            self.process.set_element_picker(tab_id, enabled).await
+        }
     }
 
     pub async fn get_network_body(
@@ -1610,6 +1669,26 @@ impl BrowserManager {
                         "label": action,
                         "tsMs": now_epoch_ms(),
                     }
+                })]
+            }
+            DevtoolsEvent::ElementPicked { tab_id, element } => {
+                if tab_id != filter_tab_id {
+                    return Vec::new();
+                }
+                vec![json!({
+                    "type": "elementPicked",
+                    "tabId": tab_id,
+                    "element": element,
+                })]
+            }
+            DevtoolsEvent::PickerStateChanged { tab_id, active } => {
+                if tab_id != filter_tab_id {
+                    return Vec::new();
+                }
+                vec![json!({
+                    "type": "pickerState",
+                    "tabId": tab_id,
+                    "active": active,
                 })]
             }
             DevtoolsEvent::LifecycleChanged { .. } => Vec::new(),
@@ -2165,7 +2244,9 @@ fn format_chrome_tab_activity_event(ev: &DevtoolsEvent) -> Option<Value> {
         DevtoolsEvent::Console { .. }
         | DevtoolsEvent::Network { .. }
         | DevtoolsEvent::LifecycleChanged { .. }
-        | DevtoolsEvent::AiHighlight { .. } => None,
+        | DevtoolsEvent::AiHighlight { .. }
+        | DevtoolsEvent::ElementPicked { .. }
+        | DevtoolsEvent::PickerStateChanged { .. } => None,
     }
 }
 
@@ -2447,5 +2528,212 @@ mod tests {
             },
         };
         assert!(format_chrome_tab_activity_event(&console_ev).is_none());
+    }
+
+    #[test]
+    fn map_devtools_event_maps_element_picked_and_picker_state_for_matching_tab_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwpicker-map-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let mgr = BrowserManager::new(tmp.clone(), ssh);
+
+        let picked = DevtoolsEvent::ElementPicked {
+            tab_id: "tab-1".into(),
+            element: json!({
+                "selector": "#hero-btn",
+                "tagName": "button",
+                "id": "hero-btn",
+                "classes": ["cta"],
+                "text": "Launch",
+                "htmlSnippet": "<button id=\"hero-btn\">Launch</button>",
+                "rect": { "x": 10, "y": 20, "width": 100, "height": 32 },
+                "url": "http://localhost:5173/",
+                "title": "App"
+            }),
+        };
+        assert!(mgr.map_devtools_event("tab-other", picked.clone()).is_empty());
+        let mapped_pick = mgr.map_devtools_event("tab-1", picked);
+        assert_eq!(mapped_pick.len(), 1);
+        assert_eq!(mapped_pick[0]["type"], "elementPicked");
+        assert_eq!(mapped_pick[0]["tabId"], "tab-1");
+        assert_eq!(mapped_pick[0]["element"]["selector"], "#hero-btn");
+
+        let state = DevtoolsEvent::PickerStateChanged {
+            tab_id: "tab-1".into(),
+            active: true,
+        };
+        assert!(mgr.map_devtools_event("tab-other", state.clone()).is_empty());
+        let mapped_state = mgr.map_devtools_event("tab-1", state);
+        assert_eq!(mapped_state.len(), 1);
+        assert_eq!(mapped_state[0]["type"], "pickerState");
+        assert_eq!(mapped_state[0]["tabId"], "tab-1");
+        assert_eq!(mapped_state[0]["active"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn close_tab_interrupts_in_flight_ai_action_before_closing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwclose-ai-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let mgr = BrowserManager::new(tmp.clone(), ssh);
+
+        let guard = mgr
+            .control_lock()
+            .begin_ai_action(
+                "nat-ai-close",
+                "c1",
+                "browser_click",
+                crate::approval_policy::BrowserToolRiskTier::L1Interact,
+            )
+            .unwrap();
+        let cancel_rx = guard.cancel_receiver();
+        assert!(!*cancel_rx.borrow());
+
+        // close_tab must cancel in-flight AI op via control_lock.remove_tab before closing
+        let _ = mgr.close_tab("nat-ai-close").await;
+        assert!(
+            *cancel_rx.borrow(),
+            "in-flight AI op must be cancelled when closing tab"
+        );
+        assert_eq!(mgr.control_status("nat-ai-close").mode, "idle");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_control_release_and_end_ai_lease_cover_native_and_chrome_without_cross_session_leak() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwsess-ctrl-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let mgr = BrowserManager::new(tmp.clone(), ssh);
+
+        mgr.native.insert_test_tab_for_session("nat-a1", "sess-a");
+        mgr.process.insert_test_tab_for_session("tab-a2", "sess-a");
+        mgr.native.insert_test_tab_for_session("nat-b1", "sess-b");
+        mgr.process.insert_test_tab_for_session("tab-b2", "sess-b");
+
+        // 1. Put sess-a (both native + chrome) and sess-b into HumanTakeover
+        mgr.control_takeover("nat-a1", "local-desktop", Some("user".into()));
+        mgr.control_takeover("tab-a2", "remote:cli1", Some("user".into()));
+        mgr.control_takeover("nat-b1", "local-desktop", Some("user".into()));
+
+        let released_a = mgr.control_release_session("sess-a");
+        assert_eq!(released_a, 2);
+        assert_eq!(mgr.control_status("nat-a1").mode, "idle");
+        assert_eq!(mgr.control_status("tab-a2").mode, "idle");
+        // sess-b must stay untouched
+        assert_eq!(mgr.control_status("nat-b1").mode, "human_takeover");
+
+        // 2. Put sess-a (both native + chrome) and sess-b into AI lease window
+        let ga1 = mgr
+            .control_lock()
+            .begin_ai_action(
+                "nat-a1",
+                "c-a",
+                "browser_click",
+                crate::approval_policy::BrowserToolRiskTier::L1Interact,
+            )
+            .unwrap();
+        let ga2 = mgr
+            .control_lock()
+            .begin_ai_action(
+                "tab-a2",
+                "c-a",
+                "browser_type",
+                crate::approval_policy::BrowserToolRiskTier::L1Interact,
+            )
+            .unwrap();
+        let gb2 = mgr
+            .control_lock()
+            .begin_ai_action(
+                "tab-b2",
+                "c-b",
+                "browser_state",
+                crate::approval_policy::BrowserToolRiskTier::L0ReadOnly,
+            )
+            .unwrap();
+        drop(ga1);
+        drop(ga2);
+        drop(gb2);
+
+        assert_eq!(mgr.control_status("nat-a1").mode, "ai_controlling");
+        assert_eq!(mgr.control_status("tab-a2").mode, "ai_controlling");
+        assert_eq!(mgr.control_status("tab-b2").mode, "ai_controlling");
+
+        let ended_a = mgr.control_end_ai_lease_session("sess-a");
+        assert_eq!(ended_a, 2);
+        assert_eq!(mgr.control_status("nat-a1").mode, "idle");
+        assert_eq!(mgr.control_status("tab-a2").mode, "idle");
+        // sess-b AI lease and HumanTakeover remain untouched
+        assert_eq!(mgr.control_status("tab-b2").mode, "ai_controlling");
+        assert_eq!(mgr.control_status("nat-b1").mode, "human_takeover");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn explicit_chrome_engine_override_reads_switches_and_migrates_without_mutating_native_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anticode-brwengine-override-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ssh = SshStore::new(tmp.clone());
+        let mgr = BrowserManager::new(tmp.clone(), ssh);
+        assert_eq!(mgr.engine_mode(), BrowserEngineMode::Native);
+
+        // Seed both Native and Chrome tabs in draft & regular sessions
+        mgr.native.insert_test_tab_for_session("nat-draft", "temp:draft-1");
+        mgr.process.insert_test_tab_for_session("tab-draft", "temp:draft-1");
+        mgr.native.insert_test_tab_for_session("nat-s2", "sess-2");
+        mgr.process.insert_test_tab_for_session("tab-s2", "sess-2");
+
+        // 1. Explicit Chrome override on list_tabs_for_engine & set_active_session_for_engine
+        //    returns Chrome tabs even while persisted engine_mode() stays Native.
+        let chrome_s2 = mgr.set_active_session_for_engine(BrowserEngineMode::Chrome, "sess-2");
+        assert_eq!(chrome_s2.tabs.len(), 1);
+        assert_eq!(chrome_s2.tabs[0].tab_id, "tab-s2");
+        assert_eq!(chrome_s2.active_tab_id.as_deref(), Some("tab-s2"));
+        assert_eq!(mgr.engine_mode(), BrowserEngineMode::Native);
+
+        let chrome_listed = mgr.list_tabs_for_engine(BrowserEngineMode::Chrome, Some("sess-2"));
+        assert_eq!(chrome_listed.tabs.len(), 1);
+        assert_eq!(chrome_listed.tabs[0].tab_id, "tab-s2");
+
+        // Native view for sess-2 remains completely intact (checked directly on native manager
+        // since unit tests have no Tauri main window attached for `native.is_supported()`).
+        let native_listed = mgr.native.list_tabs_for_session(Some("sess-2"));
+        assert_eq!(native_listed.len(), 1);
+        assert_eq!(native_listed[0].tab_id, "nat-s2");
+
+        // 2. Migrating a draft session under explicit Chrome override migrates BOTH Chrome and
+        //    Native ownership so switching back to Native never loses draft tabs, while returning
+        //    the Chrome tab list and leaving engine_mode() == Native.
+        let migrated_chrome = mgr.migrate_session_for_engine(
+            BrowserEngineMode::Chrome,
+            "temp:draft-1",
+            "sess-promoted",
+        );
+        assert_eq!(migrated_chrome.tabs.len(), 1);
+        assert_eq!(migrated_chrome.tabs[0].tab_id, "tab-draft");
+        assert_eq!(
+            migrated_chrome.tabs[0].session_key.as_deref(),
+            Some("sess-promoted")
+        );
+        assert_eq!(mgr.engine_mode(), BrowserEngineMode::Native);
+
+        let migrated_native = mgr.native.list_tabs_for_session(Some("sess-promoted"));
+        assert_eq!(migrated_native.len(), 1);
+        assert_eq!(migrated_native[0].tab_id, "nat-draft");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

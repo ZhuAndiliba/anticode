@@ -41,14 +41,17 @@
   box-shadow: var(--focus-ring);
 }
 
-.env-switcher-pill.is-remote {
+.env-switcher-pill.is-remote,
+.env-switcher-pill.is-inbound {
   background: var(--success-soft);
   border-color: var(--success-border);
   color: var(--text-primary);
 }
 
 .env-switcher-pill.is-remote:hover,
-.env-switcher-pill.is-remote.is-open {
+.env-switcher-pill.is-remote.is-open,
+.env-switcher-pill.is-inbound:hover,
+.env-switcher-pill.is-inbound.is-open {
   background: color-mix(in srgb, var(--success) 18%, var(--bg-surface));
   border-color: color-mix(in srgb, var(--success) 52%, var(--border-default));
 }
@@ -143,6 +146,93 @@
   display: flex;
   align-items: center;
   gap: var(--space-1-5);
+}
+
+.env-popover-inbound-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  border: 1px solid var(--success-border);
+  border-radius: var(--radius-sm);
+  background: var(--success-soft);
+}
+
+.env-popover-inbound-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+
+.env-popover-inbound-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+.env-popover-inbound-title strong {
+  min-width: 0;
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.env-popover-disconnect-all {
+  flex: none;
+  padding: 0 var(--space-1-5);
+  font-size: var(--text-xs);
+}
+
+.env-popover-inbound-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.env-popover-inbound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
+}
+
+.env-popover-inbound-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.env-popover-inbound-name {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.env-popover-inbound-sub {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.env-popover-inbound-disconnect {
+  flex: none;
 }
 
 .env-popover-section {

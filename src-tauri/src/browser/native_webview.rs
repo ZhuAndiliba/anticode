@@ -11,6 +11,10 @@
 
 use crate::{
     browser::{
+        picker_script::{
+            PickerScriptEvent, build_picker_disable_script, build_picker_enable_script,
+            parse_picker_event_value,
+        },
         process::{
             BrowserTabInfo, CONSOLE_BUFFER_CAP, ConsoleEntry, DEFAULT_BROWSER_SESSION_KEY,
             DevtoolsEvent, MAX_BROWSER_TABS, MAX_RESPONSE_BODY_BYTES, NETWORK_BUFFER_CAP,
@@ -600,7 +604,11 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
 
   // 4. Track real user interaction timestamps for Human-Always-Wins auto-preemption
   function markHuman(ev) {
-    if (ev && ev.isTrusted) lastHumanMs = nowMs();
+    if (!ev || ev.isTrusted !== true) return;
+    if (window.__agElementPicker && typeof window.__agElementPicker.isActive === 'function' && window.__agElementPicker.isActive()) {
+      return;
+    }
+    lastHumanMs = nowMs();
   }
   window.addEventListener('pointerdown', markHuman, true);
   window.addEventListener('keydown', markHuman, true);
@@ -720,6 +728,12 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
       for (var j = 0; j < netBuf.length; j++) {
         if (netBuf[j].seq > sinceNetSeq) nItems.push(netBuf[j]);
       }
+      var pickerEvents = (window.__agElementPicker && typeof window.__agElementPicker.drain === 'function')
+        ? window.__agElementPicker.drain()
+        : [];
+      var pickerActive = Boolean(
+        window.__agElementPicker && typeof window.__agElementPicker.isActive === 'function' && window.__agElementPicker.isActive()
+      );
       return JSON.stringify({
         url: location.href,
         title: document.title || '',
@@ -729,7 +743,9 @@ const NATIVE_PROBE_INIT_SCRIPT: &str = r#"
         viewportHeight: window.innerHeight || 0,
         humanInteractionMs: lastHumanMs,
         console: cItems,
-        network: nItems
+        network: nItems,
+        pickerEvents: pickerEvents,
+        pickerActive: pickerActive
       });
     },
     getNetBody: function (requestId) {
@@ -946,6 +962,7 @@ struct NativeTabRecord {
     last_probe_console_seq: u64,
     last_probe_net_seq: u64,
     last_human_ms: u64,
+    picker_active: bool,
 }
 
 impl NativeTabRecord {
@@ -1354,7 +1371,12 @@ impl NativeWebviewManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(PROBE_POLL_INTERVAL).await;
+                let interval = if mgr.has_active_picker() {
+                    Duration::from_millis(100)
+                } else {
+                    PROBE_POLL_INTERVAL
+                };
+                tokio::time::sleep(interval).await;
                 let active_id = match mgr.active_tab_id() {
                     Some(id) => id,
                     None => continue,
@@ -1365,6 +1387,70 @@ impl NativeWebviewManager {
                 let _ = mgr.poll_tab_probe(&active_id).await;
             }
         });
+    }
+
+    fn has_active_picker(&self) -> bool {
+        self.tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|t| t.picker_active)
+    }
+
+    pub fn is_element_picker_active(&self, tab_id: &str) -> bool {
+        self.tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|t| t.tab_id == tab_id)
+            .is_some_and(|t| t.picker_active)
+    }
+
+    pub fn active_picker_tab_ids(&self) -> Vec<String> {
+        self.tabs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|t| t.picker_active)
+            .map(|t| t.tab_id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_tab_for_session(&self, tab_id: &str, session_key: &str) {
+        tests::insert_test_native_tab(self, tab_id, session_key, 10);
+    }
+
+    pub async fn set_element_picker(&self, tab_id: &str, enabled: bool) -> Result<bool> {
+        if enabled {
+            let script = build_picker_enable_script("native", None);
+            let _ = self.eval_json(tab_id, &script).await?;
+            {
+                let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(tab) = guard.iter_mut().find(|t| t.tab_id == tab_id) {
+                    tab.picker_active = true;
+                }
+            }
+            self.emit_devtools(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: true,
+            });
+            Ok(true)
+        } else {
+            {
+                let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(tab) = guard.iter_mut().find(|t| t.tab_id == tab_id) {
+                    tab.picker_active = false;
+                }
+            }
+            let script = build_picker_disable_script(true);
+            let _ = self.eval_json(tab_id, &script).await;
+            self.emit_devtools(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: false,
+            });
+            Ok(false)
+        }
     }
 
     /// Creates a new OS-native child WebView tab on the main AntiCode window.
@@ -1593,6 +1679,7 @@ impl NativeWebviewManager {
             last_probe_console_seq: 0,
             last_probe_net_seq: 0,
             last_human_ms: 0,
+            picker_active: false,
         };
         let view = record.to_tab_info();
 
@@ -1664,7 +1751,7 @@ impl NativeWebviewManager {
     }
 
     pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
-        let (removed_label, removed_session, next_active_in_current_session) = {
+        let (removed_label, removed_session, was_picker_active, next_active_in_current_session) = {
             let mut tabs = self.tabs.write().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = tabs.iter().position(|t| t.tab_id == tab_id) else {
                 return Ok(());
@@ -1672,6 +1759,7 @@ impl NativeWebviewManager {
             let removed = tabs.remove(pos);
             let removed_label = removed.label;
             let removed_session = removed.session_key;
+            let was_picker_active = removed.picker_active;
 
             let cur_session = self
                 .active_session_key
@@ -1740,7 +1828,7 @@ impl NativeWebviewManager {
             } else {
                 None
             };
-            (removed_label, removed_session, next_for_emit)
+            (removed_label, removed_session, was_picker_active, next_for_emit)
         };
 
         if let Ok(app) = self.app_handle()
@@ -1750,6 +1838,12 @@ impl NativeWebviewManager {
         }
 
         self.apply_visibility_and_bounds();
+        if was_picker_active {
+            self.emit_devtools(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: false,
+            });
+        }
         self.emit_devtools(DevtoolsEvent::TabClosed {
             tab_id: tab_id.to_owned(),
             session_key: Some(removed_session),
@@ -2103,21 +2197,32 @@ impl NativeWebviewManager {
     }
 
     fn update_tab_load_state(&self, tab_id: &str, url: String, loading: bool) {
-        let updated = {
+        let (updated, cleared_picker) = {
             let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
             let Some(tab) = guard.iter_mut().find(|t| t.tab_id == tab_id) else {
                 return;
             };
             let url_changed = tab.url != url;
+            let mut cleared_picker = false;
             tab.url = url;
             tab.loading = loading;
             if url_changed {
-                // Page navigated: probe counters reset on the new document.
+                // Page navigated: probe counters and picker overlay reset on the new document.
                 tab.last_probe_console_seq = 0;
                 tab.last_probe_net_seq = 0;
+                if tab.picker_active {
+                    tab.picker_active = false;
+                    cleared_picker = true;
+                }
             }
-            tab.to_tab_info()
+            (tab.to_tab_info(), cleared_picker)
         };
+        if cleared_picker {
+            self.emit_devtools(DevtoolsEvent::PickerStateChanged {
+                tab_id: tab_id.to_owned(),
+                active: false,
+            });
+        }
         self.emit_devtools(DevtoolsEvent::TabUpdated { tab: updated });
     }
 
@@ -2174,13 +2279,17 @@ impl NativeWebviewManager {
             Ok(val) if val.is_object() => val,
             _ => return Ok(()),
         };
+        self.apply_probe_payload(tab_id, &payload);
+        Ok(())
+    }
 
+    fn apply_probe_payload(&self, tab_id: &str, payload: &Value) {
         let mut events_to_emit = Vec::new();
         let mut human_interacted = false;
         {
             let mut guard = self.tabs.write().unwrap_or_else(|e| e.into_inner());
             let Some(tab) = guard.iter_mut().find(|t| t.tab_id == tab_id) else {
-                return Ok(());
+                return;
             };
 
             let mut meta_changed = false;
@@ -2221,6 +2330,47 @@ impl NativeWebviewManager {
             if meta_changed {
                 events_to_emit.push(DevtoolsEvent::TabUpdated {
                     tab: tab.to_tab_info(),
+                });
+            }
+
+            let mut saw_picker_state_false = false;
+            if let Some(picker_items) = payload.get("pickerEvents").and_then(Value::as_array) {
+                for item in picker_items {
+                    let Some(ev) = parse_picker_event_value(item) else {
+                        continue;
+                    };
+                    match ev {
+                        PickerScriptEvent::ElementPicked(element) => {
+                            tab.picker_active = false;
+                            events_to_emit.push(DevtoolsEvent::ElementPicked {
+                                tab_id: tab_id.to_owned(),
+                                element,
+                            });
+                        }
+                        PickerScriptEvent::PickerStateChanged(active) => {
+                            tab.picker_active = active;
+                            if !active {
+                                if saw_picker_state_false {
+                                    continue;
+                                }
+                                saw_picker_state_false = true;
+                            }
+                            events_to_emit.push(DevtoolsEvent::PickerStateChanged {
+                                tab_id: tab_id.to_owned(),
+                                active,
+                            });
+                        }
+                    }
+                }
+            }
+            if tab.picker_active
+                && payload.get("pickerActive").and_then(Value::as_bool) == Some(false)
+                && !saw_picker_state_false
+            {
+                tab.picker_active = false;
+                events_to_emit.push(DevtoolsEvent::PickerStateChanged {
+                    tab_id: tab_id.to_owned(),
+                    active: false,
                 });
             }
 
@@ -2347,7 +2497,6 @@ impl NativeWebviewManager {
         for ev in events_to_emit {
             self.emit_devtools(ev);
         }
-        Ok(())
     }
 
     pub fn console_entries(
@@ -3108,7 +3257,7 @@ mod tests {
         NativeWebviewManager::new(dir, BrowserSecurityGuard::default(), BrowserControlLock::new())
     }
 
-    fn insert_test_native_tab(
+    pub(super) fn insert_test_native_tab(
         mgr: &NativeWebviewManager,
         tab_id: &str,
         session_key: &str,
@@ -3143,6 +3292,7 @@ mod tests {
             last_probe_console_seq: 0,
             last_probe_net_seq: 0,
             last_human_ms: 0,
+            picker_active: false,
         });
         sess_map.insert(sk.clone(), tab_id.to_owned());
         if *cur == sk {
@@ -3418,5 +3568,115 @@ process.stdout.write(JSON.stringify(drained.console.map(c => c.text)));
         assert!(!cookies.exists());
 
         let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn native_probe_respects_is_trusted_and_picker_bridge_events() {
+        // 1. Verify probe JS ignores untrusted events and skips human marking while picker is active
+        let harness = format!(
+            r#"
+const listeners = new Map();
+globalThis.window = globalThis;
+globalThis.location = {{ href: 'http://localhost:5173/' }};
+globalThis.document = {{ title: 'Demo', readyState: 'complete' }};
+globalThis.history = {{ length: 1 }};
+globalThis.innerWidth = 800;
+globalThis.innerHeight = 600;
+globalThis.addEventListener = function(k, fn) {{
+  if (!listeners.has(k)) listeners.set(k, []);
+  listeners.get(k).push(fn);
+}};
+globalThis.console = {{
+  log() {{}}, info() {{}}, warn() {{}}, error() {{}}, debug() {{}}
+}};
+{NATIVE_PROBE_INIT_SCRIPT}
+
+// Synthetic (untrusted) pointerdown & keydown must NOT mark human interaction
+for (const fn of listeners.get('pointerdown')) fn({{ isTrusted: false }});
+for (const fn of listeners.get('keydown')) fn({{ isTrusted: false }});
+const afterUntrusted = JSON.parse(window.__agNativeProbe.drain(0, 0)).humanInteractionMs;
+
+// Trusted pointerdown while picker is active must NOT mark human interaction
+window.__agElementPicker = {{ isActive: () => true, drain: () => [] }};
+for (const fn of listeners.get('pointerdown')) fn({{ isTrusted: true }});
+const afterPickerClick = JSON.parse(window.__agNativeProbe.drain(0, 0)).humanInteractionMs;
+
+// Trusted keydown when picker is inactive MUST mark human interaction
+window.__agElementPicker = {{ isActive: () => false, drain: () => [] }};
+for (const fn of listeners.get('keydown')) fn({{ isTrusted: true }});
+const afterTrusted = JSON.parse(window.__agNativeProbe.drain(0, 0)).humanInteractionMs;
+
+process.stdout.write(JSON.stringify({{ afterUntrusted, afterPickerClick, afterTrusted }}));
+"#
+        );
+        if let Ok(out) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            && out.status.success()
+        {
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["afterUntrusted"], 0);
+            assert_eq!(v["afterPickerClick"], 0);
+            assert!(v["afterTrusted"].as_u64().unwrap() > 0);
+        }
+
+        // 2. Verify apply_probe_payload forwards ElementPicked / PickerStateChanged and preempts AI lease on humanInteractionMs
+        let mgr = make_test_native_manager();
+        insert_test_native_tab(&mgr, "nat-p1", "sess-a", 10);
+        let mut rx = mgr.subscribe_devtools();
+
+        let guard = mgr
+            .control_lock
+            .begin_ai_action(
+                "nat-p1",
+                "c1",
+                "browser_click",
+                crate::approval_policy::BrowserToolRiskTier::L1Interact,
+            )
+            .unwrap();
+        drop(guard); // now in AI lease window
+        assert!(mgr.control_lock.is_ai_controlling("nat-p1"));
+
+        mgr.apply_probe_payload(
+            "nat-p1",
+            &json!({
+                "humanInteractionMs": 123456,
+                "pickerEvents": [
+                    {
+                        "kind": "elementPicked",
+                        "element": {
+                            "selector": "#save",
+                            "tagName": "button",
+                            "id": "save",
+                            "classes": ["btn"],
+                            "text": "Save",
+                            "htmlSnippet": "<button id=\"save\">Save</button>",
+                            "rect": { "x": 5, "y": 6, "width": 60, "height": 28 },
+                            "url": "http://localhost:5173/",
+                            "title": "Demo"
+                        }
+                    },
+                    { "kind": "pickerState", "active": false }
+                ],
+                "pickerActive": false
+            }),
+        );
+
+        assert!(mgr.control_lock.is_human_takeover("nat-p1"));
+        match rx.try_recv().unwrap() {
+            DevtoolsEvent::ElementPicked { tab_id, element } => {
+                assert_eq!(tab_id, "nat-p1");
+                assert_eq!(element["selector"], "#save");
+            }
+            other => panic!("expected ElementPicked, got {other:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            DevtoolsEvent::PickerStateChanged { tab_id, active } => {
+                assert_eq!(tab_id, "nat-p1");
+                assert!(!active);
+            }
+            other => panic!("expected PickerStateChanged(false), got {other:?}"),
+        }
     }
 }

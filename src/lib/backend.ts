@@ -1,6 +1,10 @@
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { createSignal } from "solid-js";
-import type { RemoteClientSessionView, RemoteWorkspaceStatus } from "../types";
+import type {
+  ConnectedRemoteClientView,
+  RemoteClientSessionView,
+  RemoteWorkspaceStatus,
+} from "../types";
 import type { BinaryChannelKindValue } from "./browserMediaProtocol";
 
 function toRawUint8Array(raw: unknown): Uint8Array | null {
@@ -46,6 +50,7 @@ export const LOCAL_ONLY_COMMANDS = new Set<string>([
   "remote_workspace_create_invite",
   "remote_workspace_cancel_invite",
   "remote_workspace_revoke_client",
+  "remote_workspace_disconnect_client",
   "remote_workspace_connect",
   "remote_workspace_disconnect",
   "remote_workspace_remove_profile",
@@ -96,8 +101,11 @@ export const LOCAL_ONLY_COMMANDS = new Set<string>([
 ]);
 
 const [remoteSession, setRemoteSessionSignal] = createSignal<RemoteClientSessionView | null>(null);
+const [remoteHostClients, setRemoteHostClientsSignal] = createSignal<ConnectedRemoteClientView[]>(
+  [],
+);
 
-export { remoteSession };
+export { remoteSession, remoteHostClients };
 
 export function isRemoteWorkspaceConnected(): boolean {
   return remoteSession()?.connected === true;
@@ -107,10 +115,19 @@ export function setRemoteWorkspaceSession(next: RemoteClientSessionView | null):
   setRemoteSessionSignal(next && next.connected ? next : null);
 }
 
+export function hasInboundRemoteClients(): boolean {
+  return remoteHostClients().length > 0;
+}
+
+export function setRemoteHostClients(next: ConnectedRemoteClientView[] | null | undefined): void {
+  setRemoteHostClientsSignal(Array.isArray(next) ? next.slice() : []);
+}
+
 export async function refreshRemoteWorkspaceSession(): Promise<RemoteWorkspaceStatus | null> {
   try {
     const status = await tauriInvoke<RemoteWorkspaceStatus>("remote_workspace_status");
     setRemoteWorkspaceSession(status.clientSession ?? null);
+    setRemoteHostClients(status.connectedClients ?? []);
     return status;
   } catch {
     return null;
