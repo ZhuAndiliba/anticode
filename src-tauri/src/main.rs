@@ -781,6 +781,7 @@ async fn save_app_settings(
             register_browser_mcp_for_connected_hosts(&state).await;
         }
     }
+    sync_reply_suggestions_for_connected_hosts(&state, &saved).await;
     Ok(saved)
 }
 
@@ -1127,11 +1128,36 @@ async fn switch_connected_version(
                 state.browser.block_local_port(new_port);
             }
             let browser_mgr = Arc::clone(&state.browser);
+            let ssh_store = state.ssh.clone();
             let hosts_ref = Arc::clone(&state.hosts);
             let host_owned = host.to_owned();
             tokio::spawn(async move {
                 if !is_host_session_still_current(&hosts_ref, &host_owned, &new_session).await {
                     return;
+                }
+                if let Ok(settings) = ssh_store.get_settings().await {
+                    let enabled = browser::tunnel::should_enable_managed_reply_suggestions(
+                        settings.show_reply_suggestions,
+                        &settings.reply_suggestion_source,
+                    );
+                    if let Err(err) = browser_mgr
+                        .sync_reply_suggestions_for_host(
+                            &target,
+                            new_session.remote.app_data_dir(),
+                            enabled,
+                        )
+                        .await
+                    {
+                        logging::info(&format!(
+                            "managed reply suggestions sync after LS switch skipped for host={host_owned}: {err:#}"
+                        ));
+                    } else if !is_host_session_still_current(&hosts_ref, &host_owned, &new_session)
+                        .await
+                        && !is_host_currently_open(&hosts_ref, &host_owned).await
+                    {
+                        browser_mgr.cleanup_host(&host_owned, None).await;
+                        return;
+                    }
                 }
                 if !browser_mgr.is_runtime_available().await {
                     return;
@@ -1657,11 +1683,35 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         state.browser.block_local_port(ls_port);
     }
     let browser_mgr = Arc::clone(&state.browser);
+    let ssh_store = state.ssh.clone();
     let hosts_ref = Arc::clone(&state.hosts);
     let host_owned = host.to_owned();
     tokio::spawn(async move {
         if !is_host_session_still_current(&hosts_ref, &host_owned, &opened_session).await {
             return;
+        }
+        if let Ok(settings) = ssh_store.get_settings().await {
+            let enabled = browser::tunnel::should_enable_managed_reply_suggestions(
+                settings.show_reply_suggestions,
+                &settings.reply_suggestion_source,
+            );
+            if let Err(err) = browser_mgr
+                .sync_reply_suggestions_for_host(
+                    &target_for_browser,
+                    opened_session.remote.app_data_dir(),
+                    enabled,
+                )
+                .await
+            {
+                logging::info(&format!(
+                    "managed reply suggestions sync skipped for host={host_owned}: {err:#}"
+                ));
+            } else if !is_host_session_still_current(&hosts_ref, &host_owned, &opened_session).await
+                && !is_host_currently_open(&hosts_ref, &host_owned).await
+            {
+                browser_mgr.cleanup_host(&host_owned, None).await;
+                return;
+            }
         }
         if !browser_mgr.is_runtime_available().await {
             return;
@@ -6934,6 +6984,54 @@ async fn remote_workspace_tcp_forward_stop(
 // Built-in Browser Subsystem Commands
 // ---------------------------------------------------------------------------
 
+async fn sync_reply_suggestions_for_connected_hosts(state: &AppState, settings: &ssh::AppSettings) {
+    let enabled = browser::tunnel::should_enable_managed_reply_suggestions(
+        settings.show_reply_suggestions,
+        &settings.reply_suggestion_source,
+    );
+    let connected: Vec<(String, String)> = {
+        let hosts = state.hosts.lock().await;
+        hosts
+            .iter()
+            .filter_map(|(alias, conn)| match &conn.phase {
+                ConnectionPhase::Open(sess) if !sess.remote.closed() => {
+                    Some((alias.clone(), sess.remote.app_data_dir().to_owned()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut synced_local = false;
+    for (alias, data_dir) in connected {
+        if alias == ssh::LOCAL_ALIAS {
+            synced_local = true;
+        }
+        if let Ok(target) = state.ssh.resolve_target(&alias).await
+            && let Err(err) = state
+                .browser
+                .sync_reply_suggestions_for_host(&target, &data_dir, enabled)
+                .await
+        {
+            logging::info(&format!(
+                "managed reply suggestions sync skipped for host={alias}: {err:#}"
+            ));
+        }
+    }
+
+    if !synced_local
+        && let Ok(local_target) = state.ssh.resolve_target(ssh::LOCAL_ALIAS).await
+        && let Err(err) = state
+            .browser
+            .sync_reply_suggestions_for_host(&local_target, "antigravity", enabled)
+            .await
+    {
+        logging::info(&format!(
+            "managed reply suggestions local sync skipped: {err:#}"
+        ));
+    }
+}
+
 async fn register_browser_mcp_for_connected_hosts(state: &AppState) {
     if !state.browser.is_runtime_available().await {
         return;
@@ -7741,8 +7839,14 @@ fn main() {
                 }
             });
             let browser_for_reap = Arc::clone(&browser_mgr);
+            let app_for_reap = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 browser_for_reap.reap_stale_local_leases().await;
+                if let Some(state) = app_for_reap.try_state::<AppState>()
+                    && let Ok(settings) = state.ssh.get_settings().await
+                {
+                    sync_reply_suggestions_for_connected_hosts(&state, &settings).await;
+                }
             });
             notifications::init_native_notifications(
                 app.handle(),

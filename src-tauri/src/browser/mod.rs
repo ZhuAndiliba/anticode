@@ -736,9 +736,24 @@ impl BrowserManager {
         self.maybe_register_mcp_for_host(target, remote).await
     }
 
-    /// Unregisters MCP binding and tears down any SSH forward tunnels for a disconnecting host.
+    /// Synchronizes the managed `anticode-reply-suggestions` LS rule plugin for `target`.
+    pub async fn sync_reply_suggestions_for_host(
+        &self,
+        target: &ResolvedTarget,
+        data_dir: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        self.tunnel
+            .sync_reply_suggestions_for_host(target, data_dir, enabled)
+            .await
+    }
+
+    /// Unregisters MCP binding, releases reply-suggestions lease, and tears down any SSH forward tunnels for a disconnecting host.
     pub async fn cleanup_host(&self, host_alias: &str, remote: Option<&Remote>) {
         self.tunnel.unregister_mcp_for_host(host_alias, remote).await;
+        self.tunnel
+            .cleanup_reply_suggestions_for_host(host_alias)
+            .await;
         self.tunnel.stop_host_ssh_forwards(host_alias).await;
     }
 
@@ -2047,6 +2062,7 @@ impl BrowserManager {
         let _ = tokio::time::timeout(grace, async {
             self.tunnel.stop_all_ssh_forwards().await;
             self.tunnel.unregister_all_mcp().await;
+            self.tunnel.cleanup_all_reply_suggestions().await;
             if let Some((mcp_port, _)) = self.mcp_server.stop().await {
                 self.blocked_ports.unblock_port(mcp_port);
             }

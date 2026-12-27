@@ -711,7 +711,7 @@ fn scan_plugins_dir(
         }
         let path_str = path.to_string_lossy().into_owned();
         let plugin_id = file_name.clone();
-        let is_managed = plugin_id == crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME;
+        let is_managed = crate::browser::tunnel::is_managed_anticode_plugin(&plugin_id);
         let is_builtin = is_builtin_plugin_path(&path_str);
         let mut display_name = file_name.trim_end_matches(".disabled").to_owned();
         let mut description = String::new();
@@ -823,8 +823,9 @@ pub fn parse_and_merge_ls_plugins(plugins: &mut Vec<CustomItem>, resp: &Value) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let is_managed = plugin_id.as_deref()
-                == Some(crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME);
+            let is_managed = plugin_id
+                .as_deref()
+                .is_some_and(crate::browser::tunnel::is_managed_anticode_plugin);
             let display_name = if !raw_display_name.is_empty() {
                 raw_display_name.to_owned()
             } else if !raw_name.is_empty() {
@@ -1232,7 +1233,7 @@ for pdir in [os.path.join(config_dir, "plugins"), os.path.join(app_dir, "plugins
             continue
         seen_plugins.add(pkey)
         plugin_id = fname
-        is_managed = (plugin_id == "anticode-browser-routing")
+        is_managed = plugin_id in ("anticode-browser-routing", "anticode-reply-suggestions")
         is_builtin = "/builtin/plugins/" in full.replace("\\", "/").lower()
         dname = fname[:-9] if fname.endswith(".disabled") else fname
         desc = ""
@@ -1506,8 +1507,7 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
             };
             let item = if kind == "plugin" {
                 let plugin_id = file_name.to_owned();
-                let is_managed =
-                    plugin_id == crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME;
+                let is_managed = crate::browser::tunnel::is_managed_anticode_plugin(&plugin_id);
                 CustomItem {
                     name: strip_ascii_suffix_ignore_case(file_name, ".disabled").to_owned(),
                     kind: kind.to_owned(),
@@ -2375,7 +2375,7 @@ pub(crate) async fn uninstall_ls_plugin_in_home(
     let data_dir = validate_data_dir_name(data_dir_name)?;
     let plugin_id = validate_ls_plugin_id(plugin_id)?;
     ensure!(
-        plugin_id != crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+        !crate::browser::tunnel::is_managed_anticode_plugin(&plugin_id),
         "AntiCode 宿主托管插件 '{plugin_id}' 不可手动卸载。"
     );
     if let Some(req) = requested_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2458,7 +2458,7 @@ pub async fn uninstall_ls_plugin(
     let data_dir = validate_data_dir_name(data_dir_name)?;
     let plugin_id = validate_ls_plugin_id(plugin_id)?;
     ensure!(
-        plugin_id != crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+        !crate::browser::tunnel::is_managed_anticode_plugin(&plugin_id),
         "AntiCode 宿主托管插件 '{plugin_id}' 不可手动卸载。"
     );
     let clean_req_path = match requested_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -6537,12 +6537,23 @@ sys.stdin.read()
         )
         .unwrap();
 
-        // 1. Reject managed plugin
+        // 1. Reject managed plugins (browser routing & reply suggestions)
         assert!(
             uninstall_ls_plugin_in_home(
                 &home,
                 "antigravity",
                 crate::browser::tunnel::MANAGED_BROWSER_ROUTING_PLUGIN_NAME,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            uninstall_ls_plugin_in_home(
+                &home,
+                "antigravity",
+                crate::browser::tunnel::MANAGED_REPLY_SUGGESTIONS_PLUGIN_NAME,
                 None,
                 None,
             )
