@@ -651,11 +651,13 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
   });
 
-  // Listen for AI-opened native tabs, engine switches & security notices
+  // Listen for AI/remote-opened native & Chrome tabs, engine switches & security notices
   createEffect(() => {
     let unlistenActivity: (() => void) | null = null;
+    let unlistenChromeActivity: (() => void) | null = null;
     let unlistenNotice: (() => void) | null = null;
     let unlistenEngineChanged: (() => void) | null = null;
+    let chromeActivityTimer: number | null = null;
     void listen<{ sessionKey?: string; tabId?: string } | null>(
       "browser-native-tab-activity",
       (event) => {
@@ -675,6 +677,39 @@ export function BrowserPanel(props: BrowserPanelProps) {
           fn();
         } else {
           unlistenActivity = fn;
+        }
+      })
+      .catch(() => {});
+    void listen<{ action?: string; sessionKey?: string; tabId?: string } | null>(
+      "browser-chrome-tab-activity",
+      (event) => {
+        if (disposed || engineMode() !== "chrome") return;
+        const payloadSession = event.payload?.sessionKey;
+        if (
+          payloadSession &&
+          !doesTabBelongToSession({ sessionKey: payloadSession }, currentSessionKey())
+        ) {
+          return;
+        }
+        if (!runtimeStatus()?.installed && !runtimeProbing()) {
+          void refreshRuntimeStatus();
+        }
+        if (chromeActivityTimer !== null) {
+          window.clearTimeout(chromeActivityTimer);
+        }
+        chromeActivityTimer = window.setTimeout(() => {
+          chromeActivityTimer = null;
+          if (!disposed && engineMode() === "chrome") {
+            void refreshTabList(false);
+          }
+        }, 120);
+      },
+    )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenChromeActivity = fn;
         }
       })
       .catch(() => {});
@@ -709,7 +744,11 @@ export function BrowserPanel(props: BrowserPanelProps) {
       })
       .catch(() => {});
     onCleanup(() => {
+      if (chromeActivityTimer !== null) {
+        window.clearTimeout(chromeActivityTimer);
+      }
       unlistenActivity?.();
+      unlistenChromeActivity?.();
       unlistenEngineChanged?.();
       unlistenNotice?.();
     });

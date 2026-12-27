@@ -245,6 +245,7 @@ pub struct BrowserManager {
     mcp_server: Arc<BrowserMcpServer>,
     tunnel: Arc<BrowserTunnelManager>,
     fallback_ack_started: AtomicBool,
+    chrome_tab_activity_started: AtomicBool,
     remote_stream_tasks: Mutex<HashMap<u32, AbortHandle>>,
     next_devtools_sub_id: AtomicU32,
     devtools_sub_tasks: Mutex<HashMap<u32, AbortHandle>>,
@@ -413,6 +414,7 @@ impl BrowserManager {
             mcp_server,
             tunnel,
             fallback_ack_started: AtomicBool::new(false),
+            chrome_tab_activity_started: AtomicBool::new(false),
             remote_stream_tasks: Mutex::new(HashMap::new()),
             next_devtools_sub_id: AtomicU32::new(1),
             devtools_sub_tasks: Mutex::new(HashMap::new()),
@@ -426,6 +428,70 @@ impl BrowserManager {
             *g = Some(app.clone());
         }
         self.native.attach_app_handle(app);
+        self.ensure_chrome_tab_activity_forwarder();
+    }
+
+    fn emit_chrome_tab_activity_payload(&self, payload: Value) {
+        if let Ok(guard) = self.app.read()
+            && let Some(app) = guard.as_ref()
+        {
+            let _ = app.emit("browser-chrome-tab-activity", &payload);
+        }
+        let has_remote_client = self
+            .remote_client_count
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.load(Ordering::SeqCst) > 0))
+            .unwrap_or(false);
+        if has_remote_client
+            && let Ok(guard) = self.remote_event_broadcaster.read()
+            && let Some(broadcast) = guard.as_ref()
+        {
+            broadcast("browser-chrome-tab-activity".to_owned(), payload);
+        }
+    }
+
+    /// Forwards Chrome tab create/update/close lifecycle events to the local host window and any
+    /// connected Remote Workspace desktop so an idle/empty Chrome tab view refreshes live whenever
+    /// the other side opens, switches, or closes a tab.
+    fn ensure_chrome_tab_activity_forwarder(&self) {
+        if self.chrome_tab_activity_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut rx = self.process.subscribe_devtools();
+        let app_ref = Arc::clone(&self.app);
+        let remote_count_ref = Arc::clone(&self.remote_client_count);
+        let remote_broadcaster_ref = Arc::clone(&self.remote_event_broadcaster);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let payload = match rx.recv().await {
+                    Ok(ev) => match format_chrome_tab_activity_event(&ev) {
+                        Some(p) => p,
+                        None => continue,
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        json!({ "action": "sync" })
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if let Ok(guard) = app_ref.read()
+                    && let Some(app) = guard.as_ref()
+                {
+                    let _ = app.emit("browser-chrome-tab-activity", &payload);
+                }
+                let has_remote_client = remote_count_ref
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.load(Ordering::SeqCst) > 0))
+                    .unwrap_or(false);
+                if has_remote_client
+                    && let Ok(guard) = remote_broadcaster_ref.read()
+                    && let Some(broadcast) = guard.as_ref()
+                {
+                    broadcast("browser-chrome-tab-activity".to_owned(), payload);
+                }
+            }
+        });
     }
 
     /// Connects host-side Remote Workspace client presence and event broadcasting so AI MCP
@@ -945,6 +1011,11 @@ impl BrowserManager {
             .as_deref()
             .and_then(|sk| self.process.active_tab_id_for_session(sk))
             .or_else(|| self.process.active_tab_id());
+        self.emit_chrome_tab_activity_payload(json!({
+            "action": "activated",
+            "tabId": info.tab_id,
+            "sessionKey": info.session_key,
+        }));
         Ok(self.build_tab_view(info, active_id.as_deref()))
     }
 
@@ -2075,6 +2146,29 @@ fn handle_raw_cdp_screencast_frame(
     }
 }
 
+fn format_chrome_tab_activity_event(ev: &DevtoolsEvent) -> Option<Value> {
+    match ev {
+        DevtoolsEvent::TabUpdated { tab } => Some(json!({
+            "action": "updated",
+            "tabId": tab.tab_id,
+            "sessionKey": tab.session_key,
+            "url": tab.url,
+        })),
+        DevtoolsEvent::TabClosed {
+            tab_id,
+            session_key,
+        } => Some(json!({
+            "action": "closed",
+            "tabId": tab_id,
+            "sessionKey": session_key,
+        })),
+        DevtoolsEvent::Console { .. }
+        | DevtoolsEvent::Network { .. }
+        | DevtoolsEvent::LifecycleChanged { .. }
+        | DevtoolsEvent::AiHighlight { .. } => None,
+    }
+}
+
 fn format_console_devtools_event(entry: &ConsoleEntry) -> Value {
     let level = match entry.level.trim().to_ascii_lowercase().as_str() {
         "error" | "assert" => "error",
@@ -2306,5 +2400,52 @@ mod tests {
         assert_eq!(mgr.engine_status().await.mode, BrowserEngineMode::Chrome);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_chrome_tab_activity_event_forwards_only_tab_lifecycle_events() {
+        let updated = DevtoolsEvent::TabUpdated {
+            tab: BrowserTabInfo {
+                tab_id: "tab-remote-1".into(),
+                target_id: "tgt-1".into(),
+                url: "https://example.com/".into(),
+                title: "Example".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                viewport_width: 1280,
+                viewport_height: 800,
+                dpr_x100: 100,
+                mobile: false,
+                session_key: Some("local::/proj::conv-1".into()),
+            },
+        };
+        let up_payload = format_chrome_tab_activity_event(&updated).unwrap();
+        assert_eq!(up_payload["action"], "updated");
+        assert_eq!(up_payload["tabId"], "tab-remote-1");
+        assert_eq!(up_payload["sessionKey"], "local::/proj::conv-1");
+
+        let closed = DevtoolsEvent::TabClosed {
+            tab_id: "tab-remote-1".into(),
+            session_key: Some("local::/proj::conv-1".into()),
+        };
+        let close_payload = format_chrome_tab_activity_event(&closed).unwrap();
+        assert_eq!(close_payload["action"], "closed");
+        assert_eq!(close_payload["tabId"], "tab-remote-1");
+        assert_eq!(close_payload["sessionKey"], "local::/proj::conv-1");
+
+        let console_ev = DevtoolsEvent::Console {
+            entry: ConsoleEntry {
+                seq: 1,
+                tab_id: "tab-remote-1".into(),
+                level: "log".into(),
+                text: "hello".into(),
+                source_url: None,
+                line_number: None,
+                stack_frames: Vec::new(),
+                timestamp_ms: 1,
+            },
+        };
+        assert!(format_chrome_tab_activity_event(&console_ev).is_none());
     }
 }
