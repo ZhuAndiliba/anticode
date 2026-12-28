@@ -3568,15 +3568,10 @@ async fn run_remote_shell_streaming(
             Ok(())
         }
         RemoteShellTarget::Ssh(settings) => {
-            let handle = timeout(
-                Duration::from_secs(25),
-                Box::pin(ssh::connect(settings.clone())),
-            )
-            .await
-            .context("Timed out connecting to SSH host")??;
+            let mut pooled = ssh::open_pooled_session(settings).await?;
             let cmd = build_sh_command(script, args);
             let run_result = timeout(limit, async {
-                let mut channel = handle.channel_open_session().await?;
+                let channel = &mut pooled.channel;
                 channel.exec(true, cmd).await?;
                 if let Some(payload) = stdin_payload {
                     let _ = channel.data(payload).await;
@@ -3631,9 +3626,6 @@ async fn run_remote_shell_streaming(
                 }
             })
             .await;
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
             run_result.context("Timed out installing language server on SSH host")?
         }
     }

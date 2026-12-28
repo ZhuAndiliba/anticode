@@ -2,7 +2,6 @@ import { AlertTriangle, ShieldAlert, X } from "lucide-solid";
 import { Show, createEffect, createMemo, onCleanup } from "solid-js";
 import type { HostKeyPrompt, ParsedHostKeyError } from "../types";
 import { commonText, hostKeyModalText as zh } from "../locales/zh-CN";
-import { isBackdropClick } from "../lib/dialog";
 import { captureOverlayTrigger, restoreOverlayFocus, type FocusTarget } from "../lib/overlayFocus";
 
 function extractJsonObject(raw: string): string | null {
@@ -118,9 +117,6 @@ export function HostKeyModal(props: {
               queueMicrotask(() => { if (el.isConnected && !el.open) el.showModal(); });
             }}
             aria-labelledby="host-key-title"
-            onClick={(e) => {
-              if (!props.busy && isBackdropClick(e)) props.onCancel();
-            }}
             onCancel={(event) => {
               event.preventDefault();
               if (!props.busy) props.onCancel();

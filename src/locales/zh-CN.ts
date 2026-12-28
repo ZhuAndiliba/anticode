@@ -1154,9 +1154,13 @@ export const sshHostModalText = {
   pubkeyCode2: "暂无公钥",
   appkeyTip: "请将上方公钥追加到远端主机的 ",
   appkeyTip2: " 中即可免密登录。",
-  label6: "SSH 密码",
+  label6: "SSH 密码（可选）",
   input: "留空则保留已保存密码",
-  input2: "输入 SSH 登录密码",
+  input2: "可留空，连接时按服务器提示输入密码或验证码",
+  inputCleared: "保存后将清除已保存密码，改由连接时交互输入",
+  clearSavedPassword: "清除已保存密码",
+  keepSavedPassword: "撤销清除",
+  passwordInteractiveHint: "支持 2FA / OTP 服务器；留空时将在连接过程中按服务器提示实时输入。",
   label7: "私钥文件路径",
   placeholder4: "例如：/path/to/id_ed25519",
   browsePrivateKeyTitle: "选择 SSH 私钥文件",
@@ -1596,6 +1600,25 @@ export const hostKeyModalText = {
   span5: "SHA-256 指纹",
   button2: "更新指纹并继续",
   button3: "信任并继续",
+};
+
+export const sshAuthModalText = {
+  title: "SSH 交互式认证",
+  subtitle: (alias: unknown, user: unknown, hostname: unknown, port: unknown) =>
+    `${alias} · ${user}@${hostname}:${port}`,
+  roundBadge: (round: unknown) => `第 ${round} 轮验证`,
+  queueBadge: (count: unknown) => `另有 ${count} 个待处理`,
+  defaultPromptLabel: (index: number) => `验证输入 ${index + 1}`,
+  otpPlaceholder: "请输入一次性验证码（OTP）",
+  secretPlaceholder: "请输入验证内容",
+  textPlaceholder: "请输入回复内容",
+  showInput: "显示输入内容",
+  hideInput: "隐藏输入内容",
+  privacyHint: "验证码及本次输入仅用于当前 SSH 认证，不会保存到主机配置或写入日志。",
+  submit: "继续连接",
+  submitting: "正在验证…",
+  cancel: "取消认证",
+  submitFailed: (detail: unknown) => `提交认证响应失败：${detail}`,
 };
 
 export const settingsViewText = {

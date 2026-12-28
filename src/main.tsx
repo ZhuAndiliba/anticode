@@ -254,6 +254,7 @@ import {
   EnvironmentSwitcherPill,
 } from "./components/EnvironmentSwitcher";
 import { HostKindIcon, SettingsView, type SettingsTab } from "./components/SettingsView";
+import { SshAuthModal } from "./components/SshAuthModal";
 import { SshHostModal } from "./components/SshHostModal";
 import { WorkspaceModal, type WorkspaceModalMode } from "./components/WorkspaceModal";
 import { ThemeToggle } from "./components/ThemeToggle";
@@ -287,8 +288,19 @@ import {
   messages as t,
   projectSidebarTreeText,
   serverUpdate,
+  sshAuthModalText,
   subagentLayerText,
 } from "./locales/zh-CN";
+import {
+  SSH_AUTH_PROMPT_CLOSED_EVENT,
+  SSH_AUTH_PROMPT_EVENT,
+  createEmptySshAuthQueue,
+  dismissSshAuthPromptById,
+  enqueueSshAuthPrompt,
+  isSshAuthCancelledError,
+  parseSshAuthPromptClosedEvent,
+  parseSshAuthPromptEvent,
+} from "./lib/sshAuth";
 import { extractCitationDisplayPath, parseFileLocation, splitFilePath, toProjectRelativePath } from "./lib/paths";
 import {
   deleteWorkspace as deleteWorkspaceApi,
@@ -1187,6 +1199,10 @@ function App() {
   const [hostKeyBusy, setHostKeyBusy] = createSignal(false);
   const [hostKeyError, setHostKeyError] = createSignal("");
   const hostKeyQueue: HostKeyQueueItem[] = [];
+
+  const [sshAuthQueue, setSshAuthQueue] = createSignal(createEmptySshAuthQueue());
+  const [sshAuthBusy, setSshAuthBusy] = createSignal(false);
+  const [sshAuthError, setSshAuthError] = createSignal("");
 
   const [collapsed, setCollapsed] = createStore<Record<string, boolean>>({});
   const [sessions, setSessions] = createStore<Record<string, HostSessionState>>({});
@@ -2464,6 +2480,41 @@ function App() {
     advanceHostKeyQueue();
   }
 
+  async function submitSshAuthPrompt(requestId: string, answers: string[]) {
+    if (sshAuthBusy()) return;
+    setSshAuthBusy(true);
+    setSshAuthError("");
+    try {
+      await invoke<boolean>("respond_ssh_auth_prompt", {
+        requestId,
+        answers,
+        cancelled: false,
+      });
+      setSshAuthQueue((prev) => dismissSshAuthPromptById(prev, requestId));
+    } catch (err) {
+      setSshAuthError(sshAuthModalText.submitFailed(String(err)));
+    } finally {
+      setSshAuthBusy(false);
+    }
+  }
+
+  async function cancelSshAuthPrompt(requestId: string) {
+    if (sshAuthBusy()) return;
+    setSshAuthBusy(true);
+    setSshAuthError("");
+    try {
+      await invoke<boolean>("respond_ssh_auth_prompt", {
+        requestId,
+        cancelled: true,
+      });
+    } catch {
+      // Backend may have already timed out or closed this prompt; dismiss locally either way.
+    } finally {
+      setSshAuthQueue((prev) => dismissSshAuthPromptById(prev, requestId));
+      setSshAuthBusy(false);
+    }
+  }
+
   async function runWithHostKeyRetry<T>(action: () => Promise<T>): Promise<T> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -3363,6 +3414,9 @@ function App() {
     let unlistenRemoteStatus: UnlistenFn | null = null;
     let unlistenOpenEnvSwitcher: UnlistenFn | null = null;
     let unlistenSwitchLocalEnv: UnlistenFn | null = null;
+    let unlistenSshAuthPrompt: UnlistenFn | null = null;
+    let unlistenSshAuthClosed: UnlistenFn | null = null;
+    let mountDisposed = false;
 
     void syncLocalRemoteStatus()
       .then((st) => {
@@ -3425,10 +3479,37 @@ function App() {
       unlistenSwitchLocalEnv = fn;
     });
 
+    void listen(SSH_AUTH_PROMPT_EVENT, (event) => {
+      const parsed = parseSshAuthPromptEvent(event.payload);
+      if (!parsed) return;
+      setSshAuthError("");
+      setSshAuthQueue((prev) => enqueueSshAuthPrompt(prev, parsed));
+    }).then((fn) => {
+      if (mountDisposed) fn();
+      else unlistenSshAuthPrompt = fn;
+    });
+
+    void listen(SSH_AUTH_PROMPT_CLOSED_EVENT, (event) => {
+      const parsed = parseSshAuthPromptClosedEvent(event.payload);
+      if (!parsed) return;
+      setSshAuthQueue((prev) => {
+        if (prev.current?.requestId === parsed.requestId) {
+          setSshAuthError("");
+        }
+        return dismissSshAuthPromptById(prev, parsed.requestId);
+      });
+    }).then((fn) => {
+      if (mountDisposed) fn();
+      else unlistenSshAuthClosed = fn;
+    });
+
     onCleanup(() => {
+      mountDisposed = true;
       unlistenRemoteStatus?.();
       unlistenOpenEnvSwitcher?.();
       unlistenSwitchLocalEnv?.();
+      unlistenSshAuthPrompt?.();
+      unlistenSshAuthClosed?.();
     });
 
     const reportFrontendError = (message: string) => {
@@ -5532,6 +5613,9 @@ function App() {
         } else if (hostObj?.kind === "local" && isLocalLsMissingError(error)) {
           setSessions(hostKey(host), { phase: "offline", conflict: null, error: undefined });
           void probeLocalLsStatus(host);
+        } else if (isSshAuthCancelledError(error)) {
+          setSessions(hostKey(host), { phase: "offline", conflict: null, error: undefined });
+          showToast(String(error), "info");
         } else {
           setSessions(hostKey(host), { phase: "offline", conflict: null, error: String(error) });
         }
@@ -6599,6 +6683,7 @@ function App() {
       workspaceModal() ||
       sshModalOpen() ||
       hostKeyModal() ||
+      sshAuthQueue().current ||
       globalSearchOpen() ||
       accountAuthModalHost() ||
       artifactModalPath() ||
@@ -11362,6 +11447,16 @@ function App() {
           error={hostKeyError()}
           onConfirm={confirmHostKey}
           onCancel={cancelHostKey}
+        />
+
+        {/* SSH Interactive / 2FA OTP Authentication Modal */}
+        <SshAuthModal
+          request={sshAuthQueue().current}
+          queuedCount={sshAuthQueue().queue.length}
+          busy={sshAuthBusy()}
+          error={sshAuthError()}
+          onSubmit={submitSshAuthPrompt}
+          onCancel={cancelSshAuthPrompt}
         />
 
         {/* Global Search Modal (Ctrl+Alt+F) */}

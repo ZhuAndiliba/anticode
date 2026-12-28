@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, bail};
-use russh::{ChannelMsg, client, keys};
+use russh::{ChannelMsg, MethodKind, MethodSet, client, keys};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
@@ -15,6 +18,12 @@ pub const LOCAL_ALIAS: &str = "local";
 pub const WSL_PREFIX: &str = "wsl:";
 pub const HOST_KEY_UNKNOWN_PREFIX: &str = "HOST_KEY_UNKNOWN:";
 pub const HOST_KEY_CHANGED_PREFIX: &str = "HOST_KEY_CHANGED:";
+pub const SSH_AUTH_PROMPT_EVENT: &str = "ssh:auth-prompt";
+pub const SSH_AUTH_PROMPT_CLOSED_EVENT: &str = "ssh:auth-prompt-closed";
+pub const SSH_AUTH_CANCELLED_MESSAGE: &str = "已取消 SSH 交互式认证。";
+pub const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const SSH_INTERACTIVE_ROUND_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_KBD_INTERACTIVE_ROUNDS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1059,6 +1068,8 @@ pub struct SshHostInput {
     pub user: String,
     pub auth_method: AuthMethod,
     pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
     pub private_key_path: Option<String>,
     pub passphrase: Option<String>,
 }
@@ -1126,7 +1137,7 @@ pub enum ResolvedAuth {
         private_key_path: PathBuf,
     },
     Password {
-        password: String,
+        password: Option<String>,
     },
     PrivateKey {
         path: PathBuf,
@@ -2049,11 +2060,14 @@ impl SshStore {
             AuthMethod::AppKey => (None, None, None),
             AuthMethod::Password => {
                 let incoming = input.password.filter(|s| !s.is_empty());
-                let resolved = incoming
-                    .or_else(|| existing.as_ref().and_then(|e| e.password.clone()))
-                    .filter(|s| !s.is_empty())
-                    .context("Password is required for password authentication.")?;
-                (Some(resolved), None, None)
+                let resolved = if input.clear_password {
+                    None
+                } else {
+                    incoming
+                        .or_else(|| existing.as_ref().and_then(|e| e.password.clone()))
+                        .filter(|s| !s.is_empty())
+                };
+                (resolved, None, None)
             }
             AuthMethod::PrivateKey => {
                 let path = input
@@ -2239,11 +2253,7 @@ impl SshStore {
                 ResolvedAuth::AppKey { private_key_path }
             }
             AuthMethod::Password => {
-                let password = stored
-                    .password
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .context("No password saved for this SSH host.")?;
+                let password = stored.password.clone().filter(|s| !s.is_empty());
                 ResolvedAuth::Password { password }
             }
             AuthMethod::PrivateKey => {
@@ -2303,14 +2313,10 @@ impl SshStore {
 
     pub async fn test_ssh_host(&self, alias: &str) -> Result<String> {
         let settings = self.resolve_settings(alias).await?;
-        let ssh = timeout(Duration::from_secs(25), Box::pin(connect(settings)))
+        let ssh = acquire_shared_handle(&settings).await?;
+        let (code, stdout, stderr) = timeout(SSH_CONNECT_TIMEOUT, exec_output(&ssh, "uname -sm"))
             .await
-            .context("Timed out connecting to SSH host")??;
-        let output = exec_output(&ssh, "uname -sm").await;
-        let _ = ssh
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
-        let (code, stdout, stderr) = output?;
+            .context("Timed out running SSH connectivity test")??;
         if code != 0 {
             let err = stderr.trim();
             if err.is_empty() {
@@ -2485,7 +2491,415 @@ fn preferred_host_keys(pinned: Option<keys::Algorithm>) -> russh::Preferred {
     preferred
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAuthPromptField {
+    pub prompt: String,
+    pub echo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAuthPromptEvent {
+    pub request_id: String,
+    pub host_alias: String,
+    pub hostname: String,
+    pub port: u16,
+    pub user: String,
+    pub round: u32,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<SshAuthPromptField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAuthPromptClosedEvent {
+    pub request_id: String,
+    pub reason: String,
+}
+
+/// Wrapper for one-time interactive SSH authentication responses (passwords / OTPs).
+/// Intentionally does not implement `Debug` or `Display` and zeroes all bytes on drop
+/// so OTPs never leak into logs or persist beyond the active authentication round.
+pub struct SensitiveAnswers(Vec<String>);
+
+impl SensitiveAnswers {
+    pub fn new(answers: Vec<String>) -> Self {
+        Self(answers)
+    }
+
+    pub fn into_normalized(mut self, expected_len: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(expected_len);
+        for item in self.0.iter_mut().take(expected_len) {
+            out.push(std::mem::take(item));
+        }
+        while out.len() < expected_len {
+            out.push(String::new());
+        }
+        out
+    }
+}
+
+impl Drop for SensitiveAnswers {
+    fn drop(&mut self) {
+        for item in &mut self.0 {
+            // SAFETY: Overwriting every byte with 0x00 yields valid UTF-8, and `clear()`
+            // resets length to 0 immediately afterward before deallocation.
+            unsafe {
+                for byte in item.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            item.clear();
+        }
+        self.0.clear();
+    }
+}
+
+pub enum SshAuthReply {
+    Submit(SensitiveAnswers),
+    Cancel,
+}
+
+pub type SshAuthEventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+#[derive(Default)]
+pub struct SshAuthBroker {
+    emitter: std::sync::RwLock<Option<SshAuthEventEmitter>>,
+    pending: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<SshAuthReply>>>,
+}
+
+impl SshAuthBroker {
+    pub fn set_emitter(&self, emitter: SshAuthEventEmitter) {
+        if let Ok(mut guard) = self.emitter.write() {
+            *guard = Some(emitter);
+        }
+    }
+
+    fn emit(&self, event: &str, payload: serde_json::Value) -> bool {
+        let emitter = self.emitter.read().ok().and_then(|guard| guard.clone());
+        if let Some(cb) = emitter {
+            cb(event, payload);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn respond(&self, request_id: &str, reply: SshAuthReply) -> bool {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id.trim());
+        match tx {
+            Some(sender) => sender.send(reply).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let drained: Vec<(String, tokio::sync::oneshot::Sender<SshAuthReply>)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (request_id, sender) in drained {
+            let _ = sender.send(SshAuthReply::Cancel);
+            if let Ok(payload) = serde_json::to_value(SshAuthPromptClosedEvent {
+                request_id,
+                reason: "cancelled".to_owned(),
+            }) {
+                self.emit(SSH_AUTH_PROMPT_CLOSED_EVENT, payload);
+            }
+        }
+    }
+
+    pub async fn request_answers(
+        &self,
+        request: SshAuthPromptEvent,
+        wait_timeout: Duration,
+    ) -> Result<SshAuthReply> {
+        let request_id = request.request_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), tx);
+
+        struct PendingPromptGuard<'a> {
+            broker: &'a SshAuthBroker,
+            request_id: String,
+            reason: &'static str,
+        }
+
+        impl Drop for PendingPromptGuard<'_> {
+            fn drop(&mut self) {
+                self.broker
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.request_id);
+                if let Ok(payload) = serde_json::to_value(SshAuthPromptClosedEvent {
+                    request_id: self.request_id.clone(),
+                    reason: self.reason.to_owned(),
+                }) {
+                    self.broker.emit(SSH_AUTH_PROMPT_CLOSED_EVENT, payload);
+                }
+            }
+        }
+
+        let mut guard = PendingPromptGuard {
+            broker: self,
+            request_id,
+            reason: "aborted",
+        };
+
+        let payload = serde_json::to_value(&request)?;
+        if !self.emit(SSH_AUTH_PROMPT_EVENT, payload) {
+            guard.reason = "unavailable";
+            bail!("当前环境无法显示 SSH 交互式认证提示，无法完成一次性验证码输入。");
+        }
+
+        match timeout(wait_timeout, rx).await {
+            Ok(Ok(reply)) => {
+                guard.reason = match reply {
+                    SshAuthReply::Submit(_) => "completed",
+                    SshAuthReply::Cancel => "cancelled",
+                };
+                Ok(reply)
+            }
+            Ok(Err(_)) => {
+                guard.reason = "cancelled";
+                Ok(SshAuthReply::Cancel)
+            }
+            Err(_) => {
+                guard.reason = "timeout";
+                bail!(
+                    "等待 SSH 交互式认证超时（{} 秒）。",
+                    wait_timeout.as_secs()
+                );
+            }
+        }
+    }
+}
+
+static GLOBAL_SSH_AUTH_BROKER: std::sync::OnceLock<Arc<SshAuthBroker>> = std::sync::OnceLock::new();
+
+pub fn global_auth_broker() -> Arc<SshAuthBroker> {
+    Arc::clone(GLOBAL_SSH_AUTH_BROKER.get_or_init(|| Arc::new(SshAuthBroker::default())))
+}
+
+fn supports_keyboard_interactive(methods: &MethodSet) -> bool {
+    methods.contains(&MethodKind::KeyboardInteractive)
+}
+
+fn supports_password_method(methods: &MethodSet) -> bool {
+    methods.contains(&MethodKind::Password)
+}
+
+/// Strictly decides whether a single-field hidden `keyboard-interactive` prompt is clearly
+/// asking for the static account password (and definitely NOT an OTP / 2FA challenge).
+pub fn should_auto_fill_password_prompt(
+    name: &str,
+    instructions: &str,
+    prompts: &[SshAuthPromptField],
+) -> bool {
+    if prompts.len() != 1 || prompts[0].echo {
+        return false;
+    }
+    let prompt_lower = prompts[0].prompt.trim().to_ascii_lowercase();
+    if prompt_lower.is_empty() {
+        return false;
+    }
+    let combined = format!(
+        "{}\n{}\n{}",
+        name.trim().to_ascii_lowercase(),
+        instructions.trim().to_ascii_lowercase(),
+        prompt_lower
+    );
+    const OTP_MARKERS: [&str; 22] = [
+        "otp",
+        "one-time",
+        "one time",
+        "verification",
+        "authenticator",
+        "totp",
+        "hotp",
+        "2fa",
+        "mfa",
+        "token",
+        "code",
+        "passcode",
+        "pin",
+        "duo",
+        "yubikey",
+        "captcha",
+        "challenge",
+        "second factor",
+        "验证码",
+        "动态",
+        "令牌",
+        "口令",
+    ];
+    if OTP_MARKERS.iter().any(|marker| combined.contains(marker)) {
+        return false;
+    }
+    prompt_lower.contains("password")
+        || prompt_lower.contains("passphrase")
+        || prompt_lower.contains("密码")
+}
+
+pub fn merge_prompt_instructions(banner: &[String], current: &str) -> String {
+    let mut parts: Vec<&str> = banner
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let trimmed = current.trim();
+    if !trimmed.is_empty() && !parts.contains(&trimmed) {
+        parts.push(trimmed);
+    }
+    parts.join("\n\n")
+}
+
+async fn authenticate_keyboard_interactive_flow(
+    ssh: &mut client::Handle<VerifyHost>,
+    host: &Host,
+    mut auto_password: Option<&str>,
+    broker: &SshAuthBroker,
+) -> Result<()> {
+    let mut current = timeout(
+        SSH_CONNECT_TIMEOUT,
+        ssh.authenticate_keyboard_interactive_start(&host.user, None::<String>),
+    )
+    .await
+    .context("Timed out starting SSH keyboard-interactive authentication")??;
+
+    let mut pending_banner: Vec<String> = Vec::new();
+    let mut user_round: u32 = 0;
+
+    for _step in 0..MAX_KBD_INTERACTIVE_ROUNDS {
+        match current {
+            client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            client::KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                if partial_success && supports_keyboard_interactive(&remaining_methods) {
+                    current = timeout(
+                        SSH_CONNECT_TIMEOUT,
+                        ssh.authenticate_keyboard_interactive_start(&host.user, None::<String>),
+                    )
+                    .await
+                    .context("Timed out continuing SSH keyboard-interactive authentication")??;
+                    continue;
+                }
+                bail!(
+                    "SSH 交互式认证失败（{}），请检查验证码或凭据后重试。",
+                    host.alias
+                );
+            }
+            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if prompts.is_empty() {
+                    if !name.trim().is_empty() {
+                        pending_banner.push(name.trim().to_owned());
+                    }
+                    if !instructions.trim().is_empty() {
+                        pending_banner.push(instructions.trim().to_owned());
+                    }
+                    current = timeout(
+                        SSH_CONNECT_TIMEOUT,
+                        ssh.authenticate_keyboard_interactive_respond(Vec::new()),
+                    )
+                    .await
+                    .context("Timed out acknowledging SSH authentication notice")??;
+                    continue;
+                }
+
+                let fields: Vec<SshAuthPromptField> = prompts
+                    .into_iter()
+                    .map(|p| SshAuthPromptField {
+                        prompt: p.prompt,
+                        echo: p.echo,
+                    })
+                    .collect();
+
+                let merged_instructions = merge_prompt_instructions(&pending_banner, &instructions);
+                pending_banner.clear();
+
+                if let Some(saved_pw) = auto_password
+                    && should_auto_fill_password_prompt(&name, &merged_instructions, &fields)
+                {
+                    auto_password = None;
+                    current = timeout(
+                        SSH_CONNECT_TIMEOUT,
+                        ssh.authenticate_keyboard_interactive_respond(vec![saved_pw.to_owned()]),
+                    )
+                    .await
+                    .context("Timed out submitting SSH password response")??;
+                    continue;
+                }
+
+                user_round += 1;
+                let request = SshAuthPromptEvent {
+                    request_id: Uuid::new_v4().to_string(),
+                    host_alias: host.alias.clone(),
+                    hostname: host.hostname.clone(),
+                    port: host.port,
+                    user: host.user.clone(),
+                    round: user_round,
+                    name,
+                    instructions: merged_instructions,
+                    prompts: fields,
+                };
+                let expected_len = request.prompts.len();
+                match broker
+                    .request_answers(request, SSH_INTERACTIVE_ROUND_TIMEOUT)
+                    .await?
+                {
+                    SshAuthReply::Cancel => {
+                        let _ = ssh
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        bail!("{SSH_AUTH_CANCELLED_MESSAGE}");
+                    }
+                    SshAuthReply::Submit(answers) => {
+                        let response_vec = answers.into_normalized(expected_len);
+                        current = timeout(
+                            SSH_CONNECT_TIMEOUT,
+                            ssh.authenticate_keyboard_interactive_respond(response_vec),
+                        )
+                        .await
+                        .context("Timed out verifying SSH interactive authentication response")??;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = ssh
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    bail!("SSH 交互式认证轮次过多，已中止连接。");
+}
+
 pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>> {
+    let broker = global_auth_broker();
+    connect_with_broker(settings, &broker).await
+}
+
+pub async fn connect_with_broker(
+    settings: SshSettings,
+    broker: &SshAuthBroker,
+) -> Result<client::Handle<VerifyHost>> {
     let host = settings.host;
     let pinned_algorithm = settings
         .expected_host_key
@@ -2499,22 +2913,43 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
         preferred,
         ..Default::default()
     };
-    let mut ssh = Box::pin(client::connect(
-        Arc::new(config),
-        (host.hostname.as_str(), host.port),
-        verifier,
-    ))
+    let mut ssh = timeout(
+        SSH_CONNECT_TIMEOUT,
+        Box::pin(client::connect(
+            Arc::new(config),
+            (host.hostname.as_str(), host.port),
+            verifier,
+        )),
+    )
     .await
+    .context("Timed out connecting to SSH host")?
     .map_err(|err| wrap_preserving_host_key(err, format!("Connecting to {}", host.alias)))?;
 
-    let rsa_hash = ssh.best_supported_rsa_hash().await?.flatten();
+    let rsa_hash = timeout(SSH_CONNECT_TIMEOUT, ssh.best_supported_rsa_hash())
+        .await
+        .context("Timed out negotiating SSH key algorithms")??
+        .flatten();
     match settings.auth {
         ResolvedAuth::AppKey { private_key_path } => {
             let key = keys::load_secret_key(&private_key_path, None)
                 .context("Loading software-managed SSH private key")?;
             let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-            if ssh.authenticate_publickey(&host.user, key).await?.success() {
-                return Ok(ssh);
+            match timeout(
+                SSH_CONNECT_TIMEOUT,
+                ssh.authenticate_publickey(&host.user, key),
+            )
+            .await
+            .context("Timed out authenticating with SSH key")??
+            {
+                client::AuthResult::Success => return Ok(ssh),
+                client::AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                } if partial_success && supports_keyboard_interactive(&remaining_methods) => {
+                    authenticate_keyboard_interactive_flow(&mut ssh, &host, None, broker).await?;
+                    return Ok(ssh);
+                }
+                client::AuthResult::Failure { .. } => {}
             }
             bail!(
                 "SSH key authentication for {} failed. Make sure the app's Ed25519 public key is added to remote ~/.ssh/authorized_keys.",
@@ -2522,39 +2957,235 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
             );
         }
         ResolvedAuth::Password { password } => {
-            if ssh
-                .authenticate_password(&host.user, &password)
-                .await?
-                .success()
-            {
-                return Ok(ssh);
-            }
-            // Fallback for servers configured with PAM keyboard-interactive password prompts
-            if let Ok(resp) = ssh
-                .authenticate_keyboard_interactive_start(&host.user, None::<String>)
+            if let Some(saved_password) = password.as_deref() {
+                match timeout(
+                    SSH_CONNECT_TIMEOUT,
+                    ssh.authenticate_password(&host.user, saved_password),
+                )
                 .await
-            {
-                let mut current = resp;
-                for _ in 0..3 {
-                    match current {
-                        client::KeyboardInteractiveAuthResponse::Success => return Ok(ssh),
-                        client::KeyboardInteractiveAuthResponse::InfoRequest {
-                            prompts, ..
-                        } => {
-                            let answers = vec![password.clone(); prompts.len()];
-                            match ssh.authenticate_keyboard_interactive_respond(answers).await {
-                                Ok(next) => current = next,
-                                Err(_) => break,
+                .context("Timed out authenticating with SSH password")??
+                {
+                    client::AuthResult::Success => return Ok(ssh),
+                    client::AuthResult::Failure {
+                        remaining_methods,
+                        partial_success,
+                    } if partial_success && supports_keyboard_interactive(&remaining_methods) => {
+                        // Password already passed; next factor MUST come from the user (e.g. OTP).
+                        authenticate_keyboard_interactive_flow(&mut ssh, &host, None, broker)
+                            .await?;
+                        return Ok(ssh);
+                    }
+                    client::AuthResult::Failure {
+                        remaining_methods,
+                        partial_success: false,
+                    } if supports_keyboard_interactive(&remaining_methods) => {
+                        // Server may disable `password` in favor of PAM `keyboard-interactive`
+                        // (single-round password or multi-round password + OTP).
+                        authenticate_keyboard_interactive_flow(
+                            &mut ssh,
+                            &host,
+                            Some(saved_password),
+                            broker,
+                        )
+                        .await?;
+                        return Ok(ssh);
+                    }
+                    client::AuthResult::Failure { .. } => {}
+                }
+                bail!(
+                    "SSH password authentication for {} failed. Check username and password.",
+                    host.alias
+                );
+            }
+
+            // No saved password: drive interactive authentication (supports multi-round password + OTP,
+            // and falls back to an interactive password prompt if the server only accepts `password`).
+            let start = timeout(
+                SSH_CONNECT_TIMEOUT,
+                ssh.authenticate_keyboard_interactive_start(&host.user, None::<String>),
+            )
+            .await
+            .context("Timed out starting SSH interactive authentication")??;
+
+            match start {
+                client::KeyboardInteractiveAuthResponse::Success => return Ok(ssh),
+                client::KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods,
+                    partial_success: false,
+                } if !supports_keyboard_interactive(&remaining_methods)
+                    && supports_password_method(&remaining_methods) =>
+                {
+                    let request = SshAuthPromptEvent {
+                        request_id: Uuid::new_v4().to_string(),
+                        host_alias: host.alias.clone(),
+                        hostname: host.hostname.clone(),
+                        port: host.port,
+                        user: host.user.clone(),
+                        round: 1,
+                        name: String::new(),
+                        instructions: String::new(),
+                        prompts: vec![SshAuthPromptField {
+                            prompt: format!("{}@{}'s password:", host.user, host.hostname),
+                            echo: false,
+                        }],
+                    };
+                    match broker
+                        .request_answers(request, SSH_INTERACTIVE_ROUND_TIMEOUT)
+                        .await?
+                    {
+                        SshAuthReply::Cancel => {
+                            let _ = ssh
+                                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                .await;
+                            bail!("{SSH_AUTH_CANCELLED_MESSAGE}");
+                        }
+                        SshAuthReply::Submit(answers) => {
+                            let mut response_vec = answers.into_normalized(1);
+                            let entered = std::mem::take(&mut response_vec[0]);
+                            let auth_res = timeout(
+                                SSH_CONNECT_TIMEOUT,
+                                ssh.authenticate_password(&host.user, &entered),
+                            )
+                            .await
+                            .context("Timed out authenticating with SSH password")??;
+                            // Clear entered password immediately before continuing.
+                            drop(SensitiveAnswers::new(vec![entered]));
+                            match auth_res {
+                                client::AuthResult::Success => return Ok(ssh),
+                                client::AuthResult::Failure {
+                                    remaining_methods,
+                                    partial_success,
+                                } if partial_success
+                                    && supports_keyboard_interactive(&remaining_methods) =>
+                                {
+                                    authenticate_keyboard_interactive_flow(
+                                        &mut ssh, &host, None, broker,
+                                    )
+                                    .await?;
+                                    return Ok(ssh);
+                                }
+                                client::AuthResult::Failure { .. } => {
+                                    bail!(
+                                        "SSH password authentication for {} failed. Check username and password.",
+                                        host.alias
+                                    );
+                                }
                             }
                         }
-                        client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
                     }
                 }
+                client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                    bail!(
+                        "SSH 交互式认证失败（{}），请检查服务器认证方式配置。",
+                        host.alias
+                    );
+                }
+                first_info @ client::KeyboardInteractiveAuthResponse::InfoRequest { .. } => {
+                    let mut current = first_info;
+                    let mut pending_banner: Vec<String> = Vec::new();
+                    let mut user_round: u32 = 0;
+                    for _step in 0..MAX_KBD_INTERACTIVE_ROUNDS {
+                        match current {
+                            client::KeyboardInteractiveAuthResponse::Success => return Ok(ssh),
+                            client::KeyboardInteractiveAuthResponse::Failure {
+                                remaining_methods,
+                                partial_success,
+                            } => {
+                                if partial_success
+                                    && supports_keyboard_interactive(&remaining_methods)
+                                {
+                                    current = timeout(
+                                        SSH_CONNECT_TIMEOUT,
+                                        ssh.authenticate_keyboard_interactive_start(
+                                            &host.user,
+                                            None::<String>,
+                                        ),
+                                    )
+                                    .await
+                                    .context("Timed out continuing SSH interactive authentication")??;
+                                    continue;
+                                }
+                                bail!(
+                                    "SSH 交互式认证失败（{}），请检查验证码或凭据后重试。",
+                                    host.alias
+                                );
+                            }
+                            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                                name,
+                                instructions,
+                                prompts,
+                            } => {
+                                if prompts.is_empty() {
+                                    if !name.trim().is_empty() {
+                                        pending_banner.push(name.trim().to_owned());
+                                    }
+                                    if !instructions.trim().is_empty() {
+                                        pending_banner.push(instructions.trim().to_owned());
+                                    }
+                                    current = timeout(
+                                        SSH_CONNECT_TIMEOUT,
+                                        ssh.authenticate_keyboard_interactive_respond(Vec::new()),
+                                    )
+                                    .await
+                                    .context("Timed out acknowledging SSH authentication notice")??;
+                                    continue;
+                                }
+                                let fields: Vec<SshAuthPromptField> = prompts
+                                    .into_iter()
+                                    .map(|p| SshAuthPromptField {
+                                        prompt: p.prompt,
+                                        echo: p.echo,
+                                    })
+                                    .collect();
+                                let merged_instructions =
+                                    merge_prompt_instructions(&pending_banner, &instructions);
+                                pending_banner.clear();
+                                user_round += 1;
+                                let request = SshAuthPromptEvent {
+                                    request_id: Uuid::new_v4().to_string(),
+                                    host_alias: host.alias.clone(),
+                                    hostname: host.hostname.clone(),
+                                    port: host.port,
+                                    user: host.user.clone(),
+                                    round: user_round,
+                                    name,
+                                    instructions: merged_instructions,
+                                    prompts: fields,
+                                };
+                                let expected_len = request.prompts.len();
+                                match broker
+                                    .request_answers(request, SSH_INTERACTIVE_ROUND_TIMEOUT)
+                                    .await?
+                                {
+                                    SshAuthReply::Cancel => {
+                                        let _ = ssh
+                                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                            .await;
+                                        bail!("{SSH_AUTH_CANCELLED_MESSAGE}");
+                                    }
+                                    SshAuthReply::Submit(answers) => {
+                                        let response_vec = answers.into_normalized(expected_len);
+                                        current = timeout(
+                                            SSH_CONNECT_TIMEOUT,
+                                            ssh.authenticate_keyboard_interactive_respond(
+                                                response_vec,
+                                            ),
+                                        )
+                                        .await
+                                        .context(
+                                            "Timed out verifying SSH interactive authentication response",
+                                        )??;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = ssh
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    bail!("SSH 交互式认证轮次过多，已中止连接。");
+                }
             }
-            bail!(
-                "SSH password authentication for {} failed. Check username and password.",
-                host.alias
-            );
         }
         ResolvedAuth::PrivateKey { path, passphrase } => {
             let key = keys::load_secret_key(&path, passphrase.as_deref()).with_context(|| {
@@ -2564,8 +3195,22 @@ pub async fn connect(settings: SshSettings) -> Result<client::Handle<VerifyHost>
                 )
             })?;
             let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-            if ssh.authenticate_publickey(&host.user, key).await?.success() {
-                return Ok(ssh);
+            match timeout(
+                SSH_CONNECT_TIMEOUT,
+                ssh.authenticate_publickey(&host.user, key),
+            )
+            .await
+            .context("Timed out authenticating with SSH private key")??
+            {
+                client::AuthResult::Success => return Ok(ssh),
+                client::AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                } if partial_success && supports_keyboard_interactive(&remaining_methods) => {
+                    authenticate_keyboard_interactive_flow(&mut ssh, &host, None, broker).await?;
+                    return Ok(ssh);
+                }
+                client::AuthResult::Failure { .. } => {}
             }
             bail!(
                 "SSH private key authentication for {} failed. Check the key file and remote authorized_keys.",
@@ -2582,12 +3227,13 @@ struct PooledConnection {
     handle: Arc<client::Handle<VerifyHost>>,
     slots: Arc<tokio::sync::Semaphore>,
     last_used: Arc<std::sync::Mutex<std::time::Instant>>,
+    pinned_count: Arc<AtomicUsize>,
 }
 
 type PoolSlot = Arc<Mutex<Option<PooledConnection>>>;
 
 static SHELL_POOL: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, PoolSlot>>,
+    std::sync::Mutex<HashMap<String, PoolSlot>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// A session channel on a shared SSH connection. Dropping it frees the slot.
@@ -2597,61 +3243,253 @@ pub(crate) struct PooledChannel {
     _dedicated: Option<client::Handle<VerifyHost>>,
 }
 
+/// Pinned lease on a pooled SSH connection (used by the primary Remote LS session so
+/// file/Git/terminal/LS operations share the same authenticated connection without re-prompting OTP).
+pub(crate) struct PinnedSshHandle {
+    handle: Arc<client::Handle<VerifyHost>>,
+    pool_key: String,
+    pinned_count: Arc<AtomicUsize>,
+    released: AtomicBool,
+}
+
+impl PinnedSshHandle {
+    pub fn handle(&self) -> &Arc<client::Handle<VerifyHost>> {
+        &self.handle
+    }
+
+    pub fn unpin(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.pinned_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub async fn close_and_evict(&self) {
+        self.unpin();
+        evict_matching_handle(&self.pool_key, &self.handle).await;
+        let _ = self
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+    }
+
+    pub fn schedule_close_and_evict(&self) {
+        self.unpin();
+        let key = self.pool_key.clone();
+        let handle = Arc::clone(&self.handle);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                evict_matching_handle(&key, &handle).await;
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            });
+        }
+    }
+}
+
+impl Drop for PinnedSshHandle {
+    fn drop(&mut self) {
+        self.unpin();
+    }
+}
+
 fn pool_key(settings: &SshSettings) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(
-        format!(
-            "{}\0{}\0{}\0{:?}\0{:?}",
-            settings.host.hostname,
-            settings.host.port,
-            settings.host.user,
-            settings.auth,
-            settings.expected_host_key
-        )
-        .as_bytes(),
-    );
+    let mut hasher = Sha256::new();
+    hasher.update(settings.host.hostname.as_bytes());
+    hasher.update([0]);
+    hasher.update(settings.host.port.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(settings.host.user.as_bytes());
+    hasher.update([0]);
+    match &settings.auth {
+        ResolvedAuth::AppKey { private_key_path } => {
+            hasher.update(b"appKey:");
+            hasher.update(private_key_path.to_string_lossy().as_bytes());
+        }
+        ResolvedAuth::Password { password } => {
+            hasher.update(b"password:");
+            if let Some(pw) = password {
+                hasher.update([1]);
+                hasher.update(pw.as_bytes());
+            } else {
+                hasher.update([0]);
+            }
+        }
+        ResolvedAuth::PrivateKey { path, passphrase } => {
+            hasher.update(b"privateKey:");
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update([0]);
+            if let Some(pass) = passphrase {
+                hasher.update([1]);
+                hasher.update(pass.as_bytes());
+            } else {
+                hasher.update([0]);
+            }
+        }
+    }
+    hasher.update([0]);
+    if let Some(known) = &settings.expected_host_key {
+        hasher.update(known.endpoint.as_bytes());
+        hasher.update([0]);
+        hasher.update(known.fingerprint.as_bytes());
+    }
+    let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn connect_with_timeout(settings: &SshSettings) -> Result<client::Handle<VerifyHost>> {
-    timeout(Duration::from_secs(25), Box::pin(connect(settings.clone())))
-        .await
-        .context("Timed out connecting to SSH host")?
+fn get_or_create_slot(key: &str) -> PoolSlot {
+    SHELL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.to_owned())
+        .or_default()
+        .clone()
+}
+
+async fn evict_matching_handle(key: &str, handle: &Arc<client::Handle<VerifyHost>>) {
+    let slot = SHELL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned();
+    let Some(slot) = slot else {
+        return;
+    };
+    let mut guard = slot.lock().await;
+    if guard
+        .as_ref()
+        .is_some_and(|conn| Arc::ptr_eq(&conn.handle, handle))
+    {
+        *guard = None;
+        drop(guard);
+        let mut pool = SHELL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.get(key).is_some_and(|s| Arc::strong_count(s) <= 2) {
+            pool.remove(key);
+        }
+    }
+}
+
+pub async fn evict_pooled_connection(settings: &SshSettings) {
+    let key = pool_key(settings);
+    let slot = SHELL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let Some(slot) = slot else {
+        return;
+    };
+    let removed = {
+        let mut guard = slot.lock().await;
+        guard.take()
+    };
+    {
+        let mut pool = SHELL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.get(&key).is_some_and(|s| Arc::strong_count(s) <= 2) {
+            pool.remove(&key);
+        }
+    }
+    if let Some(conn) = removed {
+        let _ = conn
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+    }
+}
+
+async fn ensure_pooled_connection(
+    settings: &SshSettings,
+    pin: bool,
+) -> Result<(
+    String,
+    Arc<client::Handle<VerifyHost>>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<std::sync::Mutex<std::time::Instant>>,
+    Arc<AtomicUsize>,
+)> {
+    let key = pool_key(settings);
+    let slot = get_or_create_slot(&key);
+    let mut guard = slot.lock().await;
+    if guard.as_ref().is_some_and(|conn| conn.handle.is_closed()) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        let conn = PooledConnection {
+            handle: Arc::new(Box::pin(connect(settings.clone())).await?),
+            slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_SESSIONS)),
+            last_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            pinned_count: Arc::new(AtomicUsize::new(0)),
+        };
+        spawn_pool_reaper(key.clone(), slot.clone(), &conn);
+        *guard = Some(conn);
+    }
+    let conn = guard.as_ref().expect("pooled connection was just set");
+    *conn.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    if pin {
+        conn.pinned_count.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok((
+        key,
+        conn.handle.clone(),
+        conn.slots.clone(),
+        conn.last_used.clone(),
+        conn.pinned_count.clone(),
+    ))
+}
+
+/// Acquires (or creates) a shared SSH connection in the host pool.
+pub(crate) async fn acquire_shared_handle(
+    settings: &SshSettings,
+) -> Result<Arc<client::Handle<VerifyHost>>> {
+    let (_, handle, _, _, _) = ensure_pooled_connection(settings, false).await?;
+    Ok(handle)
+}
+
+/// Acquires (or creates) a pinned SSH connection for a long-lived session (e.g. Remote LS).
+/// While pinned, the idle reaper will not close the connection.
+pub(crate) async fn acquire_pinned_handle(settings: &SshSettings) -> Result<PinnedSshHandle> {
+    let (key, handle, _, _, pinned_count) = ensure_pooled_connection(settings, true).await?;
+    Ok(PinnedSshHandle {
+        handle,
+        pool_key: key,
+        pinned_count,
+        released: AtomicBool::new(false),
+    })
+}
+
+/// Attempts to open a session channel on an already-live pooled SSH connection without
+/// triggering a new TCP connection or authentication prompt.
+pub(crate) async fn try_open_shared_session(
+    settings: &SshSettings,
+) -> Option<(Arc<client::Handle<VerifyHost>>, russh::Channel<client::Msg>)> {
+    let key = pool_key(settings);
+    let slot = SHELL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()?;
+    let handle = {
+        let mut guard = slot.lock().await;
+        if guard.as_ref().is_some_and(|conn| conn.handle.is_closed()) {
+            *guard = None;
+            return None;
+        }
+        let conn = guard.as_ref()?;
+        *conn.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        conn.handle.clone()
+    };
+    let channel = handle.channel_open_session().await.ok()?;
+    Some((handle, channel))
 }
 
 /// Opens a session channel for a short command, reusing one SSH connection per
 /// host instead of paying a full handshake and authentication for every command.
 pub(crate) async fn open_pooled_session(settings: &SshSettings) -> Result<PooledChannel> {
     let key = pool_key(settings);
-    let slot: PoolSlot = SHELL_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key.clone())
-        .or_default()
-        .clone();
+    let slot = get_or_create_slot(&key);
     for attempt in 0..2 {
-        let (handle, slots, last_used) = {
-            let mut guard = slot.lock().await;
-            if guard.as_ref().is_some_and(|conn| conn.handle.is_closed()) {
-                *guard = None;
-            }
-            if guard.is_none() {
-                let conn = PooledConnection {
-                    handle: Arc::new(connect_with_timeout(settings).await?),
-                    slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_SESSIONS)),
-                    last_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
-                };
-                spawn_pool_reaper(key.clone(), slot.clone(), &conn);
-                *guard = Some(conn);
-            }
-            let conn = guard.as_ref().expect("pooled connection was just set");
-            *conn.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
-            (
-                conn.handle.clone(),
-                conn.slots.clone(),
-                conn.last_used.clone(),
-            )
-        };
+        let (_, handle, slots, last_used, _) = ensure_pooled_connection(settings, false).await?;
         let permit = slots.acquire_owned().await?;
         *last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
         match handle.channel_open_session().await {
@@ -2676,7 +3514,7 @@ pub(crate) async fn open_pooled_session(settings: &SshSettings) -> Result<Pooled
             Err(_) => break,
         }
     }
-    let dedicated = connect_with_timeout(settings).await?;
+    let dedicated = Box::pin(connect(settings.clone())).await?;
     let channel = dedicated.channel_open_session().await?;
     Ok(PooledChannel {
         channel,
@@ -2689,6 +3527,7 @@ fn spawn_pool_reaper(key: String, slot: PoolSlot, conn: &PooledConnection) {
     let handle = Arc::downgrade(&conn.handle);
     let slots = conn.slots.clone();
     let last_used = conn.last_used.clone();
+    let pinned_count = conn.pinned_count.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2699,11 +3538,23 @@ fn spawn_pool_reaper(key: String, slot: PoolSlot, conn: &PooledConnection) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .elapsed();
-            let busy = slots.available_permits() < POOL_MAX_SESSIONS;
+            let busy = slots.available_permits() < POOL_MAX_SESSIONS
+                || pinned_count.load(Ordering::Acquire) > 0;
             if !handle.is_closed() && (busy || idle < POOL_IDLE) {
                 continue;
             }
             let mut guard = slot.lock().await;
+            let still_active = !handle.is_closed()
+                && (slots.available_permits() < POOL_MAX_SESSIONS
+                    || pinned_count.load(Ordering::Acquire) > 0
+                    || last_used
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .elapsed()
+                        < POOL_IDLE);
+            if still_active {
+                continue;
+            }
             if guard
                 .as_ref()
                 .is_some_and(|conn| Arc::ptr_eq(&conn.handle, &handle))
@@ -2892,6 +3743,7 @@ mod tests {
                     user: "root".into(),
                     auth_method: AuthMethod::AppKey,
                     password: None,
+                    clear_password: false,
                     private_key_path: None,
                     passphrase: None,
                 })
@@ -2908,6 +3760,7 @@ mod tests {
                     user: "root".into(),
                     auth_method: AuthMethod::AppKey,
                     password: None,
+                    clear_password: false,
                     private_key_path: None,
                     passphrase: None,
                 })
@@ -2925,6 +3778,7 @@ mod tests {
                 user: "alice".into(),
                 auth_method: AuthMethod::Password,
                 password: Some("s3cr3t!".into()),
+                clear_password: false,
                 private_key_path: None,
                 passphrase: None,
             })
@@ -2945,6 +3799,7 @@ mod tests {
                 user: "alice".into(),
                 auth_method: AuthMethod::Password,
                 password: Some(String::new()),
+                clear_password: false,
                 private_key_path: None,
                 passphrase: None,
             })
@@ -2954,9 +3809,55 @@ mod tests {
         assert!(edited.has_password);
         let resolved = store.resolve_settings("dev-renamed").await.unwrap();
         match resolved.auth {
-            ResolvedAuth::Password { password } => assert_eq!(password, "s3cr3t!"),
+            ResolvedAuth::Password { password } => assert_eq!(password.as_deref(), Some("s3cr3t!")),
             other => panic!("expected password auth, got {other:?}"),
         }
+
+        // Edit host with clear_password=true -> removes saved password for pure interactive auth
+        let cleared = store
+            .save_ssh_host(SshHostInput {
+                previous_alias: Some("dev-renamed".into()),
+                alias: "dev-renamed".into(),
+                hostname: "192.168.1.11".into(),
+                port: 2222,
+                user: "alice".into(),
+                auth_method: AuthMethod::Password,
+                password: None,
+                clear_password: true,
+                private_key_path: None,
+                passphrase: None,
+            })
+            .await
+            .unwrap();
+        assert!(!cleared.has_password);
+        let resolved_cleared = store.resolve_settings("dev-renamed").await.unwrap();
+        match resolved_cleared.auth {
+            ResolvedAuth::Password { password } => assert_eq!(password, None),
+            other => panic!("expected password auth, got {other:?}"),
+        }
+
+        // Create password host with no saved password (interactive-only password + OTP)
+        let interactive = store
+            .save_ssh_host(SshHostInput {
+                previous_alias: None,
+                alias: "otp-host".into(),
+                hostname: "10.0.0.9".into(),
+                port: 22,
+                user: "carol".into(),
+                auth_method: AuthMethod::Password,
+                password: None,
+                clear_password: false,
+                private_key_path: None,
+                passphrase: None,
+            })
+            .await
+            .unwrap();
+        assert!(!interactive.has_password);
+        match store.resolve_settings("otp-host").await.unwrap().auth {
+            ResolvedAuth::Password { password } => assert_eq!(password, None),
+            other => panic!("expected password auth, got {other:?}"),
+        }
+        store.delete_ssh_host("otp-host").await.unwrap();
 
         // Private key with passphrase preservation
         let pk = store
@@ -2968,6 +3869,7 @@ mod tests {
                 user: "bob".into(),
                 auth_method: AuthMethod::PrivateKey,
                 password: None,
+                clear_password: false,
                 private_key_path: Some("/tmp/my_key".into()),
                 passphrase: Some("pass-123".into()),
             })
@@ -2985,6 +3887,7 @@ mod tests {
                 user: "bob".into(),
                 auth_method: AuthMethod::PrivateKey,
                 password: None,
+                clear_password: false,
                 private_key_path: Some("/tmp/my_key".into()),
                 passphrase: None,
             })
@@ -4041,5 +4944,575 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyboard_interactive_prompt_classification_and_banner_merge() {
+        let pw_field = vec![SshAuthPromptField {
+            prompt: "Password: ".into(),
+            echo: false,
+        }];
+        assert!(should_auto_fill_password_prompt("", "", &pw_field));
+        assert!(should_auto_fill_password_prompt(
+            "",
+            "Authenticate for alice",
+            &[SshAuthPromptField {
+                prompt: "alice@host's password: ".into(),
+                echo: false,
+            }]
+        ));
+        // Must NEVER auto-fill OTP / 2FA / echoed / multi-field prompts
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "",
+            &[SshAuthPromptField {
+                prompt: "Verification code: ".into(),
+                echo: false,
+            }]
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "Google Authenticator",
+            "",
+            &pw_field
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "Enter 6-digit OTP code",
+            &pw_field
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "",
+            &[SshAuthPromptField {
+                prompt: "One-time password: ".into(),
+                echo: false,
+            }]
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "",
+            &[SshAuthPromptField {
+                prompt: "请输入动态验证码：".into(),
+                echo: false,
+            }]
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "",
+            &[SshAuthPromptField {
+                prompt: "Password: ".into(),
+                echo: true,
+            }]
+        ));
+        assert!(!should_auto_fill_password_prompt(
+            "",
+            "",
+            &[
+                SshAuthPromptField {
+                    prompt: "Password: ".into(),
+                    echo: false,
+                },
+                SshAuthPromptField {
+                    prompt: "OTP: ".into(),
+                    echo: false,
+                },
+            ]
+        ));
+
+        assert_eq!(
+            merge_prompt_instructions(
+                &["Duo 2FA".into(), "Use app".into()],
+                "Enter passcode"
+            ),
+            "Duo 2FA\n\nUse app\n\nEnter passcode"
+        );
+        assert_eq!(
+            merge_prompt_instructions(&["Banner".into()], "Banner"),
+            "Banner"
+        );
+
+        let normalized = SensitiveAnswers::new(vec!["123456".into()]).into_normalized(2);
+        assert_eq!(normalized, vec!["123456".to_owned(), String::new()]);
+    }
+
+    #[tokio::test]
+    async fn auth_broker_submits_cancels_times_out_and_emits_closed() {
+        let broker = Arc::new(SshAuthBroker::default());
+        let events: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let make_req = |id: &str| SshAuthPromptEvent {
+            request_id: id.into(),
+            host_alias: "bastion".into(),
+            hostname: "127.0.0.1".into(),
+            port: 22,
+            user: "alice".into(),
+            round: 1,
+            name: String::new(),
+            instructions: "Enter OTP".into(),
+            prompts: vec![SshAuthPromptField {
+                prompt: "Verification code: ".into(),
+                echo: false,
+            }],
+        };
+
+        // Without emitter it fails immediately instead of hanging
+        assert!(
+            broker
+                .request_answers(make_req("no-emitter"), Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+
+        // Register emitter that captures events and responds asynchronously
+        let events_clone = Arc::clone(&events);
+        let broker_clone = Arc::clone(&broker);
+        broker.set_emitter(Arc::new(move |ev, payload| {
+            events_clone
+                .lock()
+                .unwrap()
+                .push((ev.to_owned(), payload.clone()));
+            if ev == SSH_AUTH_PROMPT_EVENT
+                && let Some(id) = payload.get("requestId").and_then(|v| v.as_str())
+            {
+                let id = id.to_owned();
+                let b = Arc::clone(&broker_clone);
+                if id == "req-ok" {
+                    tokio::spawn(async move {
+                        b.respond(&id, SshAuthReply::Submit(SensitiveAnswers::new(vec!["654321".into()])));
+                    });
+                } else if id == "req-cancel" {
+                    tokio::spawn(async move {
+                        b.respond(&id, SshAuthReply::Cancel);
+                    });
+                }
+            }
+        }));
+
+        // Submit path
+        let reply = broker
+            .request_answers(make_req("req-ok"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        match reply {
+            SshAuthReply::Submit(ans) => assert_eq!(ans.into_normalized(1), vec!["654321"]),
+            SshAuthReply::Cancel => panic!("expected Submit"),
+        }
+
+        // Cancel path
+        let cancel_reply = broker
+            .request_answers(make_req("req-cancel"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(cancel_reply, SshAuthReply::Cancel));
+
+        // Timeout path
+        let timeout_err = broker
+            .request_answers(make_req("req-timeout"), Duration::from_millis(40))
+            .await;
+        assert!(timeout_err.is_err());
+
+        let recorded = events.lock().unwrap();
+        let closed_reasons: Vec<(String, String)> = recorded
+            .iter()
+            .filter(|(ev, _)| ev == SSH_AUTH_PROMPT_CLOSED_EVENT)
+            .map(|(_, val)| {
+                (
+                    val["requestId"].as_str().unwrap_or("").to_owned(),
+                    val["reason"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        assert!(closed_reasons.contains(&("req-ok".into(), "completed".into())));
+        assert!(closed_reasons.contains(&("req-cancel".into(), "cancelled".into())));
+        assert!(closed_reasons.contains(&("req-timeout".into(), "timeout".into())));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mock2FaMode {
+        PublicKeyPlusBannerAndOtp,
+        PamPasswordThenOtp,
+    }
+
+    struct Mock2FaServerHandler {
+        mode: Mock2FaMode,
+        expected_pubkey: Option<keys::PublicKey>,
+        expected_password: String,
+        expected_otp: String,
+        pubkey_passed: bool,
+        kbd_stage: u8,
+    }
+
+    impl russh::server::Handler for Mock2FaServerHandler {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            match self.mode {
+                Mock2FaMode::PublicKeyPlusBannerAndOtp => {
+                    if self
+                        .expected_pubkey
+                        .as_ref()
+                        .is_some_and(|exp| exp.key_data() == key.public_key.key_data())
+                    {
+                        self.pubkey_passed = true;
+                        let mut methods = MethodSet::empty();
+                        methods.push(MethodKind::KeyboardInteractive);
+                        return Ok(russh::server::Auth::Reject {
+                            proceed_with_methods: Some(methods),
+                            partial_success: true,
+                        });
+                    }
+                    Ok(russh::server::Auth::reject())
+                }
+                Mock2FaMode::PamPasswordThenOtp => Ok(russh::server::Auth::reject()),
+            }
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            // Simulate OpenSSH PAM-only server (`PasswordAuthentication no`, `KbdInteractiveAuthentication yes`).
+            let mut methods = MethodSet::empty();
+            methods.push(MethodKind::KeyboardInteractive);
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(methods),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            let answers: Vec<String> = match response {
+                Some(resp) => resp
+                    .map(|item| String::from_utf8_lossy(&item).into_owned())
+                    .collect(),
+                None => Vec::new(),
+            };
+
+            match self.mode {
+                Mock2FaMode::PublicKeyPlusBannerAndOtp => {
+                    if !self.pubkey_passed {
+                        return Ok(russh::server::Auth::reject());
+                    }
+                    match self.kbd_stage {
+                        0 => {
+                            // First send an RFC 4256 empty-prompt banner round.
+                            self.kbd_stage = 1;
+                            Ok(russh::server::Auth::Partial {
+                                name: Cow::Borrowed("2FA Notice"),
+                                instructions: Cow::Borrowed("Open your authenticator app."),
+                                prompts: Cow::Borrowed(&[]),
+                            })
+                        }
+                        1 => {
+                            self.kbd_stage = 2;
+                            Ok(russh::server::Auth::Partial {
+                                name: Cow::Borrowed(""),
+                                instructions: Cow::Borrowed(""),
+                                prompts: Cow::Borrowed(&[(
+                                    Cow::Borrowed("Verification code: "),
+                                    false,
+                                )]),
+                            })
+                        }
+                        _ => {
+                            if answers.first().map(String::as_str)
+                                == Some(self.expected_otp.as_str())
+                            {
+                                Ok(russh::server::Auth::Accept)
+                            } else {
+                                Ok(russh::server::Auth::reject())
+                            }
+                        }
+                    }
+                }
+                Mock2FaMode::PamPasswordThenOtp => match self.kbd_stage {
+                    0 => {
+                        self.kbd_stage = 1;
+                        Ok(russh::server::Auth::Partial {
+                            name: Cow::Borrowed(""),
+                            instructions: Cow::Borrowed(""),
+                            prompts: Cow::Borrowed(&[(Cow::Borrowed("Password: "), false)]),
+                        })
+                    }
+                    1 => {
+                        if answers.first().map(String::as_str)
+                            != Some(self.expected_password.as_str())
+                        {
+                            return Ok(russh::server::Auth::reject());
+                        }
+                        self.kbd_stage = 2;
+                        Ok(russh::server::Auth::Partial {
+                            name: Cow::Borrowed("Two-Factor"),
+                            instructions: Cow::Borrowed("Enter 6-digit OTP"),
+                            prompts: Cow::Borrowed(&[(
+                                Cow::Borrowed("Verification code: "),
+                                false,
+                            )]),
+                        })
+                    }
+                    _ => {
+                        if answers.first().map(String::as_str) == Some(self.expected_otp.as_str()) {
+                            Ok(russh::server::Auth::Accept)
+                        } else {
+                            Ok(russh::server::Auth::reject())
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    async fn spawn_mock_2fa_server(
+        mode: Mock2FaMode,
+        expected_pubkey: Option<keys::PublicKey>,
+        expected_password: &str,
+        expected_otp: &str,
+    ) -> (u16, KnownHostRecord) {
+        let (server_pem, server_pub_openssh) = generate_ed25519_keypair().unwrap();
+        let server_key = keys::decode_secret_key(&server_pem, None).unwrap();
+        let server_pub = keys::PublicKey::from_openssh(server_pub_openssh.trim()).unwrap();
+
+        let mut cfg = russh::server::Config::default();
+        cfg.keys.push(server_key);
+        cfg.auth_rejection_time = Duration::from_millis(10);
+        cfg.auth_rejection_time_initial = Some(Duration::from_millis(0));
+        let cfg = Arc::new(cfg);
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let known = KnownHostRecord {
+            endpoint: endpoint_key("127.0.0.1", port),
+            hostname: "127.0.0.1".into(),
+            port,
+            algorithm: server_pub.algorithm().as_str().to_owned(),
+            fingerprint: server_pub.fingerprint(keys::HashAlg::Sha256).to_string(),
+            public_key: server_pub.to_openssh().unwrap(),
+        };
+
+        let expected_password = expected_password.to_owned();
+        let expected_otp = expected_otp.to_owned();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Mock2FaServerHandler {
+                    mode,
+                    expected_pubkey: expected_pubkey.clone(),
+                    expected_password: expected_password.clone(),
+                    expected_otp: expected_otp.clone(),
+                    pubkey_passed: false,
+                    kbd_stage: 0,
+                };
+                let cfg_clone = Arc::clone(&cfg);
+                tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(cfg_clone, stream, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+
+        (port, known)
+    }
+
+    #[tokio::test]
+    async fn ssh_connect_publickey_plus_otp_2fa_e2e() {
+        let (dir, store) = temp_store();
+        let pub_openssh = store.app_public_key().await.unwrap();
+        let client_pub = keys::PublicKey::from_openssh(&pub_openssh).unwrap();
+        let (port, known) = spawn_mock_2fa_server(
+            Mock2FaMode::PublicKeyPlusBannerAndOtp,
+            Some(client_pub),
+            "",
+            "246810",
+        )
+        .await;
+
+        let broker = Arc::new(SshAuthBroker::default());
+        let seen_prompts: Arc<std::sync::Mutex<Vec<SshAuthPromptEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_prompts);
+        let broker_clone = Arc::clone(&broker);
+        broker.set_emitter(Arc::new(move |ev, payload| {
+            if ev == SSH_AUTH_PROMPT_EVENT
+                && let Ok(parsed) = serde_json::from_value::<SshAuthPromptEvent>(payload)
+            {
+                let req_id = parsed.request_id.clone();
+                seen_clone.lock().unwrap().push(parsed);
+                let b = Arc::clone(&broker_clone);
+                tokio::spawn(async move {
+                    b.respond(
+                        &req_id,
+                        SshAuthReply::Submit(SensitiveAnswers::new(vec!["246810".into()])),
+                    );
+                });
+            }
+        }));
+
+        let settings = SshSettings {
+            host: Host {
+                alias: "otp-key".into(),
+                label: "otp-key".into(),
+                kind: TargetKind::Ssh,
+                hostname: "127.0.0.1".into(),
+                user: "alice".into(),
+                port,
+                wsl_distro: None,
+                auth_method: Some(AuthMethod::AppKey),
+                private_key_path: None,
+                has_password: false,
+                has_passphrase: false,
+            },
+            auth: ResolvedAuth::AppKey {
+                private_key_path: store.app_private_key_path(),
+            },
+            expected_host_key: Some(known),
+        };
+
+        let handle = connect_with_broker(settings, &broker).await.unwrap();
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].round, 1);
+        assert!(prompts[0].instructions.contains("Open your authenticator app."));
+        assert_eq!(prompts[0].prompts[0].prompt, "Verification code: ");
+        assert!(!prompts[0].prompts[0].echo);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ssh_connect_pam_password_and_otp_both_saved_and_empty_password_e2e() {
+        let (port, known) =
+            spawn_mock_2fa_server(Mock2FaMode::PamPasswordThenOtp, None, "top-secret", "998877")
+                .await;
+
+        // Case 1: Saved password -> round 1 Password auto-filled silently, round 2 OTP prompted once.
+        let broker1 = Arc::new(SshAuthBroker::default());
+        let seen1: Arc<std::sync::Mutex<Vec<SshAuthPromptEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen1_clone = Arc::clone(&seen1);
+        let broker1_clone = Arc::clone(&broker1);
+        broker1.set_emitter(Arc::new(move |ev, payload| {
+            if ev == SSH_AUTH_PROMPT_EVENT
+                && let Ok(parsed) = serde_json::from_value::<SshAuthPromptEvent>(payload)
+            {
+                let req_id = parsed.request_id.clone();
+                seen1_clone.lock().unwrap().push(parsed);
+                let b = Arc::clone(&broker1_clone);
+                tokio::spawn(async move {
+                    b.respond(
+                        &req_id,
+                        SshAuthReply::Submit(SensitiveAnswers::new(vec!["998877".into()])),
+                    );
+                });
+            }
+        }));
+
+        let make_settings = |pw: Option<&str>| SshSettings {
+            host: Host {
+                alias: "pam-2fa".into(),
+                label: "pam-2fa".into(),
+                kind: TargetKind::Ssh,
+                hostname: "127.0.0.1".into(),
+                user: "alice".into(),
+                port,
+                wsl_distro: None,
+                auth_method: Some(AuthMethod::Password),
+                private_key_path: None,
+                has_password: pw.is_some(),
+                has_passphrase: false,
+            },
+            auth: ResolvedAuth::Password {
+                password: pw.map(str::to_owned),
+            },
+            expected_host_key: Some(known.clone()),
+        };
+
+        let h1 = connect_with_broker(make_settings(Some("top-secret")), &broker1)
+            .await
+            .unwrap();
+        let _ = h1
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+        {
+            let prompts = seen1.lock().unwrap();
+            assert_eq!(prompts.len(), 1, "only OTP round should prompt user");
+            assert_eq!(prompts[0].prompts[0].prompt, "Verification code: ");
+        }
+
+        // Case 2: No saved password -> round 1 prompts Password, round 2 prompts OTP.
+        let broker2 = Arc::new(SshAuthBroker::default());
+        let seen2: Arc<std::sync::Mutex<Vec<SshAuthPromptEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2_clone = Arc::clone(&seen2);
+        let broker2_clone = Arc::clone(&broker2);
+        broker2.set_emitter(Arc::new(move |ev, payload| {
+            if ev == SSH_AUTH_PROMPT_EVENT
+                && let Ok(parsed) = serde_json::from_value::<SshAuthPromptEvent>(payload)
+            {
+                let req_id = parsed.request_id.clone();
+                let round = parsed.round;
+                seen2_clone.lock().unwrap().push(parsed);
+                let b = Arc::clone(&broker2_clone);
+                tokio::spawn(async move {
+                    let answer = if round == 1 { "top-secret" } else { "998877" };
+                    b.respond(
+                        &req_id,
+                        SshAuthReply::Submit(SensitiveAnswers::new(vec![answer.into()])),
+                    );
+                });
+            }
+        }));
+
+        let h2 = connect_with_broker(make_settings(None), &broker2)
+            .await
+            .unwrap();
+        let _ = h2
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+        {
+            let prompts = seen2.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            assert_eq!(prompts[0].round, 1);
+            assert_eq!(prompts[0].prompts[0].prompt, "Password: ");
+            assert_eq!(prompts[1].round, 2);
+            assert_eq!(prompts[1].prompts[0].prompt, "Verification code: ");
+        }
+
+        // Case 3: Mid-flow cancellation aborts cleanly with SSH_AUTH_CANCELLED_MESSAGE.
+        let broker3 = Arc::new(SshAuthBroker::default());
+        let broker3_clone = Arc::clone(&broker3);
+        broker3.set_emitter(Arc::new(move |ev, payload| {
+            if ev == SSH_AUTH_PROMPT_EVENT
+                && let Some(req_id) = payload.get("requestId").and_then(|v| v.as_str())
+            {
+                let req_id = req_id.to_owned();
+                let b = Arc::clone(&broker3_clone);
+                tokio::spawn(async move {
+                    b.respond(&req_id, SshAuthReply::Cancel);
+                });
+            }
+        }));
+        let err = match connect_with_broker(make_settings(None), &broker3).await {
+            Ok(_) => panic!("expected cancelled SSH authentication error"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains(SSH_AUTH_CANCELLED_MESSAGE),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -803,7 +803,15 @@ async fn save_ssh_host(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let old_lookup = previous_alias
+            .as_deref()
+            .unwrap_or(input.alias.trim())
+            .to_owned();
+        let old_settings = state.ssh.resolve_settings(&old_lookup).await.ok();
         let saved = state.ssh.save_ssh_host(input).await?;
+        if let Some(old) = old_settings {
+            ssh::evict_pooled_connection(&old).await;
+        }
 
         if let Some(prev) = previous_alias.as_deref()
             && prev != saved.alias
@@ -853,7 +861,11 @@ async fn delete_ssh_host(
         {
             bail!("Built-in local and WSL targets cannot be deleted.");
         }
+        let old_settings = state.ssh.resolve_settings(&alias).await.ok();
         disconnect_host_internal(&state, &alias, true).await?;
+        if let Some(old) = old_settings {
+            ssh::evict_pooled_connection(&old).await;
+        }
         state.ssh.delete_ssh_host(&alias).await?;
 
         let mut store = state.workspaces.lock().await;
@@ -880,6 +892,20 @@ async fn test_ssh_host(state: State<'_, AppState>, alias: String) -> CommandResu
     Box::pin(state.ssh.test_ssh_host(&alias))
         .await
         .map_err(error)
+}
+
+#[tauri::command]
+async fn respond_ssh_auth_prompt(
+    request_id: String,
+    answers: Option<Vec<String>>,
+    cancelled: Option<bool>,
+) -> CommandResult<bool> {
+    let reply = if cancelled.unwrap_or(false) {
+        ssh::SshAuthReply::Cancel
+    } else {
+        ssh::SshAuthReply::Submit(ssh::SensitiveAnswers::new(answers.unwrap_or_default()))
+    };
+    Ok(ssh::global_auth_broker().respond(&request_id, reply))
 }
 
 #[tauri::command]
@@ -7818,6 +7844,16 @@ fn main() {
             let rw_event_cb = Arc::new(move |ev: String, payload: serde_json::Value| {
                 let _ = rw_event_app.emit(&ev, payload);
             });
+            let ssh_auth_app = app.handle().clone();
+            let ssh_auth_rw = Arc::clone(&remote_ws_mgr);
+            ssh::global_auth_broker().set_emitter(Arc::new(move |ev, payload| {
+                let _ = ssh_auth_app.emit(ev, payload.clone());
+                let rw = Arc::clone(&ssh_auth_rw);
+                let ev_owned = ev.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    rw.broadcast_host_event(&ev_owned, payload).await;
+                });
+            }));
             let browser_for_rw = Arc::clone(&browser_mgr);
             tauri::async_runtime::spawn(async move {
                 remote_ws_mgr
@@ -7950,6 +7986,7 @@ fn main() {
             save_ssh_host,
             delete_ssh_host,
             test_ssh_host,
+            respond_ssh_auth_prompt,
             app_ssh_public_key,
             regenerate_app_ssh_key,
             list_known_hosts,

@@ -4,7 +4,6 @@ import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { AuthMethod, Host, SshHostInput } from "../types";
 import { commonText, sshHostModalText as zh } from "../locales/zh-CN";
 import { copyText } from "../lib/clipboard";
-import { isBackdropClick } from "../lib/dialog";
 import { isNativeDialogAvailable, pickLocalFile } from "../lib/nativeDialog";
 import { restoreOverlayFocus } from "../lib/overlayFocus";
 
@@ -21,6 +20,7 @@ export function SshHostModal(props: {
   const [user, setUser] = createSignal("root");
   const [authMethod, setAuthMethod] = createSignal<AuthMethod>("appKey");
   const [password, setPassword] = createSignal("");
+  const [clearPassword, setClearPassword] = createSignal(false);
   const [privateKeyPath, setPrivateKeyPath] = createSignal("");
   const [passphrase, setPassphrase] = createSignal("");
   const [appPublicKey, setAppPublicKey] = createSignal("");
@@ -70,6 +70,7 @@ export function SshHostModal(props: {
     setUser(host?.user ?? "root");
     setAuthMethod((host?.authMethod ?? "appKey") as AuthMethod);
     setPassword("");
+    setClearPassword(false);
     setPrivateKeyPath(host?.privateKeyPath ?? "");
     setPassphrase("");
     setError("");
@@ -135,9 +136,6 @@ export function SshHostModal(props: {
       return zh.validate7;
     }
     if (!user().trim()) return zh.validate8;
-    if (authMethod() === "password" && !password() && !(isEdit() && props.editingHost?.hasPassword)) {
-      return zh.validate9;
-    }
     if (authMethod() === "privateKey" && !privateKeyPath().trim()) {
       return zh.validate10;
     }
@@ -164,6 +162,7 @@ export function SshHostModal(props: {
       user: user().trim(),
       authMethod: method,
       password: method === "password" && password() !== "" ? password() : null,
+      clearPassword: method === "password" && clearPassword() && password() === "",
       privateKeyPath: method === "privateKey" ? privateKeyPath().trim() : null,
       passphrase: method === "privateKey" && passphrase() !== "" ? passphrase() : null,
     };
@@ -186,9 +185,6 @@ export function SshHostModal(props: {
         data-ag-overlay="fullscreen"
         ref={(el) => queueMicrotask(() => { if (!el.open) el.showModal(); })}
         aria-labelledby="ssh-host-modal-title"
-        onClick={(e) => {
-          if (!saving() && !browsingKey() && isBackdropClick(e)) props.onClose();
-        }}
         onCancel={(event) => {
           event.preventDefault();
           if (!saving() && !browsingKey()) props.onClose();
@@ -325,14 +321,41 @@ export function SshHostModal(props: {
             <Show when={authMethod() === "password"}>
               <div class="form-field">
                 <label for="ssh-password">{zh.label6}</label>
-                <input
-                  id="ssh-password"
-                  type="password"
-                  autocomplete="new-password"
-                  placeholder={isEdit() && props.editingHost?.hasPassword ? zh.input : zh.input2}
-                  value={password()}
-                  onInput={(e) => setPassword(e.currentTarget.value)}
-                />
+                <div class="input-with-browse">
+                  <input
+                    id="ssh-password"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder={
+                      clearPassword()
+                        ? zh.inputCleared
+                        : isEdit() && props.editingHost?.hasPassword
+                          ? zh.input
+                          : zh.input2
+                    }
+                    value={password()}
+                    onInput={(e) => {
+                      const val = e.currentTarget.value;
+                      setPassword(val);
+                      if (val !== "") setClearPassword(false);
+                    }}
+                  />
+                  <Show when={isEdit() && props.editingHost?.hasPassword}>
+                    <button
+                      type="button"
+                      class="secondary compact"
+                      disabled={saving()}
+                      onClick={() => {
+                        const next = !clearPassword();
+                        setClearPassword(next);
+                        if (next) setPassword("");
+                      }}
+                    >
+                      {clearPassword() ? zh.keepSavedPassword : zh.clearSavedPassword}
+                    </button>
+                  </Show>
+                </div>
+                <p class="appkey-tip">{zh.passwordInteractiveHint}</p>
               </div>
             </Show>
 

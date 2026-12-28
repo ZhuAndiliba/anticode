@@ -8,12 +8,10 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
 };
 use tokio::{
     sync::{Mutex, broadcast},
     task::JoinHandle,
-    time::timeout,
 };
 use uuid::Uuid;
 
@@ -102,6 +100,7 @@ enum SessionBackend {
     Ssh {
         writer: ChannelWriteHalf<client::Msg>,
         owned_ssh: Arc<client::Handle<ssh::VerifyHost>>,
+        owns_ssh: bool,
         reader: StdMutex<Option<JoinHandle<()>>>,
     },
 }
@@ -220,18 +219,30 @@ impl TerminalSession {
         on_event: impl Fn(TerminalEvent) + Send + 'static,
         on_done: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
-        // Always open a brand-new dedicated SSH connection for every SSH terminal.
-        let ssh = Arc::new(
-            timeout(Duration::from_secs(25), ssh::connect(settings))
-                .await
-                .context("Timed out connecting to SSH host")??,
-        );
+        // Prefer opening a PTY channel on the already-authenticated shared SSH connection
+        // (avoids re-prompting 2FA/OTP whenever the user opens a terminal). Fall back to
+        // a dedicated SSH connection if the host is offline or refuses additional sessions.
+        let (ssh, owns_ssh, channel) =
+            if let Some((shared_ssh, channel)) = ssh::try_open_shared_session(&settings).await {
+                (shared_ssh, false, channel)
+            } else {
+                let dedicated = Arc::new(Box::pin(ssh::connect(settings)).await?);
+                match dedicated
+                    .channel_open_session()
+                    .await
+                    .context("Opening SSH terminal channel")
+                {
+                    Ok(channel) => (dedicated, true, channel),
+                    Err(err) => {
+                        let _ = dedicated
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        return Err(err);
+                    }
+                }
+            };
         let setup_res = async {
             let (cols, rows) = clamp_size(cols, rows);
-            let channel = ssh
-                .channel_open_session()
-                .await
-                .context("Opening SSH terminal channel")?;
             channel
                 .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
                 .await
@@ -254,9 +265,11 @@ impl TerminalSession {
         let channel = match setup_res {
             Ok(channel) => channel,
             Err(err) => {
-                let _ = ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
+                if owns_ssh {
+                    let _ = ssh
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                }
                 return Err(err);
             }
         };
@@ -294,9 +307,11 @@ impl TerminalSession {
                 reason,
             });
             on_done();
-            let _ = reader_ssh
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+            if owns_ssh {
+                let _ = reader_ssh
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            }
         });
 
         Ok(Self {
@@ -304,6 +319,7 @@ impl TerminalSession {
             backend: SessionBackend::Ssh {
                 writer,
                 owned_ssh: ssh,
+                owns_ssh,
                 reader: StdMutex::new(Some(reader)),
             },
             history: Arc::new(StdMutex::new(String::new())),
@@ -379,6 +395,7 @@ impl TerminalSession {
             SessionBackend::Ssh {
                 writer,
                 owned_ssh,
+                owns_ssh,
                 reader,
             } => {
                 if let Some(handle) = reader.lock().unwrap().take() {
@@ -386,9 +403,11 @@ impl TerminalSession {
                 }
                 let _ = writer.eof().await;
                 let _ = writer.close().await;
-                let _ = owned_ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
+                if *owns_ssh {
+                    let _ = owned_ssh
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                }
                 Ok(())
             }
         }
@@ -410,18 +429,23 @@ impl Drop for TerminalSession {
                 master.lock().unwrap().take();
             }
             SessionBackend::Ssh {
-                owned_ssh, reader, ..
+                owned_ssh,
+                owns_ssh,
+                reader,
+                ..
             } => {
                 if let Some(handle) = reader.get_mut().unwrap().take() {
                     handle.abort();
                 }
-                let ssh = owned_ssh.clone();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _ = ssh
-                            .disconnect(russh::Disconnect::ByApplication, "", "en")
-                            .await;
-                    });
+                if *owns_ssh {
+                    let ssh = owned_ssh.clone();
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            let _ = ssh
+                                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                .await;
+                        });
+                    }
                 }
             }
         }
@@ -628,6 +652,7 @@ pub fn validate_terminal_id(id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn utf8_decoder_preserves_split_multibyte_sequences() {

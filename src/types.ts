@@ -346,6 +346,7 @@ export type SshHostInput = {
   user: string;
   authMethod: AuthMethod;
   password?: string | null;
+  clearPassword?: boolean;
   privateKeyPath?: string | null;
   passphrase?: string | null;
 };
@@ -371,6 +372,28 @@ export type HostKeyPrompt = {
 export type ParsedHostKeyError = {
   kind: "unknown" | "changed";
   prompt: HostKeyPrompt;
+};
+
+export type SshAuthPromptField = {
+  prompt: string;
+  echo: boolean;
+};
+
+export type SshAuthPromptEvent = {
+  requestId: string;
+  hostAlias: string;
+  hostname: string;
+  port: number;
+  user: string;
+  round: number;
+  name: string;
+  instructions: string;
+  prompts: SshAuthPromptField[];
+};
+
+export type SshAuthPromptClosedEvent = {
+  requestId: string;
+  reason: string;
 };
 
 export type LsReleaseItem = {

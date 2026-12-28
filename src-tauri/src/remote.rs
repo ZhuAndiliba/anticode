@@ -1181,54 +1181,43 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
             bail!("WSL process {pid} did not exit within timeout.");
         }
         TargetTransport::Ssh(settings) => {
-            let ssh = timeout(
-                Duration::from_secs(25),
-                Box::pin(ssh::connect((**settings).clone())),
+            let (_, stdout, _) = ssh::exec_output_pooled(
+                settings,
+                &format!("ps -p {pid} -o args= 2>/dev/null || true"),
+                Duration::from_secs(5),
             )
             .await
-            .context("Timed out connecting to SSH host")??;
-            let res: Result<()> = async {
-                let (_, stdout, _) = timeout(
-                    Duration::from_secs(5),
-                    ssh::exec_output(&ssh, &format!("ps -p {pid} -o args= 2>/dev/null || true")),
+            .context("Timed out inspecting remote process")?;
+            let cmdline = stdout.trim();
+            if cmdline.is_empty() {
+                return Ok(());
+            }
+            if !is_conflicting_ls_cmdline(cmdline, None) {
+                bail!(
+                    "Remote process {pid} is no longer a conflicting official language_server."
+                );
+            }
+            let _ = ssh::exec_output_pooled(
+                settings,
+                &format!("kill -TERM {pid} 2>/dev/null || true"),
+                Duration::from_secs(5),
+            )
+            .await;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let alive = ssh::exec_output_pooled(
+                    settings,
+                    &format!("kill -0 {pid} 2>/dev/null"),
+                    Duration::from_secs(3),
                 )
                 .await
-                .context("Timed out inspecting remote process")??;
-                let cmdline = stdout.trim();
-                if cmdline.is_empty() {
+                .ok()
+                .is_some_and(|(code, _, _)| code == 0);
+                if !alive {
                     return Ok(());
                 }
-                if !is_conflicting_ls_cmdline(cmdline, None) {
-                    bail!(
-                        "Remote process {pid} is no longer a conflicting official language_server."
-                    );
-                }
-                let _ = timeout(
-                    Duration::from_secs(5),
-                    ssh::exec_output(&ssh, &format!("kill -TERM {pid} 2>/dev/null || true")),
-                )
-                .await;
-                for _ in 0..10 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let alive = timeout(
-                        Duration::from_secs(3),
-                        ssh::exec_output(&ssh, &format!("kill -0 {pid} 2>/dev/null")),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|(code, _, _)| code == 0);
-                    if !alive {
-                        return Ok(());
-                    }
-                }
-                bail!("Remote process {pid} did not exit within timeout.");
             }
-            .await;
-            let _ = ssh
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-            res
+            bail!("Remote process {pid} did not exit within timeout.");
         }
     }
 }
@@ -1378,6 +1367,7 @@ enum RemoteTransport {
     },
     Ssh {
         ssh: Arc<client::Handle<ssh::VerifyHost>>,
+        pinned: ssh::PinnedSshHandle,
         forward: JoinHandle<()>,
     },
 }
@@ -1447,16 +1437,9 @@ impl Drop for Remote {
                     });
                 }
             }
-            RemoteTransport::Ssh { ssh, forward } => {
+            RemoteTransport::Ssh { pinned, forward, .. } => {
                 forward.abort();
-                let ssh = ssh.clone();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _ = ssh
-                            .disconnect(russh::Disconnect::ByApplication, "", "en")
-                            .await;
-                    });
-                }
+                pinned.schedule_close_and_evict();
             }
         }
     }
@@ -2186,17 +2169,14 @@ impl Remote {
         ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
         let host_alias = settings.host.alias.clone();
-        let ssh = Arc::new(
-            timeout(Duration::from_secs(25), Box::pin(ssh::connect(settings)))
-                .await
-                .context("Timed out connecting to SSH host")??,
-        );
+        let pinned = ssh::acquire_pinned_handle(&settings).await?;
+        let ssh = Arc::clone(pinned.handle());
         if data_dir_mode == DataDirMode::Shared
             && let Some(process) = detect_official_conflict_ssh(&ssh, None).await
         {
-            let _ = ssh
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+            // Keep the authenticated SSH connection in the short-lived pool (unpinned)
+            // so stopping the conflict or immediately reconnecting does not re-prompt OTP.
+            pinned.unpin();
             return Err(official_conflict_error(&host_alias, &process));
         }
         let channel = ssh.channel_open_session().await?;
@@ -2305,7 +2285,11 @@ impl Remote {
         });
 
         Ok(Self {
-            transport: RemoteTransport::Ssh { ssh, forward },
+            transport: RemoteTransport::Ssh {
+                ssh,
+                pinned,
+                forward,
+            },
             stdin,
             state,
             reader,
@@ -3021,12 +3005,12 @@ impl Remote {
                 self.reader.abort();
                 Ok(())
             }
-            RemoteTransport::Ssh { ssh, forward } => {
+            RemoteTransport::Ssh {
+                pinned, forward, ..
+            } => {
                 self.reader.abort();
                 forward.abort();
-                let _ = ssh
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
+                pinned.close_and_evict().await;
                 Ok(())
             }
         }

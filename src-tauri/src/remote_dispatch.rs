@@ -81,6 +81,14 @@ async fn dispatch_inner(
         "save_ssh_host" => to_json(save_ssh_host(app.clone(), state, arg(args, "input")?).await),
         "delete_ssh_host" => to_json(delete_ssh_host(app.clone(), state, arg(args, "alias")?).await),
         "test_ssh_host" => to_json(test_ssh_host(state, arg(args, "alias")?).await),
+        "respond_ssh_auth_prompt" => to_json(
+            respond_ssh_auth_prompt(
+                arg(args, "requestId")?,
+                opt_arg(args, "answers")?,
+                opt_arg(args, "cancelled")?,
+            )
+            .await,
+        ),
         "app_ssh_public_key" => to_json(app_ssh_public_key(state).await),
         "regenerate_app_ssh_key" => to_json(regenerate_app_ssh_key(state).await),
         "list_known_hosts" => to_json(list_known_hosts(state).await),

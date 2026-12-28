@@ -2416,7 +2416,7 @@ mod tests {
             transport: TargetTransport::Ssh(Box::new(ssh::SshSettings {
                 host: ssh::local_host(),
                 auth: ssh::ResolvedAuth::Password {
-                    password: "x".into(),
+                    password: Some("x".into()),
                 },
                 expected_host_key: None,
             })),
