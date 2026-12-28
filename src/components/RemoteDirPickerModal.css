@@ -1,0 +1,498 @@
+/* ==========================================================================
+   RemoteDirPickerModal — Secondary ModalShell Directory Browser (SSH / WSL)
+   Strictly consumes design tokens from tokens.css & primitives from primitives.css.
+   Never overrides .ag-modal-backdrop z-index so SshAuthModal & HostKeyModal
+   always stack cleanly on top.
+   ========================================================================== */
+
+.ag-rdp-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ag-rdp-header-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.ag-rdp-header-icon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.ag-rdp-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  line-height: var(--line-control);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-rdp-body {
+  padding: var(--space-3) var(--space-5);
+}
+
+.ag-rdp-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Top navigation bar */
+.ag-rdp-nav-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ag-rdp-nav-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
+.ag-rdp-root-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+}
+
+.ag-rdp-root-btn {
+  padding: 0 var(--space-1-5);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.ag-rdp-breadcrumbs-bar {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-h-md);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-1) 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  cursor: text;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-rdp-breadcrumbs-bar:hover {
+  border-color: var(--border-strong);
+}
+
+.ag-rdp-breadcrumbs-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ag-rdp-breadcrumbs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.ag-rdp-breadcrumb-placeholder {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.ag-rdp-crumb-sep {
+  flex: none;
+  color: var(--text-faint);
+}
+
+.ag-rdp-crumb {
+  flex: none;
+  max-width: 180px;
+  padding: var(--space-0-5) var(--space-1);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--line-control);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.ag-rdp-crumb:hover:not(:disabled):not(.is-current) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ag-rdp-crumb:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: -1px;
+}
+
+.ag-rdp-crumb.is-current {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+  cursor: default;
+}
+
+.ag-rdp-path-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.ag-rdp-path-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+/* Filter & secondary actions bar */
+.ag-rdp-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ag-rdp-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+
+.ag-rdp-search-icon {
+  position: absolute;
+  left: var(--space-2);
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.ag-rdp-search-input {
+  padding-left: calc(var(--space-2) + var(--icon-sm) + var(--space-1-5));
+  padding-right: calc(var(--control-h-sm) + var(--space-1));
+}
+
+.ag-rdp-search-clear {
+  position: absolute;
+  right: var(--space-0-5);
+}
+
+.ag-rdp-filter-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  flex: none;
+}
+
+/* Inline status notices */
+.ag-rdp-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.ag-rdp-notice--info {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.ag-rdp-notice--warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+}
+
+.ag-rdp-notice-icon {
+  flex: none;
+}
+
+.ag-rdp-notice-text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Directory list container (single vertical scroll container) */
+.ag-rdp-list-box {
+  position: relative;
+  min-height: 260px;
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  outline: none;
+}
+
+.ag-rdp-list-box:focus-visible {
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+}
+
+.ag-rdp-loading-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: var(--space-1-5) var(--space-2) 0;
+  background: var(--bg-input);
+}
+
+.ag-rdp-loading-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+}
+
+.ag-rdp-loading-title {
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+
+.ag-rdp-loading-hint {
+  max-width: 420px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.ag-rdp-empty {
+  flex: 1;
+  padding: var(--space-5) var(--space-4);
+}
+
+.ag-rdp-rows {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-1);
+}
+
+.ag-rdp-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-md);
+  padding: var(--space-1) var(--space-1-5);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-rdp-row:hover {
+  background: var(--bg-hover);
+}
+
+.ag-rdp-row.is-focused {
+  box-shadow: inset 0 0 0 1px var(--border-focus);
+}
+
+.ag-rdp-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.ag-rdp-row.is-selected:hover {
+  background: var(--accent-glow);
+}
+
+.ag-rdp-row.is-existing {
+  background: var(--bg-subtle);
+}
+
+.ag-rdp-row.is-unreadable {
+  opacity: 0.72;
+}
+
+.ag-rdp-checkbox {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: var(--icon-md);
+  height: var(--icon-md);
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--text-on-accent);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.ag-rdp-checkbox.is-checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ag-rdp-checkbox.is-existing {
+  background: var(--border-strong);
+  border-color: var(--border-strong);
+  color: var(--bg-surface);
+  cursor: default;
+}
+
+.ag-rdp-row-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.ag-rdp-row.is-selected .ag-rdp-row-icon {
+  color: var(--accent);
+}
+
+.ag-rdp-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ag-rdp-row-name {
+  font-size: var(--text-base);
+  color: var(--text-primary);
+  line-height: var(--line-control);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-rdp-row.is-hidden-dir .ag-rdp-row-name {
+  color: var(--text-secondary);
+}
+
+.ag-rdp-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
+.ag-rdp-enter-btn {
+  flex: none;
+}
+
+/* Selected pills strip */
+.ag-rdp-selected-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  overflow-x: auto;
+  padding: var(--space-1) 0;
+}
+
+.ag-rdp-selected-pill {
+  max-width: 240px;
+}
+
+.ag-rdp-selected-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-rdp-selected-pill-remove {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.78;
+}
+
+.ag-rdp-selected-pill-remove:hover:not(:disabled) {
+  opacity: 1;
+}
+
+.ag-rdp-selected-pill-remove:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: 1px;
+}
+
+/* Footer */
+.ag-rdp-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ag-rdp-footer-status {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ag-rdp-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
+/* Refresh spinner (respects reduced motion) */
+.ag-rdp-spin {
+  animation: ag-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ag-rdp-spin {
+    animation: none;
+  }
+}
+
+[data-motion-level="reduced"] .ag-rdp-spin {
+  animation: none;
+}

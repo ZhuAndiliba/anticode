@@ -1,5 +1,29 @@
 import { invoke } from "./backend";
 import type { AppSettings, Workspace } from "../types";
+import type { HostDirEntry, HostDirListing } from "./remoteDirPicker";
+
+export type { HostDirEntry, HostDirListing };
+
+export type ListHostDirectoriesParams = {
+  host: string;
+  path?: string | null;
+  includeHidden?: boolean;
+  limit?: number;
+};
+
+export function listHostDirectories(
+  params: ListHostDirectoriesParams,
+): Promise<HostDirListing> {
+  const payload: Record<string, unknown> = {
+    host: params.host,
+    path: params.path?.trim() ? params.path.trim() : null,
+    includeHidden: Boolean(params.includeHidden),
+  };
+  if (typeof params.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+    payload.limit = Math.floor(params.limit);
+  }
+  return invoke<HostDirListing>("list_host_directories", payload);
+}
 
 export function listHostWorkspaces(host: string): Promise<Workspace[]> {
   return invoke<Workspace[]>("list_host_workspaces", { host });

@@ -17,9 +17,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
@@ -30,10 +30,182 @@ type Projects = BTreeMap<String, Vec<String>>;
 type ConversationCache = BTreeMap<String, Vec<chat::ConversationSummary>>;
 type CommandResult<T> = std::result::Result<T, String>;
 
+const HYDRATE_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+const HYDRATE_MAX_AUTO_RETRIES: u8 = 3;
+const PROJECT_CACHE_TTL: Duration = Duration::from_secs(60);
+const PROJECT_CACHE_ERROR_TTL: Duration = Duration::from_secs(10);
+const PROJECT_CACHE_SMART_MISS_DEBOUNCE: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct HydrateState {
+    hydrated: bool,
+    failed_attempts: u8,
+    last_attempt_at: Option<Instant>,
+}
+
+impl HydrateState {
+    fn should_attempt(&self, authorized: bool, force_refresh: bool, now: Instant) -> bool {
+        if !authorized {
+            return false;
+        }
+        if force_refresh {
+            return true;
+        }
+        if self.hydrated {
+            return false;
+        }
+        if self.failed_attempts >= HYDRATE_MAX_AUTO_RETRIES {
+            return false;
+        }
+        if let Some(last) = self.last_attempt_at
+            && now.duration_since(last) < HYDRATE_RETRY_BACKOFF
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_outcome(&mut self, outcome: chat::HydrateOutcome, now: Instant) {
+        match outcome {
+            chat::HydrateOutcome::Skipped => {}
+            chat::HydrateOutcome::Completed => {
+                self.hydrated = true;
+                self.failed_attempts = 0;
+                self.last_attempt_at = Some(now);
+            }
+            chat::HydrateOutcome::AllLoadsFailed => {
+                self.hydrated = false;
+                self.failed_attempts = self.failed_attempts.saturating_add(1);
+                self.last_attempt_at = Some(now);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hydrated = false;
+        self.failed_attempts = 0;
+        self.last_attempt_at = None;
+    }
+}
+
+#[derive(Default)]
+struct DiscoveredProjectsCache {
+    projects: Vec<chat::DiscoveredProject>,
+    fetched_at: Option<Instant>,
+    last_ok: bool,
+}
+
+impl DiscoveredProjectsCache {
+    fn is_fresh(&self, force_refresh: bool, now: Instant) -> bool {
+        if force_refresh {
+            return false;
+        }
+        let Some(fetched_at) = self.fetched_at else {
+            return false;
+        };
+        let ttl = if self.last_ok {
+            PROJECT_CACHE_TTL
+        } else {
+            PROJECT_CACHE_ERROR_TTL
+        };
+        now.duration_since(fetched_at) < ttl
+    }
+
+    fn can_smart_miss_refresh(&self, has_unmatched: bool, now: Instant) -> bool {
+        if !has_unmatched {
+            return false;
+        }
+        match self.fetched_at {
+            None => true,
+            Some(fetched_at) => {
+                now.duration_since(fetched_at) >= PROJECT_CACHE_SMART_MISS_DEBOUNCE
+            }
+        }
+    }
+
+    fn update(&mut self, fetched: chat::DiscoveredProjectsFetch, now: Instant) {
+        if fetched.succeeded || self.projects.is_empty() {
+            self.projects = fetched.projects;
+        }
+        self.fetched_at = Some(now);
+        self.last_ok = fetched.succeeded;
+    }
+
+    fn reset(&mut self) {
+        self.projects.clear();
+        self.fetched_at = None;
+        self.last_ok = false;
+    }
+}
+
+struct AuthLoginState {
+    authorized: AtomicBool,
+    login_nonce_seq: AtomicU64,
+    pending_login_nonce: AtomicU64,
+}
+
+impl AuthLoginState {
+    fn new(authorized: bool) -> Self {
+        Self {
+            authorized: AtomicBool::new(authorized),
+            login_nonce_seq: AtomicU64::new(0),
+            pending_login_nonce: AtomicU64::new(0),
+        }
+    }
+
+    fn is_authorized(&self) -> bool {
+        self.authorized.load(Ordering::SeqCst)
+    }
+
+    fn begin_login_attempt(&self) -> u64 {
+        let nonce = self.login_nonce_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pending_login_nonce.store(nonce, Ordering::SeqCst);
+        nonce
+    }
+
+    fn clear_pending_login(&self) {
+        self.pending_login_nonce.store(0, Ordering::SeqCst);
+    }
+
+    /// Returns `true` only on a `false -> true` transition.
+    fn mark_authorized(&self) -> bool {
+        let transitioned = !self.authorized.swap(true, Ordering::SeqCst);
+        if transitioned {
+            self.pending_login_nonce.store(0, Ordering::SeqCst);
+        }
+        transitioned
+    }
+
+    /// Returns `true` at most once per `false -> true` transition or per explicit login nonce.
+    fn complete_login_attempt(&self, nonce: u64) -> bool {
+        let transitioned = !self.authorized.swap(true, Ordering::SeqCst);
+        let consumed = nonce != 0
+            && self
+                .pending_login_nonce
+                .compare_exchange(nonce, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        transitioned || consumed
+    }
+
+    fn complete_current_login(&self) -> bool {
+        let nonce = self.pending_login_nonce.load(Ordering::SeqCst);
+        self.complete_login_attempt(nonce)
+    }
+
+    fn mark_logged_out(&self) {
+        self.pending_login_nonce.store(0, Ordering::SeqCst);
+        self.authorized.store(false, Ordering::SeqCst);
+    }
+}
+
 struct HostSession {
     remote: Remote,
-    authorized: Mutex<bool>,
-    hydrated: Mutex<bool>,
+    auth: AuthLoginState,
+    status_probe_lock: Mutex<()>,
+    hydrate_lock: Mutex<()>,
+    hydrate_state: Mutex<HydrateState>,
+    project_discovery_lock: Mutex<()>,
+    discovered_projects: Mutex<DiscoveredProjectsCache>,
     annotation_btw_ids: Mutex<std::collections::HashSet<String>>,
     project_cascades: Mutex<HashMap<String, String>>,
     active_cascades: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -45,8 +217,12 @@ impl HostSession {
     fn new(remote: Remote, authorized: bool) -> Self {
         Self {
             remote,
-            authorized: Mutex::new(authorized),
-            hydrated: Mutex::new(false),
+            auth: AuthLoginState::new(authorized),
+            status_probe_lock: Mutex::new(()),
+            hydrate_lock: Mutex::new(()),
+            hydrate_state: Mutex::new(HydrateState::default()),
+            project_discovery_lock: Mutex::new(()),
+            discovered_projects: Mutex::new(DiscoveredProjectsCache::default()),
             annotation_btw_ids: Mutex::new(std::collections::HashSet::new()),
             project_cascades: Mutex::new(HashMap::new()),
             active_cascades: Mutex::new(HashMap::new()),
@@ -54,6 +230,66 @@ impl HostSession {
             conversation_index: conversation_index::BodyIndex::default(),
         }
     }
+
+    fn is_authorized(&self) -> bool {
+        self.auth.is_authorized()
+    }
+
+    fn begin_login_attempt(&self) -> u64 {
+        self.auth.begin_login_attempt()
+    }
+
+    fn clear_pending_login(&self) {
+        self.auth.clear_pending_login();
+    }
+
+    async fn reset_sync_state(&self) {
+        self.hydrate_state.lock().await.reset();
+        self.discovered_projects.lock().await.reset();
+        self.annotation_btw_ids.lock().await.clear();
+    }
+
+    async fn mark_authorized(&self) -> bool {
+        if self.auth.mark_authorized() {
+            self.reset_sync_state().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn complete_login_attempt(&self, nonce: u64) -> bool {
+        if self.auth.complete_login_attempt(nonce) {
+            self.reset_sync_state().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn complete_current_login(&self) -> bool {
+        if self.auth.complete_current_login() {
+            self.reset_sync_state().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn mark_logged_out(&self) {
+        self.auth.mark_logged_out();
+        self.reset_sync_state().await;
+    }
+}
+
+async fn emit_app_and_remote_event(
+    app: &AppHandle,
+    remote_workspace: &remote_workspace::RemoteWorkspaceManager,
+    event: &str,
+    payload: serde_json::Value,
+) {
+    let _ = app.emit(event, payload.clone());
+    remote_workspace.broadcast_host_event(event, payload).await;
 }
 
 struct Connection {
@@ -1041,10 +1277,11 @@ async fn switch_connected_version(
         if target.host != *connection.endpoint || previous.remote.closed() {
             bail!("Reconnect to the host before switching the language server version.");
         }
-        let authorized = *previous
-            .authorized
+        let _probe_guard = previous
+            .status_probe_lock
             .try_lock()
             .context("Sign-in is still pending.")?;
+        let authorized = previous.is_authorized();
         if stage_latest_first && !authorized {
             bail!("Sign in before updating the language server.");
         }
@@ -1057,12 +1294,16 @@ async fn switch_connected_version(
         {
             bail!("Wait for the current chat or file operation to finish before switching.");
         }
+        drop(_probe_guard);
         let previous = previous.clone();
         let endpoint = Arc::new(target.host.clone());
         connection.endpoint = endpoint.clone();
         connection.phase = ConnectionPhase::Connecting;
         (endpoint, previous, authorized)
     };
+    if let Some(prev) = state.account_logins.lock().await.remove(host) {
+        prev.abort();
+    }
 
     let prev_version = previous.remote.version().to_owned();
     let prev_mode = previous.remote.data_dir_mode();
@@ -1468,6 +1709,28 @@ async fn list_host_workspaces(
 }
 
 #[tauri::command]
+async fn list_host_directories(
+    state: State<'_, AppState>,
+    host: String,
+    path: Option<String>,
+    include_hidden: Option<bool>,
+    limit: Option<usize>,
+) -> CommandResult<files::HostDirListing> {
+    Box::pin(async {
+        let target = state.ssh.resolve_target(&host).await?;
+        files::list_host_directories(
+            &target,
+            path.as_deref(),
+            include_hidden.unwrap_or(false),
+            limit,
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn create_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1844,6 +2107,9 @@ async fn restart_ls_smoothly(
             "restart_ls_smoothly host={host} force={force} mode={mode:?} data_dir={}",
             mode.app_data_dir_name()
         ));
+        if let Some(prev) = state.account_logins.lock().await.remove(&host) {
+            prev.abort();
+        }
         // Disconnect LS without closing independent PTY terminals, then reconnect cleanly.
         disconnect_host_internal(&state, &host, false).await?;
         connect_host_internal(&state, &host, mode).await?;
@@ -1941,8 +2207,15 @@ async fn disconnect(state: State<'_, AppState>, host: String) -> CommandResult<(
 async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<HostReadiness> {
     async {
         let session = session(&state, &host).await?;
-        let mut authorized = session.authorized.lock().await;
-        if *authorized {
+        if session.is_authorized() {
+            return Ok(HostReadiness::new(
+                HostStatus::Online,
+                true,
+                &session.remote,
+            ));
+        }
+        let probe_guard = session.status_probe_lock.lock().await;
+        if session.is_authorized() {
             return Ok(HostReadiness::new(
                 HostStatus::Online,
                 true,
@@ -1967,7 +2240,8 @@ async fn host_status(state: State<'_, AppState>, host: String) -> CommandResult<
                     let catalog_error = match remote.readiness_probe("GetUserStatus").await {
                         Ok(status) => match readiness_catalog_error(&status) {
                             None => {
-                                *authorized = true;
+                                drop(probe_guard);
+                                session.mark_authorized().await;
                                 return Ok(HostReadiness::new(HostStatus::Online, true, remote));
                             }
                             Some((issue, detail)) => (issue, detail.to_owned()),
@@ -2251,6 +2525,10 @@ async fn account_auth_status(
             }
         }
 
+        if signed_in {
+            session.mark_authorized().await;
+        }
+
         let login_sess = session
             .remote
             .unary("GetLoginSession", json!({}))
@@ -2288,8 +2566,10 @@ async fn start_account_login(
         }
         let _ = session.remote.unary("CancelLogin", json!({})).await;
 
+        let login_nonce = session.begin_login_attempt();
         let session_for_task = Arc::clone(&session);
         let app_for_task = app.clone();
+        let rw_for_task = Arc::clone(&state.remote_workspace);
         let host_for_task = host.clone();
         let login_task = tokio::spawn(async move {
             match session_for_task
@@ -2301,10 +2581,15 @@ async fn start_account_login(
                     logging::info(&format!(
                         "account Login RPC completed for host={host_for_task}"
                     ));
-                    let _ = app_for_task.emit(
-                        "app:account-auth-changed",
-                        json!({ "host": host_for_task, "signedIn": true }),
-                    );
+                    if session_for_task.complete_login_attempt(login_nonce).await {
+                        emit_app_and_remote_event(
+                            &app_for_task,
+                            &rw_for_task,
+                            "app:account-auth-changed",
+                            json!({ "host": host_for_task, "signedIn": true }),
+                        )
+                        .await;
+                    }
                 }
                 Err(err) => {
                     logging::info(&format!(
@@ -2424,11 +2709,14 @@ async fn submit_account_login_code(
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            if signed_in {
-                let _ = app.emit(
+            if signed_in && session.complete_current_login().await {
+                emit_app_and_remote_event(
+                    &app,
+                    &state.remote_workspace,
                     "app:account-auth-changed",
                     json!({ "host": host, "signedIn": true }),
-                );
+                )
+                .await;
             }
         }
 
@@ -2452,6 +2740,7 @@ async fn cancel_account_login(
             prev.abort();
         }
         if let Ok(session) = session(&state, &host).await {
+            session.clear_pending_login();
             let _ = session.remote.unary("CancelLogin", json!({})).await;
         }
         Ok(())
@@ -2477,11 +2766,15 @@ async fn logout_account(
             .unary("AuthLogout", json!({}))
             .await
             .context("语言服务退出登录失败")?;
+        session.mark_logged_out().await;
         logging::info(&format!("account logged out for host={host}"));
-        let _ = app.emit(
+        emit_app_and_remote_event(
+            &app,
+            &state.remote_workspace,
             "app:account-auth-changed",
             json!({ "host": host, "signedIn": false }),
-        );
+        )
+        .await;
         Ok(())
     })
     .await
@@ -2640,6 +2933,243 @@ async fn delete_custom_pricing_rate(
     state.pricing.delete_custom_rate(&model).await.map_err(error)
 }
 
+async fn resolve_session_projects(
+    session: &HostSession,
+    force_refresh: bool,
+) -> Vec<chat::DiscoveredProject> {
+    let now = Instant::now();
+    {
+        let cache = session.discovered_projects.lock().await;
+        if cache.is_fresh(force_refresh, now) {
+            return cache.projects.clone();
+        }
+    }
+    let _guard = session.project_discovery_lock.lock().await;
+    let now = Instant::now();
+    if !force_refresh {
+        let cache = session.discovered_projects.lock().await;
+        if cache.is_fresh(false, now) {
+            return cache.projects.clone();
+        }
+    }
+    let fetched = chat::list_discovered_projects_checked(&session.remote).await;
+    let mut cache = session.discovered_projects.lock().await;
+    cache.update(fetched, Instant::now());
+    cache.projects.clone()
+}
+
+async fn sync_host_conversations(
+    app: &AppHandle,
+    state: &AppState,
+    host: &str,
+    session: &Arc<HostSession>,
+    project_filter: Option<&str>,
+    force_refresh: bool,
+) -> Result<Vec<chat::ConversationSummary>> {
+    let mut is_authorized = session.is_authorized();
+    if !is_authorized && force_refresh && check_remote_signed_in(&session.remote).await {
+        session.mark_authorized().await;
+        is_authorized = true;
+    }
+
+    let cache_key = conversation_cache_key(host, session.remote.app_data_dir());
+    let cached = state
+        .conversations
+        .lock()
+        .await
+        .get(&cache_key)
+        .cloned()
+        .unwrap_or_default();
+    let known_ids: Vec<String> = cached.iter().map(|c| c.cascade_id.clone()).collect();
+
+    let want_hydrate = session
+        .hydrate_state
+        .lock()
+        .await
+        .should_attempt(is_authorized, force_refresh, Instant::now());
+    let (hydrate_guard, should_hydrate) = if want_hydrate {
+        let guard = session.hydrate_lock.lock().await;
+        let still_needed = session
+            .hydrate_state
+            .lock()
+            .await
+            .should_attempt(is_authorized, force_refresh, Instant::now());
+        if still_needed {
+            (Some(guard), true)
+        } else {
+            drop(guard);
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
+
+    let mut discovered_projects = resolve_session_projects(session, force_refresh).await;
+    let fetched = chat::list_conversations_hydrated_with_projects(
+        &session.remote,
+        None,
+        &known_ids,
+        should_hydrate,
+        &discovered_projects,
+    )
+    .await?;
+
+    if should_hydrate {
+        session
+            .hydrate_state
+            .lock()
+            .await
+            .record_outcome(fetched.hydrate_outcome, Instant::now());
+        if fetched.hydrate_outcome == chat::HydrateOutcome::Completed {
+            let ann_ids = session.remote.list_annotation_side_question_ids().await;
+            *session.annotation_btw_ids.lock().await = ann_ids;
+        }
+    }
+    drop(hydrate_guard);
+
+    let mut live = fetched.items;
+
+    // Hide /btw side-question cascades (both ours in app_data/btw/*.json and official annotations/*.pbtxt).
+    let mut hidden_btw_ids = if let Ok(dir) = btw_dir(app).await {
+        chat_ops::collect_all_btw_side_cascade_ids(&dir).await
+    } else {
+        std::collections::HashSet::new()
+    };
+    hidden_btw_ids.extend(session.annotation_btw_ids.lock().await.iter().cloned());
+
+    if !hidden_btw_ids.is_empty() {
+        live.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
+    }
+
+    if let Some(filter_path) = project_filter {
+        let unmatched = chat::backfill_workspace_paths_from_projects(&mut live, &discovered_projects);
+        if !unmatched.is_empty()
+            && session
+                .discovered_projects
+                .lock()
+                .await
+                .can_smart_miss_refresh(true, Instant::now())
+        {
+            discovered_projects = resolve_session_projects(session, true).await;
+            let _ = chat::backfill_workspace_paths_from_projects(&mut live, &discovered_projects);
+        }
+        let target_uri = chat::normalize_uri_key(&chat::workspace_uri(filter_path)?);
+        live.retain(|item| item.workspace_uris.iter().any(|uri| uri == &target_uri));
+        return Ok(live);
+    }
+
+    // Only keep cached items that either appear in live LS or still have a .pb on disk (or if disk scan returned empty alongside empty live).
+    let surviving_cached: Vec<chat::ConversationSummary> = if should_hydrate {
+        let disk_ids: std::collections::HashSet<String> = fetched.disk_ids.into_iter().collect();
+        if !disk_ids.is_empty() {
+            cached
+                .into_iter()
+                .filter(|item| disk_ids.contains(&item.cascade_id))
+                .collect()
+        } else if !live.is_empty() {
+            Vec::new()
+        } else {
+            cached
+        }
+    } else {
+        cached
+    };
+
+    let mut merged = chat::merge_conversation_summaries(live, &surviving_cached);
+    if !hidden_btw_ids.is_empty() {
+        merged.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
+    }
+    merged.truncate(80);
+
+    let unmatched = chat::backfill_workspace_paths_from_projects(&mut merged, &discovered_projects);
+    if !unmatched.is_empty()
+        && session
+            .discovered_projects
+            .lock()
+            .await
+            .can_smart_miss_refresh(true, Instant::now())
+    {
+        discovered_projects = resolve_session_projects(session, true).await;
+        let _ = chat::backfill_workspace_paths_from_projects(&mut merged, &discovered_projects);
+    }
+
+    logging::info(&format!(
+        "list_conversations host={host} data_dir={} hydrated={should_hydrate} outcome={:?} count={} projects={}",
+        session.remote.app_data_dir(),
+        fetched.hydrate_outcome,
+        merged.len(),
+        discovered_projects.len()
+    ));
+
+    // Auto-sync official projects from LS and conversation workspace paths into the host's workspaces,
+    // while respecting settings.hidden_projects and never duplicating directories attached to multi-dir workspaces.
+    let settings = state.ssh.get_settings().await.unwrap_or_default();
+    let mut discovered_paths: Vec<String> = Vec::new();
+    let mut conv_path_groups: Vec<Vec<String>> = Vec::new();
+    for proj in &discovered_projects {
+        let valid_paths: Vec<String> = if !proj.paths.is_empty() {
+            proj.paths
+                .iter()
+                .filter(|p| chat::workspace_uri(p).is_ok())
+                .cloned()
+                .collect()
+        } else if chat::workspace_uri(&proj.path).is_ok() {
+            vec![proj.path.clone()]
+        } else {
+            Vec::new()
+        };
+        if valid_paths.len() > 1 {
+            conv_path_groups.push(valid_paths.clone());
+        }
+        discovered_paths.extend(valid_paths);
+    }
+    for item in &merged {
+        let valid_paths: Vec<String> = item
+            .workspace_paths
+            .iter()
+            .filter(|p| chat::workspace_uri(p).is_ok())
+            .cloned()
+            .collect();
+        if valid_paths.len() > 1 {
+            conv_path_groups.push(valid_paths.clone());
+        }
+        for p in valid_paths {
+            discovered_paths.push(p);
+        }
+    }
+    let mut workspaces_changed = false;
+    if !discovered_paths.is_empty() || !conv_path_groups.is_empty() {
+        let mut store = state.workspaces.lock().await;
+        let mut next = store.clone();
+        if next.sync_discovered(host, &discovered_paths, &conv_path_groups, &settings)
+            && let Ok(file) = projects_file(app).await
+            && save_projects(&file, &next).await.is_ok()
+        {
+            *store = next;
+            workspaces_changed = true;
+        }
+    }
+    if workspaces_changed {
+        emit_app_and_remote_event(
+            app,
+            &state.remote_workspace,
+            "workspaces:updated",
+            json!({ "host": host }),
+        )
+        .await;
+    }
+
+    {
+        let mut guard = state.conversations.lock().await;
+        guard.insert(cache_key, merged.clone());
+        if let Ok(path) = conversations_file(app).await {
+            let _ = save_conversations(&path, &guard).await;
+        }
+    }
+
+    Ok(merged)
+}
+
 #[tauri::command]
 async fn list_conversations(
     app: AppHandle,
@@ -2650,133 +3180,19 @@ async fn list_conversations(
 ) -> CommandResult<Vec<chat::ConversationSummary>> {
     Box::pin(async {
         let session = session(&state, &host).await?;
-        let cache_key = conversation_cache_key(&host, session.remote.app_data_dir());
-        let cached = state
-            .conversations
-            .lock()
-            .await
-            .get(&cache_key)
-            .cloned()
-            .unwrap_or_default();
-        let known_ids: Vec<String> = cached.iter().map(|c| c.cascade_id.clone()).collect();
-
-        let should_hydrate = {
-            let hydrated = session.hydrated.lock().await;
-            !*hydrated || force_refresh.unwrap_or(false)
-        };
-
         let project_filter = project
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-
-        let mut live = chat::list_conversations_hydrated(
-            &session.remote,
+        sync_host_conversations(
+            &app,
+            &state,
+            &host,
+            &session,
             project_filter,
-            &known_ids,
-            should_hydrate,
+            force_refresh.unwrap_or(false),
         )
-        .await?;
-
-        if should_hydrate {
-            *session.hydrated.lock().await = true;
-            let ann_ids = session.remote.list_annotation_side_question_ids().await;
-            *session.annotation_btw_ids.lock().await = ann_ids;
-        }
-
-        // Hide /btw side-question cascades (both ours in app_data/btw/*.json and official annotations/*.pbtxt).
-        let mut hidden_btw_ids = if let Ok(dir) = btw_dir(&app).await {
-            chat_ops::collect_all_btw_side_cascade_ids(&dir).await
-        } else {
-            std::collections::HashSet::new()
-        };
-        hidden_btw_ids.extend(session.annotation_btw_ids.lock().await.iter().cloned());
-
-        if !hidden_btw_ids.is_empty() {
-            live.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
-        }
-
-        if project_filter.is_some() {
-            return Ok(live);
-        }
-
-        // Only keep cached items that either appear in live LS or still have a .pb on disk (or if disk scan returned empty alongside empty live).
-        let surviving_cached: Vec<chat::ConversationSummary> = if should_hydrate {
-            let disk_ids: std::collections::HashSet<String> = session
-                .remote
-                .list_disk_conversation_ids(200)
-                .await
-                .into_iter()
-                .collect();
-            if !disk_ids.is_empty() {
-                cached
-                    .into_iter()
-                    .filter(|item| disk_ids.contains(&item.cascade_id))
-                    .collect()
-            } else if !live.is_empty() {
-                Vec::new()
-            } else {
-                cached
-            }
-        } else {
-            cached
-        };
-
-        let mut merged = chat::merge_conversation_summaries(live, &surviving_cached);
-        if !hidden_btw_ids.is_empty() {
-            merged.retain(|item| !hidden_btw_ids.contains(&item.cascade_id));
-        }
-        merged.truncate(80);
-        logging::info(&format!(
-            "list_conversations host={host} data_dir={} hydrated={should_hydrate} count={}",
-            session.remote.app_data_dir(),
-            merged.len()
-        ));
-
-        // Auto-sync official projects from LS and conversation workspace paths into the host's workspaces,
-        // while respecting settings.hidden_projects and never duplicating directories attached to multi-dir workspaces.
-        let settings = state.ssh.get_settings().await.unwrap_or_default();
-        let mut discovered_paths: Vec<String> = chat::list_discovered_projects(&session.remote)
-            .await
-            .into_iter()
-            .filter(|p| chat::workspace_uri(&p.path).is_ok())
-            .map(|p| p.path)
-            .collect();
-        let mut conv_path_groups: Vec<Vec<String>> = Vec::new();
-        for item in &merged {
-            let valid_paths: Vec<String> = item
-                .workspace_paths
-                .iter()
-                .filter(|p| chat::workspace_uri(p).is_ok())
-                .cloned()
-                .collect();
-            if valid_paths.len() > 1 {
-                conv_path_groups.push(valid_paths.clone());
-            }
-            for p in valid_paths {
-                discovered_paths.push(p);
-            }
-        }
-        if !discovered_paths.is_empty() || !conv_path_groups.is_empty() {
-            let mut store = state.workspaces.lock().await;
-            let mut next = store.clone();
-            if next.sync_discovered(&host, &discovered_paths, &conv_path_groups, &settings)
-                && let Ok(file) = projects_file(&app).await
-                && save_projects(&file, &next).await.is_ok()
-            {
-                *store = next;
-            }
-        }
-
-        {
-            let mut guard = state.conversations.lock().await;
-            guard.insert(cache_key, merged.clone());
-            if let Ok(path) = conversations_file(&app).await {
-                let _ = save_conversations(&path, &guard).await;
-            }
-        }
-
-        Ok(merged)
+        .await
     })
     .await
     .map_err(error)
@@ -3649,13 +4065,16 @@ async fn move_conversation_project(
             }
             snapshot
         };
-        let _ = app.emit(
+        emit_app_and_remote_event(
+            &app,
+            &state.remote_workspace,
             "conversations:updated",
             json!({
                 "host": host,
                 "conversations": updated_list,
             }),
-        );
+        )
+        .await;
         Ok(primary_uri)
     })
     .await
@@ -6079,7 +6498,9 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
                 hosts
                     .iter()
                     .filter_map(|h| match guard.get(&h.alias).map(|c| &c.phase) {
-                        Some(ConnectionPhase::Open(s)) if !s.remote.closed() => {
+                        Some(ConnectionPhase::Open(s))
+                            if !s.remote.closed() && s.is_authorized() =>
+                        {
                             Some((h.alias.clone(), h.label.clone(), Arc::clone(s)))
                         }
                         _ => None,
@@ -6100,25 +6521,11 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
                     .get(&cache_key)
                     .cloned()
                     .unwrap_or_default();
-                let known_ids: Vec<String> =
-                    cached.iter().map(|c| c.cascade_id.clone()).collect();
-                let should_hydrate = !*sess.hydrated.lock().await;
-                let live = chat::list_conversations_hydrated(
-                    &sess.remote,
-                    None,
-                    &known_ids,
-                    should_hydrate,
-                )
-                .await
-                .unwrap_or_else(|_| cached.clone());
-                if should_hydrate {
-                    *sess.hydrated.lock().await = true;
-                    let ann_ids = sess.remote.list_annotation_side_question_ids().await;
-                    *sess.annotation_btw_ids.lock().await = ann_ids;
-                }
+                let merged = sync_host_conversations(&self.app, &state, &host, &sess, None, false)
+                    .await
+                    .unwrap_or_else(|_| cached.clone());
                 let ann_ids = sess.annotation_btw_ids.lock().await.clone();
                 hidden_btw_ids.extend(ann_ids);
-                let merged = chat::merge_conversation_summaries(live, &cached);
                 let host_projects = visible_projects.get(&host);
                 for summary in merged {
                     if hidden_btw_ids.contains(&summary.cascade_id) {
@@ -8214,6 +8621,7 @@ fn main() {
             unhide_project,
             list_host_projects,
             list_host_workspaces,
+            list_host_directories,
             create_workspace,
             rename_workspace,
             add_workspace_dir,
@@ -8751,5 +9159,132 @@ mod tests {
         assert_eq!(payload["sizeBytes"], 3);
         assert_eq!(payload["tooLarge"], false);
         assert_eq!(payload["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn hydrate_state_never_locks_when_unauthorized_or_failed_and_backs_off() {
+        let mut st = HydrateState::default();
+        let t0 = Instant::now();
+
+        // Unauthorized session must never hydrate
+        assert!(!st.should_attempt(false, false, t0));
+        assert!(!st.should_attempt(false, true, t0));
+
+        // Authorized session attempts first hydrate
+        assert!(st.should_attempt(true, false, t0));
+
+        // AllLoadsFailed does not lock hydrated=true; enforces 15s backoff & max 3 auto retries
+        st.record_outcome(chat::HydrateOutcome::AllLoadsFailed, t0);
+        assert!(!st.hydrated);
+        assert_eq!(st.failed_attempts, 1);
+        assert!(!st.should_attempt(true, false, t0 + Duration::from_secs(5)));
+        assert!(st.should_attempt(true, true, t0 + Duration::from_secs(5)));
+        assert!(st.should_attempt(true, false, t0 + HYDRATE_RETRY_BACKOFF));
+
+        st.record_outcome(
+            chat::HydrateOutcome::AllLoadsFailed,
+            t0 + HYDRATE_RETRY_BACKOFF,
+        );
+        st.record_outcome(
+            chat::HydrateOutcome::AllLoadsFailed,
+            t0 + HYDRATE_RETRY_BACKOFF * 2,
+        );
+        assert_eq!(st.failed_attempts, HYDRATE_MAX_AUTO_RETRIES);
+        // Auto retries stop after cap, while manual force_refresh still works
+        assert!(!st.should_attempt(true, false, t0 + HYDRATE_RETRY_BACKOFF * 10));
+        assert!(st.should_attempt(true, true, t0 + HYDRATE_RETRY_BACKOFF * 10));
+
+        // Completed locks auto hydrate until reset, while force_refresh stays allowed
+        st.record_outcome(
+            chat::HydrateOutcome::Completed,
+            t0 + HYDRATE_RETRY_BACKOFF * 10,
+        );
+        assert!(st.hydrated);
+        assert_eq!(st.failed_attempts, 0);
+        assert!(!st.should_attempt(true, false, t0 + HYDRATE_RETRY_BACKOFF * 11));
+        assert!(st.should_attempt(true, true, t0 + HYDRATE_RETRY_BACKOFF * 11));
+
+        // Reset restores initial state for fresh post-login hydrate
+        st.reset();
+        assert!(!st.hydrated);
+        assert!(st.should_attempt(true, false, t0 + HYDRATE_RETRY_BACKOFF * 11));
+    }
+
+    #[test]
+    fn discovered_projects_cache_ttl_error_backoff_and_smart_miss_debounce() {
+        let mut cache = DiscoveredProjectsCache::default();
+        let t0 = Instant::now();
+        let sample = chat::DiscoveredProject {
+            id: "proj-1".into(),
+            name: "one-host-pilot".into(),
+            path: "/programs/one-host-pilot".into(),
+            uri: "file:///programs/one-host-pilot".into(),
+            paths: vec!["/programs/one-host-pilot".into()],
+            uris: vec!["file:///programs/one-host-pilot".into()],
+        };
+
+        assert!(!cache.is_fresh(false, t0));
+        assert!(cache.can_smart_miss_refresh(true, t0));
+
+        // Successful fetch stays fresh for 60s
+        cache.update(
+            chat::DiscoveredProjectsFetch {
+                projects: vec![sample.clone()],
+                succeeded: true,
+            },
+            t0,
+        );
+        assert!(cache.is_fresh(false, t0 + Duration::from_secs(30)));
+        assert!(!cache.is_fresh(true, t0 + Duration::from_secs(30)));
+        assert!(!cache.is_fresh(false, t0 + PROJECT_CACHE_TTL));
+
+        // Smart miss is debounced for 5s then allows immediate refresh
+        assert!(!cache.can_smart_miss_refresh(false, t0 + Duration::from_secs(10)));
+        assert!(!cache.can_smart_miss_refresh(true, t0 + Duration::from_secs(2)));
+        assert!(cache.can_smart_miss_refresh(true, t0 + PROJECT_CACHE_SMART_MISS_DEBOUNCE));
+
+        // Transient failure keeps previous known projects and backs off 10s
+        let t1 = t0 + PROJECT_CACHE_TTL;
+        cache.update(
+            chat::DiscoveredProjectsFetch {
+                projects: vec![],
+                succeeded: false,
+            },
+            t1,
+        );
+        assert_eq!(cache.projects, vec![sample]);
+        assert!(cache.is_fresh(false, t1 + Duration::from_secs(5)));
+        assert!(!cache.is_fresh(false, t1 + PROJECT_CACHE_ERROR_TTL));
+
+        cache.reset();
+        assert!(cache.projects.is_empty());
+        assert!(!cache.is_fresh(false, t1 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn auth_login_state_deduplicates_completion_and_supports_account_switch() {
+        let auth = AuthLoginState::new(false);
+        assert!(!auth.is_authorized());
+
+        // First login: submit_account_login_code completes first, then background Login finishes
+        let nonce1 = auth.begin_login_attempt();
+        assert!(auth.complete_current_login());
+        assert!(auth.is_authorized());
+        assert!(!auth.complete_login_attempt(nonce1));
+        assert!(!auth.mark_authorized());
+
+        // Switching accounts while already authorized triggers exactly once
+        let nonce2 = auth.begin_login_attempt();
+        assert!(auth.complete_login_attempt(nonce2));
+        assert!(!auth.complete_current_login());
+        assert!(!auth.complete_login_attempt(nonce2));
+
+        // Logout flips authorized back to false; next host_status / account_auth_status transition fires once
+        auth.mark_logged_out();
+        assert!(!auth.is_authorized());
+        let nonce3 = auth.begin_login_attempt();
+        assert!(auth.mark_authorized());
+        assert!(auth.is_authorized());
+        assert!(!auth.complete_login_attempt(nonce3));
     }
 }

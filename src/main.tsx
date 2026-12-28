@@ -314,6 +314,7 @@ import {
   setWorkspacePrimaryDir as setWorkspacePrimaryDirApi,
 } from "./lib/workspaceApi";
 import {
+  collectUncoveredConversationPathSignature,
   formatWorkspaceDisplayPath,
   groupConversationsByWorkspace,
   matchConversationWorkspace,
@@ -1569,6 +1570,17 @@ function App() {
   const epochs = new Map<string, number>();
   const slashFetchInflight = new Set<string>();
   const historySyncInflight = new Set<string>();
+  const lastAutoSyncedUncoveredSig = new Map<string, string>();
+  type WorkspaceSyncQueueEntry = {
+    inflight: Promise<Workspace[]> | null;
+    dirty: boolean;
+    hasNextEpoch: boolean;
+    nextEpoch: number | undefined;
+    nextPromise: Promise<Workspace[]> | null;
+    resolveNext: ((list: Workspace[]) => void) | null;
+    rejectNext: ((err: unknown) => void) | null;
+  };
+  const workspaceSyncQueues = new Map<string, WorkspaceSyncQueueEntry>();
   const autoApprovedByConversation = new Map<string, Set<string>>();
   const conversationApprovalSyncQueue = createConversationApprovalSyncQueue(
     async (host, cascadeId, effectivePolicy) => {
@@ -3751,6 +3763,7 @@ function App() {
     let unlistenClose: UnlistenFn | undefined;
     let unlistenCloseTab: UnlistenFn | undefined;
     let unlistenConvs: UnlistenFn | undefined;
+    let unlistenWorkspaces: UnlistenFn | undefined;
     let unlistenAccountAuth: UnlistenFn | undefined;
     let unlistenDragDrop: UnlistenFn | undefined;
     let unlistenNotificationClick: UnlistenFn | undefined;
@@ -3839,6 +3852,18 @@ function App() {
     })
       .then((fn) => {
         if (mounted) unlistenConvs = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void listen<{ host?: string }>("workspaces:updated", (event) => {
+      const host = event.payload?.host;
+      if (!host || !mounted) return;
+      lastAutoSyncedUncoveredSig.delete(host);
+      void syncHostWorkspaceState(host).catch(() => {});
+    })
+      .then((fn) => {
+        if (mounted) unlistenWorkspaces = fn;
         else fn();
       })
       .catch(() => {});
@@ -4172,6 +4197,7 @@ function App() {
       unlistenClose?.();
       unlistenCloseTab?.();
       unlistenConvs?.();
+      unlistenWorkspaces?.();
       unlistenAccountAuth?.();
       unlistenDragDrop?.();
       unlistenNotificationClick?.();
@@ -4841,17 +4867,23 @@ function App() {
 
         setHistory(hostKey(host), { items, loading: false, error: undefined });
         if (!silent) {
+          lastAutoSyncedUncoveredSig.delete(host);
           try {
-            const [syncedProjects, syncedWorkspaces] = await Promise.all([
-              invoke<string[]>("list_host_projects", { host }),
-              listHostWorkspaces(host),
-            ]);
-            if (epochs.get(host) === epoch) {
-              setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
-              setWorkspacesByHost((prev) => ({ ...prev, [host]: syncedWorkspaces }));
-            }
+            await syncHostWorkspaceState(host, epoch);
           } catch {
             // Ignore non-fatal project sync refresh error
+          }
+        } else {
+          const uncoveredSig = collectUncoveredConversationPathSignature(
+            hostWorkspaces(host),
+            items,
+            settings().hiddenProjects?.[host] ?? [],
+          );
+          if (!uncoveredSig) {
+            lastAutoSyncedUncoveredSig.delete(host);
+          } else if (uncoveredSig !== lastAutoSyncedUncoveredSig.get(host)) {
+            lastAutoSyncedUncoveredSig.set(host, uncoveredSig);
+            void syncHostWorkspaceState(host, epoch).catch(() => {});
           }
         }
       }
@@ -4933,14 +4965,80 @@ function App() {
     await patchAppSettings({ pinnedProjects: currentMap });
   }
 
-  async function syncHostWorkspaceState(host: string) {
-    const [syncedProjects, syncedWorkspaces] = await Promise.all([
+  function runHostWorkspaceFetch(host: string, expectedEpoch?: number): Promise<Workspace[]> {
+    return Promise.all([
       invoke<string[]>("list_host_projects", { host }),
       listHostWorkspaces(host),
-    ]);
-    setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
-    setWorkspacesByHost((prev) => ({ ...prev, [host]: syncedWorkspaces }));
-    return syncedWorkspaces;
+    ]).then(([syncedProjects, syncedWorkspaces]) => {
+      if (expectedEpoch === undefined || epochs.get(host) === expectedEpoch) {
+        setProjects((prev) => ({ ...prev, [host]: syncedProjects }));
+        setWorkspacesByHost((prev) => ({ ...prev, [host]: syncedWorkspaces }));
+      }
+      return syncedWorkspaces;
+    });
+  }
+
+  function syncHostWorkspaceState(host: string, expectedEpoch?: number): Promise<Workspace[]> {
+    let entry = workspaceSyncQueues.get(host);
+    if (!entry) {
+      entry = {
+        inflight: null,
+        dirty: false,
+        hasNextEpoch: false,
+        nextEpoch: undefined,
+        nextPromise: null,
+        resolveNext: null,
+        rejectNext: null,
+      };
+      workspaceSyncQueues.set(host, entry);
+    }
+
+    if (entry.inflight) {
+      entry.dirty = true;
+      if (!entry.hasNextEpoch) {
+        entry.hasNextEpoch = true;
+        entry.nextEpoch = expectedEpoch;
+      } else if (expectedEpoch === undefined || entry.nextEpoch !== expectedEpoch) {
+        entry.nextEpoch = undefined;
+      }
+      if (!entry.nextPromise) {
+        entry.nextPromise = new Promise<Workspace[]>((resolve, reject) => {
+          entry!.resolveNext = resolve;
+          entry!.rejectNext = reject;
+        });
+      }
+      return entry.nextPromise;
+    }
+
+    const startPass = (passEpoch?: number): Promise<Workspace[]> => {
+      const p = runHostWorkspaceFetch(host, passEpoch).finally(() => {
+        if (entry!.dirty) {
+          entry!.dirty = false;
+          const trailingEpoch = entry!.nextEpoch;
+          entry!.hasNextEpoch = false;
+          entry!.nextEpoch = undefined;
+          const resolveTrailing = entry!.resolveNext;
+          const rejectTrailing = entry!.rejectNext;
+          entry!.nextPromise = null;
+          entry!.resolveNext = null;
+          entry!.rejectNext = null;
+          const nextRun = startPass(trailingEpoch);
+          nextRun.then(
+            (list) => resolveTrailing?.(list),
+            (err) => rejectTrailing?.(err),
+          );
+        } else {
+          entry!.inflight = null;
+          if (!entry!.nextPromise) {
+            workspaceSyncQueues.delete(host);
+          }
+        }
+      });
+      entry!.inflight = p;
+      return p;
+    };
+
+    return startPass(expectedEpoch);
   }
 
   async function applyUpdatedWorkspace(host: string, updated: Workspace) {
@@ -5593,6 +5691,7 @@ function App() {
   async function connect(host: string, options?: { isolated?: boolean }) {
     clearNativeSuggestionHostState(host);
     clearPoll(host);
+    lastAutoSyncedUncoveredSig.delete(host);
     const epoch = (epochs.get(host) ?? 0) + 1;
     epochs.set(host, epoch);
     dismissedRuntimeConflict.delete(host);
@@ -11464,6 +11563,7 @@ function App() {
             await applyUpdatedWorkspace(host, updated);
           }}
           onRequestDelete={(host, ws) => void deleteWorkspaceWithConfirm(host, ws)}
+          runWithHostKeyRetry={runWithHostKeyRetry}
         />
 
         {/* Add / Edit SSH Host Modal */}

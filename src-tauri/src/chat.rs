@@ -65,6 +65,30 @@ pub struct DiscoveredProject {
     pub name: String,
     pub path: String,
     pub uri: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub uris: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredProjectsFetch {
+    pub projects: Vec<DiscoveredProject>,
+    pub succeeded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HydrateOutcome {
+    Skipped,
+    Completed,
+    AllLoadsFailed,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConversationListFetch {
+    pub items: Vec<ConversationSummary>,
+    pub disk_ids: Vec<String>,
+    pub hydrate_outcome: HydrateOutcome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +410,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn normalize_uri_key(uri: &str) -> String {
+pub fn normalize_uri_key(uri: &str) -> String {
     if let Some(path) = workspace_path_from_uri(uri)
         && let Ok(normalized) = workspace_uri(&path)
     {
@@ -2347,16 +2371,103 @@ fn try_extract_path_and_uri(raw: &str) -> Option<(String, String)> {
     None
 }
 
-fn find_first_path_and_uri(value: &Value, depth: usize) -> Option<(String, String)> {
-    if depth > 4 {
-        return None;
+const MAX_DISCOVERED_PROJECT_IDS: usize = 200;
+const READ_PROJECTS_BATCH_SIZE: usize = 50;
+const READ_PROJECT_FALLBACK_MAX_IDS: usize = 30;
+const READ_PROJECT_FALLBACK_CONCURRENCY: usize = 6;
+const MAX_PROJECT_PATH_DEPTH: usize = 10;
+
+pub fn extract_project_ids(response: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for key in ["projectIds", "project_ids", "ids"] {
+        let Some(arr) = response.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            ids.push(trimmed.to_owned());
+            if ids.len() >= MAX_DISCOVERED_PROJECT_IDS {
+                return ids;
+            }
+        }
+    }
+    ids
+}
+
+fn push_discovered_path_and_uri(
+    raw: &str,
+    out: &mut Vec<(String, String)>,
+    seen_uris: &mut HashSet<String>,
+) {
+    let Some((path, uri)) = try_extract_path_and_uri(raw) else {
+        return;
+    };
+    let norm_uri = normalize_uri_key(&uri);
+    if seen_uris.insert(norm_uri.clone()) {
+        out.push((path, norm_uri));
+    }
+}
+
+fn collect_from_project_resources(
+    value: &Value,
+    out: &mut Vec<(String, String)>,
+    seen_uris: &mut HashSet<String>,
+) {
+    let list = value
+        .as_array()
+        .or_else(|| value.get("resources").and_then(Value::as_array));
+    let Some(resources) = list else {
+        return;
+    };
+    for res in resources {
+        let Some(map) = res.as_object() else {
+            continue;
+        };
+        for key in ["folderUri", "folder_uri"] {
+            if let Some(raw) = map.get(key).and_then(Value::as_str) {
+                push_discovered_path_and_uri(raw, out, seen_uris);
+            }
+        }
+        for git_key in ["gitFolder", "git_folder"] {
+            if let Some(git_map) = map.get(git_key).and_then(Value::as_object) {
+                for key in ["folderUri", "folder_uri"] {
+                    if let Some(raw) = git_map.get(key).and_then(Value::as_str) {
+                        push_discovered_path_and_uri(raw, out, seen_uris);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_paths_and_uris_recursive(
+    value: &Value,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+    seen_uris: &mut HashSet<String>,
+) {
+    if depth > MAX_PROJECT_PATH_DEPTH {
+        return;
     }
     match value {
-        Value::String(s) => try_extract_path_and_uri(s),
+        Value::String(s) => push_discovered_path_and_uri(s, out, seen_uris),
         Value::Object(map) => {
             for key in [
                 "workspaceFolderAbsoluteUri",
+                "workspace_folder_absolute_uri",
                 "workspaceUri",
+                "workspace_uri",
+                "gitRootUri",
+                "git_root_uri",
+                "folderUri",
+                "folder_uri",
                 "rootPath",
                 "path",
                 "directory",
@@ -2365,15 +2476,17 @@ fn find_first_path_and_uri(value: &Value, depth: usize) -> Option<(String, Strin
                 "workspacePath",
                 "gitRoot",
                 "uri",
-                "folderUri",
             ] {
-                if let Some(val) = map.get(key)
-                    && let Some(found) = find_first_path_and_uri(val, depth + 1)
-                {
-                    return Some(found);
+                if let Some(val) = map.get(key) {
+                    collect_paths_and_uris_recursive(val, depth + 1, out, seen_uris);
                 }
             }
             for key in [
+                "projectResources",
+                "project_resources",
+                "resources",
+                "gitFolder",
+                "git_folder",
                 "defaultEnvironment",
                 "environments",
                 "workspaces",
@@ -2382,25 +2495,61 @@ fn find_first_path_and_uri(value: &Value, depth: usize) -> Option<(String, Strin
                 "workspace",
                 "config",
                 "metadata",
+                "project",
             ] {
-                if let Some(val) = map.get(key)
-                    && let Some(found) = find_first_path_and_uri(val, depth + 1)
-                {
-                    return Some(found);
+                if let Some(val) = map.get(key) {
+                    collect_paths_and_uris_recursive(val, depth + 1, out, seen_uris);
                 }
             }
-            None
         }
-        Value::Array(arr) => arr
-            .iter()
-            .find_map(|item| find_first_path_and_uri(item, depth + 1)),
-        _ => None,
+        Value::Array(arr) => {
+            for item in arr {
+                collect_paths_and_uris_recursive(item, depth + 1, out, seen_uris);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_project_paths_and_uris(entry: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_uris = HashSet::new();
+
+    if let Some(map) = entry.as_object() {
+        for key in ["projectResources", "project_resources"] {
+            if let Some(val) = map.get(key) {
+                collect_from_project_resources(val, &mut out, &mut seen_uris);
+            }
+        }
+        if let Some(envs_val) = map.get("environments") {
+            let env_list = envs_val
+                .as_array()
+                .or_else(|| envs_val.get("environments").and_then(Value::as_array));
+            if let Some(envs) = env_list {
+                for env in envs {
+                    if let Some(resources) = env.get("resources") {
+                        collect_from_project_resources(resources, &mut out, &mut seen_uris);
+                    }
+                }
+            }
+        }
+    }
+
+    collect_paths_and_uris_recursive(entry, 0, &mut out, &mut seen_uris);
+    out
+}
+
+fn discovered_project_dedup_key(proj: &DiscoveredProject) -> String {
+    if !proj.id.is_empty() && proj.id != proj.path {
+        format!("id:{}", proj.id)
+    } else {
+        format!("uri:{}", proj.uri)
     }
 }
 
 pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
     let mut found: Vec<DiscoveredProject> = Vec::new();
-    let mut seen_uris: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
 
     let mut push_project = |fallback_id: Option<&str>, entry: &Value| {
         if entry
@@ -2411,33 +2560,40 @@ pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
         {
             return;
         }
-        let Some((path, uri)) = find_first_path_and_uri(entry, 0) else {
+        let pairs = collect_project_paths_and_uris(entry);
+        let Some((primary_path, primary_uri)) = pairs.first().cloned() else {
             return;
         };
-        let norm_uri = normalize_uri_key(&uri);
-        if !seen_uris.insert(norm_uri.clone()) {
-            return;
-        }
-        let id = ["id", "projectId"]
+        let explicit_id = ["id", "projectId", "project_id"]
             .into_iter()
             .find_map(|k| entry.get(k).and_then(Value::as_str))
             .or(fallback_id)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&path)
-            .to_owned();
+            .filter(|s| !s.is_empty());
+        let dedup_key = match explicit_id {
+            Some(id) => format!("id:{id}"),
+            None => format!("uri:{primary_uri}"),
+        };
+        if !seen_keys.insert(dedup_key) {
+            return;
+        }
+        let id = explicit_id.unwrap_or(&primary_path).to_owned();
         let name = ["name", "displayName", "title"]
             .into_iter()
             .find_map(|k| entry.get(k).and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| short_path_label(&path));
+            .unwrap_or_else(|| short_path_label(&primary_path));
+        let paths: Vec<String> = pairs.iter().map(|(p, _)| p.clone()).collect();
+        let uris: Vec<String> = pairs.into_iter().map(|(_, u)| u).collect();
         found.push(DiscoveredProject {
             id,
             name,
-            path,
-            uri: norm_uri,
+            path: primary_path,
+            uri: primary_uri,
+            paths,
+            uris,
         });
     };
 
@@ -2455,6 +2611,20 @@ pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
             }
         }
     }
+
+    let not_found_on_disk = response
+        .get("notFoundOnDisk")
+        .or_else(|| response.get("not_found_on_disk"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !not_found_on_disk
+        && let Some(single) = response.get("project")
+        && single.is_object()
+    {
+        had_entries = true;
+        push_project(None, single);
+    }
+
     if !had_entries && let Some(arr) = response.as_array() {
         for item in arr {
             push_project(None, item);
@@ -2463,40 +2633,183 @@ pub fn parse_discovered_projects(response: &Value) -> Vec<DiscoveredProject> {
     found
 }
 
-pub async fn list_discovered_projects(remote: &Remote) -> Vec<DiscoveredProject> {
-    let mut combined: Vec<DiscoveredProject> = Vec::new();
-    let mut seen_uris: HashSet<String> = HashSet::new();
-
-    for method in ["ListProjects", "ReadProjects", "GetWorkspaceInfos"] {
-        match timeout(Duration::from_secs(5), remote.unary(method, json!({}))).await {
-            Ok(Ok(resp)) => {
-                let parsed = parse_discovered_projects(&resp);
-                let top_keys: Vec<&str> = resp
-                    .as_object()
-                    .map(|m| m.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                crate::logging::info(&format!(
-                    "discover_projects method={method} parsed={} keys={top_keys:?}",
-                    parsed.len()
-                ));
-                for proj in parsed {
-                    if seen_uris.insert(proj.uri.clone()) {
-                        combined.push(proj);
-                    }
-                }
-                if !combined.is_empty() && method == "ListProjects" {
-                    break;
+pub fn backfill_workspace_paths_from_projects(
+    items: &mut [ConversationSummary],
+    projects: &[DiscoveredProject],
+) -> Vec<String> {
+    let mut project_map: HashMap<&str, (Vec<String>, Vec<String>)> = HashMap::new();
+    for proj in projects {
+        let mut uris = Vec::new();
+        let mut paths = Vec::new();
+        if !proj.uris.is_empty() && proj.uris.len() == proj.paths.len() {
+            for (u, p) in proj.uris.iter().zip(proj.paths.iter()) {
+                let norm = normalize_uri_key(u);
+                if !norm.is_empty() && !uris.contains(&norm) {
+                    uris.push(norm);
+                    paths.push(p.clone());
                 }
             }
-            Ok(Err(err)) => {
-                crate::logging::info(&format!("discover_projects method={method} err={err:#}"));
-            }
-            Err(_) => {
-                crate::logging::info(&format!("discover_projects method={method} timed out"));
-            }
+        } else if !proj.uri.is_empty() && !proj.path.is_empty() {
+            uris.push(normalize_uri_key(&proj.uri));
+            paths.push(proj.path.clone());
+        }
+        if !uris.is_empty() {
+            project_map.entry(proj.id.as_str()).or_insert((uris, paths));
         }
     }
-    combined
+
+    let mut unmatched_ids = Vec::new();
+    let mut seen_unmatched = HashSet::new();
+    for item in items {
+        if !item.workspace_uris.is_empty() {
+            continue;
+        }
+        let Some(ref pid) = item.project_id else {
+            continue;
+        };
+        if let Some((uris, paths)) = project_map.get(pid.as_str()) {
+            item.workspace_uris.extend(uris.iter().cloned());
+            item.workspace_paths.extend(paths.iter().cloned());
+        } else if let Some((path, uri)) = try_extract_path_and_uri(pid) {
+            item.workspace_uris.push(normalize_uri_key(&uri));
+            item.workspace_paths.push(path);
+        } else if seen_unmatched.insert(pid.clone()) {
+            unmatched_ids.push(pid.clone());
+        }
+    }
+    unmatched_ids
+}
+
+fn push_unique_discovered_projects(
+    combined: &mut Vec<DiscoveredProject>,
+    seen_keys: &mut HashSet<String>,
+    items: Vec<DiscoveredProject>,
+) -> usize {
+    let mut added = 0usize;
+    for proj in items {
+        let key = discovered_project_dedup_key(&proj);
+        if seen_keys.insert(key) {
+            combined.push(proj);
+            added += 1;
+        }
+    }
+    added
+}
+
+pub async fn list_discovered_projects_checked(remote: &Remote) -> DiscoveredProjectsFetch {
+    let mut combined: Vec<DiscoveredProject> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut any_rpc_ok = false;
+    let mut list_ids_count = 0usize;
+    let mut read_projects_parsed = 0usize;
+    let mut read_projects_failed = false;
+    let mut fallback_single_parsed = 0usize;
+    let mut ws_infos_parsed = 0usize;
+    let mut should_try_ws_infos = false;
+
+    match timeout(Duration::from_secs(5), remote.unary("ListProjects", json!({}))).await {
+        Ok(Ok(resp)) => {
+            any_rpc_ok = true;
+            let direct = parse_discovered_projects(&resp);
+            if !direct.is_empty() {
+                push_unique_discovered_projects(&mut combined, &mut seen_keys, direct);
+            } else {
+                let project_ids = extract_project_ids(&resp);
+                list_ids_count = project_ids.len();
+                if project_ids.is_empty() {
+                    should_try_ws_infos = true;
+                } else {
+                    let mut fallback_ids: Vec<String> = Vec::new();
+                    for chunk in project_ids.chunks(READ_PROJECTS_BATCH_SIZE) {
+                        match timeout(
+                            Duration::from_secs(6),
+                            remote.unary("ReadProjects", json!({ "ids": chunk })),
+                        )
+                        .await
+                        {
+                            Ok(Ok(batch_resp)) => {
+                                read_projects_parsed += push_unique_discovered_projects(
+                                    &mut combined,
+                                    &mut seen_keys,
+                                    parse_discovered_projects(&batch_resp),
+                                );
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                read_projects_failed = true;
+                                for pid in chunk {
+                                    if fallback_ids.len() >= READ_PROJECT_FALLBACK_MAX_IDS {
+                                        break;
+                                    }
+                                    fallback_ids.push(pid.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if !fallback_ids.is_empty() {
+                        for chunk in fallback_ids.chunks(READ_PROJECT_FALLBACK_CONCURRENCY) {
+                            let mut futs = Vec::with_capacity(chunk.len());
+                            for pid in chunk {
+                                futs.push(async move {
+                                    timeout(
+                                        Duration::from_secs(3),
+                                        remote.unary("ReadProject", json!({ "id": pid })),
+                                    )
+                                    .await
+                                });
+                            }
+                            for outcome in futures_join_small(futs).await {
+                                if let Ok(Ok(single_resp)) = outcome {
+                                    fallback_single_parsed += push_unique_discovered_projects(
+                                        &mut combined,
+                                        &mut seen_keys,
+                                        parse_discovered_projects(&single_resp),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if combined.is_empty() && read_projects_failed {
+                        should_try_ws_infos = true;
+                    }
+                }
+            }
+        }
+        Ok(Err(_)) | Err(_) => {
+            should_try_ws_infos = true;
+        }
+    }
+
+    if should_try_ws_infos
+        && let Ok(Ok(resp)) = timeout(
+            Duration::from_secs(5),
+            remote.unary("GetWorkspaceInfos", json!({})),
+        )
+        .await
+    {
+        any_rpc_ok = true;
+        ws_infos_parsed = push_unique_discovered_projects(
+            &mut combined,
+            &mut seen_keys,
+            parse_discovered_projects(&resp),
+        );
+    }
+
+    crate::logging::info(&format!(
+        "discover_projects ok={any_rpc_ok} list_ids={list_ids_count} read_projects={read_projects_parsed} fallback_single={fallback_single_parsed} ws_infos={ws_infos_parsed} total={}",
+        combined.len()
+    ));
+
+    DiscoveredProjectsFetch {
+        projects: combined,
+        succeeded: any_rpc_ok,
+    }
+}
+
+pub async fn list_discovered_projects(remote: &Remote) -> Vec<DiscoveredProject> {
+    list_discovered_projects_checked(remote).await.projects
 }
 
 fn normalize_product_run_state(raw: Option<&str>) -> String {
@@ -2730,6 +3043,25 @@ pub async fn list_conversations_hydrated(
     extra_known_ids: &[String],
     hydrate_from_disk: bool,
 ) -> Result<Vec<ConversationSummary>> {
+    let discovered_projects = list_discovered_projects(remote).await;
+    let fetched = list_conversations_hydrated_with_projects(
+        remote,
+        project,
+        extra_known_ids,
+        hydrate_from_disk,
+        &discovered_projects,
+    )
+    .await?;
+    Ok(fetched.items)
+}
+
+pub async fn list_conversations_hydrated_with_projects(
+    remote: &Remote,
+    project: Option<&str>,
+    extra_known_ids: &[String],
+    hydrate_from_disk: bool,
+    discovered_projects: &[DiscoveredProject],
+) -> Result<ConversationListFetch> {
     let project_uri = project
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -2753,19 +3085,22 @@ pub async fn list_conversations_hydrated(
         }
     };
 
+    let mut disk_ids: Vec<String> = Vec::new();
+    let mut hydrate_outcome = HydrateOutcome::Skipped;
+
     if hydrate_from_disk {
         let existing: HashSet<String> = response["trajectorySummaries"]
             .as_object()
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
 
-        let disk_ids = remote.list_disk_conversation_ids(50).await;
+        disk_ids = remote.list_disk_conversation_ids(200).await;
         let disk_count = disk_ids.len();
         let mut missing: Vec<String> = Vec::new();
         for id in product_items
             .iter()
             .map(|c| c.cascade_id.clone())
-            .chain(disk_ids)
+            .chain(disk_ids.iter().take(50).cloned())
             .chain(extra_known_ids.iter().cloned())
         {
             if !existing.contains(&id)
@@ -2814,6 +3149,11 @@ pub async fn list_conversations_hydrated(
                 response = refreshed;
             }
         }
+        hydrate_outcome = if !missing.is_empty() && loaded_count == 0 && first_load_err.is_some() {
+            HydrateOutcome::AllLoadsFailed
+        } else {
+            HydrateOutcome::Completed
+        };
         let final_traj_count = response["trajectorySummaries"]
             .as_object()
             .map_or(0, |m| m.len());
@@ -2822,17 +3162,11 @@ pub async fn list_conversations_hydrated(
             _ => String::new(),
         };
         crate::logging::info(&format!(
-            "hydrate_conversations initial_traj={initial_traj_count} product_list={} disk_ids={disk_count} attempted={} loaded={loaded_count} final_traj={final_traj_count}{err_note}",
+            "hydrate_conversations initial_traj={initial_traj_count} product_list={} disk_ids={disk_count} attempted={} loaded={loaded_count} final_traj={final_traj_count} outcome={hydrate_outcome:?}{err_note}",
             product_items.len(),
             missing.len(),
         ));
     }
-
-    let discovered_projects = list_discovered_projects(remote).await;
-    let project_map: std::collections::HashMap<String, (String, String)> = discovered_projects
-        .iter()
-        .map(|p| (p.id.clone(), (p.uri.clone(), p.path.clone())))
-        .collect();
 
     let traj_items = parse_conversations(&response, None);
     let mut merged = merge_conversation_summaries(traj_items, &product_items);
@@ -2863,22 +3197,16 @@ pub async fn list_conversations_hydrated(
             }
             item.swarm = Some(badge);
         }
-        if item.workspace_uris.is_empty()
-            && let Some(ref pid) = item.project_id
-        {
-            if let Some((uri, path)) = project_map.get(pid) {
-                item.workspace_uris.push(uri.clone());
-                item.workspace_paths.push(path.clone());
-            } else if let Some((path, uri)) = try_extract_path_and_uri(pid) {
-                item.workspace_uris.push(normalize_uri_key(&uri));
-                item.workspace_paths.push(path);
-            }
-        }
     }
+    let _ = backfill_workspace_paths_from_projects(&mut merged, discovered_projects);
     if let Some(ref target) = project_uri.as_deref().map(normalize_uri_key) {
         merged.retain(|item| item.workspace_uris.iter().any(|uri| uri == target));
     }
-    Ok(merged)
+    Ok(ConversationListFetch {
+        items: merged,
+        disk_ids,
+        hydrate_outcome,
+    })
 }
 
 async fn futures_join_small<F, T>(futs: Vec<F>) -> Vec<T>
@@ -9480,5 +9808,377 @@ mod tests {
                 "mergeAnnotations": true
             })
         );
+    }
+
+    #[test]
+    fn extract_project_ids_parses_deduplicates_and_caps() {
+        let mut raw_ids: Vec<Value> = vec![
+            json!(""),
+            json!("   "),
+            json!("p-1"),
+            json!(" p-1 "),
+            json!("p-2"),
+        ];
+        for idx in 0..250 {
+            raw_ids.push(json!(format!("extra-{idx}")));
+        }
+        let ids = extract_project_ids(&json!({ "projectIds": raw_ids }));
+        assert_eq!(ids.len(), MAX_DISCOVERED_PROJECT_IDS);
+        assert_eq!(ids[0], "p-1");
+        assert_eq!(ids[1], "p-2");
+
+        let snake = extract_project_ids(&json!({ "project_ids": ["a", "b", "a"] }));
+        assert_eq!(snake, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_discovered_projects_supports_ls_243_project_pb_and_single_read_project() {
+        let batch_resp = json!({
+            "projects": [
+                {
+                    "id": "e2598775-c38b-4c2d-af05-4c8d99605bc5",
+                    "name": "one-host-pilot",
+                    "projectResources": {
+                        "resources": [
+                            { "remoteResource": { "url": "https://github.com/org/repo" } },
+                            { "google3": { "forkType": "FORK_TYPE_PIPER" } },
+                            { "folderUri": "file:///programs/one-host-pilot" }
+                        ]
+                    },
+                    "environments": {
+                        "environments": [
+                            {
+                                "id": "env-1",
+                                "name": "default",
+                                "resources": {
+                                    "resources": [
+                                        {
+                                            "gitFolder": {
+                                                "folderUri": "file:///programs/one-host-pilot",
+                                                "defaultBranch": "main"
+                                            }
+                                        },
+                                        {
+                                            "gitFolder": {
+                                                "folderUri": "file:///programs/shared%20lib"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    "archived": false
+                },
+                {
+                    "id": "deep-env-only",
+                    "name": "DeepEnv",
+                    "environments": {
+                        "environments": [
+                            {
+                                "id": "env-deep",
+                                "resources": {
+                                    "resources": [
+                                        {
+                                            "gitFolder": {
+                                                "folderUri": "file:///home/dev/%E9%A1%B9%E7%9B%AE"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "id": "archived-proj",
+                    "name": "Archived",
+                    "archived": true,
+                    "projectResources": {
+                        "resources": [{ "folderUri": "file:///tmp/archived" }]
+                    }
+                }
+            ]
+        });
+
+        let parsed = parse_discovered_projects(&batch_resp);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "e2598775-c38b-4c2d-af05-4c8d99605bc5");
+        assert_eq!(parsed[0].name, "one-host-pilot");
+        assert_eq!(parsed[0].path, "/programs/one-host-pilot");
+        assert_eq!(
+            parsed[0].paths,
+            vec!["/programs/one-host-pilot", "/programs/shared lib"]
+        );
+        assert_eq!(parsed[1].id, "deep-env-only");
+        assert_eq!(parsed[1].path, "/home/dev/项目");
+
+        // Single ReadProjectResponse object support + notFoundOnDisk filtering
+        let single_ok = parse_discovered_projects(&json!({
+            "project": {
+                "id": "win-proj",
+                "name": "WinApp",
+                "projectResources": {
+                    "resources": [{ "folderUri": "file:///D:/code/win%20app" }]
+                }
+            },
+            "notFoundOnDisk": false
+        }));
+        assert_eq!(single_ok.len(), 1);
+        assert_eq!(single_ok[0].id, "win-proj");
+        assert_eq!(single_ok[0].path, "D:/code/win app");
+
+        let single_missing = parse_discovered_projects(&json!({
+            "project": {
+                "id": "gone-proj",
+                "projectResources": {
+                    "resources": [{ "folderUri": "file:///tmp/gone" }]
+                }
+            },
+            "notFoundOnDisk": true
+        }));
+        assert!(single_missing.is_empty());
+
+        // Deprecated GetWorkspaceInfos with only home/gemini dirs returns empty
+        let empty_ws = parse_discovered_projects(&json!({
+            "homeDirPath": "/root",
+            "homeDirUri": "file:///root",
+            "geminiDirUri": "file:///root/.gemini"
+        }));
+        assert!(empty_ws.is_empty());
+    }
+
+    #[test]
+    fn parse_discovered_projects_preserves_distinct_project_ids_for_same_path_and_backfills() {
+        let projects = parse_discovered_projects(&json!({
+            "projects": [
+                {
+                    "id": "proj-old",
+                    "name": "one-host-pilot",
+                    "projectResources": {
+                        "resources": [{ "folderUri": "file:///programs/one-host-pilot" }]
+                    }
+                },
+                {
+                    "id": "proj-new",
+                    "name": "one-host-pilot",
+                    "projectResources": {
+                        "resources": [
+                            { "folderUri": "file:///programs/one-host-pilot" },
+                            { "folderUri": "file:///programs/extra" }
+                        ]
+                    }
+                }
+            ]
+        }));
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].id, "proj-old");
+        assert_eq!(projects[1].id, "proj-new");
+
+        let mut convs = vec![
+            ConversationSummary {
+                cascade_id: "c1".into(),
+                title: "Old".into(),
+                step_count: 0,
+                status: "idle".into(),
+                created_at: None,
+                updated_at: None,
+                workspace_uris: vec![],
+                workspace_paths: vec![],
+                project_id: Some("proj-old".into()),
+                archived: false,
+                pinned: false,
+                swarm: None,
+            },
+            ConversationSummary {
+                cascade_id: "c2".into(),
+                title: "New".into(),
+                step_count: 0,
+                status: "idle".into(),
+                created_at: None,
+                updated_at: None,
+                workspace_uris: vec![],
+                workspace_paths: vec![],
+                project_id: Some("proj-new".into()),
+                archived: false,
+                pinned: false,
+                swarm: None,
+            },
+            ConversationSummary {
+                cascade_id: "c3".into(),
+                title: "Unknown".into(),
+                step_count: 0,
+                status: "idle".into(),
+                created_at: None,
+                updated_at: None,
+                workspace_uris: vec![],
+                workspace_paths: vec![],
+                project_id: Some("proj-unknown".into()),
+                archived: false,
+                pinned: false,
+                swarm: None,
+            },
+        ];
+
+        let unmatched = backfill_workspace_paths_from_projects(&mut convs, &projects);
+        assert_eq!(convs[0].workspace_paths, vec!["/programs/one-host-pilot"]);
+        assert_eq!(
+            convs[1].workspace_paths,
+            vec!["/programs/one-host-pilot", "/programs/extra"]
+        );
+        assert!(convs[2].workspace_paths.is_empty());
+        assert_eq!(unmatched, vec!["proj-unknown"]);
+    }
+
+    #[tokio::test]
+    async fn list_discovered_projects_checked_follows_ls_243_and_fallback_chains() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        async fn spawn_mock(
+            handler: impl Fn(&str, &Value) -> (&'static str, Value) + Send + Sync + 'static,
+        ) -> (
+            Remote,
+            Arc<StdMutex<Vec<(String, Value)>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let remote = Remote::for_test_rpc(format!("http://{}", listener.local_addr().unwrap()));
+            let seen: Arc<StdMutex<Vec<(String, Value)>>> = Arc::new(StdMutex::new(Vec::new()));
+            let seen_clone = seen.clone();
+            let handler = Arc::new(handler);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let method = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    let mut len = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    seen_clone.lock().unwrap().push((method.clone(), payload.clone()));
+                    let (status, reply) = handler(&method, &payload);
+                    let body = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            (remote, seen, server)
+        }
+
+        // 1. LS 2.43.0: ListProjects -> {"projectIds"} -> ReadProjects({"ids": [...]}) -> skips GetWorkspaceInfos
+        let (remote, seen, server) = spawn_mock(|method, payload| match method {
+            "ListProjects" => ("200 OK", json!({ "projectIds": ["p-a", "p-b"] })),
+            "ReadProjects" => {
+                assert_eq!(payload, &json!({ "ids": ["p-a", "p-b"] }));
+                (
+                    "200 OK",
+                    json!({
+                        "projects": [
+                            {
+                                "id": "p-a",
+                                "name": "alpha",
+                                "projectResources": { "resources": [{ "folderUri": "file:///programs/one-host-pilot" }] }
+                            },
+                            {
+                                "id": "p-b",
+                                "name": "alpha-dup-dir",
+                                "projectResources": { "resources": [{ "folderUri": "file:///programs/one-host-pilot" }] }
+                            }
+                        ]
+                    }),
+                )
+            }
+            other => panic!("unexpected RPC {other}"),
+        })
+        .await;
+        let fetched = list_discovered_projects_checked(&remote).await;
+        server.abort();
+        assert!(fetched.succeeded);
+        assert_eq!(fetched.projects.len(), 2);
+        let calls: Vec<String> = seen.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(calls, vec!["ListProjects", "ReadProjects"]);
+
+        // 2. ReadProjects RPC error -> falls back to ReadProject({"id": ...})
+        let (remote, seen, server) = spawn_mock(|method, payload| match method {
+            "ListProjects" => ("200 OK", json!({ "projectIds": ["p-1"] })),
+            "ReadProjects" => ("404 Not Found", json!({ "message": "unimplemented" })),
+            "ReadProject" => {
+                assert_eq!(payload, &json!({ "id": "p-1" }));
+                (
+                    "200 OK",
+                    json!({
+                        "project": {
+                            "id": "p-1",
+                            "name": "single",
+                            "environments": {
+                                "environments": [{
+                                    "resources": {
+                                        "resources": [{ "gitFolder": { "folderUri": "file:///srv/app" } }]
+                                    }
+                                }]
+                            }
+                        }
+                    }),
+                )
+            }
+            other => panic!("unexpected RPC {other}"),
+        })
+        .await;
+        let fetched = list_discovered_projects_checked(&remote).await;
+        server.abort();
+        assert!(fetched.succeeded);
+        assert_eq!(fetched.projects.len(), 1);
+        assert_eq!(fetched.projects[0].path, "/srv/app");
+        let calls: Vec<String> = seen.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(calls, vec!["ListProjects", "ReadProjects", "ReadProject"]);
+
+        // 3. Very old LS: ListProjects fails -> falls back directly to GetWorkspaceInfos (never calls ReadProjects({}))
+        let (remote, seen, server) = spawn_mock(|method, _payload| match method {
+            "ListProjects" => ("404 Not Found", json!({ "message": "unimplemented" })),
+            "GetWorkspaceInfos" => (
+                "200 OK",
+                json!({
+                    "workspaceInfos": [{ "workspaceUri": "file:///legacy/repo" }]
+                }),
+            ),
+            other => panic!("unexpected RPC {other}"),
+        })
+        .await;
+        let fetched = list_discovered_projects_checked(&remote).await;
+        server.abort();
+        assert!(fetched.succeeded);
+        assert_eq!(fetched.projects.len(), 1);
+        assert_eq!(fetched.projects[0].path, "/legacy/repo");
+        let calls: Vec<String> = seen.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(calls, vec!["ListProjects", "GetWorkspaceInfos"]);
     }
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildWorkspaceRootLabels,
+  collectUncoveredConversationPathSignature,
   formatWorkspaceDisplayPath,
   groupConversationsByWorkspace,
   legacyWorkspaceId,
@@ -267,4 +268,57 @@ test("multi-root workspace replace snapshots group distinct file paths per root"
   });
   assert.equal(singleTarget.length, 1);
   assert.equal(singleTarget[0].project, "/code/api");
+});
+
+test("collectUncoveredConversationPathSignature detects uncovered paths, ignores hidden/archived, and stays deterministic", () => {
+  const convs = [
+    { workspacePaths: ["/programs/one-host-pilot/"], archived: false },
+    { workspacePaths: ["/programs/other-repo", "/programs/one-host-pilot"], archived: false },
+    { workspacePaths: ["/programs/archived-only"], archived: true },
+  ];
+
+  // Empty workspaces -> surfaces both non-archived uncovered paths in sorted normalized order
+  const sigInitial = collectUncoveredConversationPathSignature([], convs);
+  assert.equal(sigInitial, "/programs/one-host-pilot\n/programs/other-repo");
+
+  // Reordered conversations and trailing slashes yield identical signature
+  const sigReordered = collectUncoveredConversationPathSignature(
+    [],
+    [
+      { workspacePaths: ["/programs/other-repo/"], archived: false },
+      { workspacePaths: ["/programs/one-host-pilot"], archived: false },
+    ],
+  );
+  assert.equal(sigReordered, sigInitial);
+
+  // Hidden project path is excluded so silent sync will not re-trigger forever
+  assert.equal(
+    collectUncoveredConversationPathSignature([], convs, ["/programs/other-repo/"]),
+    "/programs/one-host-pilot",
+  );
+
+  // Multi-dir workspace covering both paths clears the signature
+  const multiWs = normalizeWorkspace({
+    id: "ws-multi",
+    paths: ["/programs/one-host-pilot", "/programs/other-repo"],
+  });
+  assert.equal(collectUncoveredConversationPathSignature([multiWs], convs), "");
+
+  // Windows path case & separator normalization
+  const winWs = normalizeWorkspace({ id: "ws-win", paths: ["D:\\Code\\App"] });
+  assert.equal(
+    collectUncoveredConversationPathSignature(
+      [winWs],
+      [{ workspacePaths: ["d:/code/app/"], archived: false }],
+    ),
+    "",
+  );
+  assert.equal(
+    collectUncoveredConversationPathSignature(
+      [winWs],
+      [{ workspacePaths: ["D:\\Code\\NewRepo\\"], archived: false }],
+      ["d:/code/newrepo"],
+    ),
+    "",
+  );
 });

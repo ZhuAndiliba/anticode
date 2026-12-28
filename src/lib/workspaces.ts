@@ -785,3 +785,41 @@ export function suggestWorkspaceName(
   const names = ordered.slice(0, 3).map(workspacePathBasename).filter(Boolean);
   return names.length > 0 ? names.join(", ") : emptyFallback;
 }
+
+/**
+ * Returns a deterministic signature of normalized conversation workspace paths that are
+ * neither covered by any current workspace nor hidden in host settings (ignoring archived
+ * conversations). Returns an empty string when all active conversation paths are covered.
+ */
+export function collectUncoveredConversationPathSignature(
+  workspaces: readonly WorkspaceRecord[],
+  conversations: readonly { workspacePaths: readonly string[]; archived?: boolean }[],
+  hiddenPaths: readonly string[] = [],
+): string {
+  const coveredKeys = new Set<string>();
+  for (const ws of workspaces) {
+    for (const p of ws.paths) {
+      const key = normalizeWorkspacePathKey(p);
+      if (key) coveredKeys.add(key);
+    }
+    const primaryKey = normalizeWorkspacePathKey(ws.primaryPath);
+    if (primaryKey) coveredKeys.add(primaryKey);
+  }
+  for (const p of hiddenPaths) {
+    const key = normalizeWorkspacePathKey(p);
+    if (key) coveredKeys.add(key);
+  }
+
+  const uncovered = new Set<string>();
+  for (const conv of conversations) {
+    if (conv.archived) continue;
+    for (const p of conv.workspacePaths) {
+      const key = normalizeWorkspacePathKey(p);
+      if (key && !coveredKeys.has(key)) {
+        uncovered.add(key);
+      }
+    }
+  }
+  if (uncovered.size === 0) return "";
+  return [...uncovered].sort().join("\n");
+}

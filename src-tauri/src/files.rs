@@ -26,6 +26,70 @@ const MAX_SEARCH_LIMIT: usize = 5000;
 const MAX_PREVIEW_CHARS: usize = 300;
 const REMOTE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub const DEFAULT_HOST_DIR_LIMIT: usize = 1000;
+pub const MAX_HOST_DIR_LIMIT: usize = 2000;
+const MAX_HOST_DIR_PATH_BYTES: usize = 4096;
+const HOST_DIR_CMD_TIMEOUT: Duration = Duration::from_secs(12);
+const HOST_DIR_START_SENTINEL: &str = "\0__AGD_DIR_START__\0";
+
+pub const DIR_NOT_FOUND_PREFIX: &str = "DIR_NOT_FOUND:";
+pub const DIR_NOT_A_DIRECTORY_PREFIX: &str = "DIR_NOT_A_DIRECTORY:";
+pub const DIR_PERMISSION_DENIED_PREFIX: &str = "DIR_PERMISSION_DENIED:";
+
+/// Single-line POSIX `sh` script with zero single quotes (`'`) and zero double backslashes (`\\`),
+/// ensuring safe invocation via `shell_words::join` even when the remote login shell is
+/// `fish`, `csh`, or `tcsh`.
+const REMOTE_LIST_HOST_DIRS_SCRIPT: &str = concat!(
+    "CDPATH=; ",
+    "H=\"${HOME:-}\"; ",
+    "if [ -z \"$H\" ]; then H=$(cd 2>/dev/null && pwd -L 2>/dev/null || pwd); fi; ",
+    "if [ -z \"$H\" ]; then H=\"/\"; else H=$(cd -- \"$H\" 2>/dev/null && pwd -L 2>/dev/null || printf \"%s\" \"$H\"); fi; ",
+    "R=\"$1\"; INC=\"$2\"; LIM=\"$3\"; ",
+    "case \"$R\" in ",
+    "\"\"|\"~\") T=\"$H\" ;; ",
+    "\"~/\"*) Q=\"${R#??}\"; if [ \"$H\" = \"/\" ]; then T=\"/$Q\"; else T=\"$H/$Q\"; fi ;; ",
+    "*) T=\"$R\" ;; ",
+    "esac; ",
+    "if [ ! -e \"$T\" ] && [ ! -L \"$T\" ]; then ",
+    "P=\"$T\"; ",
+    "while [ -n \"$P\" ] && [ \"$P\" != \"/\" ]; do ",
+    "P=\"${P%/*}\"; [ -z \"$P\" ] && P=\"/\"; ",
+    "if [ -e \"$P\" ] || [ -L \"$P\" ]; then ",
+    "if [ -d \"$P\" ] && [ ! -x \"$P\" ]; then exit 22; fi; ",
+    "break; ",
+    "fi; ",
+    "done; ",
+    "exit 20; ",
+    "fi; ",
+    "if [ ! -d \"$T\" ]; then exit 21; fi; ",
+    "if [ ! -r \"$T\" ] || [ ! -x \"$T\" ]; then exit 22; fi; ",
+    "cd -- \"$T\" 2>/dev/null || exit 22; ",
+    "C=$(pwd -L 2>/dev/null || pwd); ",
+    "printf \"\\0__AGD_DIR_START__\\0H\\t%s\\0C\\t%s\\0\" \"$H\" \"$C\"; ",
+    "N=0; TR=0; ",
+    "for E in */; do ",
+    "M=\"${E%/}\"; ",
+    "[ -d \"$M\" ] || continue; ",
+    "if [ \"$N\" -ge \"$LIM\" ]; then TR=1; break; fi; ",
+    "N=$((N + 1)); ",
+    "if [ -L \"$M\" ]; then L=1; else L=0; fi; ",
+    "if [ -r \"$M\" ] && [ -x \"$M\" ]; then RD=1; else RD=0; fi; ",
+    "printf \"D\\t%s\\t%s\\t%s\\0\" \"$L\" \"$RD\" \"$M\"; ",
+    "done; ",
+    "if [ \"$INC\" = \"1\" ] && [ \"$TR\" = \"0\" ]; then ",
+    "for E in .[!.]*/ ..?*/; do ",
+    "M=\"${E%/}\"; ",
+    "[ -d \"$M\" ] || continue; ",
+    "if [ \"$N\" -ge \"$LIM\" ]; then TR=1; break; fi; ",
+    "N=$((N + 1)); ",
+    "if [ -L \"$M\" ]; then L=1; else L=0; fi; ",
+    "if [ -r \"$M\" ] && [ -x \"$M\" ]; then RD=1; else RD=0; fi; ",
+    "printf \"D\\t%s\\t%s\\t%s\\0\" \"$L\" \"$RD\" \"$M\"; ",
+    "done; ",
+    "fi; ",
+    "if [ \"$TR\" = \"1\" ]; then printf \"T\\t1\\0\"; fi"
+);
+
 pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -41,6 +105,29 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
 pub struct Entry {
     pub name: String,
     pub directory: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub readable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDirListing {
+    pub current_path: String,
+    pub home_path: String,
+    pub parent_path: Option<String>,
+    pub quick_roots: Vec<String>,
+    pub entries: Vec<HostDirEntry>,
+    pub truncated: bool,
+    pub total_returned: usize,
+    pub limit: usize,
 }
 
 #[derive(Debug)]
@@ -1957,6 +2044,582 @@ pub async fn open_in_external_editor(
     open_with_system_default(&fallback_path)
 }
 
+fn clamp_host_dir_limit(limit: Option<usize>) -> usize {
+    match limit {
+        None | Some(0) => DEFAULT_HOST_DIR_LIMIT,
+        Some(n) => n.min(MAX_HOST_DIR_LIMIT),
+    }
+}
+
+fn validate_raw_host_dir_input(path: Option<&str>) -> Result<String> {
+    let Some(raw) = path else {
+        return Ok(String::new());
+    };
+    ensure!(
+        raw.len() <= MAX_HOST_DIR_PATH_BYTES,
+        "目录路径过长（最多 {MAX_HOST_DIR_PATH_BYTES} 字节）。"
+    );
+    ensure!(
+        !raw.contains('\0') && !raw.chars().any(char::is_control),
+        "目录路径无效，不允许包含控制字符。"
+    );
+    Ok(raw.trim().to_owned())
+}
+
+fn collapse_posix_slashes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_slash = false;
+    for ch in input.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn prepare_remote_dir_arg(path: Option<&str>) -> Result<String> {
+    let trimmed = validate_raw_host_dir_input(path)?;
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed == "~" {
+        return Ok("~".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let collapsed = collapse_posix_slashes(&format!("/{rest}"));
+        if collapsed == "/" {
+            return Ok("~".to_owned());
+        }
+        return Ok(format!("~{collapsed}"));
+    }
+    if trimmed.starts_with('/') {
+        return Ok(collapse_posix_slashes(&trimmed));
+    }
+    bail!("WSL / SSH 目录路径必须以 / 或 ~ 开头。")
+}
+
+fn clean_posix_absolute_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.starts_with('/')
+            && !trimmed.contains('\0')
+            && !trimmed.contains('\u{FFFD}')
+            && !trimmed.chars().any(char::is_control)
+            && !trimmed.split('/').any(|seg| seg == ".."),
+        "远端返回的目录路径无效。"
+    );
+    Ok(collapse_posix_slashes(trimmed))
+}
+
+fn posix_parent_path(path: &str) -> Option<String> {
+    let cleaned = collapse_posix_slashes(path);
+    if cleaned.is_empty() || cleaned == "/" {
+        return None;
+    }
+    match cleaned.rsplit_once('/') {
+        Some(("", _)) => Some("/".to_owned()),
+        Some((parent, _)) => Some(parent.to_owned()),
+        None => None,
+    }
+}
+
+fn sort_host_dir_entries(entries: &mut [HostDirEntry]) {
+    entries.sort_unstable_by(|a, b| {
+        a.is_hidden
+            .cmp(&b.is_hidden)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn map_remote_dir_exit_error(code: u32, display_target: &str, stderr: &str) -> anyhow::Error {
+    let shown = if display_target.is_empty() {
+        "~"
+    } else {
+        display_target
+    };
+    match code {
+        20 => anyhow::anyhow!("{DIR_NOT_FOUND_PREFIX}远端目录不存在：{shown}"),
+        21 => anyhow::anyhow!(
+            "{DIR_NOT_A_DIRECTORY_PREFIX}该路径不是目录（或符号链接目标无效）：{shown}"
+        ),
+        22 => anyhow::anyhow!("{DIR_PERMISSION_DENIED_PREFIX}无权访问远端目录：{shown}"),
+        _ => {
+            let err = stderr.trim();
+            if err.is_empty() {
+                anyhow::anyhow!("读取远端目录失败（退出码 {code}）。")
+            } else {
+                anyhow::anyhow!("读取远端目录失败（退出码 {code}）：{err}")
+            }
+        }
+    }
+}
+
+fn parse_remote_dir_listing(stdout: &str, limit: usize) -> Result<HostDirListing> {
+    let (_, payload) = stdout
+        .split_once(HOST_DIR_START_SENTINEL)
+        .context("未能解析远端目录输出（缺少协议起始标记）。")?;
+
+    let mut raw_home: Option<&str> = None;
+    let mut raw_current: Option<&str> = None;
+    let mut raw_entries: Vec<(bool, bool, &str)> = Vec::new();
+    let mut truncated = false;
+
+    for record in payload.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut head = record.splitn(2, '\t');
+        let Some(tag) = head.next() else {
+            continue;
+        };
+        let rest = head.next().unwrap_or("");
+        match tag {
+            "H" => raw_home = Some(rest),
+            "C" => raw_current = Some(rest),
+            "T" => {
+                if rest == "1" {
+                    truncated = true;
+                }
+            }
+            "D" => {
+                let mut fields = record.splitn(4, '\t');
+                let _ = fields.next();
+                let Some(link_flag) = fields.next() else {
+                    continue;
+                };
+                let Some(readable_flag) = fields.next() else {
+                    continue;
+                };
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                raw_entries.push((link_flag == "1", readable_flag == "1", name));
+            }
+            _ => {}
+        }
+    }
+
+    let current_path = clean_posix_absolute_path(
+        raw_current.context("未能解析远端当前目录路径。")?,
+    )?;
+    let home_path = raw_home
+        .and_then(|h| clean_posix_absolute_path(h).ok())
+        .unwrap_or_else(|| "/".to_owned());
+    let parent_path = posix_parent_path(&current_path);
+
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for (is_symlink, readable, name) in raw_entries {
+        if !valid_name(name) || name.contains('\u{FFFD}') {
+            continue;
+        }
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        if entries.len() >= limit {
+            truncated = true;
+            break;
+        }
+        entries.push(HostDirEntry {
+            path: join_remote(&current_path, name),
+            is_hidden: name.starts_with('.'),
+            name: name.to_owned(),
+            is_symlink,
+            readable,
+        });
+    }
+
+    sort_host_dir_entries(&mut entries);
+    let total_returned = entries.len();
+
+    Ok(HostDirListing {
+        current_path,
+        home_path,
+        parent_path,
+        quick_roots: vec!["/".to_owned()],
+        entries,
+        truncated,
+        total_returned,
+        limit,
+    })
+}
+
+fn lexical_normalize_local_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => stack.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                }
+            }
+            Component::Normal(_) => stack.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn format_local_dir_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let normalized = raw.replace('/', "\\");
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let rest = &normalized[2..];
+            let trimmed_rest = rest.trim_end_matches('\\');
+            if trimmed_rest.is_empty() {
+                return format!("{drive}:\\");
+            }
+            return format!("{drive}:{trimmed_rest}");
+        }
+        if normalized.starts_with(r"\\") {
+            let trimmed = normalized.trim_end_matches('\\');
+            if trimmed.len() >= 2 {
+                return trimmed.to_owned();
+            }
+        }
+        normalized
+    }
+    #[cfg(not(windows))]
+    {
+        if raw.is_empty() {
+            "/".to_owned()
+        } else {
+            collapse_posix_slashes(&raw)
+        }
+    }
+}
+
+fn local_parent_path(current_path: &Path) -> Option<String> {
+    let parent = current_path.parent()?;
+    let formatted = format_local_dir_path(parent);
+    if formatted.is_empty() || formatted == format_local_dir_path(current_path) {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
+fn local_quick_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        for drive in b'A'..=b'Z' {
+            let root = format!("{}:\\", drive as char);
+            if Path::new(&root).exists() {
+                roots.push(root);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(r"C:\".to_owned());
+        }
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_owned()]
+    }
+}
+
+fn resolve_local_home_path() -> PathBuf {
+    let fallback = {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    };
+    let raw = std::env::home_dir()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(fallback);
+    lexical_normalize_local_path(&raw)
+}
+
+fn resolve_local_target_path(raw_trimmed: &str, home: &Path) -> Result<PathBuf> {
+    if raw_trimmed.is_empty() || raw_trimmed == "~" {
+        return Ok(home.to_path_buf());
+    }
+    if let Some(rest) = raw_trimmed
+        .strip_prefix("~/")
+        .or_else(|| raw_trimmed.strip_prefix("~\\"))
+    {
+        let sub = rest.trim_start_matches(['/', '\\']);
+        let joined = if sub.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(sub)
+        };
+        return Ok(lexical_normalize_local_path(&joined));
+    }
+
+    #[cfg(windows)]
+    {
+        let bytes = raw_trimmed.as_bytes();
+        let is_drive_only = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_drive_abs = is_windows_drive_path(raw_trimmed);
+        let is_unc = raw_trimmed.starts_with(r"\\") && raw_trimmed.len() > 2;
+        ensure!(
+            is_drive_only || is_drive_abs || is_unc,
+            "本机目录路径必须为绝对路径（如 C:\\Users\\me）或以 ~ 开头。"
+        );
+        let candidate = if is_drive_only {
+            format!("{}\\", raw_trimmed)
+        } else {
+            raw_trimmed.to_owned()
+        };
+        Ok(lexical_normalize_local_path(Path::new(&candidate)))
+    }
+    #[cfg(not(windows))]
+    {
+        ensure!(
+            raw_trimmed.starts_with('/'),
+            "本机目录路径必须以 / 或 ~ 开头。"
+        );
+        Ok(lexical_normalize_local_path(Path::new(raw_trimmed)))
+    }
+}
+
+fn is_local_dir_hidden(name: &str, entry: &std::fs::DirEntry) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if let Ok(meta) = entry.metadata() {
+            return (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+    }
+    false
+}
+
+fn list_local_directories_sync(
+    raw_path: Option<String>,
+    include_hidden: bool,
+    limit: usize,
+) -> Result<HostDirListing> {
+    let trimmed = validate_raw_host_dir_input(raw_path.as_deref())?;
+    let home_buf = resolve_local_home_path();
+    let home_path = format_local_dir_path(&home_buf);
+    let target_buf = resolve_local_target_path(&trimmed, &home_buf)?;
+    let display_target = format_local_dir_path(&target_buf);
+
+    match std::fs::metadata(&target_buf) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                bail!("{DIR_NOT_A_DIRECTORY_PREFIX}该路径不是目录：{display_target}");
+            }
+        }
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                bail!("{DIR_PERMISSION_DENIED_PREFIX}无权访问目录：{display_target}");
+            }
+            std::io::ErrorKind::NotADirectory => {
+                bail!("{DIR_NOT_A_DIRECTORY_PREFIX}该路径不是目录：{display_target}");
+            }
+            std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&target_buf) {
+                Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                    bail!(
+                        "{DIR_NOT_A_DIRECTORY_PREFIX}该路径不是目录（或符号链接目标无效）：{display_target}"
+                    );
+                }
+                Err(lerr) if lerr.kind() == std::io::ErrorKind::PermissionDenied => {
+                    bail!("{DIR_PERMISSION_DENIED_PREFIX}无权访问目录：{display_target}");
+                }
+                _ => {
+                    bail!("{DIR_NOT_FOUND_PREFIX}目录不存在：{display_target}");
+                }
+            },
+            _ => return Err(err).with_context(|| format!("读取目录信息失败：{display_target}")),
+        },
+    }
+
+    let read_dir = std::fs::read_dir(&target_buf).map_err(|err| match err.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("{DIR_PERMISSION_DENIED_PREFIX}无权访问目录：{display_target}")
+        }
+        std::io::ErrorKind::NotFound => {
+            anyhow::anyhow!("{DIR_NOT_FOUND_PREFIX}目录不存在：{display_target}")
+        }
+        std::io::ErrorKind::NotADirectory => {
+            anyhow::anyhow!("{DIR_NOT_A_DIRECTORY_PREFIX}该路径不是目录：{display_target}")
+        }
+        _ => anyhow::Error::new(err).context(format!("读取目录失败：{display_target}")),
+    })?;
+
+    let scan_cap = limit.saturating_mul(10).max(20_000);
+    let mut visible: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut hidden: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut scan_capped = false;
+
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            continue;
+        };
+        if !valid_name(name_str) || name_str.contains('\u{FFFD}') {
+            continue;
+        }
+        let is_hidden = is_local_dir_hidden(name_str, &entry);
+        if is_hidden && !include_hidden {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let child_path = target_buf.join(name_str);
+        let is_symlink = if ft.is_symlink() {
+            match std::fs::metadata(&child_path) {
+                Ok(meta) if meta.is_dir() => true,
+                _ => continue,
+            }
+        } else if ft.is_dir() {
+            false
+        } else {
+            continue;
+        };
+
+        if is_hidden {
+            if hidden.len() >= scan_cap {
+                scan_capped = true;
+                if visible.len() >= scan_cap {
+                    break;
+                }
+                continue;
+            }
+            hidden.push((name_str.to_owned(), child_path, is_symlink));
+        } else {
+            if visible.len() >= scan_cap {
+                scan_capped = true;
+                if !include_hidden || hidden.len() >= scan_cap {
+                    break;
+                }
+                continue;
+            }
+            visible.push((name_str.to_owned(), child_path, is_symlink));
+        }
+    }
+
+    let cmp_name = |a: &(String, PathBuf, bool), b: &(String, PathBuf, bool)| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    visible.sort_unstable_by(cmp_name);
+    hidden.sort_unstable_by(cmp_name);
+
+    let total_candidates = visible.len() + hidden.len();
+    let truncated = scan_capped || total_candidates > limit;
+
+    let mut entries = Vec::with_capacity(total_candidates.min(limit));
+    for (name, child_path, is_symlink) in visible.into_iter().take(limit) {
+        let readable = std::fs::read_dir(&child_path).is_ok();
+        entries.push(HostDirEntry {
+            path: format_local_dir_path(&child_path),
+            name,
+            is_symlink,
+            is_hidden: false,
+            readable,
+        });
+    }
+    if include_hidden && entries.len() < limit {
+        let remaining = limit - entries.len();
+        for (name, child_path, is_symlink) in hidden.into_iter().take(remaining) {
+            let readable = std::fs::read_dir(&child_path).is_ok();
+            entries.push(HostDirEntry {
+                path: format_local_dir_path(&child_path),
+                name,
+                is_symlink,
+                is_hidden: true,
+                readable,
+            });
+        }
+    }
+
+    let total_returned = entries.len();
+    let parent_path = local_parent_path(&target_buf);
+
+    Ok(HostDirListing {
+        current_path: display_target,
+        home_path,
+        parent_path,
+        quick_roots: local_quick_roots(),
+        entries,
+        truncated,
+        total_returned,
+        limit,
+    })
+}
+
+pub async fn list_host_directories(
+    target: &ResolvedTarget,
+    path: Option<&str>,
+    include_hidden: bool,
+    limit: Option<usize>,
+) -> Result<HostDirListing> {
+    let effective_limit = clamp_host_dir_limit(limit);
+    match &target.transport {
+        TargetTransport::Local => {
+            let owned_path = path.map(str::to_owned);
+            tokio::task::spawn_blocking(move || {
+                list_local_directories_sync(owned_path, include_hidden, effective_limit)
+            })
+            .await
+            .context("列举本机目录任务异常中断。")?
+        }
+        TargetTransport::Wsl { .. } | TargetTransport::Ssh(_) => {
+            let requested_arg = prepare_remote_dir_arg(path)?;
+            let include_hidden_flag = if include_hidden { "1" } else { "0" };
+            let limit_str = effective_limit.to_string();
+            let (code, stdout, stderr) = run_remote_shell(
+                &target.transport,
+                REMOTE_LIST_HOST_DIRS_SCRIPT,
+                &[&requested_arg, include_hidden_flag, &limit_str],
+                None,
+                HOST_DIR_CMD_TIMEOUT,
+            )
+            .await
+            .map_err(|err| ssh::wrap_preserving_host_key(err, "读取远端目录失败"))?;
+
+            if code != 0 {
+                return Err(map_remote_dir_exit_error(code, &requested_arg, &stderr));
+            }
+            parse_remote_dir_listing(&stdout, effective_limit)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2456,5 +3119,506 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn remote_dir_script_is_single_line_and_shell_safe() {
+        assert!(!REMOTE_LIST_HOST_DIRS_SCRIPT.contains('\n'));
+        assert!(!REMOTE_LIST_HOST_DIRS_SCRIPT.contains('\r'));
+        assert!(!REMOTE_LIST_HOST_DIRS_SCRIPT.contains('\''));
+        assert!(!REMOTE_LIST_HOST_DIRS_SCRIPT.contains("\\\\"));
+        assert!(REMOTE_LIST_HOST_DIRS_SCRIPT.starts_with("CDPATH=;"));
+    }
+
+    #[test]
+    fn parse_remote_dir_listing_discards_noise_and_filters_invalid_names() {
+        let noisy_stdout = concat!(
+            "Welcome to Ubuntu 24.04!\n.bashrc banner noise\n",
+            "\0__AGD_DIR_START__\0",
+            "H\t/home/alice/\0",
+            "C\t/home/alice//projects/\0",
+            "D\t0\t1\t-dash dir\0",
+            "D\t1\t1\t中文 项目\0",
+            "D\t0\t0\tlocked\0",
+            "D\t0\t1\t.hidden\0",
+            "D\t0\t1\t..dotdot\0",
+            "D\t0\t1\tbad\u{FFFD}utf8\0",
+            "D\t0\t1\tbad\tcontrol\0",
+            "D\t0\t1\tbad\nnewline\0",
+            "D\t0\t1\t..\0",
+            "D\t0\t1\t.\0",
+            "D\t0\t1\ta/b\0",
+            "D\t0\t1\tAlpha\0",
+        );
+
+        let listing = parse_remote_dir_listing(noisy_stdout, 1000).unwrap();
+        assert_eq!(listing.home_path, "/home/alice");
+        assert_eq!(listing.current_path, "/home/alice/projects");
+        assert_eq!(listing.parent_path.as_deref(), Some("/home/alice"));
+        assert_eq!(listing.quick_roots, vec!["/"]);
+        assert!(!listing.truncated);
+        assert_eq!(listing.limit, 1000);
+        assert_eq!(listing.total_returned, listing.entries.len());
+
+        // Visible sorted first (case-insensitive), then hidden sorted
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["-dash dir", "Alpha", "locked", "中文 项目", "..dotdot", ".hidden"]
+        );
+
+        let zh_entry = listing.entries.iter().find(|e| e.name == "中文 项目").unwrap();
+        assert_eq!(zh_entry.path, "/home/alice/projects/中文 项目");
+        assert!(zh_entry.is_symlink);
+        assert!(!zh_entry.is_hidden);
+        assert!(zh_entry.readable);
+
+        let locked = listing.entries.iter().find(|e| e.name == "locked").unwrap();
+        assert!(!locked.readable);
+
+        let hidden = listing.entries.iter().find(|e| e.name == ".hidden").unwrap();
+        assert!(hidden.is_hidden);
+
+        // Verify camelCase JSON contract matches frontend expectations
+        let json = serde_json::to_value(&listing).unwrap();
+        assert_eq!(json["currentPath"], "/home/alice/projects");
+        assert_eq!(json["homePath"], "/home/alice");
+        assert_eq!(json["parentPath"], "/home/alice");
+        assert_eq!(json["quickRoots"], json!(["/"]));
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["totalReturned"], 6);
+        assert_eq!(json["limit"], 1000);
+        assert_eq!(json["entries"][3]["isSymlink"], true);
+        assert_eq!(json["entries"][3]["isHidden"], false);
+        assert_eq!(json["entries"][3]["readable"], true);
+
+        // Missing sentinel fails cleanly
+        assert!(parse_remote_dir_listing("no sentinel here", 100).is_err());
+
+        // Root directory has parent_path = None
+        let root_stdout = "\0__AGD_DIR_START__\0H\t/root\0C\t/\0D\t0\t1\tetc\0";
+        let root_listing = parse_remote_dir_listing(root_stdout, 100).unwrap();
+        assert_eq!(root_listing.current_path, "/");
+        assert_eq!(root_listing.parent_path, None);
+        assert_eq!(root_listing.entries[0].path, "/etc");
+    }
+
+    #[test]
+    fn parse_remote_dir_listing_handles_truncation_and_exit_codes() {
+        let exact = concat!(
+            "\0__AGD_DIR_START__\0H\t/home/u\0C\t/home/u\0",
+            "D\t0\t1\ta\0D\t0\t1\tb\0"
+        );
+        let res_exact = parse_remote_dir_listing(exact, 2).unwrap();
+        assert!(!res_exact.truncated);
+        assert_eq!(res_exact.total_returned, 2);
+
+        let flagged = concat!(
+            "\0__AGD_DIR_START__\0H\t/home/u\0C\t/home/u\0",
+            "D\t0\t1\ta\0D\t0\t1\tb\0T\t1\0"
+        );
+        let res_flagged = parse_remote_dir_listing(flagged, 2).unwrap();
+        assert!(res_flagged.truncated);
+        assert_eq!(res_flagged.total_returned, 2);
+
+        // Extra entry beyond limit also marks truncated on Rust side
+        let overflow = concat!(
+            "\0__AGD_DIR_START__\0H\t/home/u\0C\t/home/u\0",
+            "D\t0\t1\ta\0D\t0\t1\tb\0D\t0\t1\tc\0"
+        );
+        let res_overflow = parse_remote_dir_listing(overflow, 2).unwrap();
+        assert!(res_overflow.truncated);
+        assert_eq!(res_overflow.total_returned, 2);
+
+        assert!(
+            map_remote_dir_exit_error(20, "/missing", "")
+                .to_string()
+                .starts_with(DIR_NOT_FOUND_PREFIX)
+        );
+        assert!(
+            map_remote_dir_exit_error(21, "/file.txt", "")
+                .to_string()
+                .starts_with(DIR_NOT_A_DIRECTORY_PREFIX)
+        );
+        assert!(
+            map_remote_dir_exit_error(22, "/root", "")
+                .to_string()
+                .starts_with(DIR_PERMISSION_DENIED_PREFIX)
+        );
+        assert!(
+            map_remote_dir_exit_error(1, "/x", "boom")
+                .to_string()
+                .contains("boom")
+        );
+    }
+
+    #[test]
+    fn host_dir_input_validation_rejects_injection_control_and_oversize_paths() {
+        assert_eq!(prepare_remote_dir_arg(None).unwrap(), "");
+        assert_eq!(prepare_remote_dir_arg(Some("  ")).unwrap(), "");
+        assert_eq!(prepare_remote_dir_arg(Some("~")).unwrap(), "~");
+        assert_eq!(prepare_remote_dir_arg(Some("~/")).unwrap(), "~");
+        assert_eq!(
+            prepare_remote_dir_arg(Some("~/work//app///")).unwrap(),
+            "~/work/app"
+        );
+        assert_eq!(
+            prepare_remote_dir_arg(Some("///var//log///")).unwrap(),
+            "/var/log"
+        );
+        assert_eq!(prepare_remote_dir_arg(Some("///")).unwrap(), "/");
+
+        assert_eq!(clamp_host_dir_limit(None), DEFAULT_HOST_DIR_LIMIT);
+        assert_eq!(clamp_host_dir_limit(Some(0)), DEFAULT_HOST_DIR_LIMIT);
+        assert_eq!(clamp_host_dir_limit(Some(50)), 50);
+        assert_eq!(clamp_host_dir_limit(Some(99_999)), MAX_HOST_DIR_LIMIT);
+
+        let too_long = format!("/{}", "a".repeat(MAX_HOST_DIR_PATH_BYTES));
+        for bad in [
+            "relative/dir",
+            "-rf",
+            "--exec=id",
+            "C:\\Users\\me",
+            "/bad\0null",
+            "/bad\nline",
+            "/bad\ttab",
+            too_long.as_str(),
+        ] {
+            assert!(
+                prepare_remote_dir_arg(Some(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_posix_script_runs_end_to_end_with_special_names_symlinks_truncation_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("agd-sh-dir-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("中文 空间")).unwrap();
+        std::fs::create_dir_all(root.join("-dash 'quoted' $HOME")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(root.join("..double_dot")).unwrap();
+        std::fs::create_dir_all(root.join("noexec/inside")).unwrap();
+        std::fs::write(root.join("plain.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(root.join("alpha"), root.join("link_to_alpha")).unwrap();
+        std::os::unix::fs::symlink(root.join("plain.txt"), root.join("link_to_file")).unwrap();
+        std::os::unix::fs::symlink(root.join("nonexistent"), root.join("dangling_link")).unwrap();
+
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            std::fs::set_permissions(root.join("noexec"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+
+        let run_script = |target_arg: &str, inc_hidden: &str, limit: &str| {
+            let cmd_str = build_sh_command(
+                REMOTE_LIST_HOST_DIRS_SCRIPT,
+                &[target_arg, inc_hidden, limit],
+            );
+            std::process::Command::new("sh")
+                .env("HOME", &root)
+                .env("CDPATH", "/tmp")
+                .args(["-c", &cmd_str])
+                .output()
+                .unwrap()
+        };
+
+        let root_str = root.to_string_lossy().into_owned();
+
+        // 1. Default ($HOME), hidden excluded
+        let out = run_script("", "0", "100");
+        assert_eq!(out.status.code(), Some(0));
+        let listing = parse_remote_dir_listing(&String::from_utf8_lossy(&out.stdout), 100).unwrap();
+        assert!(!listing.truncated);
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "-dash 'quoted' $HOME",
+                "alpha",
+                "link_to_alpha",
+                "noexec",
+                "中文 空间",
+            ]
+        );
+        assert!(
+            listing
+                .entries
+                .iter()
+                .find(|e| e.name == "link_to_alpha")
+                .unwrap()
+                .is_symlink
+        );
+        if !is_root {
+            assert!(
+                !listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == "noexec")
+                    .unwrap()
+                    .readable
+            );
+        }
+
+        // 2. Hidden included: .hidden_dir and ..double_dot appear, . and .. do not
+        let out_hidden = run_script("~", "1", "100");
+        assert_eq!(out_hidden.status.code(), Some(0));
+        let listing_hidden =
+            parse_remote_dir_listing(&String::from_utf8_lossy(&out_hidden.stdout), 100).unwrap();
+        assert!(!listing_hidden.truncated);
+        let hidden_names: Vec<&str> = listing_hidden
+            .entries
+            .iter()
+            .filter(|e| e.is_hidden)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(hidden_names, vec!["..double_dot", ".hidden_dir"]);
+
+        // 3. Exact limit vs limit + 1 truncation across visible + hidden loops
+        // There are 5 visible dirs and 2 hidden dirs (total 7).
+        let out_exact_visible = run_script(&root_str, "0", "5");
+        assert_eq!(out_exact_visible.status.code(), Some(0));
+        let exact_visible =
+            parse_remote_dir_listing(&String::from_utf8_lossy(&out_exact_visible.stdout), 5)
+                .unwrap();
+        assert!(!exact_visible.truncated);
+        assert_eq!(exact_visible.total_returned, 5);
+
+        // Same limit=5 with include_hidden=1: the 6th entry (first hidden dir) triggers truncation
+        let out_cross_trunc = run_script(&root_str, "1", "5");
+        assert_eq!(out_cross_trunc.status.code(), Some(0));
+        let cross_trunc =
+            parse_remote_dir_listing(&String::from_utf8_lossy(&out_cross_trunc.stdout), 5).unwrap();
+        assert!(cross_trunc.truncated);
+        assert_eq!(cross_trunc.total_returned, 5);
+
+        // Exact total 7 with include_hidden=1: NOT truncated
+        let out_exact_all = run_script(&root_str, "1", "7");
+        assert_eq!(out_exact_all.status.code(), Some(0));
+        let exact_all =
+            parse_remote_dir_listing(&String::from_utf8_lossy(&out_exact_all.stdout), 7).unwrap();
+        assert!(!exact_all.truncated);
+        assert_eq!(exact_all.total_returned, 7);
+
+        // 4. Entering symlink directory preserves logical path (pwd -L)
+        let out_sym = run_script("~/link_to_alpha", "0", "100");
+        assert_eq!(out_sym.status.code(), Some(0));
+        let sym_listing =
+            parse_remote_dir_listing(&String::from_utf8_lossy(&out_sym.stdout), 100).unwrap();
+        assert!(sym_listing.current_path.ends_with("/link_to_alpha"));
+
+        // 5. Semantic exit codes: 20 not found, 21 file & dangling symlink, 22 noexec & child under noexec
+        assert_eq!(
+            run_script(&format!("{root_str}/does_not_exist"), "0", "10")
+                .status
+                .code(),
+            Some(20)
+        );
+        assert_eq!(
+            run_script(&format!("{root_str}/plain.txt"), "0", "10")
+                .status
+                .code(),
+            Some(21)
+        );
+        assert_eq!(
+            run_script(&format!("{root_str}/dangling_link"), "0", "10")
+                .status
+                .code(),
+            Some(21)
+        );
+        if !is_root {
+            assert_eq!(
+                run_script(&format!("{root_str}/noexec"), "0", "10")
+                    .status
+                    .code(),
+                Some(22)
+            );
+            assert_eq!(
+                run_script(&format!("{root_str}/noexec/inside"), "0", "10")
+                    .status
+                    .code(),
+                Some(22)
+            );
+            std::fs::set_permissions(root.join("noexec"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_host_directories_local_supports_symlinks_hidden_truncation_and_permissions() {
+        let root =
+            std::env::temp_dir().join(format!("agd-local-dir-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        std::fs::create_dir_all(root.join("Alpha")).unwrap();
+        std::fs::create_dir_all(root.join(".secret")).unwrap();
+        std::fs::create_dir_all(root.join("noexec/child")).unwrap();
+        std::fs::write(root.join("note.txt"), "hi").unwrap();
+
+        #[cfg(unix)]
+        let is_root = unsafe { libc::geteuid() == 0 };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink(root.join("beta"), root.join("beta_link")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing"), root.join("broken_link")).unwrap();
+            if !is_root {
+                std::fs::set_permissions(
+                    root.join("noexec"),
+                    std::fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
+        }
+
+        let target = ResolvedTarget {
+            host: ssh::local_host(),
+            transport: TargetTransport::Local,
+        };
+        let root_str = format_local_dir_path(&lexical_normalize_local_path(&root));
+
+        // 1. Visible only
+        let listing = list_host_directories(&target, Some(&root_str), false, Some(100))
+            .await
+            .unwrap();
+        assert_eq!(listing.current_path, root_str);
+        assert!(!listing.quick_roots.is_empty());
+        assert!(!listing.truncated);
+        assert!(listing.entries.iter().all(|e| !e.is_hidden));
+        assert!(listing.entries.iter().any(|e| e.name == "Alpha"));
+        assert!(listing.entries.iter().any(|e| e.name == "beta"));
+        assert!(!listing.entries.iter().any(|e| e.name == "note.txt"));
+
+        #[cfg(unix)]
+        {
+            let link = listing
+                .entries
+                .iter()
+                .find(|e| e.name == "beta_link")
+                .unwrap();
+            assert!(link.is_symlink);
+            assert!(link.readable);
+            assert!(!listing.entries.iter().any(|e| e.name == "broken_link"));
+
+            // Lexical normalization preserves symlink path without calling canonicalize
+            let link_path = format!("{root_str}/beta_link");
+            let inside_link = list_host_directories(&target, Some(&link_path), false, Some(100))
+                .await
+                .unwrap();
+            assert_eq!(inside_link.current_path, link_path);
+            assert_eq!(inside_link.parent_path.as_deref(), Some(root_str.as_str()));
+
+            // Dangling symlink returns DIR_NOT_A_DIRECTORY
+            let dangling_err = list_host_directories(
+                &target,
+                Some(&format!("{root_str}/broken_link")),
+                false,
+                Some(10),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(dangling_err.starts_with(DIR_NOT_A_DIRECTORY_PREFIX));
+
+            // Permission denied on dir and on child under noexec parent
+            if !is_root {
+                assert!(
+                    !listing
+                        .entries
+                        .iter()
+                        .find(|e| e.name == "noexec")
+                        .unwrap()
+                        .readable
+                );
+                let perm_err = list_host_directories(
+                    &target,
+                    Some(&format!("{root_str}/noexec")),
+                    false,
+                    Some(10),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(perm_err.starts_with(DIR_PERMISSION_DENIED_PREFIX));
+
+                let parent_perm_err = list_host_directories(
+                    &target,
+                    Some(&format!("{root_str}/noexec/child")),
+                    false,
+                    Some(10),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(parent_perm_err.starts_with(DIR_PERMISSION_DENIED_PREFIX));
+            }
+        }
+
+        // 2. Include hidden & truncation check
+        let with_hidden = list_host_directories(&target, Some(&root_str), true, Some(100))
+            .await
+            .unwrap();
+        assert!(!with_hidden.truncated);
+        assert!(
+            with_hidden
+                .entries
+                .iter()
+                .any(|e| e.name == ".secret" && e.is_hidden)
+        );
+
+        let capped = list_host_directories(&target, Some(&root_str), true, Some(2))
+            .await
+            .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.total_returned, 2);
+        assert_eq!(capped.entries.len(), 2);
+        assert!(capped.entries.iter().all(|e| !e.is_hidden));
+
+        // 3. Not found & file errors
+        let missing_err = list_host_directories(
+            &target,
+            Some(&format!("{root_str}/definitely_missing")),
+            false,
+            Some(10),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(missing_err.starts_with(DIR_NOT_FOUND_PREFIX));
+
+        let file_err = list_host_directories(
+            &target,
+            Some(&format!("{root_str}/note.txt")),
+            false,
+            Some(10),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(file_err.starts_with(DIR_NOT_A_DIRECTORY_PREFIX));
+
+        // 4. Reject control characters and relative paths
+        assert!(
+            list_host_directories(&target, Some("relative/path"), false, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            list_host_directories(&target, Some("/bad\0path"), false, None)
+                .await
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        if !is_root {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("noexec"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

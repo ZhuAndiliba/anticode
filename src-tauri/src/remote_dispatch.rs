@@ -137,6 +137,16 @@ async fn dispatch_inner(
         "unhide_project" => to_json(unhide_project(app.clone(), state, arg(args, "host")?, arg(args, "path")?).await),
         "list_host_projects" => to_json(list_host_projects(state, arg(args, "host")?).await),
         "list_host_workspaces" => to_json(list_host_workspaces(state, arg(args, "host")?).await),
+        "list_host_directories" => to_json(
+            list_host_directories(
+                state,
+                arg(args, "host")?,
+                opt_arg(args, "path")?,
+                opt_arg(args, "includeHidden")?,
+                opt_arg(args, "limit")?,
+            )
+            .await,
+        ),
         "create_workspace" => to_json(
             create_workspace(
                 app.clone(),
@@ -1111,6 +1121,7 @@ mod tests {
             "ls_status",
             "ls_fetch_official_releases",
             "read_project_file_binary",
+            "list_host_directories",
             "set_conversation_approval_policy",
             "browser_runtime_status",
             "browser_runtime_install",

@@ -8,11 +8,13 @@ import {
   Trash2,
   X,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { Portal } from "solid-js/web";
 import type { Host, Workspace } from "../types";
 import { messages as t } from "../locales/zh-CN";
+import { isRemoteWorkspaceConnected } from "../lib/backend";
 import { isNativeDialogAvailable, pickLocalDirectories } from "../lib/nativeDialog";
+import { resolveInitialBrowsePath } from "../lib/remoteDirPicker";
 import {
   addWorkspaceDir,
   createWorkspace,
@@ -33,6 +35,7 @@ import {
   workspacePathBasename,
   type ExistingProjectOption,
 } from "../lib/workspaces";
+import { RemoteDirPickerModal } from "./RemoteDirPickerModal";
 import { Button, ICON_SIZE, IconButton, Input, ModalShell, Pill } from "./ui";
 import "./WorkspaceModal.css";
 
@@ -43,6 +46,7 @@ export type WorkspaceModalMode =
 export type WorkspaceModalProps = {
   mode: WorkspaceModalMode | null;
   existingWorkspaces?: Workspace[];
+  runWithHostKeyRetry?: <T>(action: () => Promise<T>) => Promise<T>;
   onClose: () => void;
   onCreated?: (host: string, workspace: Workspace) => void | Promise<void>;
   onUpdated?: (host: string, workspace: Workspace) => void | Promise<void>;
@@ -68,13 +72,23 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
   const [triedSubmit, setTriedSubmit] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [browsingDir, setBrowsingDir] = createSignal(false);
+  const [remotePickerOpen, setRemotePickerOpen] = createSignal(false);
   const [error, setError] = createSignal("");
 
   const nativeDialogAvailable = isNativeDialogAvailable();
   const isLocked = () => busy() || browsingDir();
   const isLocalHost = () => props.mode?.host.kind === "local" || props.mode?.host.alias === "local";
-  const canPickLocal = () => isLocalHost() && nativeDialogAvailable;
+  const canPickLocal = () =>
+    isLocalHost() && nativeDialogAvailable && !isRemoteWorkspaceConnected();
+  const canBrowseRemote = () => Boolean(props.mode) && !canPickLocal();
+  const hasAnyPicker = () => canPickLocal() || canBrowseRemote();
   const fileManagerName = t.dialog.fileManagerName();
+  const remoteBrowseLabel = createMemo(() => {
+    const kind = props.mode?.host.kind;
+    if (kind === "wsl") return t.dialog.workspaceBrowseWsl;
+    if (kind === "local") return t.dialog.workspaceBrowseRemoteHost;
+    return t.dialog.workspaceBrowseRemote;
+  });
 
   let nameInputRef: HTMLInputElement | undefined;
   let manualInputRef: HTMLInputElement | undefined;
@@ -99,6 +113,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       setError("");
       setBusy(false);
       setBrowsingDir(false);
+      setRemotePickerOpen(false);
       setTriedSubmit(false);
       setProjectsMenuOpen(false);
       setManualInput("");
@@ -106,8 +121,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       return;
     }
 
-    const hostSupportsPicker =
-      (mode.host.kind === "local" || mode.host.alias === "local") && nativeDialogAvailable;
+    const hostSupportsPicker = untrack(hasAnyPicker);
 
     if (mode.kind === "create") {
       modalGeneration++;
@@ -122,6 +136,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       setManualInput("");
       setManualOpen(!hostSupportsPicker);
       setProjectsMenuOpen(false);
+      setRemotePickerOpen(false);
       setTriedSubmit(false);
       setError("");
       setBusy(false);
@@ -133,6 +148,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
         browseToken++;
         lastManagedWorkspaceId = wsIdentity;
         setBrowsingDir(false);
+        setRemotePickerOpen(false);
         setManualInput("");
         setProjectsMenuOpen(false);
         setTriedSubmit(false);
@@ -183,7 +199,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     suggestWorkspaceName(createPaths(), activePrimaryPath(), t.dialog.workspaceNameHint),
   );
 
-  const showManualInput = () => !canPickLocal() || manualOpen();
+  const showManualInput = () => !hasAnyPicker() || manualOpen();
 
   function computePickerPosition() {
     if (!projectsBtnRef) return;
@@ -319,6 +335,24 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       return;
     }
     if (picked.length === 0) return;
+
+    if (mode.kind === "create") {
+      addCreatePathsLocal(picked);
+    } else {
+      await addManagePathsRemote(picked);
+    }
+  }
+
+  function handleOpenRemotePicker() {
+    if (!canBrowseRemote() || isLocked()) return;
+    setProjectsMenuOpen(false);
+    setRemotePickerOpen(true);
+  }
+
+  async function handleConfirmRemotePicked(picked: string[]) {
+    const mode = props.mode;
+    setRemotePickerOpen(false);
+    if (!mode || picked.length === 0) return;
 
     if (mode.kind === "create") {
       addCreatePathsLocal(picked);
@@ -558,7 +592,9 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                   ? t.dialog.workspaceFoldersRequired
                   : canPickLocal()
                     ? t.dialog.workspaceFoldersEmptyLocal(fileManagerName)
-                    : t.dialog.workspaceFoldersEmptyRemote}
+                    : canBrowseRemote()
+                      ? t.dialog.workspaceFoldersEmptyRemoteBrowse(remoteBrowseLabel())
+                      : t.dialog.workspaceFoldersEmptyRemote}
               </div>
             }
           >
@@ -654,7 +690,21 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
               <FolderOpen size={ICON_SIZE.sm} />
               {t.dialog.workspaceAddFromFileManager(fileManagerName)}
             </Button>
+          </Show>
 
+          <Show when={canBrowseRemote()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={isLocked()}
+              onClick={handleOpenRemotePicker}
+            >
+              <FolderOpen size={ICON_SIZE.sm} />
+              {remoteBrowseLabel()}
+            </Button>
+          </Show>
+
+          <Show when={hasAnyPicker()}>
             <Button
               size="sm"
               variant="ghost"
@@ -761,15 +811,16 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
   };
 
   return (
+    <>
     <ModalShell
       open={Boolean(props.mode)}
       size="md"
       modalClass="ag-ws-modal"
       bodyClass="ag-ws-modal-body"
-      closeOnBackdrop={!isLocked()}
-      closeOnEscape={!isLocked() && !projectsMenuOpen()}
+      closeOnBackdrop={!isLocked() && !remotePickerOpen()}
+      closeOnEscape={!isLocked() && !projectsMenuOpen() && !remotePickerOpen()}
       onClose={() => {
-        if (!isLocked()) props.onClose();
+        if (!isLocked() && !remotePickerOpen()) props.onClose();
       }}
       initialFocusRef={() => {
         const mode = props.mode;
@@ -928,5 +979,25 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
         )}
       </Show>
     </ModalShell>
+
+    <RemoteDirPickerModal
+      open={Boolean(props.mode) && remotePickerOpen()}
+      host={props.mode?.host ?? null}
+      existingPaths={activePaths()}
+      initialPath={resolveInitialBrowsePath(
+        manualInput(),
+        activePrimaryPath(),
+        props.mode?.host.kind,
+      )}
+      runWithHostKeyRetry={props.runWithHostKeyRetry}
+      onClose={() => setRemotePickerOpen(false)}
+      onSwitchToManual={() => {
+        setRemotePickerOpen(false);
+        setManualOpen(true);
+        queueMicrotask(() => manualInputRef?.focus());
+      }}
+      onConfirm={handleConfirmRemotePicked}
+    />
+    </>
   );
 }
