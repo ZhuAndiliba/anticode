@@ -57,6 +57,10 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const SUGGESTION_BOUNDARY_CLASS = "[\\s,，;；:：。！？、]";
+const SUGGESTION_JOIN_SEP_RE = /^[,，;；:：、]$/;
+const SUGGESTION_SPACE_RE = /^[ \t]$/;
+
 /**
  * Checks whether the composer draft already contains the given suggestion
  * as a line or cleanly delimited clause (avoiding false positives like matching
@@ -76,9 +80,194 @@ export function draftContainsSuggestion(draft: string, suggestion: string): bool
 
   const normalizedDraft = normalizeSuggestionText(draft);
   const boundaryRe = new RegExp(
-    `(?:^|[\\s,，;；:：。！？、])${escapeRegExp(needle)}(?:$|[\\s,，;；:：。！？、])`,
+    `(?:^|${SUGGESTION_BOUNDARY_CLASS})${escapeRegExp(needle)}(?:$|${SUGGESTION_BOUNDARY_CLASS})`,
   );
   return boundaryRe.test(normalizedDraft);
+}
+
+function mergeDraftRanges(
+  ranges: readonly { start: number; end: number }[],
+): { start: number; end: number }[] {
+  const sorted = ranges
+    .filter((range) => range.end > range.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const range of sorted) {
+    const prev = merged.at(-1);
+    if (prev && range.start <= prev.end) {
+      prev.end = Math.max(prev.end, range.end);
+    } else {
+      merged.push({ start: range.start, end: range.end });
+    }
+  }
+  return merged;
+}
+
+function findInlineSuggestionRanges(
+  text: string,
+  needle: string,
+  offset: number,
+): { start: number; end: number }[] {
+  const needlePattern = needle.split(" ").map(escapeRegExp).join("\\s+");
+  const inlineRe = new RegExp(
+    `(?:^|${SUGGESTION_BOUNDARY_CLASS})(${needlePattern})(?=$|${SUGGESTION_BOUNDARY_CLASS})`,
+    "g",
+  );
+  const ranges: { start: number; end: number }[] = [];
+  for (let match = inlineRe.exec(text); match !== null; match = inlineRe.exec(text)) {
+    const full = match[0];
+    const core = match[1];
+    const coreStart = match.index + full.length - core.length;
+    const coreEnd = coreStart + core.length;
+
+    let leftSpacesStart = coreStart;
+    while (leftSpacesStart > 0 && SUGGESTION_SPACE_RE.test(text[leftSpacesStart - 1])) {
+      leftSpacesStart--;
+    }
+    const hasLeftSep =
+      leftSpacesStart > 0 && SUGGESTION_JOIN_SEP_RE.test(text[leftSpacesStart - 1]);
+    const leftSepStart = hasLeftSep ? leftSpacesStart - 1 : leftSpacesStart;
+
+    let rightSpacesEnd = coreEnd;
+    while (rightSpacesEnd < text.length && SUGGESTION_SPACE_RE.test(text[rightSpacesEnd])) {
+      rightSpacesEnd++;
+    }
+    const hasRightSep =
+      rightSpacesEnd < text.length && SUGGESTION_JOIN_SEP_RE.test(text[rightSpacesEnd]);
+    let rightSepEnd = hasRightSep ? rightSpacesEnd + 1 : rightSpacesEnd;
+    if (hasRightSep) {
+      while (rightSepEnd < text.length && SUGGESTION_SPACE_RE.test(text[rightSepEnd])) {
+        rightSepEnd++;
+      }
+    }
+
+    const leftAtLineStart = leftSpacesStart === 0 || text[leftSpacesStart - 1] === "\n" || text[leftSpacesStart - 1] === "\r";
+    const rightAtLineEnd = rightSpacesEnd === text.length || text[rightSpacesEnd] === "\n" || text[rightSpacesEnd] === "\r";
+    const rightSepAtLineEnd = rightSepEnd === text.length || text[rightSepEnd] === "\n" || text[rightSepEnd] === "\r";
+
+    let start = coreStart;
+    let end = coreEnd;
+    if (hasRightSep) {
+      start = leftAtLineStart || (rightSepAtLineEnd && !hasLeftSep) ? leftSpacesStart : coreStart;
+      end = rightSepEnd;
+    } else if (hasLeftSep) {
+      start = leftSepStart;
+      end = rightSpacesEnd;
+    } else if (rightSpacesEnd > coreEnd && !rightAtLineEnd && !/[。！？]/.test(text[rightSpacesEnd])) {
+      start = leftAtLineStart ? leftSpacesStart : coreStart;
+      end = rightSpacesEnd;
+    } else if (leftSpacesStart < coreStart) {
+      start = leftSpacesStart;
+      end = rightAtLineEnd ? rightSpacesEnd : coreEnd;
+    } else if (rightSpacesEnd > coreEnd) {
+      end = rightSpacesEnd;
+    }
+
+    if (
+      start > 0 &&
+      text[start - 1] === "\n" &&
+      end < text.length &&
+      (text[end] === "\n" || text[end] === "\r")
+    ) {
+      end += text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1;
+    }
+    ranges.push({ start: offset + start, end: offset + end });
+  }
+  return ranges;
+}
+
+/**
+ * Returns sorted, non-overlapping character ranges to remove every matching
+ * occurrence of `suggestion` from `draft` while preserving surrounding text.
+ */
+export function findReplySuggestionRemovalRanges(
+  draft: string,
+  suggestion: string,
+): { start: number; end: number }[] {
+  const needle = normalizeSuggestionText(suggestion);
+  if (!needle || !draft.trim()) return [];
+
+  const lines: { start: number; end: number; newlineEnd: number }[] = [];
+  let cursor = 0;
+  while (cursor <= draft.length) {
+    const lf = draft.indexOf("\n", cursor);
+    if (lf === -1) {
+      lines.push({ start: cursor, end: draft.length, newlineEnd: draft.length });
+      break;
+    }
+    const end = lf > cursor && draft[lf - 1] === "\r" ? lf - 1 : lf;
+    lines.push({ start: cursor, end, newlineEnd: lf + 1 });
+    cursor = lf + 1;
+  }
+
+  const matchedLines = new Set<number>();
+  for (let i = 0; i < lines.length; i++) {
+    if (normalizeSuggestionText(draft.slice(lines[i].start, lines[i].end)) === needle) {
+      matchedLines.add(i);
+    }
+  }
+  if (matchedLines.size === lines.length) {
+    return [{ start: 0, end: draft.length }];
+  }
+
+  const ranges: { start: number; end: number }[] = [];
+  if (matchedLines.size === 0) {
+    ranges.push(...findInlineSuggestionRanges(draft, needle, 0));
+  } else {
+    let i = 0;
+    while (i < lines.length) {
+      if (!matchedLines.has(i)) {
+        i++;
+        continue;
+      }
+      const first = i;
+      while (i + 1 < lines.length && matchedLines.has(i + 1)) i++;
+      const last = i;
+      if (last < lines.length - 1) {
+        ranges.push({ start: lines[first].start, end: lines[last].newlineEnd });
+      } else {
+        ranges.push({ start: lines[first - 1].end, end: lines[last].end });
+      }
+      i++;
+    }
+
+    // Also match any remaining inline occurrences inside unmatched line runs.
+    let segStart: number | null = null;
+    for (let j = 0; j <= lines.length; j++) {
+      const unmatched = j < lines.length && !matchedLines.has(j);
+      if (unmatched && segStart === null) {
+        segStart = lines[j].start;
+      } else if (!unmatched && segStart !== null) {
+        const segEnd = lines[j - 1].end;
+        ranges.push(...findInlineSuggestionRanges(draft.slice(segStart, segEnd), needle, segStart));
+        segStart = null;
+      }
+    }
+  }
+
+  return mergeDraftRanges(ranges);
+}
+
+/**
+ * Removes every matching occurrence of a reply suggestion from the draft
+ * without leaving orphan delimiters or extra blank lines behind.
+ */
+export function removeReplySuggestion(
+  draft: string,
+  suggestion: string,
+): { nextDraft: string; removed: boolean } {
+  const ranges = findReplySuggestionRemovalRanges(draft, suggestion);
+  if (ranges.length === 0) {
+    return { nextDraft: draft, removed: false };
+  }
+  let nextDraft = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    nextDraft += draft.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  nextDraft += draft.slice(cursor);
+  return { nextDraft, removed: true };
 }
 
 /**

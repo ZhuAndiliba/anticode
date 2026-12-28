@@ -3992,7 +3992,7 @@ export function ChatComposer(props: ChatComposerProps): JSX.Element {
                   class="chat-composer-reply-chip"
                   classList={{ "is-selected": isAdded() }}
                   aria-pressed={isAdded()}
-                  title={isAdded() ? `${suggestion}（已填入输入框）` : copy.followUpHint(suggestion)}
+                  title={isAdded() ? `${suggestion}（已填入输入框，点击移除）` : copy.followUpHint(suggestion)}
                   disabled={props.disabled}
                   onClick={() => {
                     props.onSelectReplySuggestion?.(suggestion, "fill");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendDraftPart, moveDraftTag, orderedDraftText, queuedComposerDraft, sliceDraftParts, updateDraftText, updateQueuedDraft } from "./composerDraft.ts";
+import { appendDraftPart, moveDraftTag, orderedDraftText, queuedComposerDraft, removeDraftRanges, sliceDraftParts, updateDraftText, updateQueuedDraft } from "./composerDraft.ts";
 import { composerDraftFromMessageEdit, removeFailedComposerDraft, snapshotComposerDraft, takeFailedComposerDraft, withComposerDraftRecovery } from "./composerDraft.ts";
 
 const emptyDraft = { rawText: "", images: [], quotes: [], pastedBlocks: [] };
@@ -56,6 +56,40 @@ test("programmatic prompt edits preserve every inline chip and its attachment da
   }
   assert.equal(appended.rawText, draft.rawText.trimEnd() + "\n\nnew text");
   assert.equal(replaced.rawText, "@file [Image #1] [Quote #1] [Paste #1] new prompt");
+});
+
+test("removeDraftRanges removes text spans while keeping surrounding inline chips intact", () => {
+  const image = { kind: "image", id: "img-1", text: "[Image #1]" };
+  const file = { kind: "file", id: "file-1", text: "@src/main.tsx" };
+  const original = {
+    version: 1,
+    revision: 4,
+    parts: [
+      { kind: "text", text: "方案 A\n看下 " },
+      file,
+      { kind: "text", text: " 方案 B\n" },
+      image,
+    ],
+    selection: { start: 0, end: 0 },
+  };
+  const draft = {
+    ...emptyDraft,
+    rawText: orderedDraftText(original),
+    ordered: original,
+    images: [{ id: "img-1" }],
+  };
+  const startB = draft.rawText.indexOf("方案 B");
+  const next = removeDraftRanges(draft, [
+    { start: 0, end: "方案 A\n".length },
+    { start: startB - 1, end: startB + "方案 B".length },
+  ]);
+  assert.equal(next.rawText, "看下 @src/main.tsx\n[Image #1]");
+  assert.equal(orderedDraftText(next.ordered), next.rawText);
+  assert.deepEqual(next.ordered.parts.filter((part) => part.kind !== "text"), [file, image]);
+  assert.equal(next.ordered.revision, 5);
+  assert.deepEqual(next.ordered.selection, { start: next.rawText.length, end: next.rawText.length });
+  assert.equal(next.images, draft.images);
+  assert.equal(removeDraftRanges(draft, []), draft);
 });
 
 test("moving a tag preserves attachment identity and does not split adjacent tags", () => {

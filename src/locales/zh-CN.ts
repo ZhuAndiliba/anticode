@@ -350,7 +350,7 @@ export const chatComposer = {
   saveChanges: "保存修改",
   removeQueued: "移出队列",
   followUps: "快捷追问建议",
-  followUpHint: (suggestion: string) => `${suggestion}（点击填入输入框，可多选并自动去重）`,
+  followUpHint: (suggestion: string) => `${suggestion}（点击填入输入框，可多选，再次点击移除）`,
   dropImage: "松开鼠标添加图片附件",
   nativeDropFallback: "松开后插入当前选区；没有选区时插入末尾",
   pasteInvalidFileReference: "部分文件引用不在当前项目或无法访问，已作为普通文本粘贴。",

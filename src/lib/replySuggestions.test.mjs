@@ -4,10 +4,12 @@ import {
   appendReplySuggestion,
   buildNativeSuggestionCacheKey,
   draftContainsSuggestion,
+  findReplySuggestionRemovalRanges,
   isStaleNativeSuggestionResponse,
   normalizeReplySuggestionSource,
   parseNativeSuggestedUserInput,
   recordNativeSuggestionSupport,
+  removeReplySuggestion,
   resetNativeSuggestionHostState,
   resolveReplySuggestions,
   shouldFetchNativeSuggestion,
@@ -53,6 +55,87 @@ test("detects already-present suggestions separated by punctuation or existing p
   const afterExisting = appendReplySuggestion("帮我顺便处理以下几件事：\n", "先只提交当前改动不打包");
   assert.equal(afterExisting.added, true);
   assert.equal(afterExisting.nextDraft, "帮我顺便处理以下几件事：\n先只提交当前改动不打包");
+});
+
+test("removeReplySuggestion removes single, multi-line, duplicate and CRLF lines cleanly", () => {
+  const only = removeReplySuggestion("开始起草 Issue #8 第一期技术方案", "开始起草 Issue #8 第一期技术方案");
+  assert.deepEqual(only, { nextDraft: "", removed: true });
+
+  const two = "开始起草 Issue #8 第一期技术方案\n切新分支直接开工写 pluginpkg";
+  assert.deepEqual(removeReplySuggestion(two, "开始起草 Issue #8 第一期技术方案"), {
+    nextDraft: "切新分支直接开工写 pluginpkg",
+    removed: true,
+  });
+  assert.deepEqual(removeReplySuggestion(two, "切新分支直接开工写 pluginpkg"), {
+    nextDraft: "开始起草 Issue #8 第一期技术方案",
+    removed: true,
+  });
+
+  const three = "第一行\n第二行\n第三行";
+  assert.deepEqual(removeReplySuggestion(three, "第二行"), {
+    nextDraft: "第一行\n第三行",
+    removed: true,
+  });
+
+  // Consecutive duplicate lines at start/end must not leave trailing/leading newlines
+  assert.deepEqual(removeReplySuggestion("A\nB\nB", "B"), { nextDraft: "A", removed: true });
+  assert.deepEqual(removeReplySuggestion("B\nB\nA", "B"), { nextDraft: "A", removed: true });
+  assert.deepEqual(removeReplySuggestion("\nB", "B"), { nextDraft: "", removed: true });
+  assert.deepEqual(removeReplySuggestion("B\n", "B"), { nextDraft: "", removed: true });
+  assert.deepEqual(removeReplySuggestion("A\r\nB\r\nC", "B"), { nextDraft: "A\r\nC", removed: true });
+
+  // Screenshot-like draft with a leading blank line
+  const withLeadingBlank = "\n切新分支直接开工写 pluginpkg\n开始起草 Issue #8 第一期技术方案";
+  const afterRemoveFirst = removeReplySuggestion(withLeadingBlank, "开始起草 Issue #8 第一期技术方案");
+  assert.deepEqual(afterRemoveFirst, {
+    nextDraft: "\n切新分支直接开工写 pluginpkg",
+    removed: true,
+  });
+  assert.equal(draftContainsSuggestion(afterRemoveFirst.nextDraft, "开始起草 Issue #8 第一期技术方案"), false);
+  const afterRemoveSecond = removeReplySuggestion(afterRemoveFirst.nextDraft, "切新分支直接开工写 pluginpkg");
+  assert.deepEqual(afterRemoveSecond, { nextDraft: "", removed: true });
+
+  // Absent suggestion is a no-op
+  assert.deepEqual(removeReplySuggestion("提交并推送", "提交"), {
+    nextDraft: "提交并推送",
+    removed: false,
+  });
+  assert.deepEqual(removeReplySuggestion("提交并推送\n提交", "提交"), {
+    nextDraft: "提交并推送",
+    removed: true,
+  });
+});
+
+test("removeReplySuggestion cleans inline clauses, mixed occurrences and cross-line matches without orphans", () => {
+  const cases = [
+    ["请顺手处理：先只提交当前改动不打包", "先只提交当前改动不打包", "请顺手处理"],
+    ["方案 A，方案 B，方案 C", "方案 B", "方案 A，方案 C"],
+    ["方案 A，方案 B", "方案 A", "方案 B"],
+    ["方案 A，方案 B", "方案 B", "方案 A"],
+    ["方案 A， 方案 B， 方案 C", "方案 B", "方案 A， 方案 C"],
+    ["方案 A 方案 B 方案 C", "方案 B", "方案 A 方案 C"],
+    ["方案 A 方案 B", "方案 B", "方案 A"],
+    ["方案 A 方案 B", "方案 A", "方案 B"],
+    ["方案 A 方案 B。", "方案 B", "方案 A。"],
+    ["方案 A。方案 B", "方案 B", "方案 A。"],
+    ["方案 A 方案 B，", "方案 B", "方案 A"],
+    ["方案 A，方案 A", "方案 A", ""],
+    ["方案 A 方案 A 方案 A", "方案 A", ""],
+    ["方案\n请顺手处理：方案", "方案", "请顺手处理"],
+    ["方案\n前缀，方案\n方案", "方案", "前缀"],
+    ["run\ntest", "run test", ""],
+    ["前缀\nrun\ntest\n后缀", "run test", "前缀\n后缀"],
+    ["  LS 2.43+  \n其他", "LS 2.43+", "其他"],
+  ];
+  for (const [draft, suggestion, expected] of cases) {
+    const result = removeReplySuggestion(draft, suggestion);
+    assert.equal(result.removed, true, `expected removal for ${JSON.stringify(draft)}`);
+    assert.equal(result.nextDraft, expected, `draft=${JSON.stringify(draft)} suggestion=${JSON.stringify(suggestion)}`);
+    assert.equal(draftContainsSuggestion(result.nextDraft, suggestion), false, `still contains suggestion in ${JSON.stringify(result.nextDraft)}`);
+  }
+
+  assert.deepEqual(findReplySuggestionRemovalRanges("", "A"), []);
+  assert.deepEqual(findReplySuggestionRemovalRanges("A", "   "), []);
 });
 
 test("parseNativeSuggestedUserInput normalizes single, multi-line, empty and oversized inputs", () => {

@@ -54,6 +54,50 @@ export function updateDraftText(draft: ComposerDraft, text: string, mode: "repla
   return { ...draft, rawText: orderedDraftText(ordered), ordered };
 }
 
+export function removeDraftRanges(
+  draft: ComposerDraft,
+  ranges: readonly DraftSelection[],
+): ComposerDraft {
+  const valid = ranges
+    .filter((range) => range.end > range.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  if (valid.length === 0) return draft;
+  const previous = draft.ordered;
+  const raw = draft.rawText;
+  const parts = previous && orderedDraftText(previous) === raw
+    ? previous.parts
+    : [{ kind: "text", text: raw } as const];
+  const kept: DraftPart[] = [];
+  let cursor = 0;
+  for (const range of valid) {
+    if (range.start > cursor) {
+      kept.push(...sliceDraftParts(parts, cursor, range.start));
+    }
+    cursor = Math.max(cursor, range.end);
+  }
+  if (cursor < raw.length) {
+    kept.push(...sliceDraftParts(parts, cursor, raw.length));
+  }
+  const nextParts: DraftPart[] = [];
+  for (const part of kept) {
+    const prev = nextParts.at(-1);
+    if (part.kind === "text" && prev?.kind === "text") {
+      nextParts[nextParts.length - 1] = { kind: "text", text: prev.text + part.text };
+    } else {
+      nextParts.push(part);
+    }
+  }
+  const ordered: OrderedDraft = {
+    version: 1,
+    revision: (previous?.revision ?? 0) + 1,
+    parts: nextParts,
+    selection: { start: 0, end: 0 },
+  };
+  const nextRaw = orderedDraftText(ordered);
+  ordered.selection = { start: nextRaw.length, end: nextRaw.length };
+  return { ...draft, rawText: nextRaw, ordered };
+}
+
 export function sliceDraftParts(parts: readonly DraftPart[], start: number, end: number): DraftPart[] {
   let offset = 0;
   const selected: DraftPart[] = [];

@@ -45,6 +45,8 @@ import { canChatInScope, canDispatchToTarget, canStartNewChatOnHost, resolveNewC
 import {
   appendReplySuggestion,
   buildNativeSuggestionCacheKey,
+  draftContainsSuggestion,
+  findReplySuggestionRemovalRanges,
   isStaleNativeSuggestionResponse,
   normalizeReplySuggestionSource,
   parseNativeSuggestedUserInput,
@@ -60,6 +62,7 @@ import {
   orderedDraftText,
   type DraftPart,
   type OrderedDraft,
+  removeDraftRanges,
   removeFailedComposerDraft,
   snapshotComposerDraft,
   takeFailedComposerDraft,
@@ -11019,9 +11022,16 @@ function App() {
                               onSelectReplySuggestion={(suggestion) => {
                                 const key = chatKey();
                                 const draft = readComposerDraft(key);
-                                const { nextDraft, added } = appendReplySuggestion(draft.rawText, suggestion);
-                                if (added) {
-                                  writeComposerDraft(key, updateDraftText(draft, nextDraft, "append"));
+                                if (draftContainsSuggestion(draft.rawText, suggestion)) {
+                                  const ranges = findReplySuggestionRemovalRanges(draft.rawText, suggestion);
+                                  if (ranges.length > 0) {
+                                    writeComposerDraft(key, removeDraftRanges(draft, ranges));
+                                  }
+                                } else {
+                                  const { nextDraft, added } = appendReplySuggestion(draft.rawText, suggestion);
+                                  if (added) {
+                                    writeComposerDraft(key, updateDraftText(draft, nextDraft, "append"));
+                                  }
                                 }
                                 queueMicrotask(() => composerInputRef?.focus());
                               }}
