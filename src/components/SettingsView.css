@@ -1902,6 +1902,13 @@
   gap: 10px;
 }
 
+.data-dir-insiders-row {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
 .data-dir-option {
   text-align: left;
   padding: 13px 15px;

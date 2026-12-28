@@ -295,11 +295,30 @@ test("needsLocalLsSetup returns true only when status exists without customPath 
 test("isDataDirModePendingReconnect detects active session with mismatched running vs configured mode", () => {
   assert.equal(isDataDirModePendingReconnect("online", "shared", "isolated"), true);
   assert.equal(isDataDirModePendingReconnect("online", "isolated", "shared"), true);
+  assert.equal(isDataDirModePendingReconnect("online", "shared", "sharedInsiders"), true);
+  assert.equal(isDataDirModePendingReconnect("online", "sharedInsiders", "shared"), true);
+  assert.equal(isDataDirModePendingReconnect("online", "sharedInsiders", "isolated"), true);
+  assert.equal(isDataDirModePendingReconnect("online", "sharedInsiders", "sharedInsiders"), false);
   assert.equal(isDataDirModePendingReconnect("signIn", "shared", "isolated"), true);
   assert.equal(isDataDirModePendingReconnect("online", "shared", "shared"), false);
   assert.equal(isDataDirModePendingReconnect("offline", "shared", "isolated"), false);
+  assert.equal(isDataDirModePendingReconnect("offline", "shared", "sharedInsiders"), false);
   assert.equal(isDataDirModePendingReconnect(undefined, "shared", "isolated"), false);
   assert.equal(isDataDirModePendingReconnect("online", undefined, "isolated"), false);
+  assert.equal(
+    isDataDirModePendingReconnect("online", "shared", "shared", "antigravity", "antigravity-insiders"),
+    true,
+  );
+  assert.equal(
+    isDataDirModePendingReconnect(
+      "online",
+      "sharedInsiders",
+      "sharedInsiders",
+      "antigravity-insiders",
+      "antigravity-insiders",
+    ),
+    false,
+  );
 });
 
 test("isLocalLsMissingError identifies missing local LS errors from strings and Error objects", () => {

@@ -311,10 +311,16 @@ export function isDataDirModePendingReconnect(
   sessionPhase: Phase | undefined,
   runningMode: DataDirMode | undefined,
   configuredMode: DataDirMode,
+  runningAppDataDir?: string,
+  configuredAppDataDir?: string,
 ): boolean {
   if (!sessionPhase || sessionPhase === "offline") return false;
   if (!runningMode) return false;
-  return runningMode !== configuredMode;
+  if (runningMode !== configuredMode) return true;
+  if (runningAppDataDir && configuredAppDataDir && runningAppDataDir !== configuredAppDataDir) {
+    return true;
+  }
+  return false;
 }
 
 export function isLocalLsMissingError(err: unknown): boolean {

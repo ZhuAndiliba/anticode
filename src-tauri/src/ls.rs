@@ -970,11 +970,27 @@ impl LsManager {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
                 && !local_app_data.is_empty()
             {
+                let programs = PathBuf::from(local_app_data).join("Programs");
                 paths.push((
                     "Antigravity (用户安装)",
-                    PathBuf::from(local_app_data)
-                        .join("Programs")
+                    programs
                         .join("Antigravity")
+                        .join("resources")
+                        .join("bin")
+                        .join("language_server.exe"),
+                ));
+                paths.push((
+                    "Antigravity Insiders (用户安装)",
+                    programs
+                        .join("Antigravity Insiders")
+                        .join("resources")
+                        .join("bin")
+                        .join("language_server.exe"),
+                ));
+                paths.push((
+                    "Antigravity Insiders (用户安装)",
+                    programs
+                        .join("Antigravity - Insiders")
                         .join("resources")
                         .join("bin")
                         .join("language_server.exe"),
@@ -983,6 +999,18 @@ impl LsManager {
             paths.push((
                 "Antigravity (系统安装)",
                 PathBuf::from(r"C:\Program Files\Antigravity\resources\bin\language_server.exe"),
+            ));
+            paths.push((
+                "Antigravity Insiders (系统安装)",
+                PathBuf::from(
+                    r"C:\Program Files\Antigravity Insiders\resources\bin\language_server.exe",
+                ),
+            ));
+            paths.push((
+                "Antigravity Insiders (系统安装)",
+                PathBuf::from(
+                    r"C:\Program Files\Antigravity - Insiders\resources\bin\language_server.exe",
+                ),
             ));
             for (label, path) in paths {
                 if let Ok(meta) = fs::metadata(&path).await
@@ -1030,6 +1058,30 @@ impl LsManager {
                         "Applications/Antigravity.app/Contents/Resources/bin/language_server",
                     ),
                 ),
+                (
+                    "Antigravity Insiders.app (/Applications)",
+                    PathBuf::from(
+                        "/Applications/Antigravity Insiders.app/Contents/Resources/bin/language_server",
+                    ),
+                ),
+                (
+                    "Antigravity Insiders.app (~/Applications)",
+                    home.join(
+                        "Applications/Antigravity Insiders.app/Contents/Resources/bin/language_server",
+                    ),
+                ),
+                (
+                    "Antigravity - Insiders.app (/Applications)",
+                    PathBuf::from(
+                        "/Applications/Antigravity - Insiders.app/Contents/Resources/bin/language_server",
+                    ),
+                ),
+                (
+                    "Antigravity - Insiders.app (~/Applications)",
+                    home.join(
+                        "Applications/Antigravity - Insiders.app/Contents/Resources/bin/language_server",
+                    ),
+                ),
             ];
             for (label, path) in paths {
                 if let Ok(meta) = fs::metadata(&path).await
@@ -1073,6 +1125,18 @@ impl LsManager {
                     home.join(".antigravity-ide-server"),
                 ),
                 ("Antigravity Server", home.join(".antigravity-server")),
+                (
+                    "Antigravity Insiders Hub Server",
+                    home.join(".antigravity-insiders-hub-server"),
+                ),
+                (
+                    "Antigravity Insiders IDE Server",
+                    home.join(".antigravity-insiders-ide-server"),
+                ),
+                (
+                    "Antigravity Insiders Server",
+                    home.join(".antigravity-insiders-server"),
+                ),
             ];
             let mut found_paths = Vec::new();
             for (label, root) in roots {
@@ -1166,6 +1230,9 @@ scan_root() {
 scan_root "Antigravity Hub Server" "$HOME/.antigravity-hub-server"
 scan_root "Antigravity IDE Server" "$HOME/.antigravity-ide-server"
 scan_root "Antigravity Server" "$HOME/.antigravity-server"
+scan_root "Antigravity Insiders Hub Server" "$HOME/.antigravity-insiders-hub-server"
+scan_root "Antigravity Insiders IDE Server" "$HOME/.antigravity-insiders-ide-server"
+scan_root "Antigravity Insiders Server" "$HOME/.antigravity-insiders-server"
 "#;
         let custom_arg = host_cfg.custom_path.as_deref().unwrap_or("");
         let (code, stdout, stderr) =

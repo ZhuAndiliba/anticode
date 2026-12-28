@@ -29,6 +29,7 @@ export function OfficialConflictGuide(props: OfficialConflictGuideProps) {
   const [pendingAction, setPendingAction] = createSignal<ConflictActionKey>(null);
 
   const isCompact = () => props.variant === "compact";
+  const isInsiders = () => props.conflict.appDataDir === "antigravity-insiders";
   const isBusy = () => Boolean(props.stopping) || pendingAction() !== null;
   const isStoppingNow = () => Boolean(props.stopping) || pendingAction() === "stop";
   const canStopOfficial = () => Boolean(props.conflict.canStopProcess && props.conflict.pid);
@@ -60,7 +61,11 @@ export function OfficialConflictGuide(props: OfficialConflictGuideProps) {
           </span>
           <div class="ocg-header-copy">
             <div class="ocg-title-row">
-              <strong class="ocg-title">检测到官方 Antigravity 正在运行</strong>
+              <strong class="ocg-title">
+                {isInsiders()
+                  ? "检测到官方 Antigravity Insiders 正在运行"
+                  : "检测到官方 Antigravity 正在运行"}
+              </strong>
               <Badge tone="warn" class="ocg-proc-badge">
                 {props.conflict.process}
                 <Show when={props.conflict.pid}>{(pid) => ` · PID ${pid()}`}</Show>

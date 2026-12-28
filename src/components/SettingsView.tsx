@@ -54,10 +54,13 @@ import { normalizeApprovalPolicy } from "../lib/conversationApproval";
 import { normalizeReplySuggestionSource } from "../lib/replySuggestions";
 import {
   authMethodLabel,
+  dataDirNameForMode,
+  effectiveAppDataDir,
   effectiveDataDirMode,
   formatBytes,
   hostEndpointSummary,
   hostKindLabel,
+  isSharedDataDirMode,
   normalizeUpdateChannel,
   type AppSettings,
   type DataDirMode,
@@ -890,14 +893,30 @@ export function SettingsView(props: SettingsViewProps) {
     })),
   );
 
+  const globalModeSummaryLabel = () => {
+    switch (props.settings.dataDirMode) {
+      case "sharedInsiders":
+        return zh.hostDataDirModeOptionsInsiders;
+      case "isolated":
+        return zh.hostDataDirModeOptions2;
+      case "shared":
+      default:
+        return zh.hostDataDirModeOptions;
+    }
+  };
+
   const hostDataDirModeOptions = createMemo(() => [
     {
       value: "default",
-      label: zh.hostDataDirModeOptionsLabel3(props.settings.dataDirMode === "shared" ? zh.hostDataDirModeOptions : zh.hostDataDirModeOptions2),
+      label: zh.hostDataDirModeOptionsLabel3(globalModeSummaryLabel()),
     },
     {
       value: "shared",
       label: zh.hostDataDirModeOptionsLabel,
+    },
+    {
+      value: "sharedInsiders",
+      label: zh.hostDataDirModeOptionsInsidersLabel,
     },
     {
       value: "isolated",
@@ -2201,8 +2220,16 @@ export function SettingsView(props: SettingsViewProps) {
                           })()}
 
                           {(() => {
+                            const configuredAppDataDir = () =>
+                              effectiveAppDataDir(props.settings, host.alias);
                             const pendingReconnect = () =>
-                              isDataDirModePendingReconnect(phase(), sess().dataDirMode, activeMode());
+                              isDataDirModePendingReconnect(
+                                phase(),
+                                sess().dataDirMode,
+                                activeMode(),
+                                sess().appDataDir,
+                                configuredAppDataDir(),
+                              );
                             const isReconnecting = () => reconnectingHost() === host.alias;
                             return (
                               <div class="client-mode-block">
@@ -2226,12 +2253,16 @@ export function SettingsView(props: SettingsViewProps) {
                                     class="client-mode-pill"
                                     classList={{ isolated: activeMode() === "isolated" }}
                                   >
-                                    {activeMode() === "shared" ? zh.clientModePill : zh.clientModePill2}
+                                    {activeMode() === "sharedInsiders"
+                                      ? zh.clientModePillInsiders
+                                      : activeMode() === "shared"
+                                        ? zh.clientModePill
+                                        : zh.clientModePill2}
                                   </span>
                                 </div>
                                 <p class="client-mode-desc">
-                                  {activeMode() === "shared"
-                                    ? zh.clientModeDescShared
+                                  {isSharedDataDirMode(activeMode())
+                                    ? zh.clientModeDescSharedDir(dataDirNameForMode(activeMode()))
                                     : zh.clientModeDescIsolated}
                                 </p>
                                 <Show when={pendingReconnect()}>
@@ -2721,15 +2752,23 @@ export function SettingsView(props: SettingsViewProps) {
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={props.settings.dataDirMode === "shared"}
+                      aria-checked={isSharedDataDirMode(props.settings.dataDirMode)}
                       class="data-dir-option"
-                      classList={{ active: props.settings.dataDirMode === "shared" }}
+                      classList={{ active: isSharedDataDirMode(props.settings.dataDirMode) }}
                       disabled={savingSettings()}
-                      onClick={() => void updateSettings({ dataDirMode: "shared" })}
+                      onClick={() => {
+                        if (!isSharedDataDirMode(props.settings.dataDirMode)) {
+                          void updateSettings({ dataDirMode: "shared" });
+                        }
+                      }}
                     >
                       <div class="data-dir-option-head">
                         <strong>{zh.strong15}</strong>
-                        <code>antigravity</code>
+                        <code>
+                          {props.settings.dataDirMode === "sharedInsiders"
+                            ? "antigravity-insiders"
+                            : "antigravity"}
+                        </code>
                       </div>
                       <span>
                         {zh.span13}
@@ -2751,6 +2790,27 @@ export function SettingsView(props: SettingsViewProps) {
                       <span>{zh.span14}</span>
                     </button>
                   </div>
+                  <Show when={isSharedDataDirMode(props.settings.dataDirMode)}>
+                    <div class="general-setting-row data-dir-insiders-row">
+                      <div class="general-setting-info">
+                        <strong>{zh.useInsidersDataDirTitle}</strong>
+                        <p>{zh.useInsidersDataDirDesc}</p>
+                      </div>
+                      <label class="switch" aria-label={zh.useInsidersDataDirTitle}>
+                        <input
+                          type="checkbox"
+                          checked={props.settings.dataDirMode === "sharedInsiders"}
+                          disabled={savingSettings()}
+                          onChange={(e) =>
+                            void updateSettings({
+                              dataDirMode: e.currentTarget.checked ? "sharedInsiders" : "shared",
+                            })
+                          }
+                        />
+                        <span class="switch-slider" />
+                      </label>
+                    </div>
+                  </Show>
                 </div>
               </div>
 

@@ -276,6 +276,7 @@ struct HostReadiness {
     language_server_version: String,
     language_server_update: Option<&'static str>,
     data_dir_mode: ssh::DataDirMode,
+    app_data_dir: &'static str,
     ls_proxy: ssh::LsProxyRuntimeState,
     issue: Option<HostReadinessIssue>,
 }
@@ -289,6 +290,7 @@ impl HostReadiness {
             language_server_version: version,
             language_server_update: update,
             data_dir_mode: remote.data_dir_mode(),
+            app_data_dir: remote.app_data_dir(),
             ls_proxy: remote.ls_proxy_runtime_state(),
             phase,
             files_ready,
@@ -550,8 +552,7 @@ async fn effective_data_dir_name(state: &AppState, host: &str) -> Result<&'stati
         .ssh
         .get_settings()
         .await?
-        .effective_data_dir_mode(host)
-        .app_data_dir_name())
+        .effective_app_data_dir(host))
 }
 
 fn normalize_optional_effort(effort: Option<String>) -> Option<String> {
@@ -718,8 +719,8 @@ async fn sidebar(state: State<'_, AppState>) -> CommandResult<Sidebar> {
             let guard = state.conversations.lock().await;
             let mut per_host = BTreeMap::new();
             for host in &hosts {
-                let mode = settings.effective_data_dir_mode(&host.alias);
-                let key = conversation_cache_key(&host.alias, mode.app_data_dir_name());
+                let data_dir = settings.effective_app_data_dir(&host.alias);
+                let key = conversation_cache_key(&host.alias, data_dir);
                 if let Some(items) = guard.get(&key)
                     && !items.is_empty()
                 {
@@ -1638,7 +1639,10 @@ async fn delete_workspace(
 }
 
 async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirMode) -> Result<()> {
-    logging::info(&format!("connect host={host} mode={mode:?}"));
+    logging::info(&format!(
+        "connect host={host} mode={mode:?} data_dir={}",
+        mode.app_data_dir_name()
+    ));
     let (target, endpoint) = {
         let mut hosts = state.hosts.lock().await;
         match hosts.get(host).map(|connection| &connection.phase) {
@@ -1684,9 +1688,10 @@ async fn connect_host_internal(state: &AppState, host: &str, mode: ssh::DataDirM
         match result {
             Ok(remote) => {
                 logging::info(&format!(
-                    "connect ok host={host} ls_version={} mode={:?} proxy={}",
+                    "connect ok host={host} ls_version={} mode={:?} data_dir={} proxy={}",
                     remote.version(),
                     remote.data_dir_mode(),
+                    remote.app_data_dir(),
                     remote.ls_proxy().log_summary()
                 ));
                 let sess = Arc::new(HostSession::new(remote, false));
@@ -1836,7 +1841,8 @@ async fn restart_ls_smoothly(
             .await?
             .effective_data_dir_mode(&host);
         logging::info(&format!(
-            "restart_ls_smoothly host={host} force={force} mode={mode:?}"
+            "restart_ls_smoothly host={host} force={force} mode={mode:?} data_dir={}",
+            mode.app_data_dir_name()
         ));
         // Disconnect LS without closing independent PTY terminals, then reconnect cleanly.
         disconnect_host_internal(&state, &host, false).await?;
@@ -1875,7 +1881,20 @@ async fn stop_official_conflict(
     Box::pin(async {
         logging::info(&format!("stop_official_conflict host={host} pid={pid}"));
         let target = state.ssh.resolve_target(&host).await?;
-        remote::stop_official_conflict(&target, pid).await?;
+        let target_app_data_dir = state
+            .ssh
+            .get_settings()
+            .await
+            .map(|s| {
+                let mode = s.effective_data_dir_mode(&host);
+                if mode.is_shared() {
+                    mode.app_data_dir_name()
+                } else {
+                    ssh::OFFICIAL_DATA_DIR
+                }
+            })
+            .unwrap_or(ssh::OFFICIAL_DATA_DIR);
+        remote::stop_official_conflict(&target, pid, target_app_data_dir).await?;
         logging::info(&format!("stop_official_conflict ok host={host} pid={pid}"));
         Ok(())
     })
@@ -2877,8 +2896,7 @@ async fn search_conversations(
                 .ssh
                 .get_settings()
                 .await?
-                .effective_data_dir_mode(&host)
-                .app_data_dir_name(),
+                .effective_app_data_dir(&host),
         };
         let cache_key = conversation_cache_key(&host, app_data_dir);
         let cached_matches: Vec<chat::ConversationSummary> = state
@@ -5933,8 +5951,8 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
                 if covered_hosts.contains(&h.alias) {
                     continue;
                 }
-                let mode = settings.effective_data_dir_mode(&h.alias);
-                let key = conversation_cache_key(&h.alias, mode.app_data_dir_name());
+                let data_dir = settings.effective_app_data_dir(&h.alias);
+                let key = conversation_cache_key(&h.alias, data_dir);
                 let Some(items) = cache_guard.get(&key) else {
                     continue;
                 };
@@ -6388,9 +6406,7 @@ impl mobile_link::bridge::MobileHostBackend for TauriMobileBackend {
             };
 
             if let Ok(local_target) = state.ssh.resolve_target("local").await {
-                let data_dir_name = settings
-                    .effective_data_dir_mode("local")
-                    .app_data_dir_name();
+                let data_dir_name = settings.effective_app_data_dir("local");
                 if let Ok(inv) = diagnostics::list_customizations(&local_target, data_dir_name).await
                 {
                     for s in inv.skills {

@@ -616,6 +616,8 @@ pub struct OfficialConflict {
     pub process: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_data_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_preview: Option<String>,
@@ -637,14 +639,28 @@ pub fn extract_official_conflict_error(err: &anyhow::Error) -> Option<String> {
     Some(text[idx..].to_owned())
 }
 
-fn official_conflict_error(host: &str, detected: &DetectedConflict) -> anyhow::Error {
+fn official_client_display_name(app_data_dir: &str) -> &'static str {
+    if app_data_dir == ssh::OFFICIAL_INSIDERS_DATA_DIR {
+        "官方 Antigravity Insiders"
+    } else {
+        "官方 Antigravity"
+    }
+}
+
+fn official_conflict_error(
+    host: &str,
+    app_data_dir: &str,
+    detected: &DetectedConflict,
+) -> anyhow::Error {
+    let client_name = official_client_display_name(app_data_dir);
     let payload = OfficialConflict {
         host: host.to_owned(),
         process: detected.process.clone(),
         reason: format!(
-            "检测到官方 Antigravity（{}）正在运行并占用官方数据目录，为防止历史记录与状态库并发写入冲突，已暂停共享模式连接。可关闭官方客户端后重试，或使用隔离目录启动。",
+            "检测到{client_name}（{}）正在运行并占用数据目录 {app_data_dir}，为防止历史记录与状态库并发写入冲突，已暂停共享模式连接。可关闭官方客户端后重试，或使用隔离目录启动。",
             detected.process
         ),
+        app_data_dir: Some(app_data_dir.to_owned()),
         pid: detected.pid,
         command_preview: detected.command_preview.clone(),
         can_stop_process: detected.can_stop_process,
@@ -705,6 +721,14 @@ fn has_app_data_dir(lower: &str, name: &str) -> bool {
 }
 
 pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool {
+    is_conflicting_ls_cmdline_for_dir(cmdline, ssh::OFFICIAL_DATA_DIR, own_csrf)
+}
+
+pub fn is_conflicting_ls_cmdline_for_dir(
+    cmdline: &str,
+    target_app_data_dir: &str,
+    own_csrf: Option<&str>,
+) -> bool {
     let trimmed = cmdline.trim();
     if trimmed.is_empty() {
         return false;
@@ -718,24 +742,38 @@ pub fn is_conflicting_ls_cmdline(cmdline: &str, own_csrf: Option<&str>) -> bool 
     if !lower.contains("language_server") {
         return false;
     }
-    if has_app_data_dir(&lower, "antigravity-desktop")
-        || has_app_data_dir(&lower, "antigravity-cli")
-        || has_app_data_dir(&lower, "antigravity-ide")
-    {
-        return false;
-    }
-    if has_app_data_dir(&lower, "antigravity") {
+    let target = target_app_data_dir.trim().to_ascii_lowercase();
+    let target = if target.is_empty() {
+        ssh::OFFICIAL_DATA_DIR
+    } else {
+        target.as_str()
+    };
+    if has_app_data_dir(&lower, target) {
         return true;
     }
     if lower.contains("app_data_dir") {
         return false;
     }
-    lower.contains(".antigravity-server")
-        || lower.contains(".antigravity-hub-server")
-        || lower.contains(".antigravity-ide-server")
-        || lower.contains(r"\antigravity\resources\bin\language_server")
-        || lower.contains("/antigravity/resources/bin/language_server")
-        || lower.contains("antigravity.app/contents/resources/bin/language_server")
+    if target == ssh::OFFICIAL_INSIDERS_DATA_DIR {
+        return lower.contains(".antigravity-insiders-server")
+            || lower.contains(".antigravity-insiders-hub-server")
+            || lower.contains(".antigravity-insiders-ide-server")
+            || lower.contains(r"\antigravity insiders\resources\bin\language_server")
+            || lower.contains(r"\antigravity - insiders\resources\bin\language_server")
+            || lower.contains("/antigravity insiders/resources/bin/language_server")
+            || lower.contains("/antigravity - insiders/resources/bin/language_server")
+            || lower.contains("antigravity insiders.app/contents/resources/bin/language_server")
+            || lower.contains("antigravity - insiders.app/contents/resources/bin/language_server");
+    }
+    if target == ssh::OFFICIAL_DATA_DIR {
+        return lower.contains(".antigravity-server")
+            || lower.contains(".antigravity-hub-server")
+            || lower.contains(".antigravity-ide-server")
+            || lower.contains(r"\antigravity\resources\bin\language_server")
+            || lower.contains("/antigravity/resources/bin/language_server")
+            || lower.contains("antigravity.app/contents/resources/bin/language_server");
+    }
+    false
 }
 
 fn parse_ps_pid_and_cmdline(line: &str) -> Option<(u32, &str)> {
@@ -755,28 +793,40 @@ fn parse_windows_cim_pid_and_cmdline(line: &str) -> Option<(u32, &str)> {
 }
 
 async fn detect_official_conflict_local(
+    target_app_data_dir: &str,
     own_csrf: Option<&str>,
     fast_runtime_only: bool,
 ) -> Option<DetectedConflict> {
     #[cfg(windows)]
     {
-        if let Ok(Ok(out)) = timeout(
-            Duration::from_secs(2),
-            hidden_command("tasklist")
-                .args(["/FI", "IMAGENAME eq Antigravity.exe", "/FO", "CSV", "/NH"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if stdout.to_ascii_lowercase().contains("antigravity.exe") {
-                return Some(DetectedConflict {
-                    process: "Antigravity.exe".to_owned(),
-                    pid: None,
-                    command_preview: None,
-                    can_stop_process: false,
-                });
+        let image_names: &[&str] = if target_app_data_dir == ssh::OFFICIAL_INSIDERS_DATA_DIR {
+            &["Antigravity Insiders.exe", "Antigravity - Insiders.exe"]
+        } else {
+            &["Antigravity.exe"]
+        };
+        for image_name in image_names {
+            let filter = format!("IMAGENAME eq {image_name}");
+            if let Ok(Ok(out)) = timeout(
+                Duration::from_secs(2),
+                hidden_command("tasklist")
+                    .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if stdout
+                    .to_ascii_lowercase()
+                    .contains(&image_name.to_ascii_lowercase())
+                {
+                    return Some(DetectedConflict {
+                        process: (*image_name).to_owned(),
+                        pid: None,
+                        command_preview: None,
+                        can_stop_process: false,
+                    });
+                }
             }
         }
 
@@ -826,7 +876,7 @@ async fn detect_official_conflict_local(
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
                 if let Some((pid, cmdline)) = parse_windows_cim_pid_and_cmdline(line)
-                    && is_conflicting_ls_cmdline(cmdline, own_csrf)
+                    && is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, own_csrf)
                 {
                     return Some(DetectedConflict {
                         process: "language_server.exe".to_owned(),
@@ -844,6 +894,7 @@ async fn detect_official_conflict_local(
     {
         let _ = fast_runtime_only;
         let own_csrf = own_csrf.map(str::to_owned);
+        let target_dir = target_app_data_dir.to_owned();
         tokio::task::spawn_blocking(move || -> Option<DetectedConflict> {
             let entries = std::fs::read_dir("/proc").ok()?;
             for entry in entries.flatten() {
@@ -866,7 +917,7 @@ async fn detect_official_conflict_local(
                     .map(|s| String::from_utf8_lossy(s))
                     .collect::<Vec<_>>()
                     .join(" ");
-                if is_conflicting_ls_cmdline(&cmdline, own_csrf.as_deref()) {
+                if is_conflicting_ls_cmdline_for_dir(&cmdline, &target_dir, own_csrf.as_deref()) {
                     return Some(DetectedConflict {
                         process: "language_server".to_owned(),
                         pid: Some(pid),
@@ -897,7 +948,7 @@ async fn detect_official_conflict_local(
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
                 if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
-                    && is_conflicting_ls_cmdline(cmdline, own_csrf)
+                    && is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, own_csrf)
                 {
                     return Some(DetectedConflict {
                         process: "language_server".to_owned(),
@@ -914,6 +965,7 @@ async fn detect_official_conflict_local(
 
 async fn detect_official_conflict_wsl(
     distro: &str,
+    target_app_data_dir: &str,
     own_csrf: Option<&str>,
 ) -> Option<DetectedConflict> {
     let out = timeout(
@@ -936,7 +988,7 @@ async fn detect_official_conflict_wsl(
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines() {
         if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
-            && is_conflicting_ls_cmdline(cmdline, own_csrf)
+            && is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, own_csrf)
         {
             return Some(DetectedConflict {
                 process: "language_server (WSL)".to_owned(),
@@ -951,6 +1003,7 @@ async fn detect_official_conflict_wsl(
 
 async fn detect_official_conflict_ssh(
     ssh: &client::Handle<ssh::VerifyHost>,
+    target_app_data_dir: &str,
     own_csrf: Option<&str>,
 ) -> Option<DetectedConflict> {
     let (_, stdout, _) = timeout(
@@ -962,7 +1015,7 @@ async fn detect_official_conflict_ssh(
     .ok()?;
     for line in stdout.lines() {
         if let Some((pid, cmdline)) = parse_ps_pid_and_cmdline(line)
-            && is_conflicting_ls_cmdline(cmdline, own_csrf)
+            && is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, own_csrf)
         {
             return Some(DetectedConflict {
                 process: "language_server (SSH)".to_owned(),
@@ -975,7 +1028,11 @@ async fn detect_official_conflict_ssh(
     None
 }
 
-pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result<()> {
+pub async fn stop_official_conflict(
+    target: &ResolvedTarget,
+    pid: u32,
+    target_app_data_dir: &str,
+) -> Result<()> {
     if pid == 0 {
         bail!("Invalid process ID.");
     }
@@ -1010,7 +1067,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
                     bail!("Could not verify target Windows process {pid}.");
                 };
                 if !name.to_ascii_lowercase().starts_with("language_server")
-                    || !is_conflicting_ls_cmdline(cmdline, None)
+                    || !is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, None)
                 {
                     bail!("Process {pid} is no longer a conflicting official language_server.");
                 }
@@ -1082,7 +1139,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
                         text
                     }
                 };
-                if !is_conflicting_ls_cmdline(&cmdline, None) {
+                if !is_conflicting_ls_cmdline_for_dir(&cmdline, target_app_data_dir, None) {
                     bail!("Process {pid} is no longer a conflicting official language_server.");
                 }
                 let _ = timeout(
@@ -1132,7 +1189,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
             if cmdline.is_empty() {
                 return Ok(());
             }
-            if !is_conflicting_ls_cmdline(&cmdline, None) {
+            if !is_conflicting_ls_cmdline_for_dir(&cmdline, target_app_data_dir, None) {
                 bail!("WSL process {pid} is no longer a conflicting official language_server.");
             }
             let _ = timeout(
@@ -1192,7 +1249,7 @@ pub async fn stop_official_conflict(target: &ResolvedTarget, pid: u32) -> Result
             if cmdline.is_empty() {
                 return Ok(());
             }
-            if !is_conflicting_ls_cmdline(cmdline, None) {
+            if !is_conflicting_ls_cmdline_for_dir(cmdline, target_app_data_dir, None) {
                 bail!(
                     "Remote process {pid} is no longer a conflicting official language_server."
                 );
@@ -1955,10 +2012,11 @@ impl Remote {
         data_dir_mode: DataDirMode,
         ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
-        if data_dir_mode == DataDirMode::Shared
-            && let Some(process) = detect_official_conflict_local(None, false).await
+        let app_data_dir = data_dir_mode.app_data_dir_name();
+        if data_dir_mode.is_shared()
+            && let Some(process) = detect_official_conflict_local(app_data_dir, None, false).await
         {
-            return Err(official_conflict_error(host_alias, &process));
+            return Err(official_conflict_error(host_alias, app_data_dir, &process));
         }
 
         let requested = (!version.trim().is_empty()).then_some(version.trim());
@@ -1985,7 +2043,7 @@ impl Remote {
                 "--headless",
                 &format!("--https_server_port={https_port}"),
                 &format!("--csrf_token={csrf}"),
-                &format!("--app_data_dir={}", data_dir_mode.app_data_dir_name()),
+                &format!("--app_data_dir={app_data_dir}"),
                 "--disable_telemetry",
                 "--override_ide_name=antigravity",
                 "--subclient_type=hub",
@@ -2083,10 +2141,11 @@ impl Remote {
         data_dir_mode: DataDirMode,
         ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
-        if data_dir_mode == DataDirMode::Shared
-            && let Some(process) = detect_official_conflict_wsl(&distro, None).await
+        let app_data_dir = data_dir_mode.app_data_dir_name();
+        if data_dir_mode.is_shared()
+            && let Some(process) = detect_official_conflict_wsl(&distro, app_data_dir, None).await
         {
-            return Err(official_conflict_error(host_alias, &process));
+            return Err(official_conflict_error(host_alias, app_data_dir, &process));
         }
 
         let csrf = Uuid::new_v4().to_string();
@@ -2096,7 +2155,7 @@ impl Remote {
             version,
             &csrf,
             custom_path.unwrap_or(""),
-            data_dir_mode.app_data_dir_name(),
+            app_data_dir,
             proxy_payload.is_some(),
         );
         let mut cmd = hidden_command("wsl.exe");
@@ -2169,15 +2228,16 @@ impl Remote {
         ls_proxy: ssh::LsProxyConfig,
     ) -> Result<Self> {
         let host_alias = settings.host.alias.clone();
+        let app_data_dir = data_dir_mode.app_data_dir_name();
         let pinned = ssh::acquire_pinned_handle(&settings).await?;
         let ssh = Arc::clone(pinned.handle());
-        if data_dir_mode == DataDirMode::Shared
-            && let Some(process) = detect_official_conflict_ssh(&ssh, None).await
+        if data_dir_mode.is_shared()
+            && let Some(process) = detect_official_conflict_ssh(&ssh, app_data_dir, None).await
         {
             // Keep the authenticated SSH connection in the short-lived pool (unpinned)
             // so stopping the conflict or immediately reconnecting does not re-prompt OTP.
             pinned.unpin();
-            return Err(official_conflict_error(&host_alias, &process));
+            return Err(official_conflict_error(&host_alias, app_data_dir, &process));
         }
         let channel = ssh.channel_open_session().await?;
         let csrf = Uuid::new_v4().to_string();
@@ -2190,7 +2250,7 @@ impl Remote {
                     version,
                     &csrf,
                     custom_path.unwrap_or(""),
-                    data_dir_mode.app_data_dir_name(),
+                    app_data_dir,
                     proxy_payload.is_some(),
                 ),
             )
@@ -2391,27 +2451,30 @@ impl Remote {
     }
 
     pub async fn check_official_conflict(&self, host_alias: &str) -> Option<OfficialConflict> {
-        if self.data_dir_mode != DataDirMode::Shared {
+        if !self.data_dir_mode.is_shared() {
             return None;
         }
+        let app_data_dir = self.app_data_dir();
         let detected = match &self.transport {
             RemoteTransport::Local { .. } => {
-                detect_official_conflict_local(Some(self.csrf.as_str()), true).await
+                detect_official_conflict_local(app_data_dir, Some(self.csrf.as_str()), true).await
             }
             RemoteTransport::Wsl { distro, .. } => {
-                detect_official_conflict_wsl(distro, Some(self.csrf.as_str())).await
+                detect_official_conflict_wsl(distro, app_data_dir, Some(self.csrf.as_str())).await
             }
             RemoteTransport::Ssh { ssh, .. } => {
-                detect_official_conflict_ssh(ssh, Some(self.csrf.as_str())).await
+                detect_official_conflict_ssh(ssh, app_data_dir, Some(self.csrf.as_str())).await
             }
         }?;
+        let client_name = official_client_display_name(app_data_dir);
         Some(OfficialConflict {
             host: host_alias.to_owned(),
             process: detected.process.clone(),
             reason: format!(
-                "检测到官方 Antigravity（{}）已启动，与当前共享模式共用官方数据目录。为避免历史记录库并发写冲突，建议安全断开当前客户端或关闭官方客户端。",
-                detected.process
+                "检测到{client_name}（{}）已启动，与当前共享模式共用数据目录 {}。为避免历史记录库并发写冲突，建议安全断开当前客户端或关闭官方客户端。",
+                detected.process, app_data_dir
             ),
+            app_data_dir: Some(app_data_dir.to_owned()),
             pid: detected.pid,
             command_preview: detected.command_preview,
             can_stop_process: detected.can_stop_process,
@@ -3776,6 +3839,65 @@ mod tests {
             None,
         ));
         assert!(!is_conflicting_ls_cmdline("bash -c echo hello", None));
+        // Stable mode does not conflict with Insiders processes.
+        assert!(!is_conflicting_ls_cmdline(
+            "/Applications/Antigravity Insiders.app/Contents/Resources/bin/language_server --app_data_dir=antigravity-insiders --csrf_token=other",
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline(
+            "/Applications/Antigravity Insiders.app/Contents/Resources/bin/language_server --standalone",
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline(
+            "/home/u/.antigravity-insiders-server/bin/language_server --standalone",
+            None,
+        ));
+    }
+
+    #[test]
+    fn detects_insiders_conflicts_independently_from_stable() {
+        assert!(is_conflicting_ls_cmdline_for_dir(
+            "/Applications/Antigravity Insiders.app/Contents/Resources/bin/language_server --app_data_dir=antigravity-insiders --csrf_token=other",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            Some("mine-123"),
+        ));
+        assert!(is_conflicting_ls_cmdline_for_dir(
+            "/Applications/Antigravity - Insiders.app/Contents/Resources/bin/language_server --standalone",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            Some("mine-123"),
+        ));
+        assert!(is_conflicting_ls_cmdline_for_dir(
+            r#"C:\Users\me\AppData\Local\Programs\Antigravity Insiders\resources\bin\language_server.exe --standalone"#,
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            None,
+        ));
+        assert!(is_conflicting_ls_cmdline_for_dir(
+            "/home/u/.antigravity-insiders-server/bin/language_server --standalone",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            None,
+        ));
+        // Own csrf is ignored.
+        assert!(!is_conflicting_ls_cmdline_for_dir(
+            "/home/u/.antigravity-desktop/versions/2.43.0/language_server --app_data_dir=antigravity-insiders --csrf_token=mine-123",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            Some("mine-123"),
+        ));
+        // Stable & isolated processes do not conflict with Insiders mode.
+        assert!(!is_conflicting_ls_cmdline_for_dir(
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server --app_data_dir=antigravity --csrf_token=other",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            Some("mine-123"),
+        ));
+        assert!(!is_conflicting_ls_cmdline_for_dir(
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            None,
+        ));
+        assert!(!is_conflicting_ls_cmdline_for_dir(
+            "/home/u/.antigravity-desktop/versions/2.43.0/language_server --app_data_dir=antigravity-desktop --csrf_token=other",
+            ssh::OFFICIAL_INSIDERS_DATA_DIR,
+            Some("mine-123"),
+        ));
     }
 
     #[test]

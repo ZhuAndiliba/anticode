@@ -332,9 +332,11 @@ import {
 } from "./lib/editorTerminalSettings";
 import {
   DEFAULT_APP_SETTINGS,
+  dataDirNameForMode,
   formatBytes,
   hostEndpointSummary,
   hostKindLabel,
+  isSharedDataDirMode,
   normalizeAppSettings,
   parseOfficialConflictError,
   type AppSettings,
@@ -4617,7 +4619,10 @@ function App() {
         conflictTimers.delete(host);
         return;
       }
-      if (sessions[hostKey(host)]?.phase !== "online" || sessions[hostKey(host)]?.dataDirMode !== "shared") {
+      if (
+        sessions[hostKey(host)]?.phase !== "online" ||
+        !isSharedDataDirMode(sessions[hostKey(host)]?.dataDirMode)
+      ) {
         clearInterval(conflictTimers.get(host));
         conflictTimers.delete(host);
         return;
@@ -4673,6 +4678,7 @@ function App() {
       conflict: null,
       runtimeConflict: null,
       dataDirMode: undefined,
+      appDataDir: undefined,
       lsProxy: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
@@ -5539,7 +5545,7 @@ function App() {
           void loadHistory(host, epoch);
           void refreshHostQuota(host);
           void refreshHostLsMemory(host);
-          if (status.dataDirMode === "shared") {
+          if (isSharedDataDirMode(status.dataDirMode)) {
             startConflictWatcher(host, epoch);
           }
           const queued = pendingResume.get(host);
@@ -5597,6 +5603,7 @@ function App() {
       models: undefined,
       model: undefined,
       dataDirMode: undefined,
+      appDataDir: undefined,
       lsProxy: undefined,
       languageServerVersion: undefined,
       languageServerUpdate: null,
@@ -9586,8 +9593,10 @@ function App() {
                           : "",
                         session().dataDirMode === "isolated"
                           ? zh.text3
-                          : session().dataDirMode === "shared"
-                            ? zh.text4
+                          : isSharedDataDirMode(session().dataDirMode)
+                            ? zh.sharedDataDirTooltip(
+                                session().appDataDir || dataDirNameForMode(session().dataDirMode!),
+                              )
                             : "",
                       ]
                         .filter(Boolean)

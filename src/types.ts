@@ -42,7 +42,27 @@ export type {
 };
 export type TargetKind = "local" | "wsl" | "ssh";
 export type AuthMethod = "appKey" | "password" | "privateKey";
-export type DataDirMode = "shared" | "isolated";
+export type DataDirMode = "shared" | "sharedInsiders" | "isolated";
+
+export const OFFICIAL_DATA_DIR = "antigravity";
+export const OFFICIAL_INSIDERS_DATA_DIR = "antigravity-insiders";
+export const ISOLATED_DATA_DIR = "antigravity-desktop";
+
+export function isSharedDataDirMode(mode?: DataDirMode | null): boolean {
+  return mode === "shared" || mode === "sharedInsiders";
+}
+
+export function dataDirNameForMode(mode: DataDirMode): string {
+  switch (mode) {
+    case "sharedInsiders":
+      return OFFICIAL_INSIDERS_DATA_DIR;
+    case "isolated":
+      return ISOLATED_DATA_DIR;
+    case "shared":
+    default:
+      return OFFICIAL_DATA_DIR;
+  }
+}
 
 export type Host = {
   alias: string;
@@ -222,10 +242,15 @@ export function effectiveDataDirMode(settings: AppSettings, hostAlias: string): 
   return settings.hostDataDirModes?.[hostAlias] ?? settings.dataDirMode;
 }
 
+export function effectiveAppDataDir(settings: AppSettings, hostAlias: string): string {
+  return dataDirNameForMode(effectiveDataDirMode(settings, hostAlias));
+}
+
 export type OfficialConflict = {
   host: string;
   process: string;
   reason: string;
+  appDataDir?: string | null;
   pid?: number | null;
   commandPreview?: string | null;
   canStopProcess?: boolean;
@@ -247,6 +272,7 @@ export function parseOfficialConflictError(err: unknown): OfficialConflict | nul
         host: parsed.host,
         process: parsed.process,
         reason: parsed.reason,
+        appDataDir: typeof parsed.appDataDir === "string" ? parsed.appDataDir : null,
         pid: typeof parsed.pid === "number" ? parsed.pid : null,
         commandPreview: typeof parsed.commandPreview === "string" ? parsed.commandPreview : null,
         canStopProcess: parsed.canStopProcess === true,
@@ -449,6 +475,7 @@ export type HostReadiness = {
   languageServerVersion: string;
   languageServerUpdate: string | null;
   dataDirMode?: DataDirMode;
+  appDataDir?: string;
   lsProxy?: LsProxyRuntimeState;
   issue: "httpsUnavailable" | "notSignedIn" | "modelCatalog" | "sharedDataConflict" | null;
 };

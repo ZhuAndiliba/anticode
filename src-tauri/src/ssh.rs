@@ -62,19 +62,29 @@ pub struct Host {
     pub has_passphrase: bool,
 }
 
+pub const OFFICIAL_DATA_DIR: &str = "antigravity";
+pub const OFFICIAL_INSIDERS_DATA_DIR: &str = "antigravity-insiders";
+pub const ISOLATED_DATA_DIR: &str = "antigravity-desktop";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum DataDirMode {
     #[default]
     Shared,
+    SharedInsiders,
     Isolated,
 }
 
 impl DataDirMode {
+    pub fn is_shared(self) -> bool {
+        matches!(self, Self::Shared | Self::SharedInsiders)
+    }
+
     pub fn app_data_dir_name(self) -> &'static str {
         match self {
-            Self::Shared => "antigravity",
-            Self::Isolated => "antigravity-desktop",
+            Self::Shared => OFFICIAL_DATA_DIR,
+            Self::SharedInsiders => OFFICIAL_INSIDERS_DATA_DIR,
+            Self::Isolated => ISOLATED_DATA_DIR,
         }
     }
 }
@@ -843,6 +853,10 @@ impl AppSettings {
             .get(host)
             .copied()
             .unwrap_or(self.data_dir_mode)
+    }
+
+    pub fn effective_app_data_dir(&self, host: &str) -> &'static str {
+        self.effective_data_dir_mode(host).app_data_dir_name()
     }
 
     pub fn effective_ls_proxy(&self, host: &str) -> LsProxyConfig {
@@ -4020,10 +4034,36 @@ mod tests {
         custom
             .host_data_dir_modes
             .insert("wsl:Ubuntu-24.04".into(), DataDirMode::Isolated);
+        custom
+            .host_data_dir_modes
+            .insert("dev-ssh".into(), DataDirMode::SharedInsiders);
         assert_eq!(custom.effective_data_dir_mode("local"), DataDirMode::Shared);
         assert_eq!(
             custom.effective_data_dir_mode("wsl:Ubuntu-24.04"),
             DataDirMode::Isolated
+        );
+        assert_eq!(
+            custom.effective_data_dir_mode("dev-ssh"),
+            DataDirMode::SharedInsiders
+        );
+        assert_eq!(custom.effective_app_data_dir("local"), OFFICIAL_DATA_DIR);
+        assert_eq!(
+            custom.effective_app_data_dir("wsl:Ubuntu-24.04"),
+            ISOLATED_DATA_DIR
+        );
+        assert_eq!(
+            custom.effective_app_data_dir("dev-ssh"),
+            OFFICIAL_INSIDERS_DATA_DIR
+        );
+
+        custom.data_dir_mode = DataDirMode::SharedInsiders;
+        assert_eq!(
+            custom.effective_app_data_dir("local"),
+            OFFICIAL_INSIDERS_DATA_DIR
+        );
+        assert_eq!(
+            custom.effective_app_data_dir("wsl:Ubuntu-24.04"),
+            ISOLATED_DATA_DIR
         );
     }
 
@@ -4075,7 +4115,10 @@ mod tests {
             auto_connect: false,
             default_target: "wsl:Ubuntu-24.04".into(),
             data_dir_mode: DataDirMode::Isolated,
-            host_data_dir_modes: BTreeMap::from([("local".into(), DataDirMode::Shared)]),
+            host_data_dir_modes: BTreeMap::from([
+                ("local".into(), DataDirMode::Shared),
+                ("dev-ssh".into(), DataDirMode::SharedInsiders),
+            ]),
             host_ls_proxies: BTreeMap::from([(
                 "local".into(),
                 LsProxyConfig {
@@ -4144,6 +4187,7 @@ mod tests {
             browser_download_proxy: String::new(),
         };
         let value = serde_json::to_value(&full).unwrap();
+        assert_eq!(value["hostDataDirModes"]["dev-ssh"], "sharedInsiders");
         assert_eq!(value["updateChannel"], "dev");
         assert_eq!(value["sendShortcut"], "ctrl_enter");
         assert_eq!(value["defaultEffort"], "high");
