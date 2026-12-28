@@ -1072,9 +1072,12 @@ export function RemoteDirPickerModal(props: RemoteDirPickerModalProps) {
           </Show>
         </div>
 
-        {/* Selected multi-directory pills */}
-        <Show when={selectedPaths().length > 0}>
-          <div class="ag-rdp-selected-strip">
+        {/* Selected multi-directory pills (fixed-height strip prevents modal height jumps) */}
+        <div class="ag-rdp-selected-strip">
+          <Show
+            when={selectedPaths().length > 0}
+            fallback={<span class="ag-rdp-selected-empty">{zh.selectedEmpty}</span>}
+          >
             <For each={selectedPaths()}>
               {(dirPath) => {
                 const name = () => remotePathBasename(dirPath) || dirPath;
@@ -1097,8 +1100,8 @@ export function RemoteDirPickerModal(props: RemoteDirPickerModalProps) {
                 );
               }}
             </For>
-          </div>
-        </Show>
+          </Show>
+        </div>
       </div>
     </ModalShell>
   );

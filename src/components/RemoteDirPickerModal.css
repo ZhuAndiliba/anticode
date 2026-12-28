@@ -5,6 +5,10 @@
    always stack cleanly on top.
    ========================================================================== */
 
+.ag-modal.ag-rdp-modal {
+  height: min(600px, calc(100vh - var(--space-6) * 2));
+}
+
 .ag-rdp-header {
   width: 100%;
   display: flex;
@@ -38,11 +42,16 @@
   text-overflow: ellipsis;
 }
 
-.ag-rdp-body {
+.ag-modal-body.ag-rdp-body {
   padding: var(--space-3) var(--space-5);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .ag-rdp-content {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -51,6 +60,8 @@
 
 /* Top navigation bar */
 .ag-rdp-nav-bar {
+  flex: none;
+  min-height: var(--control-h-md);
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -173,6 +184,7 @@
 
 /* Filter & secondary actions bar */
 .ag-rdp-filter-bar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -216,6 +228,7 @@
 
 /* Inline status notices */
 .ag-rdp-notice {
+  flex: none;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -249,8 +262,8 @@
 /* Directory list container (single vertical scroll container) */
 .ag-rdp-list-box {
   position: relative;
-  min-height: 260px;
-  max-height: 360px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -269,8 +282,16 @@
   position: sticky;
   top: 0;
   z-index: 2;
-  padding: var(--space-1-5) var(--space-2) 0;
-  background: var(--bg-input);
+  flex: none;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.ag-rdp-loading-bar .ag-progress-track {
+  width: calc(100% - var(--space-2));
+  margin: 0 auto;
+  transform: translateY(var(--space-0-5));
 }
 
 .ag-rdp-loading-state {
@@ -416,13 +437,28 @@
   flex: none;
 }
 
-/* Selected pills strip */
+/* Selected pills strip (always mounted at fixed height to prevent layout jump) */
 .ag-rdp-selected-strip {
+  flex: none;
+  height: var(--control-h-md);
   display: flex;
   align-items: center;
   gap: var(--space-1-5);
   overflow-x: auto;
-  padding: var(--space-1) 0;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.ag-rdp-selected-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.ag-rdp-selected-empty {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ag-rdp-selected-pill {

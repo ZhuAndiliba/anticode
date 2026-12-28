@@ -3273,6 +3273,7 @@ export const remoteDirPickerText = {
   toggleSelectAria: (name: string, selected: boolean) =>
     selected ? `取消勾选 ${name}` : `勾选 ${name}`,
   selectedSummary: (count: number) => `已选 ${count} 个目录`,
+  selectedEmpty: "暂未选择目录",
   removeSelectedAria: (name: string) => `移除已选 ${name}`,
   footerHint: "单击勾选，双击或点击右侧箭头进入子目录",
   confirmSingle: "添加所选目录",
