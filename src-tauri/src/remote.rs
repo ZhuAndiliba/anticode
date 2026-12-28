@@ -3201,6 +3201,30 @@ impl Remote {
         .map_err(|_| anyhow::anyhow!("Invalid JSON from {method}"))
     }
 
+    pub async fn unary_response_with_timeout(
+        &self,
+        method: &str,
+        body: Value,
+        timeout_dur: Duration,
+    ) -> Result<(reqwest::StatusCode, Value)> {
+        let response = self
+            .unary_response(SERVICE, method, body, timeout_dur)
+            .await?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .with_context(|| format!("{SERVICE}/{method} returned HTTP {status}"))?;
+        let trimmed = text.trim();
+        let data = if trimmed.is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+                .unwrap_or_else(|_| serde_json::json!({ "message": trimmed }))
+        };
+        Ok((status, data))
+    }
+
     pub async fn unary_service_with_timeout(
         &self,
         service: &str,

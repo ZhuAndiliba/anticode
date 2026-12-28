@@ -253,7 +253,12 @@ import {
   EnvironmentPickerModal,
   EnvironmentSwitcherPill,
 } from "./components/EnvironmentSwitcher";
-import { HostKindIcon, SettingsView, type SettingsTab } from "./components/SettingsView";
+import {
+  HostKindIcon,
+  SettingsView,
+  type SettingsExtensionsFocus,
+  type SettingsTab,
+} from "./components/SettingsView";
 import { SshAuthModal } from "./components/SshAuthModal";
 import { SshHostModal } from "./components/SshHostModal";
 import { WorkspaceModal, type WorkspaceModalMode } from "./components/WorkspaceModal";
@@ -1177,6 +1182,8 @@ function App() {
   const [activePluginViewKey, setActivePluginViewKey] = createSignal<string | null>(null);
   const [settingsLsTarget, setSettingsLsTarget] = createSignal("");
   const [settingsInitialTab, setSettingsInitialTab] = createSignal<SettingsTab | undefined>(undefined);
+  let extensionsFocusNonce = 0;
+  const [extensionsFocus, setExtensionsFocus] = createSignal<SettingsExtensionsFocus | null>(null);
   const [remoteStatus, setRemoteStatus] = createSignal<RemoteWorkspaceStatus | null>(null);
   const [disconnectingClientId, setDisconnectingClientId] = createSignal<string | null>(null);
   const [envModalMode, setEnvModalMode] = createSignal<"startup" | "switch" | null>(null);
@@ -2544,9 +2551,23 @@ function App() {
   }
 
   function openSettings(lsTarget = "", tab?: SettingsTab) {
+    setExtensionsFocus(null);
     setSettingsLsTarget(lsTarget);
     setSettingsInitialTab(tab);
     setView("settings");
+  }
+
+  function openCustomizationInSettings(pluginId: string, host?: string) {
+    const cleanId = pluginId.trim();
+    if (!cleanId) return;
+    const targetHost = (host ?? selectedHost()).trim();
+    openSettings("", "extensions");
+    setExtensionsFocus({
+      subTab: "plugins",
+      pluginId: cleanId,
+      host: targetHost || undefined,
+      nonce: ++extensionsFocusNonce,
+    });
   }
 
   function openOverview(opts?: {
@@ -9373,7 +9394,14 @@ function App() {
                   availableModels={session().models ?? []}
                   initialLsHost={settingsLsTarget()}
                   initialTab={settingsInitialTab()}
-                  onBack={() => setView("workspace")}
+                  extensionsFocus={extensionsFocus()}
+                  onConsumeExtensionsFocus={(nonce) =>
+                    setExtensionsFocus((prev) => (prev && prev.nonce === nonce ? null : prev))
+                  }
+                  onBack={() => {
+                    setExtensionsFocus(null);
+                    setView("workspace");
+                  }}
                   onOpenWorkspace={(alias) => openInWorkspace(alias, projectPaths(alias)[0] ?? "")}
                   onConnect={(alias, opts) => connect(alias, opts)}
                   onDisconnect={(alias) => disconnect(alias)}
@@ -10187,6 +10215,7 @@ function App() {
                                                                     onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                                     onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                                    onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                                                                     onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                     onOpenLightbox={setLightboxItem}
                                                                     mermaidLabels={mermaidBlockText}
@@ -10347,6 +10376,7 @@ function App() {
                                                                               onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                                               onOpenSwarm={() => selectPanel("Swarm")}
                                                                               onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                              onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                                                                               onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                               onOpenLightbox={setLightboxItem}
                                                                               mermaidLabels={mermaidBlockText}
@@ -10376,6 +10406,7 @@ function App() {
                                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                                         onOpenSwarm={() => selectPanel("Swarm")}
                                                                         onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                                        onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                                                                         onOpenInBrowser={openUrlInBuiltInBrowser}
                                                                         onOpenLightbox={setLightboxItem}
                                                                         mermaidLabels={mermaidBlockText}
@@ -10417,6 +10448,7 @@ function App() {
                                                 slashCommands={activeSlashCommands()}
                                                 showSuggestions={false}
                                                 showActions={false}
+                                                onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                                                 onOpenInBrowser={openUrlInBuiltInBrowser}
                                                 onOpenLightbox={setLightboxItem}
                                                 mermaidLabels={mermaidBlockText}
@@ -10528,6 +10560,7 @@ function App() {
                               <Show when={activeBtwThreads().length > 0}>
                                 <div class="chat-btw-wrap">
                                   <BtwSideChat
+                                    host={selectedHost()}
                                     threads={activeBtwThreads()}
                                     onAsk={(question, threadId) => void askBtwQuestion(question, threadId)}
                                     onStop={(threadId) => void stopBtwThread(threadId)}
@@ -10547,6 +10580,7 @@ function App() {
                                     onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                     onOpenFileAtLine={(info) => openFileAtLine(info)}
                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                    onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                                     onOpenLightbox={setLightboxItem}
                                   />
                                 </div>
@@ -10648,6 +10682,7 @@ function App() {
                                                   onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                   onOpenSwarm={() => selectPanel("Swarm")}
                                                   onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                  onOpenCustomization={(id) => openCustomizationInSettings(id, item().host || selectedHost())}
                                                   onOpenInBrowser={openUrlInBuiltInBrowser}
                                                   onOpenLightbox={setLightboxItem}
                                                   mermaidLabels={mermaidBlockText}
@@ -10685,6 +10720,7 @@ function App() {
                                                 onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                 onOpenSwarm={() => selectPanel("Swarm")}
                                                 onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                onOpenCustomization={(id) => openCustomizationInSettings(id, item().host || selectedHost())}
                                                 onOpenInBrowser={openUrlInBuiltInBrowser}
                                                 onOpenLightbox={setLightboxItem}
                                                 mermaidLabels={mermaidBlockText}
@@ -10718,6 +10754,7 @@ function App() {
                                                       onOpenFile={(filePath) => openFileAtLine({ path: filePath })}
                                                       onOpenFileAtLine={(info) => openFileAtLine(info)}
                                                       onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
+                                                      onOpenCustomization={(id) => openCustomizationInSettings(id, item().host || selectedHost())}
                                                       onOpenInBrowser={openUrlInBuiltInBrowser}
                                                       onOpenLightbox={setLightboxItem}
                                                       mermaidLabels={mermaidBlockText}
@@ -10754,6 +10791,7 @@ function App() {
                                                         onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                         onOpenSwarm={() => selectPanel("Swarm")}
                                                         onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                        onOpenCustomization={(id) => openCustomizationInSettings(id, item().host || selectedHost())}
                                                         onOpenInBrowser={openUrlInBuiltInBrowser}
                                                         onOpenLightbox={setLightboxItem}
                                                         mermaidLabels={mermaidBlockText}
@@ -10773,6 +10811,7 @@ function App() {
                                                     onFileLinkContextMenu={(info, ev) => openFileLinkMenu(info, ev)}
                                                     onOpenSwarm={() => selectPanel("Swarm")}
                                                     onOpenConversation={(cid) => openSubagentConversation(cid)}
+                                                    onOpenCustomization={(id) => openCustomizationInSettings(id, item().host || selectedHost())}
                                                     onOpenInBrowser={openUrlInBuiltInBrowser}
                                                     onOpenLightbox={setLightboxItem}
                                                     mermaidLabels={mermaidBlockText}
@@ -11069,6 +11108,7 @@ function App() {
                     onOpenFileAtLine={(info) => openFileAtLine(info)}
                     onOpenSwarm={() => selectPanel("Swarm")}
                     onOpenConversation={(cid) => void openOrphanConversation(selectedHost(), cid)}
+                    onOpenCustomization={(id) => openCustomizationInSettings(id, selectedHost())}
                     onOpenLightbox={setLightboxItem}
                   />
                 </Show>
@@ -11535,6 +11575,10 @@ function App() {
           onOpenConversation={(cid) => {
             setArtifactModalPath(null);
             void openOrphanConversation(selectedHost(), cid);
+          }}
+          onOpenCustomization={(id) => {
+            setArtifactModalPath(null);
+            openCustomizationInSettings(id, selectedHost());
           }}
           onOpenLightbox={setLightboxItem}
         />

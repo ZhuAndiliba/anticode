@@ -1,6 +1,6 @@
 import { invoke, localInvoke } from "../lib/backend";
 import { isLocalLoopbackUrl } from "../lib/browserLocalPorts";
-import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Quote, Sparkles } from "lucide-solid";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, CornerDownRight, Eye, GitFork, Image as ImageIcon, LayoutGrid, Loader2, MessageSquare, Pencil, Puzzle, Quote, Sparkles } from "lucide-solid";
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { childReadingFolds, type ReadingFolds } from "../lib/readingPosition";
 import { Portal } from "solid-js/web";
@@ -22,8 +22,10 @@ import {
   type SlashCommandMeta,
 } from "../lib/slashCommand";
 import { completeStreamingMarkdown, isStreamingLinkHref } from "../lib/streamMarkdown";
+import { extractPluginCardSegments, parseCustomizationHref } from "../lib/lsMarketplace";
 import { isBlockMathStart, matchBlockMath, matchInlineMath } from "../lib/math";
 import { LightboxModal, type LightboxItem } from "./LightboxModal";
+import { LsPluginCard } from "./LsPluginCard";
 import {
   DEFAULT_MERMAID_BLOCK_LABELS,
   MermaidBlock,
@@ -66,6 +68,8 @@ export type MarkdownMessageProps = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenCustomization?: (pluginId: string) => void;
+  disablePluginCards?: boolean;
   onOpenInBrowser?: (url: string) => void;
   showActions?: boolean;
   onCopyMarkdown?: (text: string) => void;
@@ -124,7 +128,7 @@ function resolveMermaidFallbackHint(
 }
 
 type ParsedActionLink = {
-  kind: "swarm" | "sidecar" | "conversation";
+  kind: "swarm" | "sidecar" | "conversation" | "customization";
   target: string;
   rawUrl: string;
 };
@@ -146,6 +150,10 @@ function parseActionHref(raw: string, label = ""): ParsedActionLink | null {
   if (/^conversation:\/\//i.test(trimmed)) {
     const id = trimmed.slice("conversation://".length).replace(/^\/+/, "").trim();
     if (id) return { kind: "conversation", target: id, rawUrl: trimmed };
+  }
+  const customizationId = parseCustomizationHref(trimmed);
+  if (customizationId) {
+    return { kind: "customization", target: customizationId, rawUrl: trimmed };
   }
   return null;
 }
@@ -597,7 +605,7 @@ type InlineNode =
     }
   | {
       type: "actionLink";
-      kind: "swarm" | "sidecar" | "conversation";
+      kind: "swarm" | "sidecar" | "conversation" | "customization";
       label: string;
       target: string;
       rawUrl: string;
@@ -1040,7 +1048,8 @@ type BlockNode =
   | { type: "blockquote"; blocks: BlockNode[] }
   | { type: "hr" }
   | { type: "list"; ordered: boolean; start: number; items: ListItemNode[] }
-  | { type: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] };
+  | { type: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] }
+  | { type: "pluginCard"; catalogId: string };
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/;
@@ -1117,8 +1126,20 @@ function isBlockStart(lines: string[], idx: number): boolean {
   return false;
 }
 
-function parseMarkdown(source: string): BlockNode[] {
+function parseMarkdown(source: string, disablePluginCards = false): BlockNode[] {
   const normalized = source.replace(/\r\n?/g, "\n");
+  if (!disablePluginCards && normalized.toLowerCase().includes("<plugin-card")) {
+    const segments = extractPluginCardSegments(normalized);
+    const blocks: BlockNode[] = [];
+    for (const seg of segments) {
+      if (seg.type === "pluginCard") {
+        blocks.push({ type: "pluginCard", catalogId: seg.catalogId });
+      } else if (seg.content.trim().length > 0) {
+        blocks.push(...parseBlocks(seg.content.split("\n"), 0));
+      }
+    }
+    return blocks;
+  }
   const lines = normalized.split("\n");
   return parseBlocks(lines, 0);
 }
@@ -1450,6 +1471,8 @@ type FileLinkHandlers = {
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenCustomization?: (pluginId: string) => void;
+  disablePluginCards?: boolean;
   onOpenInBrowser?: (url: string) => void;
   images?: readonly MessageImage[];
   onOpenLightbox?: (item: LightboxItem) => void;
@@ -2057,23 +2080,41 @@ function renderInlineNodes(nodes: InlineNode[], handlers?: FileLinkHandlers): JS
                 return raw;
               };
               const isConv = () => n().kind === "conversation";
+              const isCustomization = () => n().kind === "customization";
               return (
                 <button
                   type="button"
                   class="md-action-pill"
-                  classList={{ "is-swarm": n().kind === "swarm", "is-conv": isConv() }}
-                  title={isConv() ? zh.mdActionPill(n().target) : zh.mdActionPill2(displayLabel())}
+                  classList={{
+                    "is-swarm": n().kind === "swarm",
+                    "is-conv": isConv(),
+                    "is-customization": isCustomization(),
+                  }}
+                  title={
+                    isConv()
+                      ? zh.mdActionPill(n().target)
+                      : isCustomization()
+                        ? zh.mdActionPillCustomization(n().target)
+                        : zh.mdActionPill2(displayLabel())
+                  }
                   onClick={() => {
                     if (isConv()) {
                       handlers?.onOpenConversation?.(n().target);
+                    } else if (isCustomization()) {
+                      handlers?.onOpenCustomization?.(n().target);
                     } else {
                       handlers?.onOpenSwarm?.(n().target);
                     }
                   }}
                 >
-                  <Show when={isConv()} fallback={<LayoutGrid size={13} />}>
-                    <MessageSquare size={13} />
-                  </Show>
+                  <Switch fallback={<LayoutGrid size={13} />}>
+                    <Match when={isConv()}>
+                      <MessageSquare size={13} />
+                    </Match>
+                    <Match when={isCustomization()}>
+                      <Puzzle size={ICON_SIZE.sm} />
+                    </Match>
+                  </Switch>
                   <span>{displayLabel()}</span>
                   <ArrowUpRight size={12} class="md-action-pill-arrow" />
                 </button>
@@ -2263,7 +2304,7 @@ function CarouselBlockCard(props: {
     const list = slides();
     if (list.length === 0) return [];
     const idx = Math.max(0, Math.min(active(), list.length - 1));
-    return parseMarkdown(list[idx]);
+    return parseMarkdown(list[idx], Boolean(props.handlers?.disablePluginCards));
   });
 
   return (
@@ -2590,6 +2631,19 @@ function BlockList(props: {
                 </>
               )}
             </Match>
+
+            <Match when={asBlock(block(), "pluginCard")}>
+              {(b) => (
+                <div class="md-plugin-card-block">
+                  <LsPluginCard
+                    host={props.handlers?.host}
+                    catalogId={b().catalogId}
+                    onOpenCustomization={props.handlers?.onOpenCustomization}
+                  />
+                  <Show when={isLast()}><StreamCursor /></Show>
+                </div>
+              )}
+            </Match>
           </Switch>
         );
       }}
@@ -2719,7 +2773,7 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
             : undefined,
         )
       : cleanBody;
-    return reuseUnchangedBlocks(prev, parseMarkdown(source));
+    return reuseUnchangedBlocks(prev, parseMarkdown(source, Boolean(props.disablePluginCards)));
   });
   const suggestions = () =>
     props.showSuggestions && !props.streaming ? parsed().suggestions : [];
@@ -2733,6 +2787,8 @@ export function MarkdownMessage(props: MarkdownMessageProps): JSX.Element {
     get onFileLinkContextMenu() { return props.onFileLinkContextMenu; },
     get onOpenSwarm() { return props.onOpenSwarm; },
     get onOpenConversation() { return props.onOpenConversation; },
+    get onOpenCustomization() { return props.onOpenCustomization; },
+    get disablePluginCards() { return props.disablePluginCards; },
     get onOpenInBrowser() { return props.onOpenInBrowser; },
     get images() { return props.images; },
     get onOpenLightbox() { return handleOpenLightbox; },

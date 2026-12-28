@@ -89,7 +89,8 @@ import { CustomSelect } from "./CustomSelect";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { OfficialConflictGuide } from "./OfficialConflictGuide";
 import { SettingsEditorTerminalCards } from "./SettingsEditorTerminalCards";
-import { SettingsExtensionsTab } from "./SettingsExtensionsTab";
+import { SettingsExtensionsTab, type SettingsExtensionsFocus } from "./SettingsExtensionsTab";
+export type { SettingsExtensionsFocus };
 import { SettingsMobileLinkTab } from "./SettingsMobileLinkTab";
 import { SettingsNotificationsTab } from "./SettingsNotificationsTab";
 import { SettingsPluginsTab } from "./SettingsPluginsTab";
@@ -396,6 +397,8 @@ export type SettingsViewProps = {
   availableModels?: readonly ComposerModel[];
   initialLsHost?: string;
   initialTab?: SettingsTab;
+  extensionsFocus?: SettingsExtensionsFocus | null;
+  onConsumeExtensionsFocus?: (nonce: number) => void;
   onBack: () => void;
   onOpenWorkspace: (alias: string) => void;
   onConnect: (alias: string, options?: { isolated?: boolean }) => Promise<void>;
@@ -434,6 +437,13 @@ export function SettingsView(props: SettingsViewProps) {
   });
   const [mobileConnectedCount, setMobileConnectedCount] = createSignal(0);
   const [settingsSearch, setSettingsSearch] = createSignal("");
+  createEffect(() => {
+    const focus = props.extensionsFocus;
+    if (focus?.nonce) {
+      setActiveTab("extensions");
+      setSettingsSearch("");
+    }
+  });
   const [filter, setFilter] = createSignal<ClientFilter>("all");
   const [banner, setBanner] = createSignal<{
     kind: "info" | "success" | "error";
@@ -4312,6 +4322,8 @@ export function SettingsView(props: SettingsViewProps) {
               hosts={props.hosts}
               defaultHost={props.activeHost || props.settings.defaultTarget || "local"}
               searchQuery={settingsSearch()}
+              focus={props.extensionsFocus}
+              onConsumeFocus={props.onConsumeExtensionsFocus}
             />
           </Show>
 

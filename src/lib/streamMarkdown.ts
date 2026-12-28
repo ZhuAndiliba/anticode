@@ -111,6 +111,10 @@ export function completeStreamingMarkdown(
   let para = tail.slice(paraIdx);
   if (!para) return prefix + beforePara;
 
+  // 5a0. Hide an unclosed `<plugin-card` tag at the streaming tail (outside code/math).
+  para = hideIncompletePluginCardTail(para);
+  if (!para) return prefix + beforePara.trimEnd();
+
   // 5a. Hide incomplete image `![...` or stabilize incomplete link `[label](url`.
   para = stabilizeLinksAndImages(para);
 
@@ -726,6 +730,173 @@ function isCurrencyOrEnvPrefixInLine(restAfterDollar: string): boolean {
   return false;
 }
 
+// --- 5a0. Incomplete `<plugin-card` streaming tail suppressor ---------------
+
+const PLUGIN_CARD_TAG_NAME = "plugin-card";
+const PLUGIN_CARD_MIN_PREFIX_LEN = 6; // "plugin" inside `<plugin`
+
+type PluginCardScanResult =
+  | { kind: "complete"; end: number }
+  | { kind: "incomplete" }
+  | null;
+
+function scanPluginCardAt(s: string, start: number): PluginCardScanResult {
+  if (s[start] !== "<") return null;
+
+  let nameEnd = start + 1;
+  while (nameEnd < s.length && /[A-Za-z-]/.test(s[nameEnd])) {
+    nameEnd++;
+  }
+  const tagName = s.slice(start + 1, nameEnd).toLowerCase();
+  if (!tagName) return null;
+
+  if (nameEnd === s.length) {
+    if (
+      tagName.length >= PLUGIN_CARD_MIN_PREFIX_LEN &&
+      PLUGIN_CARD_TAG_NAME.startsWith(tagName)
+    ) {
+      return { kind: "incomplete" };
+    }
+    return null;
+  }
+
+  if (tagName !== PLUGIN_CARD_TAG_NAME) return null;
+
+  const afterName = s[nameEnd];
+  if (!WHITESPACE_RE.test(afterName) && afterName !== "/" && afterName !== ">") {
+    return null;
+  }
+
+  // Scan opening tag until unquoted `>` or EOF.
+  let j = nameEnd;
+  let quote: "" | "'" | '"' = "";
+  let selfClosing = false;
+  let openEnd = -1;
+
+  while (j < s.length) {
+    const ch = s[j];
+    if (quote) {
+      if (ch === quote) quote = "";
+      j++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      j++;
+      continue;
+    }
+    if (ch === "<") {
+      return null;
+    }
+    if (ch === ">") {
+      selfClosing = j > nameEnd && s[j - 1] === "/";
+      openEnd = j + 1;
+      break;
+    }
+    j++;
+  }
+
+  if (openEnd < 0) {
+    return { kind: "incomplete" };
+  }
+  if (selfClosing) {
+    return { kind: "complete", end: openEnd };
+  }
+
+  // Scan for matching closing `</plugin-card>`.
+  let k = openEnd;
+  while (k < s.length) {
+    if (s[k] === "<") {
+      const rest = s.slice(k);
+      const closeMatch = rest.match(/^<\/plugin-card[ \t]*>/i);
+      if (closeMatch) {
+        return { kind: "complete", end: k + closeMatch[0].length };
+      }
+      if (/^<plugin-card(?=[\s/>]|$)/i.test(rest)) {
+        // Another `<plugin-card` starts before this one closed: abandon the earlier
+        // malformed tag so the scanner can evaluate the later trailing tag.
+        return null;
+      }
+    }
+    k++;
+  }
+
+  return { kind: "incomplete" };
+}
+
+function hideIncompletePluginCardTail(para: string): string {
+  if (!para.includes("<")) return para;
+
+  let inCode = 0;
+  let i = 0;
+
+  while (i < para.length) {
+    const ch = para[i];
+
+    if (ch === "\\" && inCode === 0) {
+      if (para[i + 1] === "(") {
+        const end = findParenMathEnd(para, i + 2);
+        if (end >= 0) {
+          i = end + 2;
+          continue;
+        }
+      }
+      i += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let run = 0;
+      while (i < para.length && para[i] === "`") {
+        run++;
+        i++;
+      }
+      if (inCode === 0) inCode = run;
+      else if (inCode === run) inCode = 0;
+      continue;
+    }
+
+    if (inCode > 0) {
+      i++;
+      continue;
+    }
+
+    if (ch === "$") {
+      if (para[i + 1] === "$") {
+        const end = para.indexOf("$$", i + 2);
+        if (end >= 0) {
+          i = end + 2;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      const end = findInlineMathEnd(para, i + 1);
+      if (end >= 0) {
+        i = end + 1;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "<") {
+      const scan = scanPluginCardAt(para, i);
+      if (scan) {
+        if (scan.kind === "complete") {
+          i = scan.end;
+          continue;
+        }
+        return para.slice(0, i).trimEnd();
+      }
+    }
+
+    i++;
+  }
+
+  return para;
+}
+
 // --- 5. Incomplete images and links -----------------------------------------
 
 function findLastParagraphStart(text: string): number {
@@ -1015,6 +1186,15 @@ function completeInlineDelimiters(para: string): string {
       }
       i++;
       continue;
+    }
+
+    // Skip completed `<plugin-card ...>` tags so `_` inside catalog-id never opens emphasis.
+    if (ch === "<") {
+      const scan = scanPluginCardAt(para, i);
+      if (scan && scan.kind === "complete") {
+        i = scan.end;
+        continue;
+      }
     }
 
     // Skip URL targets of completed links/images `](...)` so `_`/`*` in URLs never open emphasis.

@@ -54,6 +54,12 @@ pub struct CustomItem {
     pub disabled_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_from_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_from_marketplace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_from_version: Option<String>,
 }
 
 impl CustomItem {
@@ -71,6 +77,9 @@ impl CustomItem {
             force_disabled: false,
             disabled_reason: None,
             version: None,
+            installed_from_id: None,
+            installed_from_marketplace: None,
+            installed_from_version: None,
         }
     }
 }
@@ -613,24 +622,83 @@ fn sort_plugin_items(plugins: &mut [CustomItem]) {
     });
 }
 
-fn parse_plugin_enabled_overrides_from_config_json(raw: &str) -> HashMap<String, bool> {
-    let mut overrides = HashMap::new();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PluginInstalledFrom {
+    id: Option<String>,
+    marketplace: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PluginConfigEntry {
+    enabled: Option<bool>,
+    installed_from: PluginInstalledFrom,
+}
+
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_installed_from_object(obj: &Map<String, Value>) -> PluginInstalledFrom {
+    PluginInstalledFrom {
+        id: non_empty_trimmed_str(obj.get("id")),
+        marketplace: non_empty_trimmed_str(obj.get("marketplace")),
+        version: non_empty_trimmed_str(obj.get("version")),
+    }
+}
+
+fn extract_installed_from(obj: &Map<String, Value>) -> PluginInstalledFrom {
+    let direct = obj
+        .get("installedFrom")
+        .and_then(Value::as_object)
+        .map(extract_installed_from_object)
+        .unwrap_or_default();
+    let nested = obj
+        .get("userConfig")
+        .and_then(Value::as_object)
+        .and_then(|uc| uc.get("installedFrom"))
+        .and_then(Value::as_object)
+        .map(extract_installed_from_object)
+        .unwrap_or_default();
+    PluginInstalledFrom {
+        id: direct.id.or(nested.id),
+        marketplace: direct.marketplace.or(nested.marketplace),
+        version: direct.version.or(nested.version),
+    }
+}
+
+fn parse_plugin_config_from_config_json(raw: &str) -> HashMap<String, PluginConfigEntry> {
+    let mut entries = HashMap::new();
     let Ok(root) = serde_json::from_str::<Value>(raw) else {
-        return overrides;
+        return entries;
     };
     let Some(plugins) = root.get("plugins").and_then(Value::as_object) else {
-        return overrides;
+        return entries;
     };
     for (plugin_id, entry) in plugins {
-        if let Some(enabled) = entry
-            .as_object()
-            .and_then(|obj| obj.get("enabled"))
-            .and_then(Value::as_bool)
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool);
+        let installed_from = extract_installed_from(obj);
+        if enabled.is_some()
+            || installed_from.id.is_some()
+            || installed_from.marketplace.is_some()
+            || installed_from.version.is_some()
         {
-            overrides.insert(plugin_id.clone(), enabled);
+            entries.insert(
+                plugin_id.clone(),
+                PluginConfigEntry {
+                    enabled,
+                    installed_from,
+                },
+            );
         }
     }
-    overrides
+    entries
 }
 
 fn apply_plugin_manifest_json(
@@ -680,7 +748,7 @@ fn apply_plugin_manifest_json(
 
 fn scan_plugins_dir(
     dir: &Path,
-    plugin_overrides: &HashMap<String, bool>,
+    plugin_configs: &HashMap<String, PluginConfigEntry>,
     seen_paths: &mut HashSet<String>,
     out: &mut Vec<CustomItem>,
 ) {
@@ -733,8 +801,12 @@ fn scan_plugins_dir(
                 break;
             }
         }
-        if let Some(&cfg_enabled) = plugin_overrides.get(&plugin_id) {
-            enabled = cfg_enabled;
+        let mut installed_from = PluginInstalledFrom::default();
+        if let Some(cfg) = plugin_configs.get(&plugin_id) {
+            if let Some(cfg_enabled) = cfg.enabled {
+                enabled = cfg_enabled;
+            }
+            installed_from = cfg.installed_from.clone();
         }
         if description.is_empty()
             && let Some(readme) = read_small_text(&path.join("README.md"))
@@ -757,6 +829,9 @@ fn scan_plugins_dir(
             force_disabled: false,
             disabled_reason: None,
             version,
+            installed_from_id: installed_from.id,
+            installed_from_marketplace: installed_from.marketplace,
+            installed_from_version: installed_from.version,
         });
     }
 }
@@ -823,6 +898,7 @@ pub fn parse_and_merge_ls_plugins(plugins: &mut Vec<CustomItem>, resp: &Value) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let installed_from = extract_installed_from(obj);
             let is_managed = plugin_id
                 .as_deref()
                 .is_some_and(crate::browser::tunnel::is_managed_anticode_plugin);
@@ -858,6 +934,15 @@ pub fn parse_and_merge_ls_plugins(plugins: &mut Vec<CustomItem>, resp: &Value) {
                 if existing.version.is_none() && version.is_some() {
                     existing.version = version;
                 }
+                if installed_from.id.is_some() {
+                    existing.installed_from_id = installed_from.id;
+                }
+                if installed_from.marketplace.is_some() {
+                    existing.installed_from_marketplace = installed_from.marketplace;
+                }
+                if installed_from.version.is_some() {
+                    existing.installed_from_version = installed_from.version;
+                }
                 if existing.description.is_empty() && !description.is_empty() {
                     existing.description = description;
                 }
@@ -883,6 +968,9 @@ pub fn parse_and_merge_ls_plugins(plugins: &mut Vec<CustomItem>, resp: &Value) {
                     force_disabled,
                     disabled_reason,
                     version,
+                    installed_from_id: installed_from.id,
+                    installed_from_marketplace: installed_from.marketplace,
+                    installed_from_version: installed_from.version,
                 });
             }
         }
@@ -999,13 +1087,13 @@ pub(crate) fn list_customizations_from_home(
         scan_markdown_items(&dir, "workflow", &mut seen_workflows, &mut workflows);
     }
 
-    let plugin_overrides = read_small_text(&config_dir.join("config.json"))
-        .map(|raw| parse_plugin_enabled_overrides_from_config_json(&raw))
+    let plugin_configs = read_small_text(&config_dir.join("config.json"))
+        .map(|raw| parse_plugin_config_from_config_json(&raw))
         .unwrap_or_default();
     let mut seen_plugins = HashSet::new();
     let mut plugins = Vec::new();
     for dir in [config_dir.join("plugins"), app_dir.join("plugins")] {
-        scan_plugins_dir(&dir, &plugin_overrides, &mut seen_plugins, &mut plugins);
+        scan_plugins_dir(&dir, &plugin_configs, &mut seen_plugins, &mut plugins);
     }
     sort_plugin_items(&mut plugins);
 
@@ -1200,6 +1288,7 @@ workflows = scan_md([
 ], "workflow")
 
 plugin_overrides = {}
+plugin_installed_from = {}
 cfg_raw = read_text(os.path.join(config_dir, "config.json"))
 if cfg_raw:
     try:
@@ -1207,8 +1296,22 @@ if cfg_raw:
         cfg_plugins = cfg_obj.get("plugins") if isinstance(cfg_obj, dict) else None
         if isinstance(cfg_plugins, dict):
             for pid, pval in cfg_plugins.items():
-                if isinstance(pval, dict) and isinstance(pval.get("enabled"), bool):
+                if not isinstance(pval, dict):
+                    continue
+                if isinstance(pval.get("enabled"), bool):
                     plugin_overrides[pid] = pval["enabled"]
+                direct_if = pval.get("installedFrom") if isinstance(pval.get("installedFrom"), dict) else {}
+                uc = pval.get("userConfig") if isinstance(pval.get("userConfig"), dict) else {}
+                nested_if = uc.get("installedFrom") if isinstance(uc.get("installedFrom"), dict) else {}
+                if_id = (direct_if.get("id") if isinstance(direct_if.get("id"), str) and direct_if.get("id").strip() else None) or (nested_if.get("id") if isinstance(nested_if.get("id"), str) and nested_if.get("id").strip() else None)
+                if_mkt = (direct_if.get("marketplace") if isinstance(direct_if.get("marketplace"), str) and direct_if.get("marketplace").strip() else None) or (nested_if.get("marketplace") if isinstance(nested_if.get("marketplace"), str) and nested_if.get("marketplace").strip() else None)
+                if_ver = (direct_if.get("version") if isinstance(direct_if.get("version"), str) and direct_if.get("version").strip() else None) or (nested_if.get("version") if isinstance(nested_if.get("version"), str) and nested_if.get("version").strip() else None)
+                if if_id or if_mkt or if_ver:
+                    plugin_installed_from[pid] = (
+                        if_id.strip() if if_id else None,
+                        if_mkt.strip() if if_mkt else None,
+                        if_ver.strip() if if_ver else None,
+                    )
     except Exception:
         pass
 
@@ -1279,6 +1382,14 @@ for pdir in [os.path.join(config_dir, "plugins"), os.path.join(app_dir, "plugins
         }
         if version:
             pitem["version"] = version
+        if plugin_id in plugin_installed_from:
+            if_id, if_mkt, if_ver = plugin_installed_from[plugin_id]
+            if if_id:
+                pitem["installedFromId"] = if_id
+            if if_mkt:
+                pitem["installedFromMarketplace"] = if_mkt
+            if if_ver:
+                pitem["installedFromVersion"] = if_ver
         plugins.append(pitem)
 
 plugins.sort(key=lambda p: (1 if p.get("isBuiltin") else 0, p["name"].lower(), p.get("pluginId") or "", p["name"]))
@@ -1446,7 +1557,7 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
     let mut inv = CustomizationInventory::default();
     let mut seen_mcp = HashSet::new();
     let mut seen_items = HashSet::new();
-    let mut plugin_overrides: HashMap<String, bool> = HashMap::new();
+    let mut plugin_configs: HashMap<String, PluginConfigEntry> = HashMap::new();
     let mut plugin_manifests: HashMap<String, Value> = HashMap::new();
     let mut lines = raw.lines();
 
@@ -1467,7 +1578,7 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                 && let Ok(bytes) = STANDARD.decode(b64.trim())
                 && let Ok(text) = String::from_utf8(bytes)
             {
-                plugin_overrides = parse_plugin_enabled_overrides_from_config_json(&text);
+                plugin_configs = parse_plugin_config_from_config_json(&text);
             }
         } else if let Some(entry_path) = line.strip_prefix("PLUGIN_MANIFEST:") {
             if let Some(b64) = lines.next()
@@ -1521,6 +1632,9 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
                     force_disabled: false,
                     disabled_reason: None,
                     version: None,
+                    installed_from_id: None,
+                    installed_from_marketplace: None,
+                    installed_from_version: None,
                 }
             } else {
                 CustomItem::basic(
@@ -1551,9 +1665,20 @@ pub(crate) fn parse_remote_customization_fallback(raw: &str) -> CustomizationInv
             );
         }
         if let Some(pid) = plugin.plugin_id.as_deref()
-            && let Some(&cfg_enabled) = plugin_overrides.get(pid)
+            && let Some(cfg) = plugin_configs.get(pid)
         {
-            plugin.enabled = cfg_enabled;
+            if let Some(cfg_enabled) = cfg.enabled {
+                plugin.enabled = cfg_enabled;
+            }
+            if cfg.installed_from.id.is_some() {
+                plugin.installed_from_id = cfg.installed_from.id.clone();
+            }
+            if cfg.installed_from.marketplace.is_some() {
+                plugin.installed_from_marketplace = cfg.installed_from.marketplace.clone();
+            }
+            if cfg.installed_from.version.is_some() {
+                plugin.installed_from_version = cfg.installed_from.version.clone();
+            }
         }
     }
     sort_plugin_items(&mut inv.plugins);
@@ -2594,6 +2719,942 @@ pub async fn uninstall_ls_plugin(
             })
         }
     }
+}
+
+const MARKETPLACE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MARKETPLACE_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+const PLUGIN_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATALOG_ID_LEN: usize = 256;
+const MAX_AUTH_IDENTIFIER_LEN: usize = 128;
+const MAX_AUTH_ACCOUNT_ID_LEN: usize = 256;
+const MAX_AUTH_SECRET_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceCustomizationInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub marketplace: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_hooks: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceInstallConflict {
+    #[serde(default)]
+    pub install_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceInstallResult {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<MarketplaceInstallConflict>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAuthAccountItem {
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub needs_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_auth_reason: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_be_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAuthProviderItem {
+    #[serde(default)]
+    pub plugin: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_type: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub needs_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_auth_reason: Option<String>,
+    #[serde(default)]
+    pub sign_in_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sign_in_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
+    #[serde(default)]
+    pub clis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_url: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<PluginAuthAccountItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPluginAuthSignInResult {
+    pub auth_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitPluginAuthSecretResult {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+/// Validates a marketplace catalog ID against `/^[\w.@:/-]{1,256}$/` and rejects `.`/`..` path segments.
+pub fn validate_marketplace_catalog_id(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.is_empty() && raw.len() <= MAX_CATALOG_ID_LEN,
+        "无效的扩展目录 ID：长度必须在 1 到 {MAX_CATALOG_ID_LEN} 个字符之间。"
+    );
+    ensure!(
+        raw.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b':' | b'/' | b'-')),
+        "无效的扩展目录 ID：仅允许字母、数字及 _ . @ : / - 字符。"
+    );
+    ensure!(
+        !raw.split('/').any(|seg| seg == "." || seg == ".."),
+        "无效的扩展目录 ID：不允许包含 '.' 或 '..' 路径段。"
+    );
+    Ok(raw.to_owned())
+}
+
+pub fn validate_optional_bundle_id(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        trimmed.len() <= MAX_CATALOG_ID_LEN && !trimmed.chars().any(char::is_control),
+        "无效的 bundleId 参数。"
+    );
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub fn validate_plugin_auth_provider(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed == raw && raw.chars().count() <= MAX_AUTH_IDENTIFIER_LEN,
+        "无效的认证提供方标识（provider）。"
+    );
+    ensure!(
+        !raw.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\')),
+        "认证提供方标识包含非法字符。"
+    );
+    Ok(raw.to_owned())
+}
+
+pub fn validate_plugin_auth_account_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= MAX_AUTH_ACCOUNT_ID_LEN
+            && !trimmed.chars().any(char::is_control),
+        "无效的账号标识（accountId）。"
+    );
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_optional_plugin_auth_account_id(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    validate_plugin_auth_account_id(raw).map(Some)
+}
+
+/// Validates a secret / OAuth code / API key without ever echoing its value in error messages.
+pub fn validate_plugin_auth_secret(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "认证凭据不能为空。");
+    ensure!(
+        trimmed.len() <= MAX_AUTH_SECRET_BYTES,
+        "认证凭据长度超出允许范围。"
+    );
+    ensure!(
+        !trimmed.chars().any(char::is_control),
+        "认证凭据包含非法控制字符。"
+    );
+    Ok(trimmed.to_owned())
+}
+
+/// Validates an OAuth authorization URL returned by LS.
+/// Strictly permits only `https://` or `http://localhost` / `http://127.0.0.1`.
+pub fn validate_plugin_auth_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "语言服务器返回了无效的授权链接。"
+    );
+    let parsed = url::Url::parse(trimmed).context("授权链接格式无效")?;
+    match parsed.scheme() {
+        "https" => {
+            ensure!(parsed.host().is_some(), "授权链接缺少有效主机名。");
+            Ok(parsed.as_str().to_owned())
+        }
+        "http" => {
+            ensure!(
+                parsed.username().is_empty() && parsed.password().is_none(),
+                "本地 HTTP 授权链接不允许携带用户信息。"
+            );
+            let is_allowed_local = match parsed.host() {
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+                _ => false,
+            };
+            ensure!(
+                is_allowed_local,
+                "安全策略仅允许 https:// 或 http://localhost / http://127.0.0.1 授权链接。"
+            );
+            Ok(parsed.as_str().to_owned())
+        }
+        scheme => {
+            bail!("安全策略拒绝打开非受信任协议的授权链接（{scheme}://）。");
+        }
+    }
+}
+
+pub fn plugin_auth_sign_in_mode_for_remote(is_remote_ssh: bool) -> &'static str {
+    if is_remote_ssh {
+        "PLUGIN_AUTH_SIGN_IN_MODE_PASTE"
+    } else {
+        "PLUGIN_AUTH_SIGN_IN_MODE_REDIRECT"
+    }
+}
+
+fn format_connect_rpc_error(action_label: &str, status_code: u16, data: &Value) -> anyhow::Error {
+    let code = data
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_msg = data
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let detail = if !raw_msg.is_empty() {
+        raw_msg.to_owned()
+    } else if !code.is_empty() {
+        code.to_owned()
+    } else {
+        format!("HTTP {status_code}")
+    };
+
+    if code == "unimplemented" || status_code == 501 {
+        anyhow::anyhow!("{action_label}失败：当前语言服务器版本不支持此功能（{detail}）。")
+    } else if status_code == 403 || code == "permission_denied" {
+        anyhow::anyhow!("{action_label}被策略限制：{detail}")
+    } else if status_code == 404 || code == "not_found" {
+        anyhow::anyhow!("{action_label}失败（未找到目标）：{detail}")
+    } else if code == "failed_precondition" {
+        anyhow::anyhow!("{action_label}失败（前置条件不满足）：{detail}")
+    } else if status_code == 400 || code == "invalid_argument" {
+        anyhow::anyhow!("{action_label}参数无效：{detail}")
+    } else if status_code == 503 || code == "unavailable" {
+        anyhow::anyhow!("{action_label}失败（服务暂不可用）：{detail}")
+    } else {
+        anyhow::anyhow!("{action_label}失败（HTTP {status_code}）：{detail}")
+    }
+}
+
+/// Parses `GetMarketplaceCustomization` response (`200 OK`).
+/// Returns `None` when LS returns `200 {}` (catalog ID not found or marketplace disabled).
+pub fn parse_marketplace_customization_response(
+    catalog_id: &str,
+    data: &Value,
+) -> Option<MarketplaceCustomizationInfo> {
+    let customization = data.get("customization")?.as_object()?;
+    let id = non_empty_trimmed_str(customization.get("id")).unwrap_or_else(|| catalog_id.to_owned());
+    let marketplace = non_empty_trimmed_str(customization.get("marketplace")).unwrap_or_default();
+    let display_name =
+        non_empty_trimmed_str(customization.get("displayName")).unwrap_or_else(|| id.clone());
+    let description = non_empty_trimmed_str(customization.get("description")).unwrap_or_default();
+    let logo = non_empty_trimmed_str(customization.get("logo"));
+
+    let top_plugin = data.get("plugin").and_then(Value::as_object);
+    let top_skill = data.get("skill").and_then(Value::as_object);
+
+    let version = non_empty_trimmed_str(customization.get("version"))
+        .or_else(|| top_plugin.and_then(|p| non_empty_trimmed_str(p.get("version"))));
+
+    let cust_plugin = customization.get("plugin").filter(|v| !v.is_null());
+    let cust_skill = customization.get("skill").filter(|v| !v.is_null());
+    let kind = if cust_plugin.is_some() {
+        "plugin".to_owned()
+    } else if cust_skill.is_some() || top_skill.is_some() {
+        "skill".to_owned()
+    } else if id.contains("/skill/") {
+        "skill".to_owned()
+    } else {
+        "plugin".to_owned()
+    };
+
+    let has_hooks = cust_plugin
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("hasHooks"))
+        .and_then(Value::as_bool);
+
+    let author_obj = customization.get("author").and_then(Value::as_object);
+    let author_name = author_obj.and_then(|a| non_empty_trimmed_str(a.get("name")));
+    let author_url = author_obj.and_then(|a| non_empty_trimmed_str(a.get("url")));
+    let homepage = non_empty_trimmed_str(customization.get("homepage"));
+    let repository = non_empty_trimmed_str(customization.get("repository"));
+    let force_disabled = customization.get("forceDisabled").and_then(Value::as_bool);
+    let disabled_reason = non_empty_trimmed_str(customization.get("disabledReason"));
+
+    let readme = top_plugin
+        .and_then(|p| p.get("readme"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            top_skill
+                .and_then(|s| s.get("skillMd"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        });
+
+    Some(MarketplaceCustomizationInfo {
+        id,
+        marketplace,
+        display_name,
+        description,
+        logo,
+        version,
+        kind,
+        author_name,
+        author_url,
+        homepage,
+        repository,
+        force_disabled,
+        disabled_reason,
+        readme,
+        has_hooks,
+    })
+}
+
+fn extract_conflict_from_message(msg: &str) -> (Option<String>, Option<String>) {
+    let lower = msg.to_ascii_lowercase();
+    let kind = if lower.contains("another plugin ") {
+        Some("plugin".to_owned())
+    } else if lower.contains("another skill ") {
+        Some("skill".to_owned())
+    } else {
+        None
+    };
+
+    let install_dir = lower.find("in the folder \"").and_then(|idx| {
+        let start = idx + "in the folder \"".len();
+        let rest = msg.get(start..)?;
+        let end = rest.find('"')?;
+        let dir = rest[..end].trim();
+        (!dir.is_empty()).then(|| dir.to_owned())
+    });
+
+    (install_dir, kind)
+}
+
+fn extract_conflict_from_connect_error(data: &Value) -> MarketplaceInstallConflict {
+    let message = non_empty_trimmed_str(data.get("message"))
+        .unwrap_or_else(|| "安装目标目录已被其他扩展占用。".to_owned());
+
+    let mut install_dir: Option<String> = None;
+    let mut kind: Option<String> = None;
+
+    if let Some(details) = data.get("details").and_then(Value::as_array) {
+        let mut fallback_dir: Option<String> = None;
+        let mut fallback_kind: Option<String> = None;
+
+        for detail in details {
+            let candidate = detail
+                .get("debug")
+                .and_then(Value::as_object)
+                .or_else(|| detail.as_object());
+            let Some(obj) = candidate else {
+                continue;
+            };
+            let reason = obj.get("reason").and_then(Value::as_str);
+            let meta = obj.get("metadata").and_then(Value::as_object);
+            let meta_dir = meta.and_then(|m| {
+                non_empty_trimmed_str(m.get("install_dir"))
+                    .or_else(|| non_empty_trimmed_str(m.get("installDir")))
+            });
+            let meta_kind = meta.and_then(|m| non_empty_trimmed_str(m.get("kind")));
+
+            if reason == Some("MARKETPLACE_INSTALL_DIR_OCCUPIED") {
+                install_dir = meta_dir;
+                kind = meta_kind;
+                break;
+            }
+            if fallback_dir.is_none() && meta_dir.is_some() {
+                fallback_dir = meta_dir;
+                fallback_kind = meta_kind;
+            }
+        }
+        if install_dir.is_none() {
+            install_dir = fallback_dir;
+        }
+        if kind.is_none() {
+            kind = fallback_kind;
+        }
+    }
+
+    if install_dir.is_none() || kind.is_none() {
+        let (msg_dir, msg_kind) = extract_conflict_from_message(&message);
+        if install_dir.is_none() {
+            install_dir = msg_dir;
+        }
+        if kind.is_none() {
+            kind = msg_kind;
+        }
+    }
+
+    MarketplaceInstallConflict {
+        install_dir: install_dir.unwrap_or_default(),
+        kind,
+        message,
+    }
+}
+
+/// Parses `InstallCustomization` HTTP status + JSON body.
+/// Converts `409 Conflict` / `already_exists` into `Ok(MarketplaceInstallResult { success: false, conflict: Some(...), .. })`.
+pub fn parse_install_marketplace_response(
+    status_code: u16,
+    data: &Value,
+) -> Result<MarketplaceInstallResult> {
+    if (200..300).contains(&status_code) {
+        let success = data
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let message = non_empty_trimmed_str(data.get("message"));
+        let install_dir = non_empty_trimmed_str(data.get("installDir"));
+        return Ok(MarketplaceInstallResult {
+            success,
+            message,
+            install_dir,
+            conflict: None,
+        });
+    }
+
+    let code = data
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if status_code == 409 || code == "already_exists" {
+        let conflict = extract_conflict_from_connect_error(data);
+        let message = Some(conflict.message.clone());
+        return Ok(MarketplaceInstallResult {
+            success: false,
+            message,
+            install_dir: None,
+            conflict: Some(conflict),
+        });
+    }
+
+    Err(format_connect_rpc_error("安装扩展", status_code, data))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPluginAuthAccount {
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    needs_auth: bool,
+    #[serde(default)]
+    needs_auth_reason: Option<String>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    source: Option<Value>,
+    #[serde(default)]
+    cannot_be_default: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPluginAuthProvider {
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default, rename = "type")]
+    provider_type: String,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    connected: bool,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    needs_auth: bool,
+    #[serde(default)]
+    needs_auth_reason: Option<String>,
+    #[serde(default)]
+    sign_in_pending: bool,
+    #[serde(default)]
+    last_sign_in_error: Option<String>,
+    #[serde(default)]
+    optional: Option<bool>,
+    #[serde(default)]
+    clis: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    setup_instructions: Option<String>,
+    #[serde(default)]
+    setup_url: Option<String>,
+    #[serde(default)]
+    accounts: Vec<RawPluginAuthAccount>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawListPluginAuthProvidersResponse {
+    #[serde(default)]
+    providers: Vec<RawPluginAuthProvider>,
+}
+
+fn clean_opt_str(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn map_plugin_auth_account_source(raw: Option<&Value>) -> Option<String> {
+    let val = raw?;
+    if let Some(s) = val.as_str() {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "PLUGIN_AUTH_ACCOUNT_SOURCE_LOCAL" | "LOCAL" => Some("local".to_owned()),
+            "PLUGIN_AUTH_ACCOUNT_SOURCE_REMOTE" | "REMOTE" => Some("remote".to_owned()),
+            _ => None,
+        }
+    } else if let Some(n) = val.as_i64() {
+        match n {
+            1 => Some("local".to_owned()),
+            2 => Some("remote".to_owned()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+pub fn parse_list_plugin_auth_providers_response(
+    data: &Value,
+) -> Result<Vec<PluginAuthProviderItem>> {
+    let parsed: RawListPluginAuthProvidersResponse =
+        serde_json::from_value(data.clone()).context("解析插件认证提供方列表失败")?;
+    let mut out = Vec::with_capacity(parsed.providers.len());
+    for raw in parsed.providers {
+        let accounts = raw
+            .accounts
+            .into_iter()
+            .map(|acct| PluginAuthAccountItem {
+                account_id: acct.account_id.trim().to_owned(),
+                alias: clean_opt_str(acct.alias),
+                identity: clean_opt_str(acct.identity),
+                needs_auth: acct.needs_auth,
+                needs_auth_reason: clean_opt_str(acct.needs_auth_reason),
+                is_default: acct.is_default,
+                label: clean_opt_str(acct.label),
+                source: map_plugin_auth_account_source(acct.source.as_ref()),
+                cannot_be_default: acct.cannot_be_default,
+            })
+            .collect();
+        out.push(PluginAuthProviderItem {
+            plugin: raw.plugin.trim().to_owned(),
+            provider: raw.provider.trim().to_owned(),
+            provider_type: raw.provider_type.trim().to_owned(),
+            domains: raw.domains,
+            scopes: raw.scopes,
+            connected: raw.connected,
+            identity: clean_opt_str(raw.identity),
+            needs_auth: raw.needs_auth,
+            needs_auth_reason: clean_opt_str(raw.needs_auth_reason),
+            sign_in_pending: raw.sign_in_pending,
+            last_sign_in_error: clean_opt_str(raw.last_sign_in_error),
+            optional: raw.optional,
+            clis: raw.clis,
+            description: clean_opt_str(raw.description),
+            setup_instructions: clean_opt_str(raw.setup_instructions),
+            setup_url: clean_opt_str(raw.setup_url),
+            accounts,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawStartPluginAuthSignInResponse {
+    #[serde(default)]
+    auth_url: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    mode: Option<Value>,
+}
+
+fn map_plugin_auth_sign_in_mode(raw: Option<&Value>, default_paste: bool) -> String {
+    if let Some(val) = raw {
+        if let Some(s) = val.as_str() {
+            match s.trim().to_ascii_uppercase().as_str() {
+                "PLUGIN_AUTH_SIGN_IN_MODE_PASTE" | "PASTE" => return "paste".to_owned(),
+                "PLUGIN_AUTH_SIGN_IN_MODE_REDIRECT" | "REDIRECT" => return "redirect".to_owned(),
+                _ => {}
+            }
+        } else if let Some(n) = val.as_i64() {
+            match n {
+                2 => return "paste".to_owned(),
+                1 => return "redirect".to_owned(),
+                _ => {}
+            }
+        }
+    }
+    if default_paste {
+        "paste".to_owned()
+    } else {
+        "redirect".to_owned()
+    }
+}
+
+pub fn parse_start_plugin_auth_sign_in_response(
+    data: &Value,
+    default_paste: bool,
+) -> Result<StartPluginAuthSignInResult> {
+    let parsed: RawStartPluginAuthSignInResponse =
+        serde_json::from_value(data.clone()).context("解析插件授权登录响应失败")?;
+    let raw_url = clean_opt_str(parsed.auth_url)
+        .context("语言服务器未返回授权链接（authUrl 为空）。")?;
+    let auth_url = validate_plugin_auth_url(&raw_url)?;
+    let mode = map_plugin_auth_sign_in_mode(parsed.mode.as_ref(), default_paste);
+    Ok(StartPluginAuthSignInResult {
+        auth_url,
+        account_id: clean_opt_str(parsed.account_id),
+        mode,
+    })
+}
+
+pub fn parse_submit_plugin_auth_secret_response(
+    data: &Value,
+) -> Result<SubmitPluginAuthSecretResult> {
+    let mut parsed: SubmitPluginAuthSecretResult =
+        serde_json::from_value(data.clone()).context("解析插件凭据提交响应失败")?;
+    parsed.account_id = clean_opt_str(parsed.account_id);
+    Ok(parsed)
+}
+
+pub async fn get_marketplace_customization(
+    remote: &crate::remote::Remote,
+    catalog_id: &str,
+    include_preview: bool,
+) -> Result<Option<MarketplaceCustomizationInfo>> {
+    let catalog_id = validate_marketplace_catalog_id(catalog_id)?;
+    let body = json!({
+        "id": catalog_id,
+        "includePreview": include_preview,
+    });
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "GetMarketplaceCustomization",
+            body,
+            MARKETPLACE_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "获取扩展目录信息",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    Ok(parse_marketplace_customization_response(&catalog_id, &data))
+}
+
+pub async fn install_marketplace_customization(
+    remote: &crate::remote::Remote,
+    catalog_id: &str,
+    bundle_id: Option<&str>,
+) -> Result<MarketplaceInstallResult> {
+    let catalog_id = validate_marketplace_catalog_id(catalog_id)?;
+    let bundle_id = validate_optional_bundle_id(bundle_id)?;
+    let mut req = Map::new();
+    req.insert("id".to_owned(), Value::String(catalog_id));
+    if let Some(bid) = bundle_id {
+        req.insert("bundleId".to_owned(), Value::String(bid));
+    }
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "InstallCustomization",
+            Value::Object(req),
+            MARKETPLACE_INSTALL_TIMEOUT,
+        )
+        .await?;
+    parse_install_marketplace_response(status.as_u16(), &data)
+}
+
+pub async fn list_plugin_auth_providers(
+    remote: &crate::remote::Remote,
+    plugin_id: Option<&str>,
+    sync_remote_sign_ins: Option<bool>,
+) -> Result<Vec<PluginAuthProviderItem>> {
+    let mut req = Map::new();
+    if let Some(raw_pid) = plugin_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let pid = validate_ls_plugin_id(raw_pid)?;
+        req.insert("plugin".to_owned(), Value::String(pid));
+    }
+    if let Some(sync) = sync_remote_sign_ins {
+        req.insert("syncRemoteSignIns".to_owned(), Value::Bool(sync));
+    }
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "ListPluginAuthProviders",
+            Value::Object(req),
+            PLUGIN_AUTH_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "获取插件认证状态",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    parse_list_plugin_auth_providers_response(&data)
+}
+
+pub async fn start_plugin_auth_sign_in(
+    remote: &crate::remote::Remote,
+    plugin_id: &str,
+    provider: &str,
+    account_id: Option<&str>,
+    add_account: Option<bool>,
+    force_paste: bool,
+) -> Result<StartPluginAuthSignInResult> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let provider = validate_plugin_auth_provider(provider)?;
+    let account_id = validate_optional_plugin_auth_account_id(account_id)?;
+    let use_paste = force_paste || remote.is_ssh();
+    let mode_enum = plugin_auth_sign_in_mode_for_remote(use_paste);
+
+    let mut req = Map::new();
+    req.insert("plugin".to_owned(), Value::String(plugin_id));
+    req.insert("provider".to_owned(), Value::String(provider));
+    req.insert("mode".to_owned(), Value::String(mode_enum.to_owned()));
+    if let Some(aid) = account_id {
+        req.insert("accountId".to_owned(), Value::String(aid));
+    }
+    if let Some(add) = add_account {
+        req.insert("addAccount".to_owned(), Value::Bool(add));
+    }
+
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "StartPluginAuthSignIn",
+            Value::Object(req),
+            PLUGIN_AUTH_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "发起插件登录",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    parse_start_plugin_auth_sign_in_response(&data, use_paste)
+}
+
+pub async fn submit_plugin_auth_secret(
+    remote: &crate::remote::Remote,
+    plugin_id: &str,
+    provider: &str,
+    secret: &str,
+    account_id: Option<&str>,
+    add_account: Option<bool>,
+) -> Result<SubmitPluginAuthSecretResult> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let provider = validate_plugin_auth_provider(provider)?;
+    let secret = validate_plugin_auth_secret(secret)?;
+    let account_id = validate_optional_plugin_auth_account_id(account_id)?;
+
+    let mut req = Map::new();
+    req.insert("plugin".to_owned(), Value::String(plugin_id));
+    req.insert("provider".to_owned(), Value::String(provider));
+    req.insert("secret".to_owned(), Value::String(secret));
+    if let Some(aid) = account_id {
+        req.insert("accountId".to_owned(), Value::String(aid));
+    }
+    if let Some(add) = add_account {
+        req.insert("addAccount".to_owned(), Value::Bool(add));
+    }
+
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "SignInPluginAuthProvider",
+            Value::Object(req),
+            PLUGIN_AUTH_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "提交插件认证凭据",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    parse_submit_plugin_auth_secret_response(&data)
+}
+
+pub async fn sign_out_plugin_auth_provider(
+    remote: &crate::remote::Remote,
+    plugin_id: &str,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<()> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let provider = validate_plugin_auth_provider(provider)?;
+    let account_id = validate_optional_plugin_auth_account_id(account_id)?;
+
+    let mut req = Map::new();
+    req.insert("plugin".to_owned(), Value::String(plugin_id));
+    req.insert("provider".to_owned(), Value::String(provider));
+    if let Some(aid) = account_id {
+        req.insert("accountId".to_owned(), Value::String(aid));
+    }
+
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "SignOutPluginAuthProvider",
+            Value::Object(req),
+            PLUGIN_AUTH_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "退出插件登录",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    Ok(())
+}
+
+pub async fn set_default_plugin_auth_account(
+    remote: &crate::remote::Remote,
+    plugin_id: &str,
+    provider: &str,
+    account_id: &str,
+) -> Result<()> {
+    let plugin_id = validate_ls_plugin_id(plugin_id)?;
+    let provider = validate_plugin_auth_provider(provider)?;
+    let account_id = validate_plugin_auth_account_id(account_id)?;
+
+    let body = json!({
+        "plugin": plugin_id,
+        "provider": provider,
+        "accountId": account_id,
+    });
+    let (status, data) = remote
+        .unary_response_with_timeout(
+            "SetDefaultPluginAuthAccount",
+            body,
+            PLUGIN_AUTH_RPC_TIMEOUT,
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format_connect_rpc_error(
+            "设置默认插件账号",
+            status.as_u16(),
+            &data,
+        ));
+    }
+    Ok(())
 }
 
 fn conversation_stem(file_name: &str) -> Option<String> {
@@ -6308,6 +7369,9 @@ sys.stdin.read()
                 force_disabled: false,
                 disabled_reason: None,
                 version: None,
+                installed_from_id: None,
+                installed_from_marketplace: None,
+                installed_from_version: None,
             },
             CustomItem {
                 name: "alpha-user".to_owned(),
@@ -6322,6 +7386,9 @@ sys.stdin.read()
                 force_disabled: false,
                 disabled_reason: None,
                 version: Some("1.0.0".to_owned()),
+                installed_from_id: None,
+                installed_from_marketplace: None,
+                installed_from_version: None,
             },
         ];
 
@@ -6824,5 +7891,490 @@ sys.stdin.read()
         );
 
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn installed_from_extracted_from_disk_config_and_merged_from_ls() {
+        let home = std::env::temp_dir().join(format!("agd-inst-from-{}", Uuid::new_v4()));
+        let cfg_dir = home.join(".gemini/config");
+        let plugins_dir = cfg_dir.join("plugins");
+        std::fs::create_dir_all(plugins_dir.join("demo-direct")).unwrap();
+        std::fs::create_dir_all(plugins_dir.join("demo-nested")).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            r#"{
+  "plugins": {
+    "demo-direct": {
+      "enabled": true,
+      "installedFrom": {
+        "id": "demo-mkt/plugin/demo-direct",
+        "marketplace": "demo-mkt",
+        "version": "1.0.0"
+      }
+    },
+    "demo-nested": {
+      "enabled": false,
+      "userConfig": {
+        "installedFrom": {
+          "id": "demo-mkt/plugin/demo-nested",
+          "marketplace": "demo-mkt",
+          "version": "0.9.0"
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mut inv = list_customizations_from_home(&home, "antigravity").unwrap();
+        let direct = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("demo-direct"))
+            .unwrap();
+        assert_eq!(
+            direct.installed_from_id.as_deref(),
+            Some("demo-mkt/plugin/demo-direct")
+        );
+        assert_eq!(
+            direct.installed_from_marketplace.as_deref(),
+            Some("demo-mkt")
+        );
+        assert_eq!(direct.installed_from_version.as_deref(), Some("1.0.0"));
+
+        let nested = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("demo-nested"))
+            .unwrap();
+        assert!(!nested.enabled);
+        assert_eq!(
+            nested.installed_from_id.as_deref(),
+            Some("demo-mkt/plugin/demo-nested")
+        );
+        assert_eq!(nested.installed_from_version.as_deref(), Some("0.9.0"));
+
+        // Merge live LS response: updates version on demo-direct, keeps disk installedFrom when LS omits it on demo-nested,
+        // and reads userConfig.installedFrom on an LS-only entry.
+        let ls_resp = json!({
+            "plugins": [
+                {
+                    "name": "demo-direct",
+                    "displayName": "Demo Direct",
+                    "path": plugins_dir.join("demo-direct").to_string_lossy(),
+                    "installedFrom": {
+                        "id": "demo-mkt/plugin/demo-direct",
+                        "marketplace": "demo-mkt",
+                        "version": "1.2.0"
+                    }
+                },
+                {
+                    "name": "demo-nested",
+                    "displayName": "Demo Nested",
+                    "path": plugins_dir.join("demo-nested").to_string_lossy(),
+                    "disabled": true
+                },
+                {
+                    "name": "demo-ls-only",
+                    "displayName": "Demo LS Only",
+                    "path": "/remote/plugins/demo-ls-only",
+                    "userConfig": {
+                        "installedFrom": {
+                            "id": "demo-mkt/plugin/demo-ls-only",
+                            "marketplace": "demo-mkt",
+                            "version": "2.0.0"
+                        }
+                    }
+                }
+            ]
+        });
+        parse_and_merge_ls_plugins(&mut inv.plugins, &ls_resp);
+
+        let direct2 = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("demo-direct"))
+            .unwrap();
+        assert_eq!(direct2.installed_from_version.as_deref(), Some("1.2.0"));
+
+        let nested2 = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("demo-nested"))
+            .unwrap();
+        assert_eq!(
+            nested2.installed_from_id.as_deref(),
+            Some("demo-mkt/plugin/demo-nested")
+        );
+
+        let ls_only = inv
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id.as_deref() == Some("demo-ls-only"))
+            .unwrap();
+        assert_eq!(
+            ls_only.installed_from_id.as_deref(),
+            Some("demo-mkt/plugin/demo-ls-only")
+        );
+        assert_eq!(ls_only.installed_from_version.as_deref(), Some("2.0.0"));
+
+        // Verify camelCase JSON keys
+        let val = serde_json::to_value(ls_only).unwrap();
+        assert_eq!(val["installedFromId"], "demo-mkt/plugin/demo-ls-only");
+        assert_eq!(val["installedFromMarketplace"], "demo-mkt");
+        assert_eq!(val["installedFromVersion"], "2.0.0");
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn marketplace_customization_parses_empty_200_and_plugin_or_skill_preview() {
+        // Pitfall #2: 200 {} (missing customization) must return None, not an error
+        assert_eq!(
+            parse_marketplace_customization_response("mkt/plugin/missing", &json!({})),
+            None
+        );
+
+        // Pitfall #4: top-level { customization, plugin } with no outer `preview` wrapper
+        let plugin_resp = json!({
+            "customization": {
+                "id": "demo-mkt/plugin/demo-tool",
+                "marketplace": "demo-mkt",
+                "displayName": "Demo Tool",
+                "description": "Integration tool",
+                "logo": "https://example.com/logo.png",
+                "version": "1.4.2",
+                "plugin": { "hasHooks": true },
+                "author": { "name": "Demo Team", "url": "https://example.com" },
+                "homepage": "https://example.com/tool",
+                "repository": "https://example.com/repo",
+                "forceDisabled": true,
+                "disabledReason": "Blocked by org policy"
+            },
+            "plugin": {
+                "name": "demo-tool",
+                "readme": "# Demo Tool\nUsage guide"
+            }
+        });
+        let info =
+            parse_marketplace_customization_response("demo-mkt/plugin/demo-tool", &plugin_resp)
+                .expect("should parse plugin customization");
+        assert_eq!(info.id, "demo-mkt/plugin/demo-tool");
+        assert_eq!(info.marketplace, "demo-mkt");
+        assert_eq!(info.display_name, "Demo Tool");
+        assert_eq!(info.kind, "plugin");
+        assert_eq!(info.has_hooks, Some(true));
+        assert_eq!(info.author_name.as_deref(), Some("Demo Team"));
+        assert_eq!(info.author_url.as_deref(), Some("https://example.com"));
+        assert_eq!(info.force_disabled, Some(true));
+        assert_eq!(info.disabled_reason.as_deref(), Some("Blocked by org policy"));
+        assert_eq!(info.readme.as_deref(), Some("# Demo Tool\nUsage guide"));
+
+        let serialized = serde_json::to_value(&info).unwrap();
+        assert_eq!(serialized["displayName"], "Demo Tool");
+        assert_eq!(serialized["authorName"], "Demo Team");
+        assert_eq!(serialized["authorUrl"], "https://example.com");
+        assert_eq!(serialized["forceDisabled"], true);
+        assert_eq!(serialized["disabledReason"], "Blocked by org policy");
+        assert_eq!(serialized["hasHooks"], true);
+
+        // Skill customization: `customization.skill: {}` + top-level `skill.skillMd`
+        let skill_resp = json!({
+            "customization": {
+                "id": "demo-mkt/skill/demo-skill",
+                "marketplace": "demo-mkt",
+                "displayName": "Demo Skill",
+                "skill": {}
+            },
+            "skill": {
+                "skillMd": "---\nname: demo-skill\n---\nInstructions"
+            }
+        });
+        let skill =
+            parse_marketplace_customization_response("demo-mkt/skill/demo-skill", &skill_resp)
+                .expect("should parse skill customization");
+        assert_eq!(skill.kind, "skill");
+        assert_eq!(skill.has_hooks, None);
+        assert_eq!(
+            skill.readme.as_deref(),
+            Some("---\nname: demo-skill\n---\nInstructions")
+        );
+    }
+
+    #[test]
+    fn install_marketplace_handles_success_409_error_info_and_message_fallback() {
+        // 200 OK success
+        let ok = parse_install_marketplace_response(
+            200,
+            &json!({
+                "success": true,
+                "message": "Plugin installed successfully",
+                "installDir": "demo-tool"
+            }),
+        )
+        .unwrap();
+        assert!(ok.success);
+        assert_eq!(ok.install_dir.as_deref(), Some("demo-tool"));
+        assert!(ok.conflict.is_none());
+
+        // Pitfall #1: 409 Conflict with google.rpc.ErrorInfo in details[].debug
+        let conflict_resp = json!({
+            "code": "already_exists",
+            "message": "Another plugin is already installed in the folder \"demo-tool\". Uninstall it first, then install \"Demo Tool\" again.",
+            "details": [
+                {
+                    "type": "google.rpc.ErrorInfo",
+                    "value": "base64...",
+                    "debug": {
+                        "reason": "MARKETPLACE_INSTALL_DIR_OCCUPIED",
+                        "domain": "jetski.corp.google.com",
+                        "metadata": {
+                            "kind": "plugin",
+                            "install_dir": "demo-tool"
+                        }
+                    }
+                }
+            ]
+        });
+        let res = parse_install_marketplace_response(409, &conflict_resp).unwrap();
+        assert!(!res.success);
+        assert!(res.install_dir.is_none());
+        let conflict = res
+            .conflict
+            .as_ref()
+            .expect("must return structured conflict");
+        assert_eq!(conflict.install_dir, "demo-tool");
+        assert_eq!(conflict.kind.as_deref(), Some("plugin"));
+        assert!(conflict.message.contains("demo-tool"));
+        let res_json = serde_json::to_value(&res).unwrap();
+        assert_eq!(res_json["conflict"]["installDir"], "demo-tool");
+        assert_eq!(res_json["conflict"]["kind"], "plugin");
+
+        // Fallback extraction from message when details is absent
+        let fallback_conflict = json!({
+            "code": "already_exists",
+            "message": "Another skill is already installed in the folder \"my-skill\". Uninstall it first, then install \"My Skill\" again."
+        });
+        let res2 = parse_install_marketplace_response(409, &fallback_conflict).unwrap();
+        assert!(!res2.success);
+        let c2 = res2.conflict.expect("must parse fallback conflict");
+        assert_eq!(c2.install_dir, "my-skill");
+        assert_eq!(c2.kind.as_deref(), Some("skill"));
+
+        // Other non-2xx errors return Err with clear messages
+        for (status, body) in [
+            (400, json!({"code": "invalid_argument", "message": "id is required"})),
+            (403, json!({"code": "permission_denied", "message": "marketplace is disabled by administrator policy"})),
+            (404, json!({"code": "not_found", "message": "customization \"x\" not found in the catalog"})),
+            (500, json!({"code": "internal", "message": "boom"})),
+        ] {
+            let err = parse_install_marketplace_response(status, &body).unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn list_plugin_auth_providers_handles_zero_value_omission_provider_type_and_cannot_be_default() {
+        // Connect protojson omits empty arrays/false booleans -> `{}` must parse as empty Vec
+        let empty = parse_list_plugin_auth_providers_response(&json!({})).unwrap();
+        assert!(empty.is_empty());
+
+        let resp = json!({
+            "providers": [
+                {
+                    "plugin": "demo-tool",
+                    "provider": "primary-oauth",
+                    "type": "oauth2",
+                    "domains": ["api.example.com"],
+                    "scopes": ["read:user"],
+                    "storageKey": "internal-secret-key-must-not-leak",
+                    "connected": true,
+                    "identity": "alice",
+                    "accounts": [
+                        {
+                            "accountId": "acct-local-1",
+                            "identity": "alice",
+                            "isDefault": true,
+                            "source": "PLUGIN_AUTH_ACCOUNT_SOURCE_LOCAL"
+                        },
+                        {
+                            "accountId": "acct-remote-2",
+                            "alias": "work",
+                            "label": "Work Account",
+                            "needsAuth": true,
+                            "needsAuthReason": "token expired",
+                            "source": "PLUGIN_AUTH_ACCOUNT_SOURCE_REMOTE",
+                            "cannotBeDefault": true
+                        }
+                    ]
+                },
+                {
+                    "plugin": "demo-tool",
+                    "provider": "secondary-key",
+                    "type": "api_key",
+                    "optional": true,
+                    "clis": ["demo-cli"],
+                    "description": "Personal API token",
+                    "setupInstructions": "Create token in settings",
+                    "setupUrl": "https://example.com/tokens"
+                }
+            ]
+        });
+        let items = parse_list_plugin_auth_providers_response(&resp).unwrap();
+        assert_eq!(items.len(), 2);
+
+        let p0 = &items[0];
+        assert_eq!(p0.provider_type, "oauth2");
+        assert!(p0.connected);
+        assert!(!p0.needs_auth);
+        assert!(!p0.sign_in_pending);
+        assert_eq!(p0.accounts.len(), 2);
+        assert_eq!(p0.accounts[0].source.as_deref(), Some("local"));
+        assert_eq!(p0.accounts[0].cannot_be_default, None);
+        assert_eq!(p0.accounts[1].source.as_deref(), Some("remote"));
+        assert_eq!(p0.accounts[1].cannot_be_default, Some(true));
+        assert!(p0.accounts[1].needs_auth);
+        assert_eq!(p0.accounts[1].label.as_deref(), Some("Work Account"));
+
+        let p1 = &items[1];
+        assert_eq!(p1.provider_type, "api_key");
+        assert!(!p1.connected);
+        assert_eq!(p1.optional, Some(true));
+        assert_eq!(p1.clis, vec!["demo-cli"]);
+        assert!(p1.accounts.is_empty());
+
+        // Verify camelCase output & storageKey exclusion
+        let serialized = serde_json::to_string(&items).unwrap();
+        assert!(serialized.contains("\"providerType\":\"oauth2\""));
+        assert!(serialized.contains("\"providerType\":\"api_key\""));
+        assert!(serialized.contains("\"cannotBeDefault\":true"));
+        assert!(serialized.contains("\"setupInstructions\":\"Create token in settings\""));
+        assert!(serialized.contains("\"setupUrl\":\"https://example.com/tokens\""));
+        assert!(!serialized.contains("storageKey"));
+        assert!(!serialized.contains("internal-secret-key-must-not-leak"));
+    }
+
+    #[test]
+    fn security_validators_enforce_catalog_id_auth_url_and_sign_in_mode() {
+        // Valid catalog IDs
+        for ok in [
+            "demo-mkt/plugin/demo-tool",
+            "org.example/skill/foo_bar@1.0:v2-alpha",
+            "a",
+        ] {
+            assert_eq!(validate_marketplace_catalog_id(ok).unwrap(), ok);
+        }
+        // Invalid catalog IDs
+        let too_long = "a".repeat(257);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../etc/passwd",
+            "org/../secret",
+            "org/./tool",
+            "org/..",
+            "./tool",
+            "has space",
+            "demo/plugin/tool?x=1",
+            "demo/plugin/tool#frag",
+            "demo\\tool",
+            "demo\ntool",
+            "中文/plugin",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_marketplace_catalog_id(bad).is_err(),
+                "expected catalog_id error for {bad:?}"
+            );
+        }
+
+        // Valid authUrl whitelist
+        for ok_url in [
+            "https://auth.example.com/oauth/authorize?client_id=123",
+            "http://localhost:8765/callback?state=abc",
+            "http://127.0.0.1:49152/auth",
+            "http://LOCALHOST/login",
+        ] {
+            assert!(
+                validate_plugin_auth_url(ok_url).is_ok(),
+                "expected allowed authUrl for {ok_url:?}"
+            );
+        }
+        // Rejected authUrls
+        for bad_url in [
+            "",
+            "http://example.com/oauth",
+            "http://localhost.evil.com/oauth",
+            "http://127.0.0.2/oauth",
+            "http://localhost@evil.com/oauth",
+            "http://user:pass@localhost:8080/oauth",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "ftp://example.com/file",
+            "https://example.com/\nline",
+        ] {
+            assert!(
+                validate_plugin_auth_url(bad_url).is_err(),
+                "expected rejected authUrl for {bad_url:?}"
+            );
+        }
+
+        // Mode auto-selection and response parsing
+        assert_eq!(
+            plugin_auth_sign_in_mode_for_remote(false),
+            "PLUGIN_AUTH_SIGN_IN_MODE_REDIRECT"
+        );
+        assert_eq!(
+            plugin_auth_sign_in_mode_for_remote(true),
+            "PLUGIN_AUTH_SIGN_IN_MODE_PASTE"
+        );
+
+        let parsed_local = parse_start_plugin_auth_sign_in_response(
+            &json!({
+                "authUrl": "https://auth.example.com/start",
+                "accountId": "acct-1",
+                "mode": "PLUGIN_AUTH_SIGN_IN_MODE_REDIRECT"
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed_local.mode, "redirect");
+        assert_eq!(parsed_local.account_id.as_deref(), Some("acct-1"));
+
+        // Zero-value omitted mode falls back to requested mode
+        let parsed_remote = parse_start_plugin_auth_sign_in_response(
+            &json!({
+                "authUrl": "https://auth.example.com/start"
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed_remote.mode, "paste");
+
+        // Unsafe authUrl in StartPluginAuthSignIn response is rejected
+        assert!(
+            parse_start_plugin_auth_sign_in_response(
+                &json!({ "authUrl": "http://evil.example.com/phish" }),
+                false,
+            )
+            .is_err()
+        );
+
+        // Secret validation never leaks secret text in error messages
+        let secret_err = validate_plugin_auth_secret("super-secret\ntoken").unwrap_err();
+        assert!(!secret_err.to_string().contains("super-secret"));
+        assert!(validate_plugin_auth_secret("   ").is_err());
+        assert_eq!(
+            validate_plugin_auth_secret("  tok_123  ").unwrap(),
+            "tok_123"
+        );
+
+        // SubmitPluginAuthSecret zero-value omission
+        let submit_empty = parse_submit_plugin_auth_secret_response(&json!({})).unwrap();
+        assert!(!submit_empty.connected);
+        assert_eq!(submit_empty.account_id, None);
     }
 }

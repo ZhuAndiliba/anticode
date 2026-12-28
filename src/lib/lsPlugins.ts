@@ -11,6 +11,9 @@ export type CustomItem = {
   forceDisabled?: boolean;
   disabledReason?: string;
   version?: string;
+  installedFromId?: string;
+  installedFromMarketplace?: string;
+  installedFromVersion?: string;
 };
 
 export type LsPluginActionResult = {

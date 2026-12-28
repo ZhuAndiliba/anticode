@@ -676,6 +676,82 @@ async fn dispatch_inner(
 
         // Customizations, drafts, diagnostics, previews
         "list_customizations" => to_json(list_customizations(state, arg(args, "host")?).await),
+        "get_marketplace_customization" => to_json(
+            get_marketplace_customization(
+                state,
+                arg(args, "host")?,
+                arg(args, "catalogId")?,
+                opt_arg(args, "includePreview")?,
+            )
+            .await,
+        ),
+        "install_marketplace_customization" => to_json(
+            install_marketplace_customization(
+                state,
+                arg(args, "host")?,
+                arg(args, "catalogId")?,
+                opt_arg(args, "bundleId")?,
+            )
+            .await,
+        ),
+        "list_plugin_auth_providers" => to_json(
+            list_plugin_auth_providers(
+                state,
+                arg(args, "host")?,
+                opt_arg(args, "pluginId")?,
+                opt_arg(args, "syncRemoteSignIns")?,
+            )
+            .await,
+        ),
+        "start_plugin_auth_sign_in" => {
+            let _open_browser: Option<bool> = opt_arg(args, "openBrowser")?;
+            to_json(
+                start_plugin_auth_sign_in_inner(
+                    app.clone(),
+                    state,
+                    arg(args, "host")?,
+                    arg(args, "pluginId")?,
+                    arg(args, "provider")?,
+                    opt_arg(args, "accountId")?,
+                    opt_arg(args, "addAccount")?,
+                    Some(false),
+                    true,
+                )
+                .await,
+            )
+        }
+        "submit_plugin_auth_secret" => to_json(
+            submit_plugin_auth_secret(
+                state,
+                arg(args, "host")?,
+                arg(args, "pluginId")?,
+                arg(args, "provider")?,
+                arg(args, "secret")?,
+                opt_arg(args, "accountId")?,
+                opt_arg(args, "addAccount")?,
+            )
+            .await,
+        ),
+        "sign_out_plugin_auth_provider" => to_json(
+            sign_out_plugin_auth_provider(
+                state,
+                arg(args, "host")?,
+                arg(args, "pluginId")?,
+                arg(args, "provider")?,
+                opt_arg(args, "accountId")?,
+            )
+            .await,
+        ),
+        "set_default_plugin_auth_account" => to_json(
+            set_default_plugin_auth_account(
+                state,
+                arg(args, "host")?,
+                arg(args, "pluginId")?,
+                arg(args, "provider")?,
+                arg(args, "accountId")?,
+            )
+            .await,
+        ),
         "toggle_mcp_server" => {
             to_json(toggle_mcp_server(state, arg(args, "host")?, arg(args, "name")?, arg(args, "enabled")?).await)
         }
@@ -1022,6 +1098,13 @@ mod tests {
         // Key LS 2.43 and core commands must exist in both invoke_handler! and remote_dispatch
         for required in [
             "probe_mcp_server",
+            "get_marketplace_customization",
+            "install_marketplace_customization",
+            "list_plugin_auth_providers",
+            "start_plugin_auth_sign_in",
+            "submit_plugin_auth_secret",
+            "sign_out_plugin_auth_provider",
+            "set_default_plugin_auth_account",
             "get_suggested_user_input",
             "fork_conversation",
             "get_slash_commands",

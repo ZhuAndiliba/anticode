@@ -300,6 +300,7 @@ type ArtifactPreviewBodyProps = {
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenCustomization?: (pluginId: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
 };
 
@@ -392,6 +393,7 @@ function ArtifactPreviewBody(props: ArtifactPreviewBodyProps): JSX.Element {
                 onOpenFileAtLine={props.onOpenFileAtLine}
                 onOpenSwarm={props.onOpenSwarm}
                 onOpenConversation={props.onOpenConversation}
+                onOpenCustomization={props.onOpenCustomization}
                 onOpenLightbox={props.onOpenLightbox}
               />
             </Show>
@@ -411,6 +413,7 @@ export type ArtifactViewerModalProps = {
   onOpenInEditor?: (path: string) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenCustomization?: (pluginId: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
 };
 
@@ -534,6 +537,7 @@ export function ArtifactViewerModal(props: ArtifactViewerModalProps): JSX.Elemen
         onOpenFileAtLine={props.onOpenFileAtLine}
         onOpenSwarm={props.onOpenSwarm}
         onOpenConversation={props.onOpenConversation}
+        onOpenCustomization={props.onOpenCustomization}
         onOpenLightbox={props.onOpenLightbox}
       />
     </ModalShell>
@@ -552,6 +556,7 @@ export type ArtifactPreviewPaneProps = {
   onOpenInEditor?: (path: string) => void;
   onOpenSwarm?: (target?: string) => void;
   onOpenConversation?: (conversationId: string) => void;
+  onOpenCustomization?: (pluginId: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
 };
 
@@ -768,6 +773,7 @@ export function ArtifactPreviewPane(props: ArtifactPreviewPaneProps): JSX.Elemen
             onOpenFileAtLine={props.onOpenFileAtLine}
             onOpenSwarm={props.onOpenSwarm}
             onOpenConversation={props.onOpenConversation}
+            onOpenCustomization={props.onOpenCustomization}
             onOpenLightbox={props.onOpenLightbox}
           />
         </div>

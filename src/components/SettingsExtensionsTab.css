@@ -1,0 +1,61 @@
+/* ==========================================================================
+   SettingsExtensionsTab — LS Plugin Inline Auth & Deep-Link Focus Styles
+   ========================================================================== */
+
+.ext-plugin-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-2);
+  margin: 0 calc(var(--space-2) * -1);
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  border-bottom-color: var(--border-subtle);
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out);
+}
+
+.ext-plugin-item:first-child {
+  padding-top: var(--space-1);
+}
+
+.ext-plugin-item:last-child {
+  border-bottom-color: transparent;
+  padding-bottom: var(--space-1);
+}
+
+.ext-plugin-item.is-disabled > .ext-plugin-row {
+  opacity: 0.78;
+}
+
+.ext-plugin-item.is-focused {
+  background: color-mix(in srgb, var(--accent-soft) 65%, transparent);
+  border-color: var(--accent-border);
+  box-shadow: var(--focus-ring);
+}
+
+.ext-plugin-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ext-plugin-auth-panel {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ext-plugin-item {
+    transition: none;
+  }
+}
+
+[data-motion-level="reduced"] .ext-plugin-item {
+  transition: none;
+}

@@ -4827,6 +4827,200 @@ async fn uninstall_ls_plugin(
 }
 
 #[tauri::command]
+async fn get_marketplace_customization(
+    state: State<'_, AppState>,
+    host: String,
+    catalog_id: String,
+    include_preview: Option<bool>,
+) -> CommandResult<Option<diagnostics::MarketplaceCustomizationInfo>> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::get_marketplace_customization(
+            &active.remote,
+            &catalog_id,
+            include_preview.unwrap_or(false),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn install_marketplace_customization(
+    state: State<'_, AppState>,
+    host: String,
+    catalog_id: String,
+    bundle_id: Option<String>,
+) -> CommandResult<diagnostics::MarketplaceInstallResult> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::install_marketplace_customization(
+            &active.remote,
+            &catalog_id,
+            bundle_id.as_deref(),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn list_plugin_auth_providers(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: Option<String>,
+    sync_remote_sign_ins: Option<bool>,
+) -> CommandResult<Vec<diagnostics::PluginAuthProviderItem>> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::list_plugin_auth_providers(
+            &active.remote,
+            plugin_id.as_deref(),
+            sync_remote_sign_ins,
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+async fn start_plugin_auth_sign_in_inner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    provider: String,
+    account_id: Option<String>,
+    add_account: Option<bool>,
+    open_browser: Option<bool>,
+    force_paste: bool,
+) -> CommandResult<diagnostics::StartPluginAuthSignInResult> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        let res = diagnostics::start_plugin_auth_sign_in(
+            &active.remote,
+            &plugin_id,
+            &provider,
+            account_id.as_deref(),
+            add_account,
+            force_paste,
+        )
+        .await?;
+        if open_browser.unwrap_or(true)
+            && let Err(err) = app.opener().open_url(&res.auth_url, None::<&str>)
+        {
+            let host_label = url::Url::parse(&res.auth_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            logging::info(&format!(
+                "Failed to open plugin auth URL in system browser (host={host_label}): {err}"
+            ));
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn start_plugin_auth_sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    provider: String,
+    account_id: Option<String>,
+    add_account: Option<bool>,
+    open_browser: Option<bool>,
+) -> CommandResult<diagnostics::StartPluginAuthSignInResult> {
+    start_plugin_auth_sign_in_inner(
+        app,
+        state,
+        host,
+        plugin_id,
+        provider,
+        account_id,
+        add_account,
+        open_browser,
+        false,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn submit_plugin_auth_secret(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    provider: String,
+    secret: String,
+    account_id: Option<String>,
+    add_account: Option<bool>,
+) -> CommandResult<diagnostics::SubmitPluginAuthSecretResult> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::submit_plugin_auth_secret(
+            &active.remote,
+            &plugin_id,
+            &provider,
+            &secret,
+            account_id.as_deref(),
+            add_account,
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn sign_out_plugin_auth_provider(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    provider: String,
+    account_id: Option<String>,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::sign_out_plugin_auth_provider(
+            &active.remote,
+            &plugin_id,
+            &provider,
+            account_id.as_deref(),
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn set_default_plugin_auth_account(
+    state: State<'_, AppState>,
+    host: String,
+    plugin_id: String,
+    provider: String,
+    account_id: String,
+) -> CommandResult<()> {
+    Box::pin(async {
+        let active = session(&state, &host).await?;
+        diagnostics::set_default_plugin_auth_account(
+            &active.remote,
+            &plugin_id,
+            &provider,
+            &account_id,
+        )
+        .await
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
 async fn read_customization_file(
     state: State<'_, AppState>,
     host: String,
@@ -8105,6 +8299,13 @@ fn main() {
             toggle_mcp_server,
             toggle_ls_plugin,
             uninstall_ls_plugin,
+            get_marketplace_customization,
+            install_marketplace_customization,
+            list_plugin_auth_providers,
+            start_plugin_auth_sign_in,
+            submit_plugin_auth_secret,
+            sign_out_plugin_auth_provider,
+            set_default_plugin_auth_account,
             read_customization_file,
             write_customization_file,
             create_customization_item,

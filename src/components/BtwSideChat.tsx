@@ -33,6 +33,7 @@ export type BtwSideThread = {
 };
 
 export type BtwSideChatProps = {
+  host?: string;
   threads?: readonly BtwSideThread[];
   turns?: readonly BtwTurn[];
   title?: string;
@@ -46,6 +47,7 @@ export type BtwSideChatProps = {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenCustomization?: (pluginId: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
   placeholder?: string;
   class?: string;
@@ -67,6 +69,7 @@ export function formatBtwSummaryMarkdown(
 }
 
 function BtwThreadCard(props: {
+  host?: string;
   thread: BtwSideThread;
   pending?: boolean;
   defaultCollapsed?: boolean;
@@ -78,6 +81,7 @@ function BtwThreadCard(props: {
   onOpenFile?: (path: string) => void;
   onOpenFileAtLine?: (info: FileLinkInfo) => void;
   onFileLinkContextMenu?: (info: FileLinkInfo, event: MouseEvent) => void;
+  onOpenCustomization?: (pluginId: string) => void;
   onOpenLightbox?: (item: LightboxItem) => void;
   placeholder?: string;
 }): JSX.Element {
@@ -236,11 +240,13 @@ function BtwThreadCard(props: {
                           }
                         >
                           <MarkdownMessage
+                            host={props.host}
                             text={turn.answer}
                             streaming={turn.streaming}
                             onOpenFile={props.onOpenFile}
                             onOpenFileAtLine={props.onOpenFileAtLine}
                             onFileLinkContextMenu={props.onFileLinkContextMenu}
+                            onOpenCustomization={props.onOpenCustomization}
                             onOpenLightbox={props.onOpenLightbox}
                           />
                         </Show>
@@ -332,6 +338,7 @@ export function BtwSideChat(props: BtwSideChatProps): JSX.Element {
         <For each={normalizedThreads()}>
           {(thread) => (
             <BtwThreadCard
+              host={props.host}
               thread={thread}
               pending={props.pending}
               defaultCollapsed={props.defaultCollapsed}
@@ -343,6 +350,7 @@ export function BtwSideChat(props: BtwSideChatProps): JSX.Element {
               onOpenFile={props.onOpenFile}
               onOpenFileAtLine={props.onOpenFileAtLine}
               onFileLinkContextMenu={props.onFileLinkContextMenu}
+              onOpenCustomization={props.onOpenCustomization}
               onOpenLightbox={props.onOpenLightbox}
               placeholder={props.placeholder}
             />

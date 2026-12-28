@@ -340,3 +340,72 @@ test("21. character-by-character streaming simulation never leaves dangling synt
     }
   }
 });
+
+test("22. hides unclosed trailing <plugin-card> while streaming and restores immediately once closed", () => {
+  // Partial tag name / attributes / opening tag / closing tag are hidden
+  assert.equal(completeStreamingMarkdown("推荐插件：\n\n<plugin"), "推荐插件：");
+  assert.equal(completeStreamingMarkdown("推荐插件：\n\n<plugin-ca"), "推荐插件：");
+  assert.equal(
+    completeStreamingMarkdown('推荐插件：<plugin-card catalog-id="antigravity'),
+    "推荐插件：",
+  );
+  assert.equal(
+    completeStreamingMarkdown('推荐插件：<plugin-card catalog-id="foo" /'),
+    "推荐插件：",
+  );
+  assert.equal(
+    completeStreamingMarkdown('推荐插件：<plugin-card catalog-id="foo">'),
+    "推荐插件：",
+  );
+  assert.equal(
+    completeStreamingMarkdown('推荐插件：<plugin-card catalog-id="foo"></plugin-ca'),
+    "推荐插件：",
+  );
+  assert.equal(
+    completeStreamingMarkdown('<plugin-card catalog-id="foo">evil'),
+    "",
+  );
+
+  // Completed paired or self-closing tags are preserved verbatim
+  const paired = '推荐插件：<plugin-card catalog-id="antigravity-plugins-official/plugin/github"></plugin-card>';
+  assert.equal(completeStreamingMarkdown(paired), paired);
+
+  const selfClosing = '推荐插件：<plugin-card catalog-id="antigravity-plugins-official/plugin/github" />';
+  assert.equal(completeStreamingMarkdown(selfClosing), selfClosing);
+
+  // Earlier completed card stays visible while a second trailing card is still streaming
+  assert.equal(
+    completeStreamingMarkdown('<plugin-card catalog-id="a/b" />\n<plugin-card catalog-id="c/d'),
+    '<plugin-card catalog-id="a/b" />',
+  );
+
+  // Underscores inside completed <plugin-card catalog-id="..."> never trigger italic emphasis
+  assert.equal(
+    completeStreamingMarkdown('<plugin-card catalog-id="my_org/_tool"></plugin-card> **安装后'),
+    '<plugin-card catalog-id="my_org/_tool"></plugin-card> **安装后**',
+  );
+
+  // Unclosed <plugin-card inside fenced code blocks or inline code is NEVER hidden
+  const insideFence = '```html\n<plugin-card catalog-id="antigravity';
+  assert.equal(completeStreamingMarkdown(insideFence), insideFence);
+
+  assert.equal(
+    completeStreamingMarkdown('用法：`<plugin-card catalog-id="foo'),
+    '用法：`<plugin-card catalog-id="foo`',
+  );
+
+  // Unrelated `<p>` / comparison operators stay untouched
+  assert.equal(completeStreamingMarkdown("比较 a < b 且 <p"), "比较 a < b 且 <p");
+
+  // Character-by-character streaming simulation for a full <plugin-card> reply
+  const cardReply =
+    '请先安装 GitHub 插件：\n\n<plugin-card catalog-id="antigravity-plugins-official/plugin/github"></plugin-card>\n\n安装完成后点击 [GitHub](customization://github)。';
+  for (let len = 1; len <= cardReply.length; len++) {
+    const out = completeStreamingMarkdown(cardReply.slice(0, len));
+    assert.equal(
+      /<plugin-card(?![^>]*\/>)(?![\s\S]*<\/plugin-card\s*>)/i.test(out),
+      false,
+      `unclosed <plugin-card leaked at len=${len}: ${JSON.stringify(out)}`,
+    );
+  }
+});

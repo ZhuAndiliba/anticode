@@ -3,9 +3,12 @@ import {
   Activity,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   FileCode2,
   FileText,
+  KeyRound,
   Layers,
   Plug,
   Plus,
@@ -17,11 +20,27 @@ import {
   X,
   XCircle,
 } from "lucide-solid";
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Host, McpProbeResult } from "../types";
 import { askConfirm } from "./ConfirmDialog";
 import { CustomSelect } from "./CustomSelect";
-import { Badge, ICON_SIZE, IconButton } from "./ui";
+import { LsPluginAuthSection } from "./LsPluginAuthSection";
+import { Badge, Button, ICON_SIZE, IconButton } from "./ui";
+import {
+  extractCatalogIdLeaf,
+  normalizeAuthAccounts,
+  pluginNeedsSignIn,
+} from "../lib/lsMarketplace";
+import {
+  getHostMarketplaceEpoch,
+  getPendingSignIn,
+  getPluginAuthProviders,
+  invalidateHostPluginState,
+  loadAuthProviders,
+  setInstalledPlugins,
+  subscribeMarketplaceHost,
+} from "../lib/lsMarketplaceStore";
+import "./SettingsExtensionsTab.css";
 import {
   applyLsPluginToggle,
   applyLsPluginUninstall,
@@ -55,10 +74,19 @@ type CustomizationInventory = {
   plugins: CustomItem[];
 };
 
+export type SettingsExtensionsFocus = {
+  subTab: "plugins";
+  pluginId: string;
+  host?: string;
+  nonce: number;
+};
+
 export type SettingsExtensionsTabProps = {
   hosts: readonly Host[];
   defaultHost: string;
   searchQuery?: string;
+  focus?: SettingsExtensionsFocus | null;
+  onConsumeFocus?: (nonce: number) => void;
 };
 
 type SubFilter = "mcp" | "rules" | "skills" | "workflows" | "plugins";
@@ -73,6 +101,7 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
   const [selectedHost, setSelectedHost] = createSignal(props.defaultHost || props.hosts[0]?.alias || "local");
   const [subTab, setSubTab] = createSignal<SubFilter>("mcp");
   const [inventory, setInventory] = createSignal<CustomizationInventory | null>(null);
+  const [inventoryHost, setInventoryHost] = createSignal<string>("");
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
@@ -81,6 +110,24 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
   const [uninstallingPluginId, setUninstallingPluginId] = createSignal<string | null>(null);
   const [probingName, setProbingName] = createSignal<string | null>(null);
   const [probeResults, setProbeResults] = createSignal<Record<string, McpProbeResult>>({});
+  const [expandedAuthPlugins, setExpandedAuthPlugins] = createSignal<Record<string, boolean>>({});
+  const [pendingFocus, setPendingFocus] = createSignal<SettingsExtensionsFocus | null>(null);
+  const [highlightedPluginId, setHighlightedPluginId] = createSignal<string | null>(null);
+
+  let lastHandledFocusNonce = 0;
+  let lastObservedEpoch: { host: string; epoch: number } | null = null;
+  let inventoryReqSeq = 0;
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  const pluginRowRefs = new Map<string, HTMLDivElement>();
+
+  onCleanup(() => {
+    inventoryReqSeq += 1;
+    if (highlightTimer !== undefined) {
+      clearTimeout(highlightTimer);
+      highlightTimer = undefined;
+    }
+    pluginRowRefs.clear();
+  });
 
   // Inline file editor state (for mcp_config.json, GEMINI.md, rules, skills, workflows)
   const [editingPath, setEditingPath] = createSignal<string | null>(null);
@@ -112,30 +159,146 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
 
   async function refreshInventory(host = selectedHost(), silent = false) {
     if (!host) return;
+    const reqSeq = ++inventoryReqSeq;
+    const reqEpoch = getHostMarketplaceEpoch(host);
     if (!silent) {
       setLoading(true);
       setError(null);
     }
     try {
       const data = await invoke<CustomizationInventory>("list_customizations", { host });
-      if (selectedHost() !== host) return;
+      if (
+        selectedHost() !== host ||
+        inventoryReqSeq !== reqSeq ||
+        getHostMarketplaceEpoch(host) !== reqEpoch
+      ) {
+        return;
+      }
       setInventory(data);
+      setInventoryHost(host);
+      setInstalledPlugins(host, data.plugins);
     } catch (err) {
-      if (!silent) {
+      if (
+        !silent &&
+        selectedHost() === host &&
+        inventoryReqSeq === reqSeq &&
+        getHostMarketplaceEpoch(host) === reqEpoch
+      ) {
         setError(zh.refreshInventory(String(err)));
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (
+        !silent &&
+        selectedHost() === host &&
+        inventoryReqSeq === reqSeq &&
+        getHostMarketplaceEpoch(host) === reqEpoch
+      ) {
+        setLoading(false);
+      }
     }
   }
 
   createEffect(() => {
     const h = selectedHost();
     if (h) {
+      const unsub = subscribeMarketplaceHost(h);
+      onCleanup(unsub);
       setProbeResults({});
       setEditingPath(null);
+      setExpandedAuthPlugins({});
+      setHighlightedPluginId(null);
       void refreshInventory(h);
     }
+  });
+
+  // Load plugin auth providers whenever viewing the Plugins sub-tab on a host.
+  createEffect(() => {
+    const h = selectedHost();
+    if (!h || subTab() !== "plugins") return;
+    void loadAuthProviders(h, { syncRemoteSignIns: true }).catch(() => {});
+  });
+
+  // Refresh inventory & auth providers when the Google account switches on the selected host.
+  createEffect(() => {
+    const h = selectedHost();
+    if (!h) return;
+    const epoch = getHostMarketplaceEpoch(h);
+    if (lastObservedEpoch && lastObservedEpoch.host === h && lastObservedEpoch.epoch !== epoch) {
+      lastObservedEpoch = { host: h, epoch };
+      inventoryReqSeq += 1;
+      setLoading(false);
+      setError(null);
+      void refreshInventory(h, true);
+      void loadAuthProviders(h, { forceRefresh: true, syncRemoteSignIns: true }).catch(() => {});
+      return;
+    }
+    lastObservedEpoch = { host: h, epoch };
+  });
+
+  // Accept incoming customization://<pluginId> focus requests.
+  createEffect(() => {
+    const req = props.focus;
+    if (!req || req.nonce === lastHandledFocusNonce) return;
+    lastHandledFocusNonce = req.nonce;
+    if (req.host && props.hosts.some((h) => h.alias === req.host) && selectedHost() !== req.host) {
+      setSelectedHost(req.host);
+    }
+    setSubTab(req.subTab || "plugins");
+    setPendingFocus(req);
+  });
+
+  // Once the target host's plugins inventory is ready, expand, scroll, and highlight the target plugin.
+  createEffect(() => {
+    const req = pendingFocus();
+    if (!req || subTab() !== "plugins") return;
+    const h = selectedHost();
+    const targetHostValid = req.host && props.hosts.some((item) => item.alias === req.host);
+    if (targetHostValid && h !== req.host) return;
+    if (loading() || inventoryHost() !== h) return;
+
+    const inv = inventory();
+    if (!inv) return;
+
+    const target = req.pluginId.trim();
+    const targetLower = target.toLowerCase();
+    const matched =
+      inv.plugins.find((it) => resolveLsPluginId(it) === target) ??
+      inv.plugins.find((it) => resolveLsPluginId(it).toLowerCase() === targetLower) ??
+      inv.plugins.find(
+        (it) =>
+          it.installedFromId === target ||
+          extractCatalogIdLeaf(it.installedFromId ?? "").toLowerCase() === targetLower,
+      ) ??
+      inv.plugins.find((it) => it.name.toLowerCase() === targetLower) ??
+      null;
+
+    setPendingFocus(null);
+    props.onConsumeFocus?.(req.nonce);
+
+    if (!matched) {
+      showBriefNotice(zh.lsPluginFocusedNotFound(target));
+      return;
+    }
+
+    const matchedId = resolveLsPluginId(matched);
+    setExpandedAuthPlugins((prev) => ({ ...prev, [matchedId]: true }));
+    void loadAuthProviders(h, { pluginId: matchedId, syncRemoteSignIns: true }).catch(() => {});
+    setHighlightedPluginId(matchedId);
+    if (highlightTimer !== undefined) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      setHighlightedPluginId((cur) => (cur === matchedId ? null : cur));
+      highlightTimer = undefined;
+    }, 2600);
+
+    requestAnimationFrame(() => {
+      const el = pluginRowRefs.get(matchedId);
+      if (el?.isConnected) {
+        const reduced =
+          typeof window !== "undefined" &&
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+      }
+    });
   });
 
   function showBriefNotice(msg: string) {
@@ -191,13 +354,16 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       if (selectedHost() === host) {
         setInventory((prev) => {
           if (!prev) return prev;
+          const nextPlugins = applyLsPluginToggle(prev.plugins, pluginId, enabled);
+          setInstalledPlugins(host, nextPlugins);
           return {
             ...prev,
-            plugins: applyLsPluginToggle(prev.plugins, pluginId, enabled),
+            plugins: nextPlugins,
           };
         });
       }
       showBriefNotice(formatLsPluginToggleNotice(item, enabled, result));
+      void invalidateHostPluginState(host, { syncRemoteSignIns: true });
       void refreshInventory(host, true);
     } catch (err) {
       if (inputEl) inputEl.checked = item.enabled;
@@ -230,13 +396,16 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
       if (selectedHost() === host) {
         setInventory((prev) => {
           if (!prev) return prev;
+          const nextPlugins = applyLsPluginUninstall(prev.plugins, pluginId);
+          setInstalledPlugins(host, nextPlugins);
           return {
             ...prev,
-            plugins: applyLsPluginUninstall(prev.plugins, pluginId),
+            plugins: nextPlugins,
           };
         });
       }
       showBriefNotice(formatLsPluginUninstallNotice(item, result));
+      void invalidateHostPluginState(host, { syncRemoteSignIns: true });
       void refreshInventory(host, true);
     } catch (err) {
       setError(zh.lsPluginUninstallFailed(item.name, String(err)));
@@ -410,7 +579,13 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
             type="button"
             class="secondary compact"
             disabled={loading()}
-            onClick={() => void refreshInventory()}
+            onClick={() => {
+              const h = selectedHost();
+              void refreshInventory(h);
+              if (h && subTab() === "plugins") {
+                void loadAuthProviders(h, { forceRefresh: true, syncRemoteSignIns: true }).catch(() => {});
+              }
+            }}
           >
             <RefreshCw size={ICON_SIZE.sm} classList={{ spin: loading() }} />
             {commonText.refresh}
@@ -742,81 +917,178 @@ export function SettingsExtensionsTab(props: SettingsExtensionsTabProps) {
                       ? zh.lsPluginUnlinkLabel(item.name)
                       : zh.lsPluginUninstallLabel(item.name);
 
+                  const authProviders = createMemo(() =>
+                    getPluginAuthProviders(selectedHost(), pluginId()),
+                  );
+                  const hasAuthProviders = () => authProviders().length > 0;
+                  const hasAuthPending = () =>
+                    authProviders().some(
+                      (p) =>
+                        p.signInPending ||
+                        Boolean(getPendingSignIn(selectedHost(), pluginId(), p.provider)),
+                    );
+                  const needsAuthSignIn = () =>
+                    hasAuthProviders() && pluginNeedsSignIn(authProviders());
+                  const hasAuthConnected = () =>
+                    authProviders().some((p) => normalizeAuthAccounts(p).length > 0);
+                  const isAuthExpanded = () => Boolean(expandedAuthPlugins()[pluginId()]);
+                  const showAuthToggle = () => hasAuthProviders() || isAuthExpanded();
+                  const isFocused = () => highlightedPluginId() === pluginId();
+
+                  function toggleAuthExpanded(): void {
+                    const pid = pluginId();
+                    if (!pid) return;
+                    const nextOpen = !expandedAuthPlugins()[pid];
+                    setExpandedAuthPlugins((prev) => ({ ...prev, [pid]: nextOpen }));
+                    if (nextOpen && selectedHost()) {
+                      void loadAuthProviders(selectedHost(), {
+                        pluginId: pid,
+                        syncRemoteSignIns: true,
+                      }).catch(() => {});
+                    }
+                  }
+
+                  let rowEl: HTMLDivElement | undefined;
+                  onCleanup(() => {
+                    const pid = pluginId();
+                    if (pid && rowEl && pluginRowRefs.get(pid) === rowEl) {
+                      pluginRowRefs.delete(pid);
+                    }
+                  });
+
                   return (
-                    <div class="ext-row" classList={{ "is-disabled": !item.enabled }}>
-                      <div class="ext-row-main">
-                        <div class="ext-row-title">
-                          <strong>{item.name}</strong>
-                          <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
-                            {item.enabled ? commonText.enabled : commonText.disabled}
-                          </span>
-                          <Show when={item.isBuiltin}>
-                            <Badge tone="accent">{zh.lsPluginBadgeBuiltin}</Badge>
+                    <div
+                      ref={(el) => {
+                        rowEl = el;
+                        const pid = pluginId();
+                        if (pid) pluginRowRefs.set(pid, el);
+                      }}
+                      class="ext-plugin-item"
+                      classList={{
+                        "is-disabled": !item.enabled,
+                        "is-focused": isFocused(),
+                      }}
+                    >
+                      <div class="ext-plugin-row">
+                        <div class="ext-row-main">
+                          <div class="ext-row-title">
+                            <strong>{item.name}</strong>
+                            <span class="ext-pill" classList={{ ok: item.enabled, muted: !item.enabled }}>
+                              {item.enabled ? commonText.enabled : commonText.disabled}
+                            </span>
+                            <Show when={item.isBuiltin}>
+                              <Badge tone="accent">{zh.lsPluginBadgeBuiltin}</Badge>
+                            </Show>
+                            <Show when={item.isManaged}>
+                              <Badge tone="accent">{zh.lsPluginBadgeManaged}</Badge>
+                            </Show>
+                            <Show when={item.isSymlink}>
+                              <Badge tone="muted">{zh.lsPluginBadgeSymlink}</Badge>
+                            </Show>
+                            <Show when={versionLabel()}>
+                              {(ver) => <Badge tone="muted">{ver()}</Badge>}
+                            </Show>
+                            <Show when={item.forceDisabled}>
+                              <Badge tone="warn">{zh.lsPluginBadgeForceDisabled}</Badge>
+                            </Show>
+                            <Show when={hasAuthPending()}>
+                              <Badge tone="accent">{zh.lsPluginAuthPending}</Badge>
+                            </Show>
+                            <Show when={!hasAuthPending() && needsAuthSignIn()}>
+                              <Badge tone="warn">{zh.lsPluginAuthNeedsSignIn}</Badge>
+                            </Show>
+                            <Show
+                              when={
+                                !hasAuthPending() &&
+                                !needsAuthSignIn() &&
+                                hasAuthProviders() &&
+                                hasAuthConnected()
+                              }
+                            >
+                              <Badge tone="success">{zh.lsPluginAuthConnected}</Badge>
+                            </Show>
+                          </div>
+                          <Show when={item.description}>
+                            <p class="ext-row-desc">{item.description}</p>
                           </Show>
-                          <Show when={item.isManaged}>
-                            <Badge tone="accent">{zh.lsPluginBadgeManaged}</Badge>
+                          <Show when={item.disabledReason}>
+                            <p class="ext-row-reason">
+                              {zh.lsPluginDisabledReasonPrefix}
+                              {item.disabledReason}
+                            </p>
                           </Show>
-                          <Show when={item.isSymlink}>
-                            <Badge tone="muted">{zh.lsPluginBadgeSymlink}</Badge>
-                          </Show>
-                          <Show when={versionLabel()}>
-                            {(ver) => <Badge tone="muted">{ver()}</Badge>}
-                          </Show>
-                          <Show when={item.forceDisabled}>
-                            <Badge tone="warn">{zh.lsPluginBadgeForceDisabled}</Badge>
+                          <Show when={item.path}>
+                            <div class="ext-row-path">{item.path}</div>
                           </Show>
                         </div>
-                        <Show when={item.description}>
-                          <p class="ext-row-desc">{item.description}</p>
-                        </Show>
-                        <Show when={item.disabledReason}>
-                          <p class="ext-row-reason">
-                            {zh.lsPluginDisabledReasonPrefix}
-                            {item.disabledReason}
-                          </p>
-                        </Show>
-                        <Show when={item.path}>
-                          <div class="ext-row-path">{item.path}</div>
-                        </Show>
-                      </div>
-                      <div class="ext-row-actions">
-                        <Show when={showUninstallBtn()}>
-                          <IconButton
-                            size="sm"
-                            variant="danger"
-                            label={uninstallActionLabel()}
-                            title={uninstallGuard().reason || uninstallActionLabel()}
-                            disabled={busy() || !uninstallGuard().allowed}
-                            onClick={() => void handleUninstallLsPlugin(item)}
-                          >
-                            <Trash2 size={ICON_SIZE.sm} />
-                          </IconButton>
-                        </Show>
-                        <label
-                          class="switch"
-                          title={
-                            toggleGuard().reason ||
-                            (item.enabled
-                              ? zh.lsPluginDisableTitle(item.name)
-                              : zh.lsPluginEnableTitle(item.name))
-                          }
-                          aria-label={zh.lsPluginToggleAriaLabel(item.name)}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={item.enabled}
-                            disabled={switchDisabled()}
-                            onChange={(e) =>
-                              void handleToggleLsPlugin(
-                                item,
-                                e.currentTarget.checked,
-                                e.currentTarget,
-                              )
+                        <div class="ext-row-actions">
+                          <Show when={showAuthToggle()}>
+                            <Button
+                              size="sm"
+                              variant={needsAuthSignIn() && !isAuthExpanded() ? "primary" : "secondary"}
+                              aria-expanded={isAuthExpanded()}
+                              onClick={toggleAuthExpanded}
+                            >
+                              <KeyRound size={ICON_SIZE.xs} />
+                              <span>
+                                {isAuthExpanded() ? zh.lsPluginAuthCollapse : zh.lsPluginAuthManage}
+                              </span>
+                              <Show
+                                when={isAuthExpanded()}
+                                fallback={<ChevronDown size={ICON_SIZE.xs} />}
+                              >
+                                <ChevronUp size={ICON_SIZE.xs} />
+                              </Show>
+                            </Button>
+                          </Show>
+                          <Show when={showUninstallBtn()}>
+                            <IconButton
+                              size="sm"
+                              variant="danger"
+                              label={uninstallActionLabel()}
+                              title={uninstallGuard().reason || uninstallActionLabel()}
+                              disabled={busy() || !uninstallGuard().allowed}
+                              onClick={() => void handleUninstallLsPlugin(item)}
+                            >
+                              <Trash2 size={ICON_SIZE.sm} />
+                            </IconButton>
+                          </Show>
+                          <label
+                            class="switch"
+                            title={
+                              toggleGuard().reason ||
+                              (item.enabled
+                                ? zh.lsPluginDisableTitle(item.name)
+                                : zh.lsPluginEnableTitle(item.name))
                             }
-                          />
-                          <span class="switch-slider" />
-                        </label>
+                            aria-label={zh.lsPluginToggleAriaLabel(item.name)}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={item.enabled}
+                              disabled={switchDisabled()}
+                              onChange={(e) =>
+                                void handleToggleLsPlugin(
+                                  item,
+                                  e.currentTarget.checked,
+                                  e.currentTarget,
+                                )
+                              }
+                            />
+                            <span class="switch-slider" />
+                          </label>
+                        </div>
                       </div>
+
+                      <Show when={isAuthExpanded()}>
+                        <div class="ext-plugin-auth-panel">
+                          <LsPluginAuthSection
+                            host={selectedHost()}
+                            pluginId={pluginId()}
+                            compact
+                          />
+                        </div>
+                      </Show>
                     </div>
                   );
                 }}
